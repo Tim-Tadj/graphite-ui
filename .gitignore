@@ -1,0 +1,15 @@
+# Build output and local cargo settings
+/target/
+/.cargo/
+*.pdb
+
+# Editors and Windows metadata
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
+
+# Local configuration and logs
+.env
+.env.*
+*.log

@@ -1,0 +1,98 @@
+# Graphite UI
+
+> Graphite UI is a Rust component library for desktop applications on GPUI through GPUI Kit (`gpui-kit =0.9.0`): crate `graphite-ui` holds themed buttons, fields, menus, overlays, lists, tables, trees, forms, layout bands and icons; crate `graphite-ui-3d` holds a CPU-rendered 3D viewport for point clouds. Components are builders that take every colour and size from `graphite_ui::theme`; the application owns the data and receives changes as events. The code is the documentation: each entry below links the module that defines a component and names the gallery source file that is its runnable usage example. Licence `MIT OR Apache-2.0`.
+
+Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Bootstrap: `gpui_kit::application().with_assets(Assets::default()).run(|cx| { graphite_ui::init(cx); theme::apply(dark, cx); ... })`. Run the gallery with `cargo run -p graphite-ui --example gallery --features gallery`.
+
+## Docs
+
+- [README](README.md): what the library is, the two crates, the dependency snippet, bootstrap, build and run commands
+- [Inputs](docs/components/inputs.md): buttons, toggles, choices, text, number, date, colour and tag fields, with screenshots
+- [Navigation](docs/components/navigation.md): menus, toolbars, breadcrumbs, steps, command palette, pagination
+- [Overlays](docs/components/overlays.md): dialogs, confirmations, sheets, popovers, toasts, code editor
+- [Feedback](docs/components/feedback.md): badges, tags, progress, banners, empty state, log view
+- [Data display](docs/components/data-display.md): lists, tables, trees, sections, facts, skeletons, stats, charts
+- [Layout](docs/components/layout.md): forms, page bands, panels, split, typography
+- [3D viewport](docs/components/viewport-3d.md): the point-cloud viewport and its scene, camera and renderer
+- [Theming and extension points](docs/THEMING.md): palette and fonts, icon sets, code highlighter, log spans, 3D renderer
+- [AGENTS](AGENTS.md): conventions, where a new component goes, verification commands, documentation rules
+- [graphite-ui crate](crates/graphite-ui/README.md): how the parts of the component crate fit
+- [graphite-ui-3d crate](crates/graphite-ui-3d/README.md): how the viewport, scene and renderer fit, and why frames are images
+- [Third-party notices](THIRD_PARTY_NOTICES.md): Phosphor, Lucide and GPUI licences
+
+## Which component do I need
+
+- [Run an action](docs/components/inputs.md): `Button`; no room for a label → `IconButton`; several actions behind one button → `MenuButton`; a default plus alternatives → `SplitButton`
+- [Choose one of a few](docs/components/inputs.md): 2 to 4 visible modes → `Segmented`; settings with long labels → `RadioGroup`; short fixed list in little space → `select`; long list found by typing → `combobox`; switch views → `Tabs`
+- [Turn something on or off](docs/components/inputs.md): applied at once → `switch`; staged until confirmed → `checkbox`
+- [Enter a value](docs/components/inputs.md): text → `text_field`; filter text → `search_field`; lines of text → `text_area`; exact number → `NumberField`; approximate number → `Slider`; date → `date_field`; colour → `color_field`; several short values → `TagInput`; file or folder → `PathField`; code → `code_editor`
+- [Show rows](docs/components/data-display.md): one main text per row → `List` of `ListRow`; columns, sorting, cell editing → `Table`; nesting → `Tree`; nesting with columns → `Tree` with `columns`; name and value editing → `Tree::inspector`
+- [Pick rows with Ctrl or Shift click](docs/components/data-display.md): `List` or `Table` with `Selection`, or `Tree::multi_select`; never a checkbox column
+- [Tick a subset of a hierarchy](docs/components/data-display.md): `Tree::checkable`
+- [Show facts and numbers](docs/components/data-display.md): label and value → `KeyValue`; headline number → `Stat`; series → `chart`; shortcut → `kbd`
+- [Show state](docs/components/feedback.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`
+- [Tell the user something](docs/components/overlays.md): it happened → `notify`; with a title or action → `Toast`; tied to a place on the page → `Banner`
+- [Ask the user something](docs/components/overlays.md): yes or no → `Confirm`; a task to finish or cancel → `Dialog`; details beside the page → `Sheet`; a few controls on one button → `popover`
+- [Open commands](docs/components/navigation.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`
+- [Show position or progress](docs/components/navigation.md): place in a hierarchy → `Breadcrumb`; steps of a task → `Stepper`; pages of results → `Pagination`
+- [Lay out a page](docs/components/layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`; collapsible groups → `Section` or `Accordion`
+- [Show 3D points or lines](docs/components/viewport-3d.md): `Viewport3d` over a `Scene`, inside a `ViewportPane` for overlays
+
+## Components: inputs
+
+- [`Button`, `IconButton`, `Variant`](crates/graphite-ui/src/button.rs): text and icon-only actions in four variants and two sizes; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs)
+- [`Segmented`, `Tabs`, `RadioGroup`, `Stepper`](crates/graphite-ui/src/choice.rs): controlled single-choice controls and wizard steps; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs), [gallery/steps.rs](crates/graphite-ui/src/gallery/steps.rs)
+- [`text_field`, `search_field`, `input_state`, `text_area`, `text_area_state`](crates/graphite-ui/src/field.rs): text inputs on Kit's `InputState`, `InputEvent` and `TextareaState`; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
+- [`select`, `select_state`, `SelectModel`, `SelectChange`, `combobox`, `combobox_state`, `ComboboxModel`, `ComboboxChange`](crates/graphite-ui/src/field.rs): dropdown and filtering dropdown; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
+- [`checkbox`, `switch`, `PathField`](crates/graphite-ui/src/field.rs): labelled toggles and a path readout with a choose button; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs)
+- [`color_field`, `color_state`, `date_field`, `DateField`, `date_state`](crates/graphite-ui/src/field.rs): colour and date fields on Kit's `ColorPickerState`, `ColorPickerEvent`, `DatePickerState`, `DatePickerEvent`; example: [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs), [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
+- [`NumberField`, `NumberRange`, `number_state`, `Slider`, `slider_state`](crates/graphite-ui/src/number.rs): stepped number field and slider (`SliderState`, `SliderEvent`, `SliderValue`); example: [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
+- [`TagInput`, `TagInputState`, `TagsChanged`, `tag_input_state`](crates/graphite-ui/src/tags.rs): a field of removable tags; example: [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
+- [`Calendar`, `CalendarState`](crates/graphite-ui/src/lib.rs): Kit's inline calendar, re-exported; example: [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
+- [`icon`, `Glyph`, `Assets`, `EmbeddedAsset`, `IconNamed`, `icon_set!`](crates/graphite-ui/src/icons.rs): the icon element, the built-in vocabulary and application icon sets; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs)
+
+## Components: navigation
+
+- [`Menu`, `MenuItem`, `MenuButton`, `SplitButton`, `context_menu`](crates/graphite-ui/src/menu.rs): one menu description for dropdown, split and right-click use; example: [gallery/menus.rs](crates/graphite-ui/src/gallery/menus.rs)
+- [`Toolbar`](crates/graphite-ui/src/toolbar.rs): grouped command buttons with arrow-key focus; example: [gallery/menus.rs](crates/graphite-ui/src/gallery/menus.rs)
+- [`CommandPalette`, `PaletteCommand`](crates/graphite-ui/src/command.rs): modal searchable command list; example: [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
+- [`Breadcrumb`, `BreadcrumbItem`, `Pagination`](crates/graphite-ui/src/lib.rs): Kit's breadcrumb and pager, re-exported; example: [gallery/steps.rs](crates/graphite-ui/src/gallery/steps.rs), [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
+
+## Components: overlays
+
+- [`Dialog`, `DialogView`, `DialogSize`, `open_dialog`, `Confirm`](crates/graphite-ui/src/overlay.rs): modal dialogs and confirmations; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs), [gallery/surfaces.rs](crates/graphite-ui/src/gallery/surfaces.rs)
+- [`Sheet`, `open_sheet`, `close_sheet`, `popover`](crates/graphite-ui/src/overlay.rs): side drawer and anchored floating surface; example: [gallery/surfaces.rs](crates/graphite-ui/src/gallery/surfaces.rs)
+- [`notify`, `Toast`, `dismiss_toast`](crates/graphite-ui/src/overlay.rs): transient toast and the persistent titled notice; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs)
+- [`code_editor`, `code_editor_state`](crates/graphite-ui/src/overlay.rs): line-numbered editor on Kit's `EditorState` with an optional `InputHighlighter`; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs)
+
+## Components: feedback
+
+- [`Badge`, `count_badge`, `tag`, `Banner`, `progress_bar`, `spinner`, `tone_icon`, `tone_glyph`](crates/graphite-ui/src/status.rs): status carriers in a `Tone`; example: [gallery/status.rs](crates/graphite-ui/src/gallery/status.rs)
+- [`LogView`](crates/graphite-ui/src/log.rs): virtualised toned log with path, search and console highlighting; example: [gallery/status.rs](crates/graphite-ui/src/gallery/status.rs)
+- [`EmptyState`](crates/graphite-ui/src/list.rs): icon, title, hint and action in place of missing content; example: [gallery/status.rs](crates/graphite-ui/src/gallery/status.rs), [gallery/lists.rs](crates/graphite-ui/src/gallery/lists.rs)
+
+## Components: data display
+
+- [`List`, `ListRow`, `list_section`, `drag_grip`, `scroll_area`](crates/graphite-ui/src/list.rs): scrolling rows with meta, actions, sections and reordering; example: [gallery/lists.rs](crates/graphite-ui/src/gallery/lists.rs)
+- [`Selection`, `RowSelection`](crates/graphite-ui/src/selection.rs): keyed Ctrl and Shift multi-selection with a keyboard cursor; example: [gallery/lists.rs](crates/graphite-ui/src/gallery/lists.rs)
+- [`Table`, `TableState`, `TableEvent`, `TableRow`, `Cell`, `CellValue`, `Column`, `Align`, `Sort`](crates/graphite-ui/src/table/mod.rs): virtualised sortable, resizable, editable table; example: [gallery/tables.rs](crates/graphite-ui/src/gallery/tables.rs)
+- [`Tree`, `TreeState`, `TreeEvent`, `TreeItem`, `TreeRow`, `DropPosition`](crates/graphite-ui/src/tree/mod.rs): virtualised tree, checkbox tree, explorer, tree table and inspector; example: [gallery/trees.rs](crates/graphite-ui/src/gallery/trees.rs)
+- [`Check`, `CheckState`](crates/graphite-ui/src/row.rs): label-less tri-state checkbox for cells and tree rows, from a `bool` or Kit's `CheckboxState`; example: [gallery/tables.rs](crates/graphite-ui/src/gallery/tables.rs)
+- [`Section`, `Accordion`, `Expansion`](crates/graphite-ui/src/section.rs): collapsible groups and the shared set of open keys; example: [gallery/trees.rs](crates/graphite-ui/src/gallery/trees.rs)
+- [`KeyValue`, `Stat`, `kbd`, `skeleton`, `skeleton_line`](crates/graphite-ui/src/display.rs): facts, stat tiles, shortcut hints and loading placeholders; example: [gallery/facts.rs](crates/graphite-ui/src/gallery/facts.rs), [gallery/charts.rs](crates/graphite-ui/src/gallery/charts.rs)
+- [`chart`](crates/graphite-ui/src/lib.rs): Kit's charts, re-exported and coloured by the theme; example: [gallery/charts.rs](crates/graphite-ui/src/gallery/charts.rs)
+
+## Components: layout
+
+- [`page`, `workspace`, `PageBar`, `ActionBar`, `StatusBar`, `panel`, `PanelHeader`, `panel_toolbar`, `panel_body`, `is_compact`](crates/graphite-ui/src/panel.rs): page bands and bordered panels; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
+- [`FormSection`, `FormRow`, `validated`](crates/graphite-ui/src/form.rs): settings forms with one error presentation; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
+- [`split`, `SplitSizes`](crates/graphite-ui/src/split.rs): two resizable panes on Kit's `ResizableState`; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
+- [`text`, `TextExt`, `divider`, `v_divider`, `spacer`, `dot`](crates/graphite-ui/src/text.rs): typography helpers, hairlines and small layout parts; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
+- [`theme`, `Tone`](crates/graphite-ui/src/theme.rs): design tokens, light and dark palettes, `theme::install` and `theme::apply`; example: [tests/theme.rs](crates/graphite-ui/tests/theme.rs)
+
+## Components: 3D viewport
+
+- [`Viewport3d`, `ViewportPane`, `ViewportOptions`, `ViewportEvent`, `Pick`](crates/graphite-ui-3d/src/viewport.rs): the viewport entity, its overlay pane, options and events; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Scene`, `Layer`, `PointCloud`, `PointStyle`, `PointColor`, `Ramp`, `LineSet`, `LineStyle`](crates/graphite-ui-3d/src/scene.rs): layers of point clouds and line sets; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Camera`, `Projection`, `StandardView`](crates/graphite-ui-3d/src/camera.rs): Z-up orbit camera; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Renderer`, `SoftwareRenderer`, `EyeDome`](crates/graphite-ui-3d/src/render.rs): the drawing seam and the built-in CPU renderer; example: [src/software.rs](crates/graphite-ui-3d/src/software.rs)

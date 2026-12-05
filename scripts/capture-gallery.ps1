@@ -1,0 +1,160 @@
+<#
+.SYNOPSIS
+Captures every gallery page, every openable overlay and the 3D example, in the
+light and the dark theme, into docs/images.
+
+.DESCRIPTION
+Each image is one launch of an example, set up through its environment
+variables. The window opens in the background, is parked beyond the edge of the
+desktop and is read with PrintWindow, so neither the mouse nor the keyboard is
+used. A launch that shows no window, or an image that comes out blank, is tried
+again.
+
+.EXAMPLE
+./scripts/capture-gallery.ps1
+./scripts/capture-gallery.ps1 -Only tables, overlay-menu, viewport
+#>
+param(
+    # Image names without the theme, such as `tables`, `overlay-menu` or `viewport`.
+    [string[]]$Only = @(),
+    [string]$Size = '1280x800',
+    # Pages whose samples need more room than that, by image name.
+    [hashtable]$PageSizes = @{
+        'controls'                 = '1280x860'
+        'forms-and-layout'         = '1280x840'
+        'numbers-choices-and-text' = '1280x840'
+        'trees'                    = '1600x800'
+    },
+    [int]$SettleSeconds = 2,
+    [int]$ViewportSettleSeconds = 10,
+    [int]$WindowTimeoutSeconds = 60,
+    [int]$Attempts = 3
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'gallery-index.ps1')
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Drawing @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+public static class WindowShot {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(
+        IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    public static void UsePhysicalPixels() { SetThreadDpiAwarenessContext(new IntPtr(-4)); }
+
+    // To the bottom of the stack at (x, y), keeping its size and not activating it.
+    public static void Park(IntPtr window, int x, int y) {
+        SetWindowPos(window, new IntPtr(1), x, y, 0, 0, 0x0001 | 0x0010);
+    }
+
+    // The client area, rendered by the compositor even when it is not on screen.
+    public static Bitmap Capture(IntPtr window) {
+        RECT rect;
+        if (!GetClientRect(window, out rect) || rect.R <= 0 || rect.B <= 0) return null;
+        var bitmap = new Bitmap(rect.R, rect.B, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(bitmap)) {
+            var dc = graphics.GetHdc();
+            bool printed = PrintWindow(window, dc, 1 | 2);
+            graphics.ReleaseHdc(dc);
+            if (!printed) { bitmap.Dispose(); return null; }
+        }
+        return bitmap;
+    }
+
+    // How many of a grid of sampled pixels differ from the top left one.
+    public static int Variety(Bitmap bitmap) {
+        int first = bitmap.GetPixel(0, 0).ToArgb(), different = 0;
+        for (int y = 0; y < bitmap.Height; y += 16)
+            for (int x = 0; x < bitmap.Width; x += 16)
+                if (bitmap.GetPixel(x, y).ToArgb() != first) different++;
+        return different;
+    }
+}
+'@
+[WindowShot]::UsePhysicalPixels()
+
+$root = Split-Path -Parent $PSScriptRoot
+Push-Location $root
+try {
+    cargo build --locked -p graphite-ui --example gallery --features gallery
+    if ($LASTEXITCODE -ne 0) { throw 'The gallery did not build.' }
+    cargo build --locked -p graphite-ui-3d --example viewport
+    if ($LASTEXITCODE -ne 0) { throw 'The 3D example did not build.' }
+    $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+}
+finally { Pop-Location }
+$examples = Join-Path $target 'debug/examples'
+$images = Join-Path $root 'docs/images'
+New-Item -ItemType Directory -Force (Join-Path $images 'gallery') | Out-Null
+$desktop = [System.Windows.Forms.SystemInformation]::VirtualScreen
+
+function Save-Window([string]$Exe, [hashtable]$Environment, [string]$Out, [int]$Settle) {
+    # Returns what went wrong, or nothing once the image is saved.
+    $start = New-Object System.Diagnostics.ProcessStartInfo $Exe
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.EnvironmentVariables['GRAPHITE_UI_BACKGROUND'] = '1'
+    foreach ($name in $Environment.Keys) { $start.EnvironmentVariables[$name] = $Environment[$name] }
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $deadline = (Get-Date).AddSeconds($WindowTimeoutSeconds)
+        while ($process.MainWindowHandle -eq [IntPtr]::Zero) {
+            if ($process.HasExited) { return "exited with code $($process.ExitCode)" }
+            if ((Get-Date) -gt $deadline) { return 'showed no window' }
+            Start-Sleep -Milliseconds 50
+            $process.Refresh()
+        }
+        [WindowShot]::Park($process.MainWindowHandle, $desktop.Right + 64, $desktop.Top)
+        Start-Sleep -Seconds $Settle
+        $bitmap = [WindowShot]::Capture($process.MainWindowHandle)
+        if (-not $bitmap) { return 'could not be read' }
+        try {
+            if ([WindowShot]::Variety($bitmap) -lt 50) { return 'came out blank' }
+            $bitmap.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
+        }
+        finally { $bitmap.Dispose() }
+        return $null
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
+$gallery = Get-GalleryIndex
+$shots = @()
+foreach ($page in $gallery.Pages) {
+    $shots += @{ Name = $page.Slug; File = "gallery/$($page.Slug)"; Exe = 'gallery.exe'; Page = $page.Slug
+        Environment = @{ GRAPHITE_UI_TAB = "$($page.Index)" }; Settle = $SettleSeconds }
+}
+foreach ($overlay in $gallery.Overlays) {
+    $page = $gallery.Pages | Where-Object Index -EQ $overlay.Page
+    $shots += @{ Name = "overlay-$($overlay.Name)"; File = "gallery/overlay-$($overlay.Name)"; Exe = 'gallery.exe'
+        Page = $page.Slug; Environment = @{ GRAPHITE_UI_OPEN = $overlay.Name }; Settle = $SettleSeconds }
+}
+$shots += @{ Name = 'viewport'; File = 'viewport'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{}; Settle = $ViewportSettleSeconds }
+
+$failed = @()
+foreach ($shot in $shots) {
+    if ($Only -and $Only -notcontains $shot.Name) { continue }
+    foreach ($theme in 'light', 'dark') {
+        $environment = $shot.Environment.Clone()
+        $environment['GRAPHITE_UI_SIZE'] = if ($PageSizes[$shot.Page]) { $PageSizes[$shot.Page] } else { $Size }
+        if ($theme -eq 'dark') { $environment['GRAPHITE_UI_DARK'] = '1' }
+        $out = Join-Path $images "$($shot.File)-$theme.png"
+        $problem = 'was not tried'
+        for ($attempt = 1; $problem -and $attempt -le $Attempts; $attempt++) {
+            $problem = Save-Window (Join-Path $examples $shot.Exe) $environment $out $shot.Settle
+            if ($problem) { Write-Warning "$($shot.File)-$theme $problem (attempt $attempt)" }
+        }
+        if ($problem) { $failed += "$($shot.File)-$theme" } else { Write-Host "captured $($shot.File)-$theme.png" }
+    }
+}
+if ($failed) { throw "Not captured: $($failed -join ', ')" }

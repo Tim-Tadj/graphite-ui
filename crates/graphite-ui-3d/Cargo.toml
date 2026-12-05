@@ -1,0 +1,18 @@
+[package]
+name = "graphite-ui-3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "3D viewport for graphite-ui: CPU-rendered point clouds and lines presented as GPUI images"
+
+[dependencies]
+glam.workspace = true
+graphite-ui.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }

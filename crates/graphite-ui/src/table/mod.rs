@@ -1,0 +1,620 @@
+//! A virtualised table: a sticky header over rows that share the list row
+//! language, with selection, sorting, column resizing and in-place cell editors.
+mod cell;
+mod column;
+mod header;
+mod state;
+
+pub use cell::{Cell, TableRow};
+pub use column::{Align, CellValue, Column, Sort};
+pub use state::{TableEvent, TableState};
+
+pub(crate) use cell::{RowCells, Slot};
+pub(crate) use header::{HEADER, Header};
+pub(crate) use state::Target;
+
+use crate::row::{RowFrame, RowState};
+use gpui_kit::base::ElementExt;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    Role, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+};
+use header::ResizeColumn;
+use std::ops::Range;
+use std::rc::Rc;
+
+type RenderRows = Rc<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<TableRow>>;
+
+/// A table over the application's rows. `K` identifies a row across sorting
+/// and filtering; everything that outlives a frame is in [`TableState`].
+#[derive(IntoElement)]
+pub struct Table<K: Ord + Clone + 'static> {
+    id: ElementId,
+    state: Entity<TableState<K>>,
+    columns: Rc<[Column]>,
+    keys: Rc<[K]>,
+    render: Option<RenderRows>,
+    striped: bool,
+    grid: bool,
+    separators: bool,
+    empty: Option<AnyElement>,
+}
+
+impl<K: Ord + Clone + 'static> Table<K> {
+    pub fn new(id: impl Into<ElementId>, state: &Entity<TableState<K>>) -> Self {
+        Self {
+            id: id.into(),
+            state: state.clone(),
+            columns: Rc::new([]),
+            keys: Rc::new([]),
+            render: None,
+            striped: false,
+            grid: false,
+            separators: true,
+            empty: None,
+        }
+    }
+    pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
+        self.columns = columns.into_iter().collect();
+        self
+    }
+    /// The row keys in display order, and the cells of a visible range of them.
+    pub fn rows(
+        mut self,
+        keys: impl Into<Rc<[K]>>,
+        render: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<TableRow> + 'static,
+    ) -> Self {
+        self.keys = keys.into();
+        self.render = Some(Rc::new(render));
+        self
+    }
+    pub fn striped(mut self) -> Self {
+        self.striped = true;
+        self
+    }
+    /// Vertical lines between columns.
+    pub fn grid(mut self) -> Self {
+        self.grid = true;
+        self
+    }
+    pub fn separators(mut self, separators: bool) -> Self {
+        self.separators = separators;
+        self
+    }
+    /// Shown under the header while there are no rows.
+    pub fn empty(mut self, empty: impl IntoElement) -> Self {
+        self.empty = Some(empty.into_any_element());
+        self
+    }
+}
+
+/// What every row of one frame is drawn with.
+struct Rows<K> {
+    table: Entity<TableState<K>>,
+    columns: Rc<[Column]>,
+    widths: Rc<[f32]>,
+    keys: Rc<[K]>,
+    striped: bool,
+    grid: bool,
+    separators: bool,
+}
+
+impl<K: Ord + Clone + 'static> Rows<K> {
+    fn row(&self, index: usize, row: TableRow, window: &mut Window, cx: &mut App) -> AnyElement {
+        let key = &self.keys[index];
+        let state = RowCells::new(&self.table, key, window, cx);
+        state.resolve(
+            |column| match (row.cells.get(column), self.columns.get(column)) {
+                (Some(cell), Some(spec)) => cell.target(spec, row.disabled),
+                _ => Target::Locked,
+            },
+            window,
+            cx,
+        );
+        let label = row.cells.iter().find_map(Cell::label);
+        let disabled = row.disabled;
+        let mut cells = row.cells.into_iter();
+        let cells: Vec<AnyElement> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(column, spec)| {
+                Slot {
+                    grid: self.grid,
+                    locked: disabled,
+                    ..state.slot(column, spec, self.widths[column])
+                }
+                .render(cells.next(), window, cx)
+            })
+            .collect();
+
+        let (table, clicked) = (self.table.clone(), key.clone());
+        RowFrame::new(("row", index), crate::theme::ROW, Role::Row)
+            .state(RowState {
+                selected: state.selected,
+                cursor: state.row_cursor(),
+                active: state.focused,
+                disabled,
+                striped: self.striped && index % 2 == 1,
+            })
+            .separator(self.separators)
+            .when_some(label, |this, label| this.label(label))
+            .on_click(Some(Box::new(move |event, _, cx| {
+                table.update(cx, |table, cx| table.click_row(clicked.clone(), event, cx))
+            })))
+            .children(cells)
+            .into_any_element()
+    }
+}
+
+impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let host = window.current_view();
+        let (columns, keys) = (self.columns.clone(), self.keys.clone());
+        let widths = self
+            .state
+            .update(cx, |state, _| state.sync(columns, keys, host));
+        let state = self.state.read(cx);
+        let scroll = state.scroll.clone();
+        let header = Header {
+            table: &self.state,
+            columns: &self.columns,
+            widths: &widths,
+            sort: state.sort.as_ref(),
+            grid: self.grid,
+        }
+        .render();
+        let total = widths.iter().sum::<f32>();
+        let count = self.keys.len();
+        let rows = Rows {
+            table: self.state.clone(),
+            columns: self.columns,
+            widths,
+            keys: self.keys,
+            striped: self.striped,
+            grid: self.grid,
+            separators: self.separators,
+        };
+        let render = self.render;
+        let mut body = uniform_list("rows", count, move |range, window, cx| {
+            let built = match &render {
+                Some(render) => render(range.clone(), window, cx),
+                None => Vec::new(),
+            };
+            range
+                .zip(built)
+                .map(|(index, row)| rows.row(index, row, window, cx))
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&scroll)
+        .flex_1()
+        .min_h_0();
+        let (cleared, keyed) = (self.state.clone(), self.state.clone());
+        body.interactivity()
+            .on_click(move |_, _, cx| cleared.update(cx, |table, cx| table.click_empty(cx)));
+        Shell {
+            id: self.id,
+            state: self.state,
+            role: Role::Grid,
+            header: Some(header),
+            body: body.into_any_element(),
+            width: total,
+            empty: self.empty.filter(|_| count == 0),
+            on_key: Box::new(move |event, _, cx| {
+                keyed.update(cx, |table, cx| table.key_down(event, cx))
+            }),
+        }
+        .render(cx)
+    }
+}
+
+/// The frame a table and a tree share around their rows: focus, keys, the
+/// measured viewport, column resizing, both scrollbars and the empty state.
+pub(crate) struct Shell<K> {
+    pub id: ElementId,
+    pub state: Entity<TableState<K>>,
+    pub role: Role,
+    pub header: Option<AnyElement>,
+    pub body: AnyElement,
+    /// The width of all columns, past which the rows scroll sideways.
+    pub width: f32,
+    pub empty: Option<AnyElement>,
+    pub on_key: crate::list::KeyAction,
+}
+
+impl<K: Ord + Clone + 'static> Shell<K> {
+    pub fn render(self, cx: &App) -> impl IntoElement + use<K> {
+        let state = self.state.read(cx);
+        let (focus, scroll, h_scroll) = (
+            state.focus.clone(),
+            state.scroll.clone(),
+            state.h_scroll.clone(),
+        );
+        let top = if self.header.is_some() { HEADER } else { 0. };
+        let (measured, dragged) = (self.state.clone(), self.state);
+        div()
+            .id(self.id)
+            .role(self.role)
+            .track_focus(&focus)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .on_key_down(self.on_key)
+            .on_drag_move::<ResizeColumn>(move |event, _, cx| {
+                let column = event.drag(cx).0;
+                let x = event.event.position.x;
+                dragged.update(cx, |table, cx| table.drag_resize(column, x, cx));
+            })
+            .on_prepaint(move |bounds, window, cx| {
+                let width = f32::from(bounds.size.width);
+                if (measured.read(cx).viewport() - width).abs() > 0.5 {
+                    window.defer(cx, move |_, cx| {
+                        measured.update(cx, |table, cx| table.set_viewport(width, cx))
+                    });
+                }
+            })
+            .child(
+                div()
+                    .id("columns")
+                    .flex()
+                    .size_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&h_scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .h_full()
+                            .w(px(self.width))
+                            .min_w_full()
+                            .children(self.header)
+                            .child(self.body),
+                    ),
+            )
+            .when_some(self.empty, |this, empty| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .flex_col()
+                        .child(empty),
+                )
+            })
+            .vertical_scrollbar(&scroll)
+            .horizontal_scrollbar(&h_scroll)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::walk;
+    use gpui_kit::{
+        AppContext, Context, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        Render, SharedString, TestAppContext, VisualTestContext, point,
+    };
+    use std::cell::{Cell as Counter, RefCell};
+
+    type Commits = Rc<RefCell<Vec<(usize, SharedString, CellValue)>>>;
+
+    struct Layers {
+        table: Entity<TableState<usize>>,
+        count: usize,
+        /// Also show the always-live choice and checkbox columns.
+        live: bool,
+        built: Rc<Counter<usize>>,
+        commits: Commits,
+    }
+
+    impl Layers {
+        fn new(count: usize, live: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let table = cx.new(|cx| TableState::new(window, cx));
+            let commits = Commits::default();
+            let seen = commits.clone();
+            cx.subscribe(&table, move |_, _, event, _| {
+                if let TableEvent::Commit { row, column, value } = event {
+                    seen.borrow_mut()
+                        .push((*row, column.clone(), value.clone()));
+                }
+            })
+            .detach();
+            Self {
+                table,
+                count,
+                live,
+                built: Rc::default(),
+                commits,
+            }
+        }
+    }
+
+    fn weight() -> Column {
+        Column::new("weight", "Lineweight")
+            .number()
+            .validate(|text| match text.trim().parse::<f64>() {
+                Ok(weight) if weight <= 2.11 => Ok(()),
+                _ => Err("At most 2.11 mm".into()),
+            })
+    }
+
+    impl Render for Layers {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let built = self.built.clone();
+            let keys: Vec<usize> = (0..self.count).collect();
+            let live = [
+                Column::new("colour", "Colour").choice(["Red", "Green"]),
+                Column::new("plot", "Plot").checkbox(),
+            ];
+            div().size_full().flex().flex_col().child(
+                Table::new("layers", &self.table)
+                    .columns(
+                        [
+                            Column::new("name", "Layer").text().flex(),
+                            Column::new("state", "State").sortable(),
+                            weight(),
+                        ]
+                        .into_iter()
+                        .chain(live.into_iter().filter(|_| self.live)),
+                    )
+                    .rows(keys, move |range, _, _| {
+                        built.set(built.get() + range.len());
+                        range
+                            .map(|row| {
+                                let name = Cell::text(format!("A-WALL-{row}"));
+                                TableRow::new()
+                                    .cell(if row == 2 { name.read_only() } else { name })
+                                    .cell("Thawed")
+                                    .cell("0.25")
+                                    .cell("Red")
+                                    .cell(false)
+                            })
+                            .collect()
+                    }),
+            )
+        }
+    }
+
+    fn layers(
+        count: usize,
+        live: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Layers>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| Layers::new(count, live, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_five_thousand_row_table_builds_only_visible_rows(cx: &mut TestAppContext) {
+        let (view, cx) = layers(5_000, false, cx);
+        let built = view.read_with(cx, |view, _| view.built.get());
+        assert!(built > 0 && built < 200, "{built} of 5,000 rows built");
+    }
+
+    #[gpui_kit::test]
+    fn editors_commit_cancel_move_between_cells_and_keep_rejected_values(cx: &mut TestAppContext) {
+        let (view, cx) = layers(3, false, cx);
+        let (table, commits) =
+            view.read_with(cx, |view, _| (view.table.clone(), view.commits.clone()));
+        let editing = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                table
+                    .editing
+                    .as_ref()
+                    .map(|editing| (editing.row, editing.column))
+            })
+        };
+        let typed = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, cx| table.input.read(cx).value().to_string())
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| table.shown(&1, &weight(), &"0.25".into()))
+        };
+        let committed = || std::mem::take(&mut *commits.borrow_mut());
+
+        table.update(cx, |table, cx| table.edit(0, "name", cx));
+        cx.run_until_parked();
+        assert_eq!(editing(cx), Some((0, 0)));
+        assert_eq!(typed(cx), "A-WALL-0");
+
+        cx.simulate_input("A-DOOR");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            committed(),
+            [(0, "name".into(), CellValue::Text("A-DOOR".into()))]
+        );
+        assert_eq!(editing(cx), Some((1, 0)), "Enter moves down");
+
+        cx.simulate_keystrokes("tab");
+        assert_eq!(editing(cx), Some((1, 2)), "Tab skips the read-only column");
+        assert_eq!(committed(), [], "an unchanged value is not committed");
+
+        cx.simulate_input("9");
+        cx.simulate_keystrokes("tab");
+        assert_eq!(editing(cx), None, "a rejected value does not move on");
+        assert_eq!(committed(), []);
+        assert_eq!(shown(cx), "9", "the rejected value stays on the cell");
+
+        cx.simulate_keystrokes("f2");
+        assert_eq!((editing(cx), typed(cx).as_str()), (Some((1, 2)), "9"));
+        cx.simulate_keystrokes("escape");
+        assert_eq!((editing(cx), shown(cx).as_ref()), (None, "0.25"));
+        assert_eq!(committed(), [], "Escape commits nothing");
+
+        cx.simulate_keystrokes("1");
+        assert_eq!((editing(cx), typed(cx).as_str()), (Some((1, 2)), "1"));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(committed(), [(1, "weight".into(), CellValue::Number(1.))]);
+        assert_eq!(editing(cx), Some((2, 2)), "Tab wraps past a read-only cell");
+
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(editing(cx), Some((1, 2)), "Shift+Tab wraps back");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(editing(cx), None);
+    }
+
+    struct Register {
+        table: Entity<TableState<usize>>,
+        activated: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for Register {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().child(
+                Table::new("register", &self.table)
+                    .columns([Column::new("sheet", "Sheet").flex()])
+                    .rows((0..walk::ROWS).collect::<Vec<_>>(), |range, _, _| {
+                        range
+                            .map(|row| TableRow::new().cell(format!("A-10{row}")))
+                            .collect()
+                    }),
+            )
+        }
+    }
+
+    fn register(cx: &mut TestAppContext) -> (Entity<Register>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let table = cx.new(|cx| TableState::new(window, cx));
+            let activated = Rc::new(RefCell::new(Vec::new()));
+            let seen = activated.clone();
+            cx.subscribe(&table, move |_, _, event, _| {
+                if let TableEvent::Activated(row) = event {
+                    seen.borrow_mut().push(*row);
+                }
+            })
+            .detach();
+            Register { table, activated }
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn clicks_and_keys_select_rows_through_the_window(cx: &mut TestAppContext) {
+        let (view, cx) = register(cx);
+        walk::run(
+            cx,
+            |row| {
+                let row = row.unwrap_or(walk::ROWS + 1);
+                point(px(40.), px(HEADER + crate::theme::ROW * (row as f32 + 0.5)))
+            },
+            |cx| {
+                view.read_with(cx, |view, cx| {
+                    let selection = &view.table.read(cx).selection;
+                    selection.rows().iter().copied().collect()
+                })
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_a_double_click_activate_a_row_without_editors(cx: &mut TestAppContext) {
+        let (view, cx) = register(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.table.focus_handle(cx).focus(window, cx)
+        });
+        let activated = view.read_with(cx, |view, _| view.activated.clone());
+
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(*activated.borrow(), [1]);
+
+        let position = point(px(40.), px(HEADER + crate::theme::ROW * 2.5));
+        let (button, modifiers, click_count) = (MouseButton::Left, Modifiers::default(), 2);
+        cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers,
+            button,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            modifiers,
+            button,
+            click_count,
+        });
+        assert_eq!(*activated.borrow(), [1, 2]);
+        let selected = view.read_with(cx, |view, cx| view.table.read(cx).selection.single());
+        assert_eq!(selected, Some(2));
+    }
+
+    #[gpui_kit::test]
+    fn the_mouse_reaches_cells_headers_and_dividers(cx: &mut TestAppContext) {
+        let (view, cx) = layers(3, true, cx);
+        let (table, commits) =
+            view.read_with(cx, |view, _| (view.table.clone(), view.commits.clone()));
+        let widths =
+            |cx: &mut VisualTestContext| table.read_with(cx, |table, _| table.widths.to_vec());
+        let selected = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                let rows: Vec<usize> = table.selection.rows().iter().copied().collect();
+                (rows, table.is_editing())
+            })
+        };
+        let (name, state) = (widths(cx)[0], widths(cx)[1]);
+        let at = |x: f32, row: Option<usize>| {
+            let y = row.map_or(HEADER / 2., |row| {
+                HEADER + crate::theme::ROW * (row as f32 + 0.5)
+            });
+            point(px(x), px(y))
+        };
+        let read_only = name + 40.;
+        let none = Modifiers::default();
+
+        cx.simulate_click(at(40., Some(1)), none);
+        assert_eq!(selected(cx), (vec![1], true), "a click opens the editor");
+        cx.simulate_keystrokes("escape");
+
+        cx.simulate_click(at(read_only, Some(2)), none);
+        assert_eq!(selected(cx), (vec![2], false), "a row click replaces");
+
+        cx.simulate_click(at(read_only, None), none);
+        cx.simulate_click(at(read_only, None), none);
+        let sort = table.read_with(cx, |table, _| table.sort().cloned());
+        let descending = Sort {
+            column: "state".into(),
+            descending: true,
+        };
+        assert_eq!(sort, Some(descending), "a second header click reverses");
+
+        let live = name + state + 120.;
+        cx.simulate_click(at(live + 40., Some(0)), none);
+        assert!(
+            table.read_with(cx, |table, _| table.menu.is_some()),
+            "a choice cell opens its menu"
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(table.read_with(cx, |table, _| table.menu.is_none()));
+        cx.simulate_click(at(live + 180., Some(1)), none);
+        assert_eq!(
+            *commits.borrow(),
+            [(1, "plot".into(), CellValue::Bool(true))],
+            "a checkbox cell commits at once"
+        );
+        assert_eq!(selected(cx), (vec![0], false), "and leaves the selection");
+
+        let divider = name + state;
+        cx.simulate_mouse_down(at(divider, None), MouseButton::Left, none);
+        for moved in [10., 40.] {
+            cx.simulate_mouse_move(at(divider - moved, None), MouseButton::Left, none);
+        }
+        cx.simulate_mouse_up(at(divider - 40., None), MouseButton::Left, none);
+        assert_eq!(
+            widths(cx)[..3],
+            [name + 40., state - 40., 120.],
+            "flex takes the spare"
+        );
+    }
+}

@@ -1,0 +1,274 @@
+//! Surfaces: panels with headers, and the page, action and status bands.
+use super::status::count_badge;
+use super::text::{self, TextExt};
+use crate::theme::{self, Tone, palette};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, Div, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, px,
+};
+
+/// A bordered surface column; add a `PanelHeader`, toolbars and a body.
+pub fn panel() -> Div {
+    let p = palette();
+    text::column()
+        .overflow_hidden()
+        .rounded(px(theme::PANEL_RADIUS))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+}
+
+/// A row under the header for filters and secondary actions.
+pub fn panel_toolbar() -> Div {
+    text::row()
+        .flex_none()
+        .px(px(theme::S8))
+        .py(px(theme::S6))
+        .border_b_1()
+        .border_color(palette().border)
+}
+
+/// Padded panel content for anything that is not a list.
+pub fn panel_body() -> Div {
+    text::column().p(px(theme::S12)).gap(px(theme::S8))
+}
+
+#[derive(IntoElement)]
+pub struct PanelHeader {
+    title: SharedString,
+    count: Option<SharedString>,
+    actions: Vec<AnyElement>,
+}
+
+impl PanelHeader {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            count: None,
+            actions: Vec::new(),
+        }
+    }
+    pub fn count(mut self, count: impl Into<SharedString>) -> Self {
+        self.count = Some(count.into());
+        self
+    }
+    /// Counts the rows under the header, or how many of them are selected.
+    pub fn selected(self, selected: usize, total: usize) -> Self {
+        self.count(if selected == 0 {
+            total.to_string()
+        } else {
+            format!("{selected} of {total} selected")
+        })
+    }
+}
+
+impl ParentElement for PanelHeader {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.actions.extend(elements);
+    }
+}
+
+impl RenderOnce for PanelHeader {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        text::row()
+            .flex_none()
+            .h(px(theme::PANEL_HEADER))
+            .pl(px(theme::S12))
+            .pr(px(theme::S6))
+            .gap(px(theme::S8))
+            .border_b_1()
+            .border_color(palette().border)
+            .child(text::heading(self.title))
+            .children(self.count.map(|count| count_badge(count).flex_shrink(1.)))
+            .child(text::spacer())
+            .child(
+                text::row()
+                    .flex_none()
+                    .gap(px(theme::S2))
+                    .children(self.actions),
+            )
+    }
+}
+
+fn band(leading: Vec<AnyElement>, trailing: Vec<AnyElement>) -> Div {
+    text::row()
+        .flex_none()
+        .px(px(theme::S12))
+        .gap(px(theme::S16))
+        .bg(palette().surface)
+        .border_color(palette().border)
+        .child(
+            text::row()
+                .flex_1()
+                .h_full()
+                .gap(px(theme::S8))
+                .children(leading),
+        )
+        .child(
+            text::row()
+                .flex_none()
+                .gap(px(theme::S6))
+                .children(trailing),
+        )
+}
+
+macro_rules! band_builder {
+    ($name:ident) => {
+        impl $name {
+            /// Elements placed at the start of the band.
+            pub fn leading(mut self, element: impl IntoElement) -> Self {
+                self.leading.push(element.into_any_element());
+                self
+            }
+        }
+        impl ParentElement for $name {
+            fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+                self.trailing.extend(elements);
+            }
+        }
+    };
+}
+
+/// The band under the top bar: page title, context controls, trailing actions.
+#[derive(IntoElement)]
+pub struct PageBar {
+    title: SharedString,
+    back: Option<AnyElement>,
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+}
+band_builder!(PageBar);
+
+impl PageBar {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            back: None,
+            leading: Vec::new(),
+            trailing: Vec::new(),
+        }
+    }
+    /// A control before the title, for drill-down pages.
+    pub fn back(mut self, element: impl IntoElement) -> Self {
+        self.back = Some(element.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for PageBar {
+    fn render(mut self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.leading
+            .insert(0, text::title(self.title).flex_none().into_any_element());
+        if let Some(back) = self.back {
+            self.leading.insert(0, back);
+        }
+        band(self.leading, self.trailing)
+            .h(px(theme::PAGE_BAR))
+            .border_b_1()
+    }
+}
+
+/// The bottom band of a page: summary on the left, actions on the right.
+#[derive(IntoElement, Default)]
+pub struct ActionBar {
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+    stacked: bool,
+}
+band_builder!(ActionBar);
+
+impl ActionBar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Stack the two groups in narrow windows.
+    pub fn stacked(mut self, stacked: bool) -> Self {
+        self.stacked = stacked;
+        self
+    }
+}
+
+impl RenderOnce for ActionBar {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        if !self.stacked {
+            return band(self.leading, self.trailing)
+                .min_h(px(theme::PAGE_BAR))
+                .py(px(theme::S8))
+                .border_t_1();
+        }
+        let group = |children: Vec<AnyElement>| text::row().gap(px(theme::S8)).children(children);
+        text::column()
+            .flex_none()
+            .px(px(theme::S12))
+            .py(px(theme::S8))
+            .gap(px(theme::S8))
+            .bg(palette().surface)
+            .border_color(palette().border)
+            .border_t_1()
+            .child(group(self.leading).flex_wrap())
+            .child(group(self.trailing).justify_end())
+    }
+}
+
+#[derive(IntoElement)]
+pub struct StatusBar {
+    tone: Tone,
+    status: SharedString,
+    note: Option<SharedString>,
+}
+
+impl StatusBar {
+    pub fn new(tone: Tone, status: impl Into<SharedString>) -> Self {
+        Self {
+            tone,
+            status: status.into(),
+            note: None,
+        }
+    }
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+impl RenderOnce for StatusBar {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let p = palette();
+        text::row()
+            .flex_none()
+            .h(px(theme::STATUS_BAR))
+            .px(px(theme::S12))
+            .bg(p.surface)
+            .border_t_1()
+            .border_color(p.border)
+            .child(text::dot(self.tone))
+            .child(text::small(self.status))
+            .child(text::spacer())
+            .when_some(self.note, |this, note| {
+                this.child(text::small(note).faint())
+            })
+    }
+}
+
+const COMPACT_WIDTH: f32 = 720.;
+
+/// Narrow windows stack side-by-side panes and form rows.
+pub fn is_compact(window: &Window) -> bool {
+    window.viewport_size().width < px(COMPACT_WIDTH)
+}
+
+/// The root of every page: a column filling the space under the top bar.
+pub fn page() -> Div {
+    text::column().flex_1()
+}
+
+/// The padded page area between a `PageBar` and an `ActionBar`.
+pub fn workspace() -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .p(px(theme::S12))
+        .bg(palette().background)
+}

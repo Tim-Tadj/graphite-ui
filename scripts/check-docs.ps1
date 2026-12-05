@@ -1,0 +1,96 @@
+<#
+.SYNOPSIS
+Fails when the documentation breaks its own rules: a file over its line limit,
+a relative link or image that does not resolve, a gallery page or overlay
+without screenshots, or a component exported from the graphite_ui crate root
+that the catalogue or llms.txt does not name.
+#>
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'gallery-index.ps1')
+$root = Split-Path -Parent $PSScriptRoot
+$problems = New-Object System.Collections.Generic.List[string]
+
+# Re-exports that are not components: the Kit itself and its input action.
+$ignoredExports = @('gpui_kit', 'Escape')
+$shortLimit = 60
+$limit = 120
+
+Push-Location $root
+try {
+    $docs = @(git ls-files --cached --others --exclude-standard -- '*.md' 'llms.txt') | Sort-Object -Unique
+}
+finally { Pop-Location }
+if (-not $docs) { throw 'Found no documentation; is git available?' }
+
+function Get-Prose([string]$Path) {
+    # The text outside fenced code blocks, where links and code spans are read.
+    $fenced = $false
+    $kept = foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+        if ($line -match '^\s*```') { $fenced = -not $fenced; continue }
+        if (-not $fenced) { $line }
+    }
+    $kept -join "`n"
+}
+
+function Get-CodeWords([string[]]$Paths) {
+    # Every identifier written in a code span of these files.
+    $words = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($path in $Paths) {
+        foreach ($span in [regex]::Matches((Get-Prose $path), '`([^`\n]+)`')) {
+            foreach ($word in [regex]::Matches($span.Groups[1].Value, '[A-Za-z_][A-Za-z0-9_]*')) {
+                [void]$words.Add($word.Value)
+            }
+        }
+    }
+    , $words
+}
+
+$linked = New-Object System.Collections.Generic.HashSet[string]
+foreach ($doc in $docs) {
+    $path = Join-Path $root $doc
+    $lines = [System.IO.File]::ReadAllLines($path).Count
+    $allowed = if ((Split-Path -Leaf $doc) -in 'README.md', 'AGENTS.md') { $shortLimit } else { $limit }
+    if ($lines -gt $allowed) { $problems.Add("$doc has $lines lines; the limit is $allowed") }
+
+    foreach ($link in [regex]::Matches((Get-Prose $path), '\]\(([^)\s]+)\)')) {
+        $target = $link.Groups[1].Value
+        if ($target -match '^(https?:|mailto:|#)') { continue }
+        $file = Join-Path (Split-Path -Parent $path) ($target -replace '#.*$', '')
+        if (Test-Path $file) { [void]$linked.Add((Resolve-Path $file).Path) }
+        else { $problems.Add("$doc links to $target, which does not exist") }
+    }
+}
+
+$gallery = Get-GalleryIndex
+$shots = @($gallery.Pages | ForEach-Object { "gallery/$($_.Slug)" })
+$shots += @($gallery.Overlays | ForEach-Object { "gallery/overlay-$($_.Name)" })
+$shots += 'viewport'
+foreach ($shot in $shots) {
+    foreach ($theme in 'light', 'dark') {
+        $image = Join-Path $root "docs/images/$shot-$theme.png"
+        if (-not (Test-Path $image)) { $problems.Add("docs/images/$shot-$theme.png is missing; run scripts/capture-gallery.ps1") }
+        elseif ($theme -eq 'light' -and -not $linked.Contains((Resolve-Path $image).Path)) {
+            $problems.Add("docs/images/$shot-light.png is shown by no document")
+        }
+    }
+}
+
+$library = Get-Content -Raw (Join-Path $root 'crates/graphite-ui/src/lib.rs')
+$exports = foreach ($use in [regex]::Matches($library, '(?ms)^pub use ([^;]+);')) {
+    $names = $use.Groups[1].Value -replace '(?s)^.*\{(.*)\}.*$', '$1'
+    foreach ($name in $names -split ',') { ($name.Trim() -split '::')[-1] }
+}
+$exports = @($exports | Where-Object { $_ -and $_ -ne 'self' -and $ignoredExports -notcontains $_ } | Sort-Object -Unique)
+if ($exports.Count -lt 100) { throw "Read only $($exports.Count) exports from lib.rs" }
+$catalogue = Get-CodeWords @(Get-ChildItem (Join-Path $root 'docs/components') -Filter *.md | ForEach-Object FullName)
+$index = Get-CodeWords @(Join-Path $root 'llms.txt')
+foreach ($name in $exports) {
+    if (-not $catalogue.Contains($name)) { $problems.Add("$name is exported but in no docs/components page") }
+    if (-not $index.Contains($name)) { $problems.Add("$name is exported but not in llms.txt") }
+}
+
+if ($problems.Count) {
+    $problems | ForEach-Object { Write-Host "error: $_" }
+    throw "$($problems.Count) documentation problem(s)"
+}
+Write-Host "Documentation is consistent: $($docs.Count) files, $($shots.Count * 2) screenshots, $($exports.Count) exports."

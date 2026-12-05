@@ -1,0 +1,59 @@
+//! A row of commands for a panel or viewport on Kit's unstyled toolbar, which
+//! moves focus along it with the arrow keys.
+use super::text;
+use crate::theme;
+use gpui_kit::base::Toolbar as BaseToolbar;
+use gpui_kit::{
+    AnyElement, App, ElementId, IntoElement, ParentElement, RenderOnce, Styled, Window, px,
+};
+
+/// Buttons in source order, split into groups by [`Toolbar::separator`], with
+/// an optional trailing slot. It has no surface of its own: put it in a
+/// `panel_toolbar`, a header or over a viewport.
+#[derive(IntoElement)]
+pub struct Toolbar {
+    id: ElementId,
+    items: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+}
+
+impl Toolbar {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            items: Vec::new(),
+            trailing: Vec::new(),
+        }
+    }
+    /// A hairline between the group before it and the group after it.
+    pub fn separator(mut self) -> Self {
+        self.items.push(text::v_divider().into_any_element());
+        self
+    }
+    /// Pushed to the far end, such as a search field or a view switch.
+    pub fn trailing(mut self, element: impl IntoElement) -> Self {
+        self.trailing.push(element.into_any_element());
+        self
+    }
+}
+
+impl ParentElement for Toolbar {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.items.extend(elements);
+    }
+}
+
+impl RenderOnce for Toolbar {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let spacer = (!self.trailing.is_empty()).then(text::spacer);
+        BaseToolbar::new(self.id)
+            .flex()
+            .flex_1()
+            .items_center()
+            .min_w_0()
+            .gap(px(theme::S2))
+            .children(self.items)
+            .children(spacer)
+            .children(self.trailing)
+    }
+}

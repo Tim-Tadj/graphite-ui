@@ -1,0 +1,379 @@
+//! Component gallery: every component in every variant and state, for visual
+//! review in both themes.
+mod charts;
+mod controls;
+mod facts;
+mod inputs;
+mod layout;
+mod lists;
+mod menus;
+mod overlays;
+mod picks;
+mod status;
+mod steps;
+mod surfaces;
+mod tables;
+mod trees;
+
+pub use overlays::show_sample_toast;
+
+use crate::theme;
+use crate::{
+    self as ui, Breadcrumb, EditorState, InputState, PageBar, PanelHeader, ResizableState,
+    SelectModel, Tone, Tree, TreeEvent, TreeItem, TreeState, Variant, text,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point, Render, Styled,
+    Window, div, px,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+
+const TONES: [(Tone, &str); 5] = [
+    (Tone::Neutral, "Neutral"),
+    (Tone::Info, "Info"),
+    (Tone::Success, "Success"),
+    (Tone::Warning, "Warning"),
+    (Tone::Danger, "Danger"),
+];
+const VARIANTS: [(Variant, &str); 4] = [
+    (Variant::Primary, "Primary"),
+    (Variant::Secondary, "Secondary"),
+    (Variant::Ghost, "Ghost"),
+    (Variant::Danger, "Danger"),
+];
+/// The navigation: categories of pages. A page keeps its number for good, so
+/// `GalleryPage::new` and `GRAPHITE_UI_TAB` keep opening the same page.
+const CATEGORIES: [(&str, &[(usize, &str)]); 6] = [
+    (
+        "Inputs",
+        &[
+            (0, "Controls"),
+            (INPUTS, "Numbers, choices and text"),
+            (PICKS, "Dates and tags"),
+        ],
+    ),
+    (
+        "Navigation",
+        &[
+            (MENUS, "Menus and toolbars"),
+            (STEPS, "Breadcrumbs and steps"),
+            (FINDERS, "Palette and pagination"),
+        ],
+    ),
+    (
+        "Overlays",
+        &[(3, "Dialogs and toasts"), (SURFACES, "Popovers and sheets")],
+    ),
+    ("Feedback", &[(1, "Status")]),
+    (
+        "Data display",
+        &[
+            (LISTS, "Lists"),
+            (TABLES, "Tables"),
+            (TREES, "Trees"),
+            (FACTS, "Facts and placeholders"),
+            (CHARTS, "Stats and charts"),
+        ],
+    ),
+    ("Layout", &[(2, "Forms and layout")]),
+];
+const LISTS: usize = 4;
+const TABLES: usize = 5;
+const TREES: usize = 6;
+const MENUS: usize = 7;
+const INPUTS: usize = 8;
+const SURFACES: usize = 9;
+const STEPS: usize = 10;
+const FACTS: usize = 11;
+const PICKS: usize = 12;
+const CHARTS: usize = 13;
+const FINDERS: usize = 14;
+const PAGES: usize = 15;
+/// The overlays [`GalleryPage::open`] shows, each with the page it is on.
+pub const OVERLAYS: [(&str, usize); 13] = [
+    ("select", 0),
+    ("dialog", 3),
+    ("toast", 3),
+    ("notice", 3),
+    ("menu", MENUS),
+    ("context-menu", MENUS),
+    ("combobox", INPUTS),
+    ("color-picker", INPUTS),
+    ("date-picker", PICKS),
+    ("popover", SURFACES),
+    ("confirm", SURFACES),
+    ("sheet", SURFACES),
+    ("command-palette", FINDERS),
+];
+/// Tree keys from here up are categories; below are page numbers.
+const CATEGORY: usize = 1000;
+const NAV_WIDTH: f32 = 208.;
+const FIELD_WIDTH: f32 = 240.;
+const SAMPLE_HEIGHT: f32 = 190.;
+pub const SAMPLE_CODE: &str = "(defun c:LAYERREPORT (/ layers)
+  ;; Write every layer name to the command line.
+  (setq layers (tblnext \"LAYER\" T))
+  (while layers
+    (princ (strcat \"\\n\" (cdr (assoc 2 layers))))
+    (setq layers (tblnext \"LAYER\")))
+  (princ)
+)
+";
+
+pub struct GalleryPage {
+    tab: usize,
+    opening: Rc<Cell<Option<&'static str>>>,
+    nav: Entity<TreeState<usize>>,
+    choice: usize,
+    checked: bool,
+    switched: bool,
+    empty_text: Entity<InputState>,
+    filled_text: Entity<InputState>,
+    disabled_text: Entity<InputState>,
+    search: Entity<InputState>,
+    filled_search: Entity<InputState>,
+    select: Entity<SelectModel>,
+    split: Entity<ResizableState>,
+    editor: Entity<EditorState>,
+    lists: lists::Lists,
+    tables: tables::Tables,
+    trees: trees::Trees,
+    menus: menus::Menus,
+    inputs: inputs::Inputs,
+    steps: steps::Steps,
+    picks: picks::Picks,
+}
+
+fn navigation(
+    tab: usize,
+    window: &mut Window,
+    cx: &mut Context<GalleryPage>,
+) -> Entity<TreeState<usize>> {
+    let nav = cx.new(|cx| TreeState::new(window, cx));
+    nav.update(cx, |tree, cx| {
+        let items = CATEGORIES.iter().enumerate().map(|(at, (name, pages))| {
+            let pages = pages
+                .iter()
+                .map(|(page, title)| TreeItem::new(*page, *title));
+            TreeItem::new(CATEGORY + at, *name)
+                .caption()
+                .children(pages)
+        });
+        tree.set_items(items, cx);
+        tree.set_expansion((CATEGORY..CATEGORY + CATEGORIES.len()).collect(), cx);
+        tree.select(|selection| selection.select_only(tab), cx);
+    });
+    cx.subscribe(&nav, |page, nav, event, cx| {
+        let chosen = nav.read(cx).selection(cx).single();
+        if let (TreeEvent::SelectionChanged, Some(tab)) = (event, chosen)
+            && tab < CATEGORY
+        {
+            page.tab = tab;
+            cx.notify();
+        }
+    })
+    .detach();
+    nav
+}
+
+fn page_path(tab: usize) -> Breadcrumb {
+    let found = CATEGORIES.iter().find_map(|(category, pages)| {
+        let page = pages.iter().find(|(page, _)| *page == tab)?;
+        Some((*category, page.1))
+    });
+    let (category, title) = found.unwrap_or_default();
+    Breadcrumb::new().child(category).child(title)
+}
+
+impl GalleryPage {
+    /// `tab` is the page shown first: controls, status, forms and layout,
+    /// dialogs and toasts, lists, tables, trees, then the pages added since
+    /// in the order of their numbers.
+    pub fn new(tab: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filled = |text: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let state = ui::input_state("Placeholder", window, cx);
+            state.update(cx, |state, cx| state.set_value(text, window, cx));
+            state
+        };
+        let tab = tab.min(PAGES - 1);
+        let lists = lists::Lists::new(cx);
+        let trees = trees::Trees::new(window, cx);
+        if tab == LISTS {
+            lists.focus(window, cx);
+        } else if tab == TREES {
+            trees.focus(window, cx);
+        }
+        Self {
+            tab,
+            opening: Rc::default(),
+            nav: navigation(tab, window, cx),
+            choice: 0,
+            checked: true,
+            switched: true,
+            empty_text: ui::input_state("Enter a CAD command or response", window, cx),
+            filled_text: filled("-PURGE  _ALL  *  _NO", window, cx),
+            disabled_text: filled("Disabled value", window, cx),
+            search: ui::input_state("Find drawings in this batch", window, cx),
+            filled_search: filled("floor plan", window, cx),
+            select: ui::select_state(&["Headless console", "Desktop application"], 0, window, cx),
+            split: cx.new(|_| ResizableState::default()),
+            editor: ui::code_editor_state(SAMPLE_CODE, || None, window, cx),
+            lists,
+            tables: tables::Tables::new(window, cx),
+            trees,
+            menus: menus::Menus::new(window, cx),
+            inputs: inputs::Inputs::new(window, cx),
+            steps: steps::Steps::default(),
+            picks: picks::Picks::new(window, cx),
+        }
+    }
+
+    /// Show `editor` in the code editor sample, e.g. one with a highlighter.
+    pub fn editor(mut self, editor: Entity<EditorState>) -> Self {
+        self.editor = editor;
+        self
+    }
+
+    /// Open the overlay `name` of [`OVERLAYS`] once its page is drawn, as a
+    /// click on its trigger would; any other name does nothing.
+    pub fn open(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let show: fn(&mut Window, &mut App) = match name {
+            "dialog" => overlays::sample_dialog,
+            "toast" => overlays::sample_toast,
+            "notice" => overlays::sample_notice,
+            "confirm" => |window, cx| surfaces::delete_layer().open(window, cx),
+            "sheet" => |window, cx| ui::open_sheet(surfaces::properties, window, cx),
+            "command-palette" => picks::palette,
+            _ => {
+                let known = OVERLAYS.iter().find(|(known, _)| *known == name);
+                return self.opening.set(known.map(|(name, _)| *name));
+            }
+        };
+        window.defer(cx, show);
+    }
+
+    /// Marks the trigger of overlay `name`, which [`Self::open`] clicks.
+    fn trigger(&self, name: &'static str, trigger: impl IntoElement) -> Div {
+        let opening = self.opening.clone();
+        div()
+            .child(trigger)
+            .on_children_prepainted(move |bounds, window, cx| {
+                if opening.get() == Some(name)
+                    && let Some(bounds) = bounds.first()
+                {
+                    opening.set(None);
+                    let (at, right) = (bounds.center(), name == "context-menu");
+                    window.defer(cx, move |window, cx| click(at, right, window, cx));
+                }
+            })
+    }
+}
+
+/// The page overlay `name` is on, if it is one of [`OVERLAYS`].
+pub fn overlay_page(name: &str) -> Option<usize> {
+    let known = OVERLAYS.iter().find(|(known, _)| *known == name);
+    known.map(|(_, page)| *page)
+}
+
+/// A press and release at `at`, sent to the window as the platform sends them.
+fn click(at: Point<Pixels>, right: bool, window: &mut Window, cx: &mut App) {
+    let (position, modifiers, click_count) = (at, Modifiers::default(), 1);
+    let button = if right {
+        MouseButton::Right
+    } else {
+        MouseButton::Left
+    };
+    let down = MouseDownEvent {
+        button,
+        position,
+        modifiers,
+        click_count,
+        first_mouse: false,
+    };
+    let up = MouseUpEvent {
+        button,
+        position,
+        modifiers,
+        click_count,
+    };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+}
+
+fn wrap() -> Div {
+    text::row().flex_wrap().gap(px(theme::S8))
+}
+
+fn field(input: impl IntoElement) -> Div {
+    div().w(px(FIELD_WIDTH)).child(input)
+}
+
+fn sample_group(label: &'static str) -> Div {
+    text::column()
+        .gap(px(theme::S8))
+        .child(text::section_label(label))
+}
+
+fn sample(title: &'static str, content: impl IntoElement) -> AnyElement {
+    ui::panel()
+        .flex_none()
+        .child(PanelHeader::new(title))
+        .child(ui::panel_body().child(content))
+        .into_any_element()
+}
+
+/// Two columns of panels, stacked in a narrow window.
+fn columns((first, second): (Vec<AnyElement>, Vec<AnyElement>), window: &Window) -> Div {
+    let column =
+        |panels: Vec<AnyElement>| text::column().flex_1().gap(px(theme::S8)).children(panels);
+    if ui::is_compact(window) {
+        text::column().gap(px(theme::S8))
+    } else {
+        div().flex().items_start().gap(px(theme::S8))
+    }
+    .child(column(first))
+    .child(column(second))
+}
+
+impl Render for GalleryPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.tab {
+            0 => columns(self.controls(cx), window),
+            1 => columns(self.status(), window),
+            2 => columns(self.layout(window), window),
+            3 => columns(self.overlays(), window),
+            LISTS => columns(self.lists(window, cx), window),
+            TABLES => self.tables(window, cx),
+            TREES => self.trees(window, cx),
+            MENUS => columns(self.menus(cx), window),
+            INPUTS => columns(self.inputs(window, cx), window),
+            SURFACES => columns(self.surfaces(cx), window),
+            STEPS => columns(self.steps(cx), window),
+            FACTS => columns(self.facts(), window),
+            PICKS => columns(self.picks(window, cx), window),
+            CHARTS => columns(self.charts(), window),
+            _ => columns(self.finders(cx), window),
+        };
+        let p = theme::palette();
+        let nav = text::column()
+            .flex_none()
+            .w(px(NAV_WIDTH))
+            .py(px(theme::S8))
+            .border_r_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .child(Tree::new("gallery-nav", &self.nav).guides(false));
+        ui::page()
+            .child(PageBar::new("Component gallery").leading(page_path(self.tab)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(nav)
+                    .child(ui::scroll_area("gallery", ui::workspace().child(content))),
+            )
+    }
+}

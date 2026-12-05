@@ -1,0 +1,713 @@
+//! A point-cloud inspector around a generated scan: terrain, a building and
+//! trees. `GRAPHITE_3D_POINTS=10000000` sizes the cloud, `GRAPHITE_UI_DARK=1`
+//! starts in the dark theme, `GRAPHITE_3D_COLOR=height` in that colour mode,
+//! and `GRAPHITE_3D_ORBIT=300` turns the camera that many steps, one per
+//! frame, then reports. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
+//! `GRAPHITE_UI_BACKGROUND=1` opens it without taking the keyboard focus.
+use graphite_ui::gpui_kit::{
+    App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, WindowBounds, WindowOptions, application, div, open_window, px, size,
+};
+use graphite_ui::prelude::*;
+use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
+use graphite_ui_3d::glam::{Vec2, Vec3};
+use graphite_ui_3d::{
+    Aabb, Camera, EyeDome, Layer, LineSet, LineStyle, Pick, PointCloud, PointColor, PointStyle,
+    Projection, Ramp, Rgb, Scene, StandardView, Viewport3d, ViewportEvent, ViewportPane,
+    axis_colors, rgb,
+};
+use std::f32::consts::TAU;
+use std::ops::Range;
+
+const DEFAULT_POINTS: usize = 3_000_000;
+const SITE: f32 = 60.;
+const HOUSE: Vec3 = Vec3::new(13., 8., 6.5);
+const RIDGE: f32 = 4.;
+/// The half extent of the reference grid under the site.
+const FLOOR: f32 = 90.;
+const SIDE_PANEL: f32 = 264.;
+const CALLOUT_DOT: f32 = 8.;
+const ORBIT_STEP: f32 = 0.02;
+/// Tree keys are layer indices; a group's key is its index above this.
+const GROUP_KEY: usize = 100;
+const GROUPS: [(&str, &[&str]); 2] = [
+    ("Scan", &["Ground", "Building", "Vegetation"]),
+    ("Reference", &["Grid", "Axes", "Building bounds"]),
+];
+const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
+const RAMPS: [(Ramp, &str); 4] = [
+    (Ramp::Viridis, "Viridis"),
+    (Ramp::Turbo, "Turbo"),
+    (Ramp::Terrain, "Terrain"),
+    (Ramp::Gray, "Gray"),
+];
+const VIEWS: [(StandardView, &str); 4] = [
+    (StandardView::Top, "Top"),
+    (StandardView::Front, "Front"),
+    (StandardView::Right, "Right"),
+    (StandardView::Isometric, "Iso"),
+];
+
+/// The layers a tree row stands for.
+fn members(key: usize) -> Range<usize> {
+    let Some(group) = key.checked_sub(GROUP_KEY) else {
+        return key..key + 1;
+    };
+    let before: usize = GROUPS[..group].iter().map(|(_, names)| names.len()).sum();
+    before..before + GROUPS[group].1.len()
+}
+
+fn labels<T>(choices: &[(T, &'static str)]) -> Vec<&'static str> {
+    choices.iter().map(|(_, label)| *label).collect()
+}
+
+fn segmented(id: &'static str, selected: Option<usize>, labels: &[&'static str]) -> Segmented {
+    labels
+        .iter()
+        .fold(Segmented::new(id, id, selected), |control, label| {
+            control.option(*label)
+        })
+}
+
+struct Random(u64);
+
+impl Random {
+    fn unit(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1_u64 << 24) as f32
+    }
+    fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.unit()
+    }
+}
+
+fn lattice(x: i32, y: i32) -> f32 {
+    let hash = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) as u32;
+    let hash = (hash ^ hash >> 13).wrapping_mul(1_274_126_177);
+    (hash ^ hash >> 16) as f32 / u32::MAX as f32
+}
+
+/// Smooth value noise in `0..1`, summed over four octaves.
+fn noise(at: Vec2) -> f32 {
+    (0..4)
+        .map(|octave| {
+            let at = at * 2_f32.powi(octave);
+            let (cell, part) = (at.floor(), at.fract_gl());
+            let part = part * part * (Vec2::splat(3.) - 2. * part);
+            let corner = |dx: i32, dy: i32| lattice(cell.x as i32 + dx, cell.y as i32 + dy);
+            let low = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * part.x;
+            let high = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * part.x;
+            (low + (high - low) * part.y) * 0.5_f32.powi(octave + 1)
+        })
+        .sum()
+}
+
+/// Rolling ground, levelled around the building.
+fn ground(at: Vec2) -> f32 {
+    let outside = (at.abs() - Vec2::new(HOUSE.x, HOUSE.y))
+        .max(Vec2::ZERO)
+        .length();
+    let blend = (outside / 14.).min(1.);
+    (noise(at / 55.) * 22. - 9.) * blend * blend * (3. - 2. * blend)
+}
+
+struct Cloud {
+    positions: Vec<Vec3>,
+    colors: Vec<Rgb>,
+    intensity: Vec<f32>,
+}
+
+impl Cloud {
+    fn with_capacity(points: usize) -> Self {
+        Self {
+            positions: Vec::with_capacity(points),
+            colors: Vec::with_capacity(points),
+            intensity: Vec::with_capacity(points),
+        }
+    }
+    fn push(&mut self, position: Vec3, color: Vec3, shade: f32, intensity: f32) {
+        self.positions.push(position);
+        self.colors.push(
+            (color * shade)
+                .to_array()
+                .map(|channel| (channel.clamp(0., 1.) * 255.) as u8),
+        );
+        self.intensity.push(intensity);
+    }
+    fn finish(self) -> PointCloud {
+        PointCloud::new(self.positions)
+            .with_colors(self.colors)
+            .with_scalar("Intensity", self.intensity)
+    }
+}
+
+/// Scan lines across the site, with a gravel path to the door.
+fn terrain(points: usize, random: &mut Random) -> PointCloud {
+    let mut cloud = Cloud::with_capacity(points);
+    let side = (points as f32).sqrt().ceil() as usize;
+    let step = 2. * SITE / side as f32;
+    for index in 0..points {
+        let jitter = Vec2::new(random.unit(), random.unit()) * step;
+        let at = Vec2::new((index % side) as f32, (index / side) as f32) * step + jitter - SITE;
+        let patch = noise(at / 9.);
+        let on_path = at.x.abs() < 1.6 && at.y < -HOUSE.y;
+        let (color, intensity) = if on_path {
+            (Vec3::new(0.62, 0.6, 0.56), 0.75)
+        } else {
+            (
+                Vec3::new(0.25, 0.42, 0.2).lerp(Vec3::new(0.5, 0.52, 0.27), patch),
+                0.25 + 0.3 * patch,
+            )
+        };
+        let shade = 0.8 + 0.4 * random.unit();
+        cloud.push(
+            at.extend(ground(at)),
+            color,
+            shade,
+            intensity + 0.1 * random.unit(),
+        );
+    }
+    cloud.finish()
+}
+
+/// Walls with rows of windows under a gabled roof.
+fn building(points: usize, random: &mut Random) -> PointCloud {
+    let mut cloud = Cloud::with_capacity(points);
+    let slope = (HOUSE.y * HOUSE.y + RIDGE * RIDGE).sqrt();
+    let (long_wall, end_wall, roof) = (HOUSE.x * HOUSE.z, HOUSE.y * HOUSE.z, HOUSE.x * slope);
+    let total = 4. * (long_wall + end_wall + roof);
+    for _ in 0..points {
+        let pick = random.unit() * total;
+        let (u, v) = (random.between(-1., 1.), random.unit());
+        let sign = if random.unit() < 0.5 { -1. } else { 1. };
+        let noise = Vec3::new(random.unit(), random.unit(), random.unit()) * 0.03;
+        let window = |along: f32, up: f32| {
+            (along * 0.5).rem_euclid(1.) > 0.45 && (up / 3.2).rem_euclid(1.) > 0.35 && up < 6.
+        };
+        let wall = |along: f32, up: f32| {
+            if window(along, up) {
+                (Vec3::new(0.2, 0.27, 0.36), 0.1)
+            } else {
+                (Vec3::new(0.86, 0.82, 0.72), 0.85)
+            }
+        };
+        let (position, (color, intensity)) = if pick < 4. * long_wall {
+            let position = Vec3::new(u * HOUSE.x, sign * HOUSE.y, v * HOUSE.z);
+            (position, wall(position.x, position.z))
+        } else if pick < 4. * (long_wall + end_wall) {
+            let gable = v * (HOUSE.z + RIDGE * (1. - u.abs()));
+            let position = Vec3::new(sign * HOUSE.x, u * HOUSE.y, gable);
+            (position, wall(position.y + 0.5, position.z))
+        } else {
+            let position = Vec3::new(u * HOUSE.x, sign * v * HOUSE.y, HOUSE.z + RIDGE * (1. - v));
+            let tile = 0.85 + 0.15 * (position.y * 6.).sin();
+            (position, (Vec3::new(0.62, 0.27, 0.2) * tile, 0.5))
+        };
+        cloud.push(
+            position + noise,
+            color,
+            0.9 + 0.2 * random.unit(),
+            intensity,
+        );
+    }
+    cloud.finish()
+}
+
+/// Trunks under ellipsoid crowns, scattered around the building.
+fn vegetation(points: usize, random: &mut Random) -> PointCloud {
+    let mut cloud = Cloud::with_capacity(points);
+    let trees: Vec<(Vec2, f32, f32)> = (0..22)
+        .map(|_| {
+            let (angle, reach) = (random.unit() * TAU, random.between(24., SITE - 6.));
+            let at = Vec2::from_angle(angle) * reach;
+            (at, random.between(5., 11.), random.between(2.5, 4.5))
+        })
+        .collect();
+    for index in 0..points {
+        let (at, height, crown) = trees[index % trees.len()];
+        let base = at.extend(ground(at));
+        if random.unit() < 0.06 {
+            let around = Vec2::from_angle(random.unit() * TAU) * 0.25;
+            let position = base + around.extend(random.unit() * height * 0.6);
+            cloud.push(
+                position,
+                Vec3::new(0.35, 0.26, 0.18),
+                0.8 + 0.3 * random.unit(),
+                0.4,
+            );
+            continue;
+        }
+        let direction = Vec3::new(
+            random.between(-1., 1.),
+            random.between(-1., 1.),
+            random.between(-1., 1.),
+        );
+        let shell = direction.normalize_or_zero() * random.unit().powf(0.3);
+        let position = base + Vec3::Z * height + shell * Vec3::new(crown, crown, crown * 1.3);
+        let depth = 0.55 + 0.45 * (shell.z * 0.5 + 0.5);
+        cloud.push(
+            position,
+            Vec3::new(0.16, 0.4, 0.17),
+            depth,
+            0.15 + 0.2 * random.unit(),
+        );
+    }
+    cloud.finish()
+}
+
+/// The line colours of the grid, the axes' fallback and the building bounds.
+fn reference_colors() -> [Rgb; 3] {
+    [rgb(palette().border_strong), [0; 3], rgb(palette().accent)]
+}
+
+fn scan(points: usize) -> Scene {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let ground = terrain(points * 62 / 100, &mut random);
+    let house = Aabb {
+        min: Vec3::new(-HOUSE.x, -HOUSE.y, 0.),
+        max: Vec3::new(HOUSE.x, HOUSE.y, HOUSE.z + RIDGE),
+    };
+    let floor = Vec3::new(0., 0., ground.bounds().min.z.floor());
+    let datum = floor - Vec3::new(SITE + 3., SITE + 3., 0.);
+    let cloud = |name, cloud| Layer::points(name, cloud, PointStyle::default());
+    let lines = |name, lines, color, width| {
+        Layer::lines(name, lines, LineStyle { color, width }).reference()
+    };
+    let axes = LineSet::axes(datum, 15., axis_colors().map(rgb));
+    let [grid, _, bounds] = reference_colors();
+    Scene::new()
+        .with(cloud("Ground", ground))
+        .with(cloud("Building", building(points * 24 / 100, &mut random)))
+        .with(cloud(
+            "Vegetation",
+            vegetation(points * 14 / 100, &mut random),
+        ))
+        .with(lines("Grid", LineSet::grid(floor, FLOOR, 10.), grid, 1.))
+        .with(lines("Axes", axes, [0; 3], 2.))
+        .with(lines(
+            "Building bounds",
+            LineSet::bounding_box(house),
+            bounds,
+            1.,
+        ))
+}
+
+/// A label up and right of the point it is anchored to, with a dot on it.
+fn callout(label: String) -> impl IntoElement {
+    let p = palette();
+    let dot = div()
+        .absolute()
+        .left(px(-CALLOUT_DOT / 2.))
+        .top(px(-CALLOUT_DOT / 2.))
+        .size(px(CALLOUT_DOT))
+        .rounded_full()
+        .border_1()
+        .border_color(p.surface)
+        .bg(p.accent);
+    let label = tag(label)
+        .absolute()
+        .left(px(CALLOUT_DOT))
+        .bottom(px(CALLOUT_DOT))
+        .bg(p.surface);
+    div().relative().child(dot).child(label)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Coloring {
+    Rgb,
+    Height,
+    Intensity,
+    Layer,
+}
+
+const COLORINGS: [(Coloring, &str); 4] = [
+    (Coloring::Rgb, "RGB"),
+    (Coloring::Height, "Height"),
+    (Coloring::Intensity, "Intensity"),
+    (Coloring::Layer, "Layer"),
+];
+
+struct Inspector {
+    viewport: Entity<Viewport3d>,
+    layers: Entity<TreeState<usize>>,
+    coloring: Coloring,
+    ramp: Ramp,
+    point_size: usize,
+    picked: Option<Pick>,
+    hover: Option<Pick>,
+    orbit: usize,
+}
+
+impl Inspector {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+        };
+        let scene = scan(read("GRAPHITE_3D_POINTS").unwrap_or(DEFAULT_POINTS));
+        let mut next = 0..;
+        let items: Vec<TreeItem<usize>> = GROUPS
+            .iter()
+            .enumerate()
+            .map(|(group, (title, names))| {
+                let children = names.iter().zip(&mut next).map(|(name, layer)| {
+                    TreeItem::new(layer, *name).meta(short_count(scene.layers()[layer].len()))
+                });
+                TreeItem::new(GROUP_KEY + group, *title).children(children)
+            })
+            .collect();
+        let layers = cx.new(|cx| TreeState::new(window, cx));
+        layers.update(cx, |tree, cx| {
+            tree.set_items(items, cx);
+            tree.expand_all(cx);
+        });
+        let viewport = cx.new(|cx| Viewport3d::new(scene, cx));
+        cx.subscribe(&viewport, Self::viewport_event).detach();
+        let coloring = std::env::var("GRAPHITE_3D_COLOR").ok().and_then(|wanted| {
+            let named = |(_, label): &&(Coloring, &str)| label.eq_ignore_ascii_case(&wanted);
+            COLORINGS.iter().find(named).map(|(coloring, _)| *coloring)
+        });
+        let mut inspector = Self {
+            viewport,
+            layers,
+            coloring: coloring.unwrap_or(Coloring::Rgb),
+            ramp: Ramp::Viridis,
+            point_size: 2,
+            picked: None,
+            hover: None,
+            orbit: read("GRAPHITE_3D_ORBIT").unwrap_or(0),
+        };
+        inspector.restyle(cx);
+        inspector
+    }
+
+    fn viewport_event(
+        &mut self,
+        viewport: Entity<Viewport3d>,
+        event: &ViewportEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ViewportEvent::Picked(pick) => self.picked = Some(*pick),
+            ViewportEvent::Hovered(hover) => self.hover = *hover,
+            ViewportEvent::CameraChanged(_) => {}
+            ViewportEvent::FramePresented(stats) if self.orbit > 0 => {
+                self.orbit -= 1;
+                if self.orbit == 0 {
+                    println!("orbit finished; last frame {stats:?}");
+                }
+                viewport.update(cx, |viewport, cx| {
+                    let camera = *viewport.camera();
+                    let yaw = camera.yaw + ORBIT_STEP;
+                    viewport.set_camera(Camera { yaw, ..camera }, cx);
+                });
+            }
+            ViewportEvent::FramePresented(_) => {}
+        }
+        cx.notify();
+    }
+
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        let (coloring, ramp, size) = (self.coloring, self.ramp, self.point_size as f32);
+        self.viewport.update(cx, |viewport, cx| {
+            viewport.update_scene(cx, |scene| {
+                let styles = scene
+                    .layers_mut()
+                    .iter_mut()
+                    .filter_map(Layer::point_style_mut);
+                for (style, uniform) in styles.zip(LAYER_COLORS) {
+                    style.size = size;
+                    style.color = match coloring {
+                        Coloring::Rgb => PointColor::Rgb,
+                        Coloring::Height => PointColor::Height { ramp, range: None },
+                        Coloring::Intensity => PointColor::Scalar {
+                            field: "Intensity".into(),
+                            ramp,
+                            range: Some([0., 1.]),
+                        },
+                        Coloring::Layer => PointColor::Uniform(uniform),
+                    };
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        theme::apply(!theme::is_dark(), cx);
+        self.viewport.update(cx, |viewport, cx| {
+            viewport.update_scene(cx, |scene| {
+                let colors = reference_colors();
+                let styles = scene
+                    .layers_mut()
+                    .iter_mut()
+                    .filter_map(Layer::line_style_mut);
+                for (style, color) in styles.zip(colors) {
+                    style.color = color;
+                }
+            });
+        });
+        cx.refresh_windows();
+    }
+
+    fn layer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = self.viewport.clone();
+        let scene = self.viewport.read(cx).scene().clone();
+        let points = short_count(scene.point_count());
+        let rows = Tree::new("layers", &self.layers).rows(move |key, _, _| {
+            let members = members(*key);
+            let shown = scene.layers()[members.clone()]
+                .iter()
+                .any(|layer| layer.visible);
+            let viewport = viewport.clone();
+            let (glyph, label) = if shown {
+                (Glyph::Preview, "Hide")
+            } else {
+                (Glyph::Hidden, "Show")
+            };
+            TreeRow::new().toggle(IconButton::new("visible", glyph, label).small().on_click(
+                move |_, _, cx| {
+                    let members = members.clone();
+                    viewport.update(cx, |viewport, cx| {
+                        viewport.update_scene(cx, |scene| {
+                            for layer in &mut scene.layers_mut()[members] {
+                                layer.visible = !shown;
+                            }
+                        });
+                    });
+                },
+            ))
+        });
+        panel()
+            .flex_none()
+            .w(px(SIDE_PANEL))
+            .child(PanelHeader::new("Layers").count(points))
+            .child(rows)
+    }
+
+    fn display_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let options = *self.viewport.read(cx).options();
+        let camera = *self.viewport.read(cx).camera();
+        let coloring = COLORINGS
+            .iter()
+            .position(|(mode, _)| *mode == self.coloring);
+        let ramp = RAMPS.iter().position(|(ramp, _)| *ramp == self.ramp);
+        let ramped = matches!(self.coloring, Coloring::Height | Coloring::Intensity);
+        let row = |label: &'static str| FormRow::new(label).compact(true);
+        let viewport = self.viewport.clone();
+        let on_view = viewport.clone();
+        let on_projection = viewport.clone();
+        let on_dome = viewport.clone();
+        let on_strength = viewport.clone();
+        let on_fit = viewport.clone();
+        let strengths = [0.5, 1., 2.];
+        let strength = options.eye_dome.map_or(1., |dome| dome.strength);
+        let body = graphite_ui::panel_body()
+            .child(row("Colour").child(
+                segmented("Colour", coloring, &labels(&COLORINGS)).on_change(cx.listener(
+                    |this, index: &usize, _, cx| {
+                        this.coloring = COLORINGS[*index].0;
+                        this.restyle(cx);
+                    },
+                )),
+            ))
+            .child(
+                row("Ramp").child(
+                    segmented("Ramp", ramp, &labels(&RAMPS))
+                        .disabled(!ramped)
+                        .on_change(cx.listener(|this, index: &usize, _, cx| {
+                            this.ramp = RAMPS[*index].0;
+                            this.restyle(cx);
+                        })),
+                ),
+            )
+            .child(
+                row("Point size").child(
+                    segmented(
+                        "Point size",
+                        Some(self.point_size - 1),
+                        &["1", "2", "3", "4"],
+                    )
+                    .on_change(cx.listener(|this, index: &usize, _, cx| {
+                        this.point_size = index + 1;
+                        this.restyle(cx);
+                    })),
+                ),
+            )
+            .child(
+                row("Eye-dome lighting")
+                    .child(
+                        switch("dome", "Shade depth steps", options.eye_dome.is_some()).on_click(
+                            move |on, _, cx| {
+                                let dome = on.then(EyeDome::default);
+                                on_dome.update(cx, |viewport, cx| {
+                                    viewport.update_options(cx, |options| options.eye_dome = dome);
+                                });
+                            },
+                        ),
+                    )
+                    .below(
+                        segmented(
+                            "Strength",
+                            strengths.iter().position(|value| *value == strength),
+                            &["Soft", "Medium", "Strong"],
+                        )
+                        .disabled(options.eye_dome.is_none())
+                        .on_change(move |index, _, cx| {
+                            let strength = strengths[*index];
+                            on_strength.update(cx, |viewport, cx| {
+                                viewport.update_options(cx, |options| {
+                                    options.eye_dome = Some(EyeDome {
+                                        strength,
+                                        ..EyeDome::default()
+                                    });
+                                });
+                            });
+                        }),
+                    ),
+            )
+            .child(
+                row("Projection").child(
+                    segmented(
+                        "Projection",
+                        Some(usize::from(camera.projection == Projection::Orthographic)),
+                        &["Perspective", "Orthographic"],
+                    )
+                    .on_change(move |index, _, cx| {
+                        let projection =
+                            [Projection::Perspective, Projection::Orthographic][*index];
+                        on_projection
+                            .update(cx, |viewport, cx| viewport.set_projection(projection, cx));
+                    }),
+                ),
+            )
+            .child(
+                row("View")
+                    .child(segmented("View", None, &labels(&VIEWS)).on_change(
+                        move |index, _, cx| {
+                            let view = VIEWS[*index].0;
+                            on_view.update(cx, |viewport, cx| viewport.look(view, cx));
+                        },
+                    ))
+                    .below(
+                        Button::new("fit", "Fit to data")
+                            .small()
+                            .on_click(move |_, _, cx| {
+                                on_fit.update(cx, |viewport, cx| viewport.fit(cx));
+                            }),
+                    ),
+            )
+            .child(graphite_ui::divider())
+            .child(
+                row("Picked point").child(point_readout(self.picked, viewport.read(cx).scene())),
+            );
+        panel()
+            .flex_none()
+            .w(px(SIDE_PANEL))
+            .child(PanelHeader::new("Display"))
+            .child(graphite_ui::scroll_area("display", body))
+    }
+}
+
+fn short_count(count: usize) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.0}k", count as f32 / 1e3),
+        _ => format!("{:.2}M", count as f32 / 1e6),
+    }
+}
+
+fn point_line(pick: Pick, scene: &Scene) -> String {
+    let [x, y, z] = pick.position.to_array();
+    format!(
+        "{} #{} · {x:.2}, {y:.2}, {z:.2}",
+        scene.layers()[pick.layer].name,
+        pick.index
+    )
+}
+
+fn point_readout(pick: Option<Pick>, scene: &Scene) -> impl IntoElement {
+    match pick {
+        Some(pick) => text::mono(point_line(pick, scene)),
+        None => text::small("Click a point; double-click to orbit around it"),
+    }
+}
+
+impl Render for Inspector {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = self.viewport.read(cx);
+        let hover: Option<SharedString> = self
+            .hover
+            .map(|pick| point_line(pick, viewport.scene()).into());
+        let ridge = Vec3::new(0., 0., HOUSE.z + RIDGE);
+        let mut pane = ViewportPane::new(&self.viewport)
+            .anchor(ridge, callout(format!("Ridge {:.1} m", ridge.z)));
+        if let Some(pick) = self.picked {
+            pane = pane.anchor(pick.position, callout(format!("#{}", pick.index)));
+        }
+        let (toggle, label) = if theme::is_dark() {
+            (Glyph::Sun, "Light theme")
+        } else {
+            (Glyph::Moon, "Dark theme")
+        };
+        let status = StatusBar::new(
+            Tone::Info,
+            "Drag orbits · Shift or right drag pans · wheel zooms · F fits · 1 3 7 0 views · 5 projection",
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette().surface)
+            .child(
+                PageBar::new("Site scan").child(
+                    IconButton::new("theme", toggle, label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+                ),
+            )
+            .child(
+                workspace()
+                    .flex()
+                    .gap(px(theme::S8))
+                    .child(self.layer_panel(cx))
+                    .child(panel().flex_1().child(pane))
+                    .child(self.display_panel(cx)),
+            )
+            .child(match hover {
+                Some(hover) => status.note(hover),
+                None => status,
+            })
+    }
+}
+
+fn window_options(cx: &App) -> WindowOptions {
+    let wanted = std::env::var("GRAPHITE_UI_SIZE").ok();
+    let parsed = wanted.as_deref().and_then(|wanted| {
+        let (width, height) = wanted.split_once('x')?;
+        Some((width.parse().ok()?, height.parse().ok()?))
+    });
+    let (width, height) = parsed.unwrap_or((1280., 800.));
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        focus: std::env::var_os("GRAPHITE_UI_BACKGROUND").is_none(),
+        ..WindowOptions::default()
+    }
+}
+
+fn main() {
+    application()
+        .with_assets(Assets::default())
+        .run(|cx: &mut App| {
+            graphite_ui::init(cx);
+            theme::apply(std::env::var_os("GRAPHITE_UI_DARK").is_some(), cx);
+            open_window(window_options(cx), cx, |window, cx| {
+                window.set_window_title("3D viewport");
+                cx.new(|cx| Inspector::new(window, cx))
+            })
+            .expect("failed to open the viewport window");
+        });
+}

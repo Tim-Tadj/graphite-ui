@@ -1,0 +1,132 @@
+//! The sticky header row: quiet labels, the sort glyph and the dividers that
+//! resize a column when dragged.
+use super::cell::INSET;
+use super::column::{Align, Column, Sort};
+use super::state::TableState;
+use crate::icons::{Glyph, icon};
+use crate::text::{self, TextExt};
+use crate::theme::{self, palette};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, AppContext, EmptyView, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Role, StatefulInteractiveElement, Styled, div, px,
+};
+
+pub(crate) const HEADER: f32 = theme::ROW;
+const HANDLE: f32 = 5.;
+const DIVIDER: f32 = 14.;
+const SORT_ICON: f32 = 12.;
+const HANDLE_GROUP: &str = "graphite-column-divider";
+
+/// The column whose divider is being dragged.
+pub(super) struct ResizeColumn(pub usize);
+
+pub(crate) struct Header<'a, K> {
+    pub table: &'a Entity<TableState<K>>,
+    pub columns: &'a [Column],
+    pub widths: &'a [f32],
+    pub sort: Option<&'a Sort>,
+    pub grid: bool,
+}
+
+impl<K: Ord + Clone + 'static> Header<'_, K> {
+    fn label(&self, index: usize, column: &Column) -> impl IntoElement {
+        let p = palette();
+        let sorted = self.sort.filter(|sort| sort.column == column.id);
+        let table = self.table.clone();
+        div()
+            .id(("header", index))
+            .role(Role::ColumnHeader)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(theme::S4))
+            .w(px(self.widths[index]))
+            .h_full()
+            .px(px(INSET))
+            .map(|this| match column.align {
+                Align::Start => this,
+                Align::Center => this.justify_center(),
+                Align::End => this.justify_end(),
+            })
+            .when(self.grid, |this| this.border_r_1().border_color(p.border))
+            .child(
+                text::section_label(column.label.clone())
+                    .when(sorted.is_some(), |this| this.text_color(p.text)),
+            )
+            .when_some(sorted, |this, sort| {
+                let glyph = if sort.descending {
+                    Glyph::MoveDown
+                } else {
+                    Glyph::MoveUp
+                };
+                this.child(icon(glyph, SORT_ICON).flex_none().muted())
+            })
+            .when(column.sortable, |this| {
+                this.hover(|style| style.bg(p.hover))
+                    .on_click(move |_, _, cx| {
+                        table.update(cx, |table, cx| table.click_header(index, cx))
+                    })
+            })
+    }
+
+    fn divider(&self, index: usize, right: f32) -> impl IntoElement {
+        let p = palette();
+        let table = self.table.clone();
+        div()
+            .id(("divider", index))
+            .group(HANDLE_GROUP)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(right - HANDLE / 2.))
+            .w(px(HANDLE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_col_resize()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                table.update(cx, |table, _| table.start_resize(index, event.position.x))
+            })
+            .on_drag(ResizeColumn(index), |_, _, _, cx| cx.new(|_| EmptyView))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(DIVIDER))
+                    .bg(p.border_strong)
+                    .group_hover(HANDLE_GROUP, |style| style.h_full().bg(p.accent)),
+            )
+    }
+
+    pub(crate) fn render(self) -> AnyElement {
+        let p = palette();
+        let mut right = 0.;
+        let mut dividers = Vec::new();
+        for (index, column) in self.columns.iter().enumerate() {
+            right += self.widths[index];
+            if column.resizable {
+                dividers.push(self.divider(index, right).into_any_element());
+            }
+        }
+        div()
+            .id("header")
+            .role(Role::Row)
+            .relative()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(px(HEADER))
+            .bg(p.sunken)
+            .border_b_1()
+            .border_color(p.border)
+            .children(
+                self.columns
+                    .iter()
+                    .enumerate()
+                    .map(|(index, column)| self.label(index, column).into_any_element()),
+            )
+            .children(dividers)
+            .into_any_element()
+    }
+}
