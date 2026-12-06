@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "graphite-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "graphite-ui-3d"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "gpui-pre",
