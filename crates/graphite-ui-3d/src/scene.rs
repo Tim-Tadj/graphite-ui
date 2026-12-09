@@ -1,25 +1,28 @@
-//! What a viewport draws: named layers of point clouds and line sets. The
-//! geometry sits behind `Arc`s, so a scene clones cheaply for the render thread.
-use glam::Vec3;
+//! What a viewport draws: layers of point clouds, line sets and meshes. Every
+//! geometry stores `f32` offsets from its own `f64` origin and sits behind
+//! `Arc`s, so a scene clones cheaply for the render thread and precision does
+//! not depend on where in the world the data is.
+use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::sync::Arc;
 
 pub type Rgb = [u8; 3];
 
 pub(crate) const NO_COLOR: Rgb = [128, 128, 128];
 
+/// An axis-aligned box in world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
-    pub min: Vec3,
-    pub max: Vec3,
+    pub min: DVec3,
+    pub max: DVec3,
 }
 
 impl Aabb {
     pub const EMPTY: Self = Self {
-        min: Vec3::INFINITY,
-        max: Vec3::NEG_INFINITY,
+        min: DVec3::INFINITY,
+        max: DVec3::NEG_INFINITY,
     };
 
-    pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Self {
+    pub fn from_points(points: impl IntoIterator<Item = DVec3>) -> Self {
         points.into_iter().fold(Self::EMPTY, |bounds, point| Self {
             min: bounds.min.min(point),
             max: bounds.max.max(point),
@@ -34,14 +37,14 @@ impl Aabb {
     pub fn is_empty(&self) -> bool {
         self.min.cmpgt(self.max).any()
     }
-    pub fn center(&self) -> Vec3 {
+    pub fn center(&self) -> DVec3 {
         (self.min + self.max) * 0.5
     }
     /// Half the diagonal: the radius of the enclosing sphere.
-    pub fn radius(&self) -> f32 {
+    pub fn radius(&self) -> f64 {
         (self.max - self.min).length() * 0.5
     }
-    pub fn corners(&self) -> [Vec3; 8] {
+    pub fn corners(&self) -> [DVec3; 8] {
         let pick = |i: usize, axis: usize| {
             if i >> axis & 1 == 0 {
                 self.min[axis]
@@ -49,12 +52,50 @@ impl Aabb {
                 self.max[axis]
             }
         };
-        std::array::from_fn(|i| Vec3::new(pick(i, 0), pick(i, 1), pick(i, 2)))
+        std::array::from_fn(|i| DVec3::new(pick(i, 0), pick(i, 1), pick(i, 2)))
+    }
+    /// The box around this one moved by `transform`.
+    pub fn transformed(&self, transform: DAffine3) -> Self {
+        if self.is_empty() {
+            return *self;
+        }
+        Self::from_points(self.corners().map(|c| transform.transform_point3(c)))
     }
 }
 
-/// A colour ramp a scalar is mapped through.
+/// Local bounds of `f32` offsets, placed at an origin.
+fn local_bounds(points: impl IntoIterator<Item = Vec3>, origin: DVec3) -> Aabb {
+    let (min, max) = points
+        .into_iter()
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), p| {
+            (min.min(p), max.max(p))
+        });
+    Aabb {
+        min: origin + min.as_dvec3(),
+        max: origin + max.as_dvec3(),
+    }
+}
+
+/// Offsets from a chosen origin: the centre of the points' bounds.
+fn offsets(points: &[DVec3]) -> (DVec3, Vec<Vec3>) {
+    let origin = Aabb::from_points(points.iter().copied()).center();
+    let origin = if origin.is_finite() {
+        origin
+    } else {
+        DVec3::ZERO
+    };
+    (
+        origin,
+        points.iter().map(|p| (*p - origin).as_vec3()).collect(),
+    )
+}
+
+/// Entries in a ramp's table, as renderers receive it.
+pub const RAMP_STEPS: usize = 256;
+
+/// A colour ramp a value is mapped through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ramp {
     Viridis,
     Turbo,
@@ -92,79 +133,147 @@ impl Ramp {
             (a + (b - a) * mix).round() as u8
         })
     }
+
+    /// The ramp sampled at [`RAMP_STEPS`] even steps.
+    pub fn table(self) -> Vec<Rgb> {
+        (0..RAMP_STEPS)
+            .map(|step| self.color(step as f32 / (RAMP_STEPS - 1) as f32))
+            .collect()
+    }
 }
 
-/// A per-point value, such as intensity, with its cached range.
+/// A value per point or vertex, such as intensity, with its cached range.
 #[derive(Clone, Debug)]
-pub struct ScalarField {
+pub struct Attribute {
     pub name: Arc<str>,
     pub values: Arc<[f32]>,
     pub range: [f32; 2],
 }
 
-/// Positions with optional per-point colours and scalar fields.
+impl Attribute {
+    pub fn new(name: &str, values: impl Into<Arc<[f32]>>) -> Self {
+        let values = values.into();
+        let range = values
+            .iter()
+            .filter(|value| value.is_finite())
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], value| {
+                [low.min(*value), high.max(*value)]
+            });
+        Self {
+            name: name.into(),
+            values,
+            range,
+        }
+    }
+}
+
+/// How a layer is coloured. A `range` of `None` spans the scene's height,
+/// or the attribute's own values.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ColorBy {
+    Uniform(Rgb),
+    /// The geometry's own colours; mid grey when it has none.
+    Own,
+    /// World Z through a ramp.
+    Height {
+        ramp: Ramp,
+        range: Option<[f64; 2]>,
+    },
+    Attribute {
+        name: Arc<str>,
+        ramp: Ramp,
+        range: Option<[f64; 2]>,
+    },
+}
+
+/// Colours and named attributes shared by every kind of geometry.
+#[derive(Clone, Debug, Default)]
+struct Paint {
+    colors: Option<Arc<[Rgb]>>,
+    attributes: Vec<Attribute>,
+}
+
+impl Paint {
+    fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|field| &*field.name == name)
+    }
+}
+
+/// Positions with optional per-point colours and attributes.
 #[derive(Clone, Debug)]
 pub struct PointCloud {
+    origin: DVec3,
     positions: Arc<[Vec3]>,
-    colors: Option<Arc<[Rgb]>>,
-    scalars: Vec<ScalarField>,
+    paint: Paint,
     bounds: Aabb,
 }
 
 impl PointCloud {
+    /// Points at these offsets from the world origin; move them with
+    /// [`Self::with_origin`].
     pub fn new(positions: impl Into<Arc<[Vec3]>>) -> Self {
         let positions = positions.into();
-        let bounds = Aabb::from_points(positions.iter().copied());
         Self {
+            origin: DVec3::ZERO,
+            bounds: local_bounds(positions.iter().copied(), DVec3::ZERO),
             positions,
-            colors: None,
-            scalars: Vec::new(),
-            bounds,
+            paint: Paint::default(),
         }
+    }
+    /// Points in world coordinates, stored as offsets from their centre.
+    pub fn from_world(points: &[DVec3]) -> Self {
+        let (origin, offsets) = offsets(points);
+        Self::new(offsets).with_origin(origin)
+    }
+    pub fn with_origin(mut self, origin: DVec3) -> Self {
+        self.bounds = local_bounds(self.positions.iter().copied(), origin);
+        self.origin = origin;
+        self
     }
     /// # Panics
     /// When there is not one colour per point.
     pub fn with_colors(mut self, colors: impl Into<Arc<[Rgb]>>) -> Self {
         let colors = colors.into();
         assert_eq!(colors.len(), self.positions.len(), "one colour per point");
-        self.colors = Some(colors);
+        self.paint.colors = Some(colors);
         self
     }
     /// # Panics
     /// When there is not one value per point.
     pub fn with_scalar(mut self, name: &str, values: impl Into<Arc<[f32]>>) -> Self {
-        let values = values.into();
-        assert_eq!(values.len(), self.positions.len(), "one value per point");
-        let range = values
-            .iter()
-            .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], value| {
-                [low.min(*value), high.max(*value)]
-            });
-        self.scalars.push(ScalarField {
-            name: name.into(),
-            values,
-            range,
-        });
+        let attribute = Attribute::new(name, values);
+        assert_eq!(attribute.values.len(), self.len(), "one value per point");
+        self.paint.attributes.push(attribute);
         self
     }
+    pub fn origin(&self) -> DVec3 {
+        self.origin
+    }
+    /// Offsets from the origin.
     pub fn positions(&self) -> &[Vec3] {
         &self.positions
     }
+    /// Point `index` in world coordinates.
+    pub fn position(&self, index: usize) -> Option<DVec3> {
+        let offset = self.positions.get(index)?;
+        Some(self.origin + offset.as_dvec3())
+    }
     pub fn colors(&self) -> Option<&[Rgb]> {
-        self.colors.as_deref()
+        self.paint.colors.as_deref()
     }
     /// The shared data, which identifies it in a GPU upload cache.
     pub(crate) fn shared_positions(&self) -> &Arc<[Vec3]> {
         &self.positions
     }
     pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
-        self.colors.as_ref()
+        self.paint.colors.as_ref()
     }
-    pub fn scalars(&self) -> &[ScalarField] {
-        &self.scalars
+    pub fn attributes(&self) -> &[Attribute] {
+        &self.paint.attributes
     }
-    pub fn scalar(&self, name: &str) -> Option<&ScalarField> {
-        self.scalars.iter().find(|field| &*field.name == name)
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.paint.attribute(name)
     }
     pub fn bounds(&self) -> Aabb {
         self.bounds
@@ -177,27 +286,9 @@ impl PointCloud {
     }
 }
 
-/// How the points of one layer are coloured. A `range` of `None` spans the
-/// scene's height, or the field's own values.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PointColor {
-    Uniform(Rgb),
-    /// The cloud's own colours; mid grey when it has none.
-    Rgb,
-    Height {
-        ramp: Ramp,
-        range: Option<[f32; 2]>,
-    },
-    Scalar {
-        field: Arc<str>,
-        ramp: Ramp,
-        range: Option<[f32; 2]>,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointStyle {
-    pub color: PointColor,
+    pub color: ColorBy,
     /// The splat diameter in logical pixels.
     pub size: f32,
 }
@@ -205,7 +296,7 @@ pub struct PointStyle {
 impl Default for PointStyle {
     fn default() -> Self {
         Self {
-            color: PointColor::Rgb,
+            color: ColorBy::Own,
             size: 2.,
         }
     }
@@ -216,26 +307,40 @@ impl Default for PointStyle {
 pub struct Legend {
     pub title: Arc<str>,
     pub ramp: Ramp,
-    pub range: [f32; 2],
+    pub range: [f64; 2],
 }
 
 /// Independent segments with an optional colour each.
 #[derive(Clone, Debug)]
 pub struct LineSet {
+    origin: DVec3,
     segments: Arc<[[Vec3; 2]]>,
     colors: Option<Arc<[Rgb]>>,
     bounds: Aabb,
 }
 
 impl LineSet {
+    /// Segments at these offsets from the world origin.
     pub fn new(segments: impl Into<Arc<[[Vec3; 2]]>>) -> Self {
         let segments = segments.into();
-        let bounds = Aabb::from_points(segments.iter().flatten().copied());
         Self {
+            origin: DVec3::ZERO,
+            bounds: local_bounds(segments.iter().flatten().copied(), DVec3::ZERO),
             segments,
             colors: None,
-            bounds,
         }
+    }
+    /// Segments in world coordinates, stored as offsets from their centre.
+    pub fn from_world(segments: &[[DVec3; 2]]) -> Self {
+        let ends: Vec<DVec3> = segments.iter().flatten().copied().collect();
+        let (origin, offsets) = offsets(&ends);
+        let pairs: Vec<[Vec3; 2]> = offsets.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+        Self::new(pairs).with_origin(origin)
+    }
+    pub fn with_origin(mut self, origin: DVec3) -> Self {
+        self.bounds = local_bounds(self.segments.iter().flatten().copied(), origin);
+        self.origin = origin;
+        self
     }
     /// # Panics
     /// When there is not one colour per segment.
@@ -245,47 +350,56 @@ impl LineSet {
         self.colors = Some(colors);
         self
     }
-    pub fn polyline(points: &[Vec3], closed: bool) -> Self {
-        let mut segments: Vec<[Vec3; 2]> =
+    pub fn polyline(points: &[DVec3], closed: bool) -> Self {
+        let mut segments: Vec<[DVec3; 2]> =
             points.windows(2).map(|pair| [pair[0], pair[1]]).collect();
         if let (true, [first, .., last]) = (closed, points) {
             segments.push([*last, *first]);
         }
-        Self::new(segments)
+        Self::from_world(&segments)
     }
     /// A square grid in the XY plane through `center`, `step` apart.
-    pub fn grid(center: Vec3, half_extent: f32, step: f32) -> Self {
+    pub fn grid(center: DVec3, half_extent: f64, step: f64) -> Self {
         let count = (half_extent / step).floor() as i32;
-        let reach = count as f32 * step;
+        let reach = (f64::from(count) * step) as f32;
         let segments: Vec<[Vec3; 2]> = (-count..=count)
             .flat_map(|line| {
-                let at = line as f32 * step;
+                let at = (f64::from(line) * step) as f32;
                 [
                     [Vec3::new(at, -reach, 0.), Vec3::new(at, reach, 0.)],
                     [Vec3::new(-reach, at, 0.), Vec3::new(reach, at, 0.)],
                 ]
             })
-            .map(|[a, b]| [a + center, b + center])
             .collect();
-        Self::new(segments)
+        Self::new(segments).with_origin(center)
     }
     /// The X, Y and Z axes from `origin`, coloured by `colors` in that order.
-    pub fn axes(origin: Vec3, length: f32, colors: [Rgb; 3]) -> Self {
-        let segments = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| [origin, origin + axis * length]);
-        Self::new(segments).with_colors(colors)
+    pub fn axes(origin: DVec3, length: f64, colors: [Rgb; 3]) -> Self {
+        let segments = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| [Vec3::ZERO, axis * length as f32]);
+        Self::new(segments).with_origin(origin).with_colors(colors)
     }
     /// The twelve edges of `bounds`.
     pub fn bounding_box(bounds: Aabb) -> Self {
-        let corners = bounds.corners();
+        let center = bounds.center();
+        let corners = bounds.corners().map(|corner| (corner - center).as_vec3());
         let segments: Vec<[Vec3; 2]> = (0..8)
             .flat_map(|from| (0..3).map(move |axis| (from, from | 1 << axis)))
             .filter(|(from, to)| from != to)
             .map(|(from, to)| [corners[from], corners[to]])
             .collect();
-        Self::new(segments)
+        Self::new(segments).with_origin(center)
     }
+    pub fn origin(&self) -> DVec3 {
+        self.origin
+    }
+    /// Offsets from the origin.
     pub fn segments(&self) -> &[[Vec3; 2]] {
         &self.segments
+    }
+    /// Segment `index` in world coordinates.
+    pub fn segment(&self, index: usize) -> Option<[DVec3; 2]> {
+        let ends = self.segments.get(index)?;
+        Some(ends.map(|end| self.origin + end.as_dvec3()))
     }
     pub fn colors(&self) -> Option<&[Rgb]> {
         self.colors.as_deref()
@@ -318,7 +432,226 @@ impl Default for LineStyle {
     }
 }
 
+/// Indexed triangles with a normal per vertex, and optional colours and
+/// attributes per vertex. A TIN is a mesh; so is a height grid.
 #[derive(Clone, Debug)]
+pub struct Mesh {
+    origin: DVec3,
+    positions: Arc<[Vec3]>,
+    normals: Arc<[Vec3]>,
+    triangles: Arc<[[u32; 3]]>,
+    paint: Paint,
+    bounds: Aabb,
+}
+
+impl Mesh {
+    /// Triangles over vertices at these offsets from the world origin, with
+    /// smooth normals weighted by triangle area.
+    ///
+    /// # Panics
+    /// When a triangle names a vertex that is not there.
+    pub fn new(positions: impl Into<Arc<[Vec3]>>, triangles: impl Into<Arc<[[u32; 3]]>>) -> Self {
+        let (positions, triangles) = (positions.into(), triangles.into());
+        let count = positions.len();
+        let mut normals = vec![Vec3::ZERO; count];
+        for triangle in triangles.iter() {
+            assert!(
+                triangle.iter().all(|&corner| (corner as usize) < count),
+                "a triangle names a missing vertex"
+            );
+            let [a, b, c] = triangle.map(|corner| positions[corner as usize]);
+            let normal = (b - a).cross(c - a);
+            for corner in triangle {
+                normals[*corner as usize] += normal;
+            }
+        }
+        let normals: Vec<Vec3> = normals
+            .into_iter()
+            .map(|normal| normal.normalize_or(Vec3::Z))
+            .collect();
+        let bounds = local_bounds(
+            triangles.iter().flatten().map(|&i| positions[i as usize]),
+            DVec3::ZERO,
+        );
+        Self {
+            origin: DVec3::ZERO,
+            positions,
+            normals: normals.into(),
+            triangles,
+            paint: Paint::default(),
+            bounds,
+        }
+    }
+    /// Vertices in world coordinates, stored as offsets from their centre.
+    pub fn from_world(positions: &[DVec3], triangles: impl Into<Arc<[[u32; 3]]>>) -> Self {
+        let (origin, offsets) = offsets(positions);
+        Self::new(offsets, triangles).with_origin(origin)
+    }
+    /// A height grid: `columns` by `rows` heights, row by row from `origin`
+    /// along +X then +Y, `spacing` apart. A NaN height is a hole: the
+    /// cells around it are left out.
+    ///
+    /// # Panics
+    /// When there is not one height per grid point.
+    pub fn grid(
+        origin: DVec3,
+        spacing: DVec2,
+        [columns, rows]: [usize; 2],
+        heights: &[f32],
+    ) -> Self {
+        assert_eq!(heights.len(), columns * rows, "one height per grid point");
+        let positions: Vec<Vec3> = heights
+            .iter()
+            .enumerate()
+            .map(|(at, height)| {
+                let (x, y) = ((at % columns) as f64, (at / columns) as f64);
+                let z = if height.is_nan() { 0. } else { *height };
+                Vec3::new((x * spacing.x) as f32, (y * spacing.y) as f32, z)
+            })
+            .collect();
+        let corner = |x: usize, y: usize| (x + y * columns) as u32;
+        let triangles: Vec<[u32; 3]> = (0..rows.saturating_sub(1))
+            .flat_map(|y| (0..columns.saturating_sub(1)).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+                    .iter()
+                    .all(|&(x, y)| !heights[x + y * columns].is_nan())
+            })
+            .flat_map(|(x, y)| {
+                let [a, b, c, d] = [
+                    corner(x, y),
+                    corner(x + 1, y),
+                    corner(x, y + 1),
+                    corner(x + 1, y + 1),
+                ];
+                [[a, b, d], [a, d, c]]
+            })
+            .collect();
+        Self::new(positions, triangles).with_origin(origin)
+    }
+    pub fn with_origin(mut self, origin: DVec3) -> Self {
+        self.bounds.min += origin - self.origin;
+        self.bounds.max += origin - self.origin;
+        self.origin = origin;
+        self
+    }
+    /// # Panics
+    /// When there is not one normal per vertex.
+    pub fn with_normals(mut self, normals: impl Into<Arc<[Vec3]>>) -> Self {
+        let normals = normals.into();
+        assert_eq!(normals.len(), self.positions.len(), "one normal per vertex");
+        self.normals = normals;
+        self
+    }
+    /// # Panics
+    /// When there is not one colour per vertex.
+    pub fn with_colors(mut self, colors: impl Into<Arc<[Rgb]>>) -> Self {
+        let colors = colors.into();
+        assert_eq!(colors.len(), self.positions.len(), "one colour per vertex");
+        self.paint.colors = Some(colors);
+        self
+    }
+    /// # Panics
+    /// When there is not one value per vertex.
+    pub fn with_scalar(mut self, name: &str, values: impl Into<Arc<[f32]>>) -> Self {
+        let attribute = Attribute::new(name, values);
+        assert_eq!(
+            attribute.values.len(),
+            self.positions.len(),
+            "one value per vertex"
+        );
+        self.paint.attributes.push(attribute);
+        self
+    }
+    pub fn origin(&self) -> DVec3 {
+        self.origin
+    }
+    /// Vertex offsets from the origin.
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+    pub fn normals(&self) -> &[Vec3] {
+        &self.normals
+    }
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+    /// Triangle `index` in world coordinates.
+    pub fn triangle(&self, index: usize) -> Option<[DVec3; 3]> {
+        let corners = self.triangles.get(index)?;
+        Some(corners.map(|corner| self.origin + self.positions[corner as usize].as_dvec3()))
+    }
+    pub fn colors(&self) -> Option<&[Rgb]> {
+        self.paint.colors.as_deref()
+    }
+    pub fn attributes(&self) -> &[Attribute] {
+        &self.paint.attributes
+    }
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.paint.attribute(name)
+    }
+    pub(crate) fn shared_positions(&self) -> &Arc<[Vec3]> {
+        &self.positions
+    }
+    pub(crate) fn shared_normals(&self) -> &Arc<[Vec3]> {
+        &self.normals
+    }
+    pub(crate) fn shared_triangles(&self) -> &Arc<[[u32; 3]]> {
+        &self.triangles
+    }
+    pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
+        self.paint.colors.as_ref()
+    }
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+    /// The number of triangles.
+    pub fn len(&self) -> usize {
+        self.triangles.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.triangles.is_empty()
+    }
+}
+
+/// How a surface is lit: one headlight and a hemisphere of ambient light
+/// from the top of the frame, on both faces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Shading {
+    /// One normal per triangle.
+    Flat,
+    /// Normals interpolated across each triangle.
+    #[default]
+    Smooth,
+    /// The colour as it is.
+    Unlit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct MeshStyle {
+    pub color: ColorBy,
+    pub shading: Shading,
+}
+
+impl Default for MeshStyle {
+    fn default() -> Self {
+        Self {
+            color: ColorBy::Own,
+            shading: Shading::Smooth,
+        }
+    }
+}
+
+impl MeshStyle {
+    pub fn new(color: ColorBy, shading: Shading) -> Self {
+        Self { color, shading }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Content {
     Points {
         cloud: Arc<PointCloud>,
@@ -328,23 +661,69 @@ pub enum Content {
         lines: Arc<LineSet>,
         style: LineStyle,
     },
+    Mesh {
+        mesh: Arc<Mesh>,
+        style: MeshStyle,
+    },
 }
 
+impl Content {
+    /// The origin the geometry's offsets are from.
+    pub fn origin(&self) -> DVec3 {
+        match self {
+            Self::Points { cloud, .. } => cloud.origin(),
+            Self::Lines { lines, .. } => lines.origin(),
+            Self::Mesh { mesh, .. } => mesh.origin(),
+        }
+    }
+    /// The colouring, for kinds that take one.
+    pub fn color(&self) -> Option<&ColorBy> {
+        match self {
+            Self::Points { style, .. } => Some(&style.color),
+            Self::Mesh { style, .. } => Some(&style.color),
+            Self::Lines { .. } => None,
+        }
+    }
+    pub(crate) fn attribute(&self, name: &str) -> Option<&Attribute> {
+        match self {
+            Self::Points { cloud, .. } => cloud.attribute(name),
+            Self::Mesh { mesh, .. } => mesh.attribute(name),
+            Self::Lines { .. } => None,
+        }
+    }
+}
+
+/// Identifies a layer in its scene, whatever its index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerId(pub u64);
+
+/// One geometry with its style, placement and flags.
 #[derive(Clone, Debug)]
 pub struct Layer {
+    /// Given by the scene when the layer is added.
+    pub id: LayerId,
     pub name: Arc<str>,
+    /// A path for a layer panel's tree, `/` between levels; empty at the top.
+    pub group: Arc<str>,
     pub visible: bool,
     /// Reference geometry, such as a grid: left out of fitting and picking.
     pub reference: bool,
+    pub pickable: bool,
+    /// Moves the geometry in the world; changing it uploads nothing.
+    pub transform: DAffine3,
     pub content: Content,
 }
 
 impl Layer {
     fn new(name: &str, content: Content) -> Self {
         Self {
+            id: LayerId::default(),
             name: name.into(),
+            group: "".into(),
             visible: true,
             reference: false,
+            pickable: true,
+            transform: DAffine3::IDENTITY,
             content,
         }
     }
@@ -356,56 +735,92 @@ impl Layer {
         let lines = lines.into();
         Self::new(name, Content::Lines { lines, style })
     }
+    pub fn mesh(name: &str, mesh: impl Into<Arc<Mesh>>, style: MeshStyle) -> Self {
+        let mesh = mesh.into();
+        Self::new(name, Content::Mesh { mesh, style })
+    }
+    /// Reference geometry: not fitted to and not picked.
     pub fn reference(mut self) -> Self {
         self.reference = true;
+        self.pickable = false;
         self
     }
     pub fn visible(mut self, visible: bool) -> Self {
         self.visible = visible;
         self
     }
+    pub fn group(mut self, group: &str) -> Self {
+        self.group = group.into();
+        self
+    }
+    pub fn transform(mut self, transform: DAffine3) -> Self {
+        self.transform = transform;
+        self
+    }
+    /// From the geometry's own offsets to the world.
+    pub fn placement(&self) -> DAffine3 {
+        self.transform * DAffine3::from_translation(self.content.origin())
+    }
     pub fn bounds(&self) -> Aabb {
-        match &self.content {
+        let local = match &self.content {
             Content::Points { cloud, .. } => cloud.bounds(),
             Content::Lines { lines, .. } => lines.bounds(),
-        }
+            Content::Mesh { mesh, .. } => mesh.bounds(),
+        };
+        local.transformed(self.transform)
     }
-    /// The number of points or segments.
+    /// The number of points, segments or triangles.
     pub fn len(&self) -> usize {
         match &self.content {
             Content::Points { cloud, .. } => cloud.len(),
             Content::Lines { lines, .. } => lines.segments().len(),
+            Content::Mesh { mesh, .. } => mesh.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Where element `index` is: a point, or the middle of a segment.
-    pub fn position(&self, index: usize) -> Option<Vec3> {
-        match &self.content {
-            Content::Points { cloud, .. } => cloud.positions().get(index).copied(),
+    /// Where element `index` is in the world: a point, the middle of a
+    /// segment or of a triangle.
+    pub fn position(&self, index: usize) -> Option<DVec3> {
+        let local = match &self.content {
+            Content::Points { cloud, .. } => cloud.position(index)?,
             Content::Lines { lines, .. } => {
-                lines.segments().get(index).map(|[a, b]| (*a + *b) * 0.5)
+                let [a, b] = lines.segment(index)?;
+                (a + b) * 0.5
             }
-        }
+            Content::Mesh { mesh, .. } => {
+                let [a, b, c] = mesh.triangle(index)?;
+                (a + b + c) / 3.
+            }
+        };
+        Some(self.transform.transform_point3(local))
     }
     pub fn point_style_mut(&mut self) -> Option<&mut PointStyle> {
         match &mut self.content {
             Content::Points { style, .. } => Some(style),
-            Content::Lines { .. } => None,
+            _ => None,
         }
     }
     pub fn line_style_mut(&mut self) -> Option<&mut LineStyle> {
         match &mut self.content {
             Content::Lines { style, .. } => Some(style),
-            Content::Points { .. } => None,
+            _ => None,
+        }
+    }
+    pub fn mesh_style_mut(&mut self) -> Option<&mut MeshStyle> {
+        match &mut self.content {
+            Content::Mesh { style, .. } => Some(style),
+            _ => None,
         }
     }
 }
 
+/// An ordered list of layers, each with an id that survives reordering.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     layers: Vec<Layer>,
+    next: u64,
 }
 
 impl Scene {
@@ -413,13 +828,15 @@ impl Scene {
         Self::default()
     }
     pub fn with(mut self, layer: Layer) -> Self {
-        self.layers.push(layer);
+        self.push(layer);
         self
     }
-    /// Adds a layer and returns its index.
-    pub fn push(&mut self, layer: Layer) -> usize {
+    /// Adds a layer on top and returns its id.
+    pub fn push(&mut self, mut layer: Layer) -> LayerId {
+        self.next += 1;
+        layer.id = LayerId(self.next);
         self.layers.push(layer);
-        self.layers.len() - 1
+        LayerId(self.next)
     }
     pub fn layers(&self) -> &[Layer] {
         &self.layers
@@ -429,6 +846,27 @@ impl Scene {
     }
     pub fn find(&self, name: &str) -> Option<usize> {
         self.layers.iter().position(|layer| &*layer.name == name)
+    }
+    pub fn index_of(&self, id: LayerId) -> Option<usize> {
+        self.layers.iter().position(|layer| layer.id == id)
+    }
+    pub fn get(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.get(self.index_of(id)?)
+    }
+    pub fn get_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+        let index = self.index_of(id)?;
+        self.layers.get_mut(index)
+    }
+    pub fn remove(&mut self, id: LayerId) -> Option<Layer> {
+        Some(self.layers.remove(self.index_of(id)?))
+    }
+    /// Moves a layer to `index`, clamped to the end.
+    pub fn move_to(&mut self, id: LayerId, index: usize) -> bool {
+        let Some(layer) = self.remove(id) else {
+            return false;
+        };
+        self.layers.insert(index.min(self.layers.len()), layer);
+        true
     }
     fn shown(&self) -> impl Iterator<Item = &Layer> {
         self.layers.iter().filter(|layer| layer.visible)
@@ -444,33 +882,49 @@ impl Scene {
         let data = union(false);
         if data.is_empty() { union(true) } else { data }
     }
+    /// The extent of everything visible, reference layers included.
+    pub fn drawn_bounds(&self) -> Aabb {
+        self.shown()
+            .filter(|layer| !layer.is_empty())
+            .fold(Aabb::EMPTY, |bounds, layer| bounds.union(layer.bounds()))
+    }
     /// The number of points in visible layers.
     pub fn point_count(&self) -> usize {
+        self.count(|content| matches!(content, Content::Points { .. }))
+    }
+    /// The number of triangles in visible layers.
+    pub fn triangle_count(&self) -> usize {
+        self.count(|content| matches!(content, Content::Mesh { .. }))
+    }
+    fn count(&self, kind: impl Fn(&Content) -> bool) -> usize {
         self.shown()
-            .filter(|layer| matches!(layer.content, Content::Points { .. }))
+            .filter(|layer| kind(&layer.content))
             .map(Layer::len)
             .sum()
     }
+    /// The world Z range a `Height` colouring without a range spans.
+    pub fn height_range(&self) -> [f64; 2] {
+        let bounds = self.bounds();
+        [bounds.min.z, bounds.max.z]
+    }
     /// The ramp, range and title of the first visible ramp-coloured layer.
     pub fn legend(&self) -> Option<Legend> {
-        let height = self.bounds();
-        self.shown().find_map(|layer| {
-            let Content::Points { cloud, style } = &layer.content else {
-                return None;
-            };
-            match &style.color {
-                PointColor::Height { ramp, range } => Some(Legend {
-                    title: "Height".into(),
-                    ramp: *ramp,
-                    range: range.unwrap_or([height.min.z, height.max.z]),
-                }),
-                PointColor::Scalar { field, ramp, range } => Some(Legend {
-                    title: field.clone(),
-                    ramp: *ramp,
-                    range: range.or(cloud.scalar(field).map(|field| field.range))?,
-                }),
-                PointColor::Uniform(_) | PointColor::Rgb => None,
-            }
+        let height = self.height_range();
+        self.shown().find_map(|layer| match layer.content.color()? {
+            ColorBy::Height { ramp, range } => Some(Legend {
+                title: "Height".into(),
+                ramp: *ramp,
+                range: range.unwrap_or(height),
+            }),
+            ColorBy::Attribute { name, ramp, range } => Some(Legend {
+                title: name.clone(),
+                ramp: *ramp,
+                range: range.or_else(|| {
+                    let [low, high] = layer.content.attribute(name)?.range;
+                    Some([low.into(), high.into()])
+                })?,
+            }),
+            _ => None,
         })
     }
 }
@@ -494,24 +948,60 @@ mod tests {
         ] {
             assert_eq!(ramp.color(t), expected, "{ramp:?} at {t}");
         }
+        assert_eq!(Ramp::Gray.table().len(), RAMP_STEPS);
     }
 
     #[test]
-    fn bounds_cover_visible_data_and_fall_back_to_reference_layers() {
-        let cloud = PointCloud::new(vec![Vec3::ZERO, Vec3::new(2., 4., 6.)]);
-        let grid = LineSet::grid(Vec3::ZERO, 10., 5.);
+    fn bounds_cover_visible_placed_data_and_fall_back_to_reference_layers() {
+        let far = DVec3::new(500_000., 6_000_000., 100.);
+        let cloud = PointCloud::from_world(&[far, far + DVec3::new(2., 4., 6.)]);
+        assert_eq!(cloud.origin(), far + DVec3::new(1., 2., 3.));
+        let grid = LineSet::grid(DVec3::ZERO, 10., 5.);
         assert_eq!(grid.segments().len(), 10);
         assert_eq!(LineSet::bounding_box(cloud.bounds()).segments().len(), 12);
+        let shift = DVec3::new(-500_000., -6_000_000., 0.);
         let mut scene = Scene::new()
-            .with(Layer::points("cloud", cloud, PointStyle::default()))
+            .with(
+                Layer::points("cloud", cloud, PointStyle::default())
+                    .transform(DAffine3::from_translation(shift)),
+            )
             .with(Layer::lines("grid", grid, LineStyle::default()).reference());
-        assert_eq!(scene.bounds().max, Vec3::new(2., 4., 6.));
+        assert_eq!(scene.bounds().max, DVec3::new(2., 4., 106.));
         assert_eq!(scene.point_count(), 2);
         scene.layers_mut()[0].visible = false;
-        assert_eq!(scene.bounds().max, Vec3::new(10., 10., 0.));
-        assert_eq!(scene.point_count(), 0);
+        assert_eq!(scene.bounds().max, DVec3::new(10., 10., 0.));
         scene.layers_mut()[1].visible = false;
         assert!(scene.bounds().is_empty());
+    }
+
+    #[test]
+    fn layer_ids_survive_reordering_and_removal() {
+        let layer = |name| Layer::lines(name, LineSet::new(Vec::new()), LineStyle::default());
+        let mut scene = Scene::new().with(layer("a")).with(layer("b"));
+        let c = scene.push(layer("c"));
+        assert!(scene.move_to(c, 0));
+        assert_eq!(scene.index_of(c), Some(0));
+        let a = scene.layers()[1].id;
+        assert_eq!(scene.remove(a).map(|l| l.name), Some("a".into()));
+        let names: Vec<_> = scene.layers().iter().map(|l| &*l.name).collect();
+        assert_eq!(names, ["c", "b"]);
+        assert!(scene.get(a).is_none() && !scene.move_to(a, 0));
+    }
+
+    #[test]
+    fn a_height_grid_leaves_holes_and_faces_up() {
+        let nan = f32::NAN;
+        let heights = [0., 0., 0., 0., 1., nan, 0., 0., 0.];
+        let mesh = Mesh::grid(DVec3::new(10., 20., 0.), DVec2::splat(2.), [3, 3], &heights);
+        assert_eq!(
+            mesh.len(),
+            2 * 2,
+            "the two cells touching the hole are left out"
+        );
+        assert_eq!(mesh.bounds().min, DVec3::new(10., 20., 0.));
+        assert_eq!(mesh.triangle(0).unwrap()[0], DVec3::new(10., 20., 0.));
+        let flat = Mesh::grid(DVec3::ZERO, DVec2::ONE, [2, 2], &[0.; 4]);
+        assert!(flat.normals().iter().all(|n| n.distance(Vec3::Z) < 1e-6));
     }
 
     #[test]
@@ -522,37 +1012,24 @@ mod tests {
             let style = PointStyle { color, size: 2. };
             Scene::new().with(Layer::points("cloud", cloud.clone(), style))
         };
-        let (ramp, field) = (Ramp::Viridis, Arc::<str>::from("Intensity"));
+        let (ramp, name) = (Ramp::Viridis, Arc::<str>::from("Intensity"));
+        let attribute = |name: &Arc<str>, range| ColorBy::Attribute {
+            name: name.clone(),
+            ramp,
+            range,
+        };
         for (color, expected) in [
-            (PointColor::Rgb, None),
+            (ColorBy::Own, None),
             (
-                PointColor::Height { ramp, range: None },
+                ColorBy::Height { ramp, range: None },
                 Some(("Height", [-1., 3.])),
             ),
+            (attribute(&name, None), Some(("Intensity", [0.25, 0.75]))),
             (
-                PointColor::Scalar {
-                    field: field.clone(),
-                    ramp,
-                    range: None,
-                },
-                Some(("Intensity", [0.25, 0.75])),
-            ),
-            (
-                PointColor::Scalar {
-                    field,
-                    ramp,
-                    range: Some([0., 1.]),
-                },
+                attribute(&name, Some([0., 1.])),
                 Some(("Intensity", [0., 1.])),
             ),
-            (
-                PointColor::Scalar {
-                    field: "Missing".into(),
-                    ramp,
-                    range: None,
-                },
-                None,
-            ),
+            (attribute(&"Missing".into(), None), None),
         ] {
             let legend = layer(color).legend();
             let found = legend.as_ref().map(|legend| (&*legend.title, legend.range));

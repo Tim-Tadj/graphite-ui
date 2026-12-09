@@ -1,7 +1,6 @@
 //! The viewport's own overlays, in the library's tokens: an orientation
 //! gizmo, a colour-ramp legend, a line of frame statistics and a badge while
 //! frames are drawn on the CPU.
-use crate::backend::CpuReason;
 use crate::camera::Camera;
 use crate::render::FrameStats;
 use crate::scene::Legend;
@@ -11,9 +10,11 @@ use graphite_ui::gpui_kit::{
     Div, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Rgba,
     StatefulInteractiveElement, Styled, canvas, div, point, px,
 };
+use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, palette};
 use graphite_ui::{Badge, Tone};
+use graphite_ui_view::CpuReason;
 
 const GIZMO: f32 = 72.;
 const GIZMO_ARM: f32 = 23.;
@@ -47,7 +48,7 @@ pub fn axis_colors() -> [Hsla; 3] {
 
 pub(crate) fn gizmo(camera: &Camera) -> Div {
     let p = palette();
-    let [right, up, forward] = camera.basis();
+    let [right, up, forward] = camera.basis().map(|axis| axis.as_vec3());
     let centre = GIZMO * 0.5;
     let colors = axis_colors();
     // Each end of each axis: where it is on screen, how far away, and its look.
@@ -118,7 +119,7 @@ pub(crate) fn gizmo(camera: &Camera) -> Div {
 }
 
 /// A value with about three significant digits.
-fn short(value: f32) -> String {
+fn short(value: f64) -> String {
     let digits = match value.abs() {
         v if v >= 100. => 0,
         v if v >= 10. => 1,
@@ -128,13 +129,13 @@ fn short(value: f32) -> String {
 }
 
 pub(crate) fn cpu_badge(reason: CpuReason) -> impl IntoElement {
-    let tip = format!("Drawn on the CPU: {}.", reason.describe());
+    let tip = Text::Viewport3dCpuTip.fill(&[("reason", &reason.describe())]);
     div()
         .id("viewport-backend")
         .absolute()
         .top(px(theme::metrics().s8))
         .left(px(theme::metrics().s8))
-        .child(Badge::new("CPU rendering", Tone::Warning).dot())
+        .child(Badge::new(Text::Viewport3dCpu.get(), Tone::Warning).dot())
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
@@ -188,17 +189,18 @@ fn grouped(count: usize) -> String {
 }
 
 fn stats_line(stats: &FrameStats) -> String {
-    let points = format!(
-        "{} of {} points",
-        grouped(stats.drawn),
-        grouped(stats.points)
-    );
-    let time = format!("{:.1} ms", stats.total_ms);
-    if stats.stride > 1 {
-        format!("{points} · preview 1:{} · {time}", stats.stride)
-    } else {
-        format!("{points} · {time}")
+    let mut parts = vec![Text::Viewport3dPoints.fill(&[
+        ("drawn", &grouped(stats.drawn)),
+        ("points", &grouped(stats.points)),
+    ])];
+    if stats.triangles > 0 {
+        parts.push(Text::Viewport3dTriangles.fill(&[("count", &grouped(stats.triangles))]));
     }
+    if stats.stride > 1 {
+        parts.push(Text::Viewport3dPreview.fill(&[("stride", &stats.stride)]));
+    }
+    parts.push(Text::Viewport3dMillis.fill(&[("ms", &format!("{:.1}", stats.total_ms))]));
+    parts.join(" · ")
 }
 
 pub(crate) fn stats(stats: &FrameStats) -> Div {
@@ -233,6 +235,7 @@ mod tests {
         let mut frame = FrameStats {
             points: 3_000_000,
             drawn: 412_331,
+            triangles: 0,
             stride: 6,
             points_ms: 4.,
             total_ms: 11.42,
@@ -243,6 +246,10 @@ mod tests {
             "412,331 of 3,000,000 points · preview 1:6 · 11.4 ms"
         );
         frame.stride = 1;
-        assert_eq!(stats_line(&frame), "412,331 of 3,000,000 points · 11.4 ms");
+        frame.triangles = 2_048;
+        assert_eq!(
+            stats_line(&frame),
+            "412,331 of 3,000,000 points · 2,048 triangles · 11.4 ms"
+        );
     }
 }

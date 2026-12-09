@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Captures every gallery page, every openable overlay, the 3D example and the video
-player, in the light and the dark theme, into docs/images.
+Captures every gallery page, every openable overlay, the 3D example, the 2D
+canvas and the video player, in the light and the dark theme, into docs/images.
 
 .DESCRIPTION
 Each image is one launch of an example, set up through its environment
@@ -93,6 +93,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The 3D example did not build.' }
     cargo build --locked -p graphite-ui-media --example player
     if ($LASTEXITCODE -ne 0) { throw 'The video example did not build.' }
+    cargo build --locked -p graphite-ui-canvas --example canvas
+    if ($LASTEXITCODE -ne 0) { throw 'The canvas example did not build.' }
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 }
 finally { Pop-Location }
@@ -147,6 +149,10 @@ foreach ($overlay in $gallery.Overlays) {
 }
 $shots += @{ Name = 'viewport'; File = 'viewport'; Exe = 'viewport.exe'; Page = 'viewport'
     Environment = @{}; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_ROTATE = '0.4' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'player'; File = 'player'; Exe = 'player.exe'; Page = 'player'
     Environment = @{ GRAPHITE_VIDEO_AT = '12.3' }; Settle = $SettleSeconds }
 

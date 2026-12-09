@@ -1,8 +1,8 @@
 # graphite-ui-3d
 
 A 3D viewport for [`graphite-ui`](../graphite-ui): point clouds of millions of
-points, with lines for grids, axes and boxes, in the library's theme tokens,
-drawn with wgpu and on the CPU when no GPU can.
+points, surfaces, and lines for grids, axes and boxes, at `f64` origins, in the
+library's theme tokens, drawn with wgpu and on the CPU when no GPU can.
 Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md); usage: [guide](../../docs/guides/viewport-3d.md). Licensed `MIT OR Apache-2.0`.
 
 ## Parts
@@ -10,7 +10,8 @@ Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md); usage: 
 ```mermaid
 flowchart LR
     host[application view] -->|scene, options| pane[ViewportPane<br/>overlays, anchors, CPU badge]
-    pane --> viewport[Viewport3d<br/>camera, input, pacing]
+    pane --> viewport[Viewport3d<br/>camera, pacing]
+    input[tools, bindings] --> orbit[Orbit controller] -->|Camera| viewport
     viewport -->|RenderRequest| auto{GPU usable?}
     auto -->|yes, default| gpu[WgpuRenderer<br/>DX12, Vulkan, Metal, GL]
     auto -->|"no, or lost twice: logged, reported"| cpu[SoftwareRenderer]
@@ -19,12 +20,13 @@ flowchart LR
     viewport -->|ViewportEvent| host
 ```
 
-- **`Scene`** holds named layers; geometry sits behind `Arc`s, so a scene
-  clones cheaply for the render thread. **`Camera`** is a Z-up orbit camera
-  whose `Projector` maps world to pixels for renderers, picking and overlays.
+- **`Scene`** holds layers of points, meshes and lines as `f32` offsets from
+  `f64` origins; geometry sits behind `Arc`s, so a scene clones cheaply for the
+  render thread. **`Camera`** is an `f64` pose; its `Projector`, placed per
+  layer, draws eye-relative in `f32`, so far-off data does not jitter.
 - **`Renderer`** turns a `RenderRequest` into a `Frame`. `WgpuRenderer` draws
-  points as instanced discs and lines as stepped discs, then shades eye-dome
-  lighting in a full-screen pass; `SoftwareRenderer` does the same on every
+  points as instanced discs, lines as stepped discs and meshes as lit
+  triangles, then shades eye-dome lighting in a full-screen pass; `SoftwareRenderer` does the same on every
   core and is the reference the GPU output is tested against.
 - **`Viewport3d`** picks the GPU unless there is no adapter, only a software
   one (WARP, llvmpipe), or the device fails again once reopened, and says why:
@@ -39,7 +41,8 @@ private Direct3D 11 device and `paint_surface` is macOS video only. So the GPU
 renders offscreen and copies the BGRA back into a reused staging buffer,
 mapped while the next frame is submitted; the frame becomes a `RenderImage`.
 Ids stay on the GPU; each frame brings back the tile around the pointer, and
-at most two are in flight. One device and upload cache serve all viewports.
+at most two are in flight. One `GpuContext` (from `graphite-ui-view`) and upload
+cache serve all viewports.
 
 ## Use
 

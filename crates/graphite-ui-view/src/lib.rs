@@ -3,8 +3,11 @@
 //! jobs, a streaming cache, pacing and quality. Every behaviour is a default
 //! an application can replace per view: logic is a trait, numbers are data,
 //! discrete actions are commands.
+mod backend;
 mod cache;
 mod frame;
+#[cfg(feature = "wgpu")]
+mod gpu;
 mod input;
 mod nav;
 mod preset;
@@ -17,11 +20,14 @@ mod ticks;
 mod tool;
 mod work;
 
+pub use backend::{CpuReason, RenderBackend};
 pub use cache::{
     CacheKey, CachePolicy, EntryStats, Eviction, LeastRecentlyDrawn, Load, LoadStatus, RetryPolicy,
     SourceCache,
 };
 pub use frame::{Clock, FrameHook, ViewInfo, run_hooks};
+#[cfg(feature = "wgpu")]
+pub use gpu::{GpuContext, GpuFault, GpuPreference, Mapping};
 pub use input::{
     ActionId, ActionParams, Binding, Button, Conflict, DefaultClassifier, DeviceClass,
     DeviceClassifier, InputBindings, Modifiers, MotionAxis, ScrollDelta, ScrollSample, TouchPhase,
@@ -50,3 +56,5 @@ pub use tool::{CancelStep, EditGesture, Flow, Tool, ToolEvent, ToolStack};
 pub use work::{Cancel, Job, JobContext};
 
 pub use glam;
+#[cfg(feature = "wgpu")]
+pub use wgpu;

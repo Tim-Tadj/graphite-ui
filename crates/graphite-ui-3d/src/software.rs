@@ -1,25 +1,27 @@
-//! The CPU renderer. Threads race points and lines into the pick buffer, where
-//! the nearest write wins; a second pass turns each pixel's id into a colour
-//! and applies eye-dome lighting from the depths around it.
-use crate::backend::{CpuReason, RenderBackend};
+//! The CPU renderer. Threads race points and triangles into the pick buffer,
+//! where the nearest write wins, then one draws the lines; a second pass
+//! turns each pixel's id into a colour, shading surfaces from the triangle
+//! under the pixel and applying eye-dome lighting to points.
 use crate::camera::Projector;
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, PickBuffer, Picks, RenderRequest, Renderer, Span,
-    elapsed_ms, spans,
+    Cancel, EyeDome, Frame, FrameStats, FrameView, PickBuffer, Picks, RenderRequest, Renderer,
+    Span, elapsed_ms, spans,
 };
-use crate::scene::{Content, LineSet, NO_COLOR, PointCloud, PointColor, Ramp, Rgb};
-use glam::{Vec2, Vec3};
+use crate::scene::{ColorBy, Content, LineSet, Mesh, NO_COLOR, Rgb, Shading};
+use glam::{DAffine3, DMat3, Vec2, Vec3};
+use graphite_ui_view::{CpuReason, Quality, RenderBackend};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-/// Points examined per unit of work, and rows shaded per unit.
+/// Points examined per unit of work, triangles per unit, and rows shaded
+/// per unit.
 const CHUNK: usize = 1 << 14;
+const TRIANGLES: usize = 1 << 11;
 const BAND: usize = 16;
 const MAX_SPLAT: i32 = 32;
 /// Subsampled frames grow their splats by the root of the stride, up to this.
 pub(crate) const SUBSAMPLE_GROWTH: f32 = 2.5;
-pub(crate) const RAMP_STEPS: usize = 256;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -31,6 +33,11 @@ const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (0.7, -0.7),
     (-0.7, -0.7),
 ];
+/// Vertices snap to this fraction of a pixel, as GPU rasterisers do.
+const SUBPIXEL: f32 = 256.;
+/// Surface lighting: a hemisphere from the top of the frame and a headlight.
+pub(crate) const AMBIENT: f32 = 0.3;
+pub(crate) const HEADLIGHT: f32 = 0.7;
 
 pub(crate) type Bgr = [u8; 3];
 
@@ -189,16 +196,30 @@ struct PointJob<'a> {
     positions: &'a [Vec3],
     base: u32,
     splat: Splat,
+    projector: Projector,
 }
 
 struct LineJob<'a> {
     lines: &'a LineSet,
     base: u32,
     splat: Splat,
+    projector: Projector,
 }
 
+struct MeshJob<'a> {
+    mesh: &'a Mesh,
+    base: u32,
+    projector: Projector,
+}
+
+/// The values a ramp maps: a height from each position, or an attribute.
 pub(crate) enum Values<'a> {
-    Height(&'a [Vec3]),
+    /// World Z less the ramp's low end, as `row · offset + shift`.
+    Height {
+        positions: &'a [Vec3],
+        row: Vec3,
+        shift: f32,
+    },
     Field(&'a [f32]),
 }
 
@@ -214,34 +235,56 @@ pub(crate) enum Paint<'a> {
 }
 
 impl<'a> Paint<'a> {
-    pub(crate) fn points(cloud: &'a PointCloud, color: &PointColor, height: [f32; 2]) -> Self {
-        let mapped = |values, ramp: Ramp, [low, high]: [f32; 2]| {
-            let step = |step| bgr(ramp.color(step as f32 / (RAMP_STEPS - 1) as f32));
-            Self::Ramp {
-                values,
-                table: (0..RAMP_STEPS).map(step).collect(),
-                low,
-                scale: (RAMP_STEPS - 1) as f32 / (high - low).max(f32::MIN_POSITIVE),
+    /// How `content`, placed by `placement`, is coloured in a scene whose
+    /// heights span `height`.
+    pub(crate) fn of(content: &'a Content, placement: DAffine3, height: [f64; 2]) -> Self {
+        let (color, positions, colors) = match content {
+            Content::Lines { lines, style } => {
+                return lines
+                    .colors()
+                    .map_or(Self::Flat(bgr(style.color)), Self::Each);
             }
+            Content::Points { cloud, style } => (&style.color, cloud.positions(), cloud.colors()),
+            Content::Mesh { mesh, style } => (&style.color, mesh.positions(), mesh.colors()),
         };
+        let mapped =
+            |values, ramp: crate::scene::Ramp, low: f64, [from, to]: [f64; 2]| Self::Ramp {
+                values,
+                table: ramp.table().into_iter().map(bgr).collect(),
+                low: low as f32,
+                scale: ((crate::scene::RAMP_STEPS - 1) as f64 / (to - from).max(f64::MIN_POSITIVE))
+                    as f32,
+            };
         let missing = Self::Flat(bgr(NO_COLOR));
         match color {
-            PointColor::Uniform(color) => Self::Flat(bgr(*color)),
-            PointColor::Rgb => cloud.colors().map_or(missing, Self::Each),
-            PointColor::Height { ramp, range } => mapped(
-                Values::Height(cloud.positions()),
-                *ramp,
-                range.unwrap_or(height),
-            ),
-            PointColor::Scalar { field, ramp, range } => match cloud.scalar(field) {
-                Some(field) => mapped(
-                    Values::Field(&field.values),
-                    *ramp,
-                    range.unwrap_or(field.range),
-                ),
+            ColorBy::Uniform(color) => Self::Flat(bgr(*color)),
+            ColorBy::Own => colors.map_or(missing, Self::Each),
+            ColorBy::Height { ramp, range } => {
+                let range = range.unwrap_or(height);
+                let m = placement.matrix3;
+                let row = glam::DVec3::new(m.x_axis.z, m.y_axis.z, m.z_axis.z).as_vec3();
+                let shift = (placement.translation.z - range[0]) as f32;
+                let values = Values::Height {
+                    positions,
+                    row,
+                    shift,
+                };
+                mapped(values, *ramp, 0., range)
+            }
+            ColorBy::Attribute { name, ramp, range } => match content.attribute(name) {
+                Some(field) => {
+                    let [low, high] = field.range.map(f64::from);
+                    let range = range.unwrap_or([low, high]);
+                    mapped(Values::Field(&field.values), *ramp, range[0], range)
+                }
                 None => missing,
             },
         }
+    }
+
+    #[inline(always)]
+    fn lookup(table: &[Bgr], value: f32, low: f32, scale: f32) -> Bgr {
+        table[(((value - low) * scale) as usize).min(table.len() - 1)]
     }
 
     #[inline(always)]
@@ -256,18 +299,138 @@ impl<'a> Paint<'a> {
                 scale,
             } => {
                 let value = match values {
-                    Values::Height(positions) => positions[index].z,
+                    Values::Height {
+                        positions,
+                        row,
+                        shift,
+                    } => positions[index].dot(*row) + shift,
                     Values::Field(values) => values[index],
                 };
-                table[(((value - low) * scale) as usize).min(RAMP_STEPS - 1)]
+                Self::lookup(table, value, *low, *scale)
             }
         }
+    }
+
+    /// The colour inside a triangle at `weights` of its `corners`, where
+    /// the offset is `at`.
+    fn blend(&self, corners: [u32; 3], weights: [f32; 3], at: Vec3) -> Vec3 {
+        let mix = |value: &dyn Fn(usize) -> Vec3| {
+            (0..3).fold(Vec3::ZERO, |sum, k| {
+                sum + value(corners[k] as usize) * weights[k]
+            })
+        };
+        let channels = |color: Bgr| Vec3::from(color.map(f32::from));
+        match self {
+            Self::Flat(color) => channels(*color),
+            Self::Each(colors) => mix(&|i| channels(bgr(colors[i]))),
+            Self::Ramp {
+                values,
+                table,
+                low,
+                scale,
+            } => {
+                let value = match values {
+                    Values::Height { row, shift, .. } => at.dot(*row) + shift,
+                    Values::Field(values) => mix(&|i| Vec3::splat(values[i])).x,
+                };
+                channels(Self::lookup(table, value, *low, *scale))
+            }
+        }
+    }
+}
+
+/// The camera's right, up and forward as seen by normals in a layer's own
+/// coordinates: the dot of a normal with each is its camera-space normal.
+pub(crate) fn normal_axes(placement: DAffine3, basis: [glam::DVec3; 3]) -> [Vec3; 3] {
+    let inverse = if placement.matrix3.determinant().abs() > f64::MIN_POSITIVE {
+        placement.matrix3.inverse()
+    } else {
+        DMat3::IDENTITY
+    };
+    basis.map(|axis| (inverse * axis).as_vec3())
+}
+
+/// How much of its colour a surface keeps, from its normal as seen by
+/// [`normal_axes`]; the face towards the eye is lit.
+#[inline(always)]
+pub(crate) fn light(axes: &[Vec3; 3], normal: Vec3) -> f32 {
+    let seen = Vec3::new(
+        axes[0].dot(normal),
+        axes[1].dot(normal),
+        axes[2].dot(normal),
+    );
+    let seen = seen.normalize_or(Vec3::NEG_Z);
+    let seen = if seen.z > 0. { -seen } else { seen };
+    AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z
+}
+
+/// A triangle's corners in camera space: x right, y up, z the depth.
+#[inline(always)]
+fn to_camera(projector: &Projector, local: Vec3) -> Vec3 {
+    Vec3::new(
+        local.dot(projector.right) + projector.shift.x,
+        local.dot(projector.up) + projector.shift.y,
+        local.dot(projector.forward) + projector.shift.z,
+    )
+}
+
+struct Surface<'a> {
+    mesh: &'a Mesh,
+    projector: Projector,
+    axes: [Vec3; 3],
+    shading: Shading,
+}
+
+impl Surface<'_> {
+    /// The colour of `triangle` at the centre of pixel `x, y`, from where
+    /// the ray through it meets the triangle.
+    fn color(&self, paint: &Paint, triangle: usize, pixel: Vec2) -> Bgr {
+        let p = &self.projector;
+        let corners = self.mesh.triangles()[triangle];
+        let local = corners.map(|corner| self.mesh.positions()[corner as usize]);
+        let [a, b, c] = local.map(|at| to_camera(p, at));
+        let across = (pixel - p.center) / p.scale;
+        let across = Vec3::new(across.x, -across.y, 0.);
+        let (origin, direction) = if p.perspective {
+            (Vec3::ZERO, across + Vec3::Z)
+        } else {
+            (across, Vec3::Z)
+        };
+        let (edge_b, edge_c) = (b - a, c - a);
+        let h = direction.cross(edge_c);
+        let det = edge_b.dot(h);
+        let weights = if det.abs() > f32::MIN_POSITIVE {
+            let s = origin - a;
+            let along_b = s.dot(h) / det;
+            let along_c = direction.dot(s.cross(edge_b)) / det;
+            let raw = [1. - along_b - along_c, along_b, along_c].map(|w| w.max(0.));
+            let sum = raw.iter().sum::<f32>().max(f32::MIN_POSITIVE);
+            raw.map(|w| w / sum)
+        } else {
+            [1. / 3.; 3]
+        };
+        let at = (0..3).fold(Vec3::ZERO, |sum, k| sum + local[k] * weights[k]);
+        let base = paint.blend(corners, weights, at);
+        let lit = match self.shading {
+            Shading::Unlit => 1.,
+            Shading::Flat => light(&self.axes, (local[1] - local[0]).cross(local[2] - local[0])),
+            Shading::Smooth => {
+                let normals = self.mesh.normals();
+                let normal = (0..3).fold(Vec3::ZERO, |sum, k| {
+                    sum + normals[corners[k] as usize] * weights[k]
+                });
+                light(&self.axes, normal)
+            }
+        };
+        let shaded = base * lit + 0.5;
+        [shaded.x as u8, shaded.y as u8, shaded.z as u8]
     }
 }
 
 struct Shader<'a> {
     span: Span,
     paint: Paint<'a>,
+    surface: Option<Surface<'a>>,
 }
 
 /// `log2` of a positive float from its bits, within 0.01.
@@ -282,27 +445,23 @@ fn fast_log2(value: f32) -> f32 {
 pub(crate) struct Dome {
     pub(crate) offsets: [(i32, i32); 8],
     pub(crate) gain: f32,
-    /// Ids below this are points. Lines get the ids above, and neither take
-    /// shade nor cast it.
+    /// Ids below this are points. Meshes and lines get the ids above, and
+    /// neither take shade nor cast it.
     lit_below: u32,
     /// An orthographic view compares depths directly, at this scale.
     pub(crate) linear: Option<f32>,
 }
 
 impl Dome {
-    pub(crate) fn new(
-        settings: EyeDome,
-        scale: f32,
-        projector: &Projector,
-        lit_below: u32,
-    ) -> Self {
+    pub(crate) fn new(settings: EyeDome, scale: f32, view: &FrameView, lit_below: u32) -> Self {
         let radius = (settings.radius * scale).max(1.);
         Self {
             offsets: DOME_NEIGHBOURS
                 .map(|(x, y)| ((x * radius).round() as i32, (y * radius).round() as i32)),
             gain: settings.strength * DOME_GAIN / DOME_NEIGHBOURS.len() as f32,
             lit_below,
-            linear: (!projector.is_perspective()).then(|| projector.ortho_depth_scale()),
+            linear: (!view.projector.is_perspective())
+                .then(|| 1. / (view.focus * std::f32::consts::LN_2)),
         }
     }
 
@@ -336,70 +495,96 @@ impl Dome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Work {
+    /// A points job and the first point to take.
+    Points(usize, usize),
+    /// A mesh job and the first triangle to take.
+    Triangles(usize, usize),
+}
+
 /// A frame's layers, resolved for drawing. Every thread resolves its own.
 struct Pass<'a> {
-    projector: Projector,
     points: Vec<PointJob<'a>>,
     lines: Vec<LineJob<'a>>,
+    meshes: Vec<MeshJob<'a>>,
     shaders: Vec<Shader<'a>>,
     stride: usize,
-    /// The chunks of points to take: a job and where in it to start.
-    work: Vec<(usize, usize)>,
+    work: Vec<Work>,
     background: Bgr,
     dome: Option<Dome>,
 }
 
 impl<'a> Pass<'a> {
     fn new(request: &'a RenderRequest) -> Self {
-        let size = Vec2::new(request.width as f32, request.height as f32);
-        let projector = request.camera.projector(size);
-        let scene = &*request.scene;
+        let view = FrameView::new(request);
+        let (camera, scene) = (&request.camera, &*request.scene);
         let stride = request.stride.max(1);
         let growth = (stride as f32).sqrt().min(SUBSAMPLE_GROWTH);
-        let height_range = scene.bounds();
-        let height_range = [height_range.min.z, height_range.max.z];
+        let height = scene.height_range();
+        let basis = camera.basis();
 
-        let (mut points, mut lines, mut shaders) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut points, mut lines, mut meshes, mut shaders) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (layers, lit_below) = spans(scene);
         for (span, shown) in layers {
-            let paint = match &shown.content {
-                Content::Points { cloud, style } => {
-                    points.push(PointJob {
-                        positions: cloud.positions(),
+            let projector = view.placed(camera, shown);
+            let placement = shown.placement();
+            let paint = Paint::of(&shown.content, placement, height);
+            let mut surface = None;
+            match &shown.content {
+                Content::Points { cloud, style } => points.push(PointJob {
+                    positions: cloud.positions(),
+                    base: span.base,
+                    splat: Splat::new(style.size * request.scale * growth),
+                    projector,
+                }),
+                Content::Lines { lines: set, style } => lines.push(LineJob {
+                    lines: set,
+                    base: span.base,
+                    splat: Splat::new(style.width * request.scale),
+                    projector,
+                }),
+                Content::Mesh { mesh, style } => {
+                    meshes.push(MeshJob {
+                        mesh,
                         base: span.base,
-                        splat: Splat::new(style.size * request.scale * growth),
+                        projector,
                     });
-                    Paint::points(cloud, &style.color, height_range)
-                }
-                Content::Lines { lines: set, style } => {
-                    lines.push(LineJob {
-                        lines: set,
-                        base: span.base,
-                        splat: Splat::new(style.width * request.scale),
+                    surface = Some(Surface {
+                        mesh,
+                        projector,
+                        axes: normal_axes(placement, basis),
+                        shading: style.shading,
                     });
-                    set.colors()
-                        .map_or(Paint::Flat(bgr(style.color)), Paint::Each)
                 }
-            };
-            shaders.push(Shader { span, paint });
+            }
+            shaders.push(Shader {
+                span,
+                paint,
+                surface,
+            });
         }
-        let jobs = points.iter().enumerate();
-        let work = jobs.flat_map(|(job, points)| {
+        let point_work = points.iter().enumerate().flat_map(|(job, points)| {
             let starts = (0..points.positions.len()).step_by(CHUNK * stride);
-            starts.map(move |start| (job, start))
+            starts.map(move |start| Work::Points(job, start))
+        });
+        let mesh_work = meshes.iter().enumerate().flat_map(|(job, mesh)| {
+            let starts = (0..mesh.mesh.len()).step_by(TRIANGLES);
+            starts.map(move |start| Work::Triangles(job, start))
         });
         Self {
-            work: work.collect(),
-            projector,
+            work: point_work.chain(mesh_work).collect(),
             points,
             lines,
+            meshes,
             shaders,
             stride,
             background: bgr(request.settings.background),
             dome: request
                 .settings
                 .eye_dome
-                .map(|settings| Dome::new(settings, request.scale, &projector, lit_below)),
+                .map(|settings| Dome::new(settings, request.scale, &view, lit_below)),
         }
     }
 }
@@ -410,7 +595,7 @@ struct Job {
     cancel: Cancel,
     picks: PickBuffer,
     bgra: Mutex<Vec<u8>>,
-    /// The next chunk of points and the next band of rows to take.
+    /// The next unit of work and the next band of rows to take.
     chunk: AtomicUsize,
     band: AtomicUsize,
     splatted: Barrier,
@@ -421,15 +606,15 @@ struct Job {
 }
 
 impl Job {
-    /// One thread's share: all splat, one of them draws the lines while the
-    /// rest wait, then all shade.
+    /// One thread's share: all draw points and triangles, one of them draws
+    /// the lines while the rest wait, then all shade.
     fn work(&self) {
         let pass = Pass::new(&self.request);
         self.drawn.fetch_add(self.splat(&pass), Ordering::Relaxed);
         if self.splatted.wait().is_leader() {
             self.points_ms.get_or_init(|| elapsed_ms(self.splatting));
             for job in &pass.lines {
-                draw_lines(job, &pass.projector, &self.picks);
+                draw_lines(job, &self.picks);
             }
         }
         self.outlined.wait();
@@ -438,21 +623,27 @@ impl Job {
         }
     }
 
-    /// Takes chunks of points until none are left, and returns how many
-    /// landed in the frame.
+    /// Takes work until none is left, and returns how many points landed in
+    /// the frame.
     fn splat(&self, pass: &Pass) -> usize {
         let mut drawn = 0;
         while !self.cancel.is_cancelled() {
             let next = self.chunk.fetch_add(1, Ordering::Relaxed);
-            let Some(&(job, start)) = pass.work.get(next) else {
-                break;
-            };
-            let job = &pass.points[job];
-            let end = (start + CHUNK * pass.stride).min(job.positions.len());
-            for index in (start..end).step_by(pass.stride) {
-                if let Some(pixel) = pass.projector.project(job.positions[index]) {
-                    let key = PickBuffer::key(pixel.z, job.base + index as u32);
-                    drawn += usize::from(job.splat.stamp(&self.picks, pixel.x, pixel.y, key));
+            match pass.work.get(next) {
+                None => break,
+                Some(&Work::Triangles(job, start)) => {
+                    draw_triangles(&pass.meshes[job], start, &self.picks);
+                }
+                Some(&Work::Points(job, start)) => {
+                    let job = &pass.points[job];
+                    let end = (start + CHUNK * pass.stride).min(job.positions.len());
+                    for index in (start..end).step_by(pass.stride) {
+                        if let Some(pixel) = job.projector.project(job.positions[index]) {
+                            let key = PickBuffer::key(pixel.z, job.base + index as u32);
+                            drawn +=
+                                usize::from(job.splat.stamp(&self.picks, pixel.x, pixel.y, key));
+                        }
+                    }
                 }
             }
         }
@@ -481,10 +672,15 @@ impl Job {
                             .unwrap_or(current);
                     }
                     let shader = &shaders[current];
-                    let color = shader.paint.color((id - shader.span.base) as usize);
+                    let index = (id - shader.span.base) as usize;
+                    let (x, y) = ((cell % width) as i32, (cell / width) as i32);
+                    if let Some(surface) = &shader.surface {
+                        let centre = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                        return surface.color(&shader.paint, index, centre);
+                    }
+                    let color = shader.paint.color(index);
                     match &pass.dome {
                         Some(dome) if id < dome.lit_below => {
-                            let (x, y) = ((cell % width) as i32, (cell / width) as i32);
                             let light = dome.light(picks, x, y, depth);
                             color.map(|channel| (f32::from(channel) * light + 0.5) as u8)
                         }
@@ -495,6 +691,116 @@ impl Job {
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
             bgra[first * 4..][..rows.len()].copy_from_slice(rows);
+        }
+    }
+}
+
+/// The part of a triangle in front of the near plane, as up to four
+/// corners in camera space.
+fn clip_near(corners: [Vec3; 3], near: f32) -> ([Vec3; 4], usize) {
+    let mut out = [Vec3::ZERO; 4];
+    let mut count = 0;
+    for k in 0..3 {
+        let (from, to) = (corners[k], corners[(k + 1) % 3]);
+        let (inside, next_inside) = (from.z >= near, to.z >= near);
+        if inside {
+            out[count] = from;
+            count += 1;
+        }
+        if inside != next_inside {
+            out[count] = from + (to - from) * ((near - from.z) / (to.z - from.z));
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
+/// Whether an edge from `a` to `b` owns the pixels exactly on it: the top
+/// and left edges of a triangle wound as [`raster`] winds them.
+#[inline(always)]
+fn owns_edge(a: Vec2, b: Vec2) -> bool {
+    (a.y == b.y && b.x > a.x) || b.y < a.y
+}
+
+#[inline(always)]
+fn edge(a: Vec2, b: Vec2, p: Vec2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+/// Fills a triangle given in camera space, writing depth and `id` where
+/// its pixel centres fall, with the top-left rule GPUs use.
+fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer) {
+    let screen = corners.map(|at| {
+        let pixel = projector.screen_of(at);
+        (pixel * SUBPIXEL).round() / SUBPIXEL
+    });
+    let [a, mut b, mut c] = screen;
+    let [mut da, mut db, mut dc] = corners.map(|at| {
+        if projector.perspective {
+            at.z.recip()
+        } else {
+            at.z
+        }
+    });
+    let mut area = edge(a, b, c);
+    if area < 0. {
+        (b, c, db, dc) = (c, b, dc, db);
+        area = -area;
+    }
+    if area.is_nan() || area <= 0. {
+        return;
+    }
+    let (width, height) = (picks.width() as i32, picks.height() as i32);
+    let low = a.min(b).min(c).floor().max(Vec2::ZERO);
+    let high = a
+        .max(b)
+        .max(c)
+        .ceil()
+        .min(Vec2::new(width as f32, height as f32));
+    if low.x >= high.x || low.y >= high.y {
+        return;
+    }
+    let owned = [owns_edge(b, c), owns_edge(c, a), owns_edge(a, b)];
+    let inside = |w: f32, owns: bool| w > 0. || (w == 0. && owns);
+    (da, db, dc) = (da / area, db / area, dc / area);
+    for row in low.y as i32..high.y as i32 {
+        for column in low.x as i32..high.x as i32 {
+            let p = Vec2::new(column as f32 + 0.5, row as f32 + 0.5);
+            let w = [edge(b, c, p), edge(c, a, p), edge(a, b, p)];
+            if !(0..3).all(|k| inside(w[k], owned[k])) {
+                continue;
+            }
+            let along = w[0] * da + w[1] * db + w[2] * dc;
+            let depth = if projector.perspective {
+                along.recip()
+            } else {
+                along
+            };
+            let cell = column as usize + row as usize * width as usize;
+            picks.write(cell, PickBuffer::key(depth, id));
+        }
+    }
+}
+
+fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
+    let (mesh, projector) = (job.mesh, &job.projector);
+    let (positions, triangles) = (mesh.positions(), mesh.triangles());
+    let end = (start + TRIANGLES).min(triangles.len());
+    for (index, triangle) in triangles[start..end].iter().enumerate() {
+        let id = job.base + (start + index) as u32;
+        let corners = triangle.map(|corner| to_camera(projector, positions[corner as usize]));
+        if !projector.perspective {
+            raster(corners, projector, id, picks);
+            continue;
+        }
+        let (clipped, count) = clip_near(corners, projector.near);
+        for k in 1..count.saturating_sub(1) {
+            raster(
+                [clipped[0], clipped[k], clipped[k + 1]],
+                projector,
+                id,
+                picks,
+            );
         }
     }
 }
@@ -535,20 +841,23 @@ impl ScreenSegment {
         size: Vec2,
         margin: f32,
     ) -> Option<Self> {
-        let near = projector.near() * 1.001;
+        let near = projector.near * 1.001;
         let (depth_a, depth_b) = (projector.depth(a), projector.depth(b));
-        if depth_a < near && depth_b < near {
+        if depth_a.is_nan() || depth_b.is_nan() || (depth_a < near && depth_b < near) {
             return None;
         }
+        // A pulled end is placed at the near depth itself: recomputing it
+        // from the moved point could round it behind a tiny near plane.
         let pull = |from: Vec3, to: Vec3, depth: f32, other: f32| {
             if depth < near {
-                from + (to - from) * ((near - depth) / (other - depth))
+                let at = from + (to - from) * ((near - depth) / (other - depth));
+                projector.to_pixel(at, near)
             } else {
-                from
+                projector.to_pixel(from, depth)
             }
         };
-        let from = projector.project(pull(a, b, depth_a, depth_b))?;
-        let to = projector.project(pull(b, a, depth_b, depth_a))?;
+        let from = pull(a, b, depth_a, depth_b);
+        let to = pull(b, a, depth_b, depth_a);
         let (start, end) = (Vec2::new(from.x, from.y), Vec2::new(to.x, to.y));
         let (enter, leave) = clip_to_frame(start, end, size, margin)?;
         let (near_end, far_end) = (Self::warp(projector, from.z), Self::warp(projector, to.z));
@@ -571,7 +880,8 @@ impl ScreenSegment {
     }
 }
 
-fn draw_lines(job: &LineJob, projector: &Projector, picks: &PickBuffer) {
+fn draw_lines(job: &LineJob, picks: &PickBuffer) {
+    let projector = &job.projector;
     let size = Vec2::new(picks.width() as f32, picks.height() as f32);
     for (index, segment) in job.lines.segments().iter().enumerate() {
         let Some(line) = ScreenSegment::new(*segment, projector, size, job.splat.reach) else {
@@ -651,11 +961,13 @@ impl Renderer for SoftwareRenderer {
             stats: FrameStats {
                 points: request.scene.point_count(),
                 drawn: job.drawn.into_inner(),
+                triangles: request.scene.triangle_count(),
                 stride: request.stride.max(1),
                 points_ms: job.points_ms.into_inner().unwrap_or_default(),
                 total_ms: elapsed_ms(started),
                 readback_ms: 0.,
             },
+            quality: Quality::default(),
         })
     }
 
@@ -673,22 +985,25 @@ impl Renderer for SoftwareRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::{Camera, Projection, StandardView};
+    use crate::camera::{Camera, Projection, StandardView, turntable};
     use crate::render::RenderSettings;
-    use crate::scene::{Layer, LineStyle, PointStyle, Scene};
+    use crate::scene::{Layer, LineStyle, MeshStyle, PointCloud, PointStyle, Ramp, Scene};
+    use glam::DVec3;
     use std::sync::Arc;
 
     const BACKGROUND: Rgb = [10, 20, 30];
     const SIZE: usize = 64;
 
-    fn top_down(projection: Projection) -> Camera {
+    /// Looking down from ten units above `ground`.
+    fn top_down(projection: Projection, ground: DVec3) -> Camera {
         let mut camera = Camera {
-            target: Vec3::ZERO,
-            distance: 10.,
             projection,
             ..Camera::default()
         };
-        camera.look(StandardView::Top);
+        let (heading, elevation) = StandardView::Top.angles();
+        camera.set_axes(turntable(heading, elevation));
+        camera.eye = ground + DVec3::Z * 10.;
+        camera.height = camera.height_at(10.);
         camera
     }
 
@@ -717,7 +1032,7 @@ mod tests {
     }
 
     fn uniform(name: &str, points: Vec<Vec3>, color: Rgb, size: f32) -> Layer {
-        let color = PointColor::Uniform(color);
+        let color = ColorBy::Uniform(color);
         Layer::points(name, PointCloud::new(points), PointStyle { color, size })
     }
 
@@ -748,7 +1063,7 @@ mod tests {
                 }
                 let high_layer = usize::from(!flipped);
                 let scene = layers.into_iter().fold(Scene::new(), Scene::with);
-                let frame = render(scene, top_down(projection), None, 1);
+                let frame = render(scene, top_down(projection, DVec3::ZERO), None, 1);
                 let centre = SIZE / 2;
                 assert_eq!(
                     pixel(&frame, centre, centre),
@@ -766,44 +1081,37 @@ mod tests {
     }
 
     #[test]
-    fn colour_modes_map_points_through_rgb_ramps_and_ranges() {
+    fn colour_modes_map_points_through_their_colours_ramps_and_ranges() {
         let positions = vec![Vec3::new(-2., 0., 0.), Vec3::new(2., 0., 4.)];
         let cloud = PointCloud::new(positions)
             .with_colors(vec![[1, 2, 3], [4, 5, 6]])
             .with_scalar("Intensity", vec![0., 10.]);
         let ramp = Ramp::Viridis;
-        let field: Arc<str> = "Intensity".into();
+        let name: Arc<str> = "Intensity".into();
         let reversed = |rgb: Rgb| [rgb[2], rgb[1], rgb[0], 255];
+        let attribute = |range| ColorBy::Attribute {
+            name: name.clone(),
+            ramp,
+            range,
+        };
         for (color, left, right) in [
-            (PointColor::Rgb, [1, 2, 3], [4, 5, 6]),
+            (ColorBy::Own, [1, 2, 3], [4, 5, 6]),
             (
-                PointColor::Height { ramp, range: None },
+                ColorBy::Height { ramp, range: None },
                 ramp.color(0.),
                 ramp.color(1.),
             ),
             (
-                PointColor::Height {
+                ColorBy::Height {
                     ramp,
                     range: Some([-4., 4.]),
                 },
                 ramp.color(0.5),
                 ramp.color(1.),
             ),
+            (attribute(None), ramp.color(0.), ramp.color(1.)),
             (
-                PointColor::Scalar {
-                    field: field.clone(),
-                    ramp,
-                    range: None,
-                },
-                ramp.color(0.),
-                ramp.color(1.),
-            ),
-            (
-                PointColor::Scalar {
-                    field,
-                    ramp,
-                    range: Some([5., 20.]),
-                },
+                attribute(Some([5., 20.])),
                 ramp.color(0.),
                 ramp.color(1. / 3.),
             ),
@@ -813,7 +1121,8 @@ mod tests {
                 size: 1.,
             };
             let scene = Scene::new().with(Layer::points("cloud", cloud.clone(), style));
-            let frame = render(scene, top_down(Projection::Orthographic), None, 1);
+            let camera = top_down(Projection::Orthographic, DVec3::ZERO);
+            let frame = render(scene, camera, None, 1);
             let lit: Vec<[u8; 4]> = (0..SIZE * SIZE)
                 .map(|at| pixel(&frame, at / SIZE, at % SIZE))
                 .filter(|pixel| *pixel != reversed(BACKGROUND))
@@ -831,6 +1140,92 @@ mod tests {
     }
 
     #[test]
+    fn surfaces_are_lit_picked_clipped_and_hidden_behind_nearer_points() {
+        let base = [200, 100, 50];
+        let square = |z: f32| {
+            let corners = [(-2., -2.), (2., -2.), (-2., 2.), (2., 2.)];
+            let positions: Vec<Vec3> = corners.map(|(x, y)| Vec3::new(x, y, z)).to_vec();
+            Mesh::new(positions, vec![[0, 1, 3], [0, 3, 2]])
+        };
+        let lit = |light: f32| base.map(|c| (f32::from(c) * light + 0.5) as u8);
+        let facing = HEADLIGHT + AMBIENT * 0.5;
+        let far = DVec3::new(500_000., 6_000_000., 100.);
+        for (projection, shading, ground, expected) in [
+            (
+                Projection::Perspective,
+                Shading::Smooth,
+                DVec3::ZERO,
+                lit(facing),
+            ),
+            (
+                Projection::Orthographic,
+                Shading::Flat,
+                DVec3::ZERO,
+                lit(facing),
+            ),
+            (Projection::Perspective, Shading::Unlit, DVec3::ZERO, base),
+            (Projection::Perspective, Shading::Smooth, far, lit(facing)),
+        ] {
+            let style = MeshStyle::new(ColorBy::Uniform(base), shading);
+            let surface = Layer::mesh("floor", square(0.).with_origin(ground), style);
+            let marker = uniform("marker", vec![Vec3::new(1.5, 1.5, 1.)], [9, 9, 9], 3.)
+                .transform(glam::DAffine3::from_translation(ground));
+            let scene = Scene::new().with(surface).with(marker);
+            let frame = render(scene, top_down(projection, ground), None, 1);
+            let centre = SIZE / 2;
+            let [b, g, r, _] = pixel(&frame, centre, centre);
+            let case = format!("{projection:?} {shading:?} at {ground}");
+            assert!(
+                [r, g, b]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, e)| a.abs_diff(e) <= 1),
+                "{case}: {:?} not {expected:?}",
+                [r, g, b]
+            );
+            let hit = frame.picks.pick(centre as i32 + 6, centre as i32 - 2, 0);
+            let hit = hit.unwrap_or_else(|| panic!("{case}: the floor is picked"));
+            assert_eq!((hit.layer, hit.index), (0, 0), "{case}");
+            assert!(
+                (hit.depth - 10.).abs() < 1e-3,
+                "{case}: depth {}",
+                hit.depth
+            );
+            let corner = frame.picks.pick(centre as i32 - 6, centre as i32 - 2, 0);
+            assert_eq!(corner.map(|hit| hit.index), Some(1), "{case}");
+            let covered = (0..SIZE * SIZE)
+                .filter(|at| {
+                    frame
+                        .picks
+                        .pick((at % SIZE) as i32, (at / SIZE) as i32, 0)
+                        .is_some()
+                })
+                .count();
+            assert!(covered > 100, "{case}: {covered} pixels");
+            let marker = [9, 9, 9, 255];
+            assert!((0..SIZE * SIZE).any(|at| pixel(&frame, at % SIZE, at / SIZE) == marker));
+        }
+
+        let floor = Layer::mesh("floor", square(0.), MeshStyle::default());
+        let mut camera = top_down(Projection::Perspective, DVec3::ZERO);
+        let (heading, elevation) = StandardView::Front.angles();
+        camera.set_axes(turntable(heading, elevation));
+        camera.eye = DVec3::new(0., 0., 0.5);
+        let frame = render(Scene::new().with(floor), camera, None, 1);
+        let drawn = |rows: std::ops::Range<usize>| {
+            rows.flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+                .filter(|(x, y)| frame.picks.pick(*x as i32, *y as i32, 0).is_some())
+                .count()
+        };
+        assert_eq!(drawn(0..SIZE / 2), 0, "the floor behind the eye is clipped");
+        assert_eq!(
+            drawn(SIZE - 1..SIZE),
+            SIZE,
+            "the floor under the eye is drawn"
+        );
+    }
+
+    #[test]
     fn strides_subsample_lines_draw_and_cancelled_renders_stop() {
         let row = |z: f32| (0..40).map(move |x| Vec3::new(x as f32 * 0.1 - 2., 0., z));
         let scene = || {
@@ -843,7 +1238,7 @@ mod tests {
                 .with(uniform("row", row(0.).collect(), [255, 255, 255], 1.))
                 .with(Layer::lines("line", line, style).reference())
         };
-        let camera = top_down(Projection::Orthographic);
+        let camera = top_down(Projection::Orthographic, DVec3::ZERO);
         let full = render(scene(), camera, None, 1);
         let sparse = render(scene(), camera, None, 4);
         assert_eq!((full.stats.drawn, sparse.stats.drawn), (40, 10));
@@ -902,7 +1297,7 @@ mod tests {
                     .with(Layer::lines("wire", LineSet::new(vec![wire]), style))
                     .with(uniform("step", points.clone(), white, 3.))
             };
-            let camera = top_down(projection);
+            let camera = top_down(projection, DVec3::ZERO);
             let flat = render(scene(), camera, None, 1);
             let lit = render(scene(), camera, Some(EyeDome::default()), 1);
             let centre = SIZE / 2;

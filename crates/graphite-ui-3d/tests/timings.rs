@@ -1,10 +1,11 @@
 //! Prints frame and readback times for large clouds on each backend; the GPU
 //! is skipped without a hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
-use graphite_ui_3d::glam::{Vec2, Vec3};
+use graphite_ui_3d::glam::{DVec2, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, EyeDome, FrameStats, Layer, Pacer, PointCloud, PointColor, PointStyle, Ramp,
-    RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer, WgpuRenderer,
+    Camera, Cancel, ColorBy, EyeDome, FrameStats, Layer, Orbit, Pacer, PointCloud, PointStyle,
+    Ramp, RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer, WgpuRenderer,
+    turntable,
 };
 use std::sync::Arc;
 
@@ -51,19 +52,24 @@ fn frame_times() {
     .collect();
     for (name, mut renderer) in renderers {
         for points in [1_000_000, 10_000_000] {
-            let color = PointColor::Height {
+            let color = ColorBy::Height {
                 ramp: Ramp::Viridis,
                 range: None,
             };
             let style = PointStyle { color, size: 2. };
             let scene = Arc::new(Scene::new().with(Layer::points("scan", terrain(points), style)));
+            let (bounds, size) = (scene.bounds(), DVec2::new(SIZE.0.into(), SIZE.1.into()));
             let mut camera = Camera::default();
-            camera.fit(scene.bounds(), Vec2::new(SIZE.0 as f32, SIZE.1 as f32));
+            camera.fit(bounds.center(), bounds.radius(), size);
+            let (heading, elevation) = Orbit::default().angles(&camera);
             let mut pacer = Pacer::default();
-            let mut frame = |stride: usize, yaw: f32| {
+            let mut frame = |stride: usize, heading: f64| {
+                let mut turned = camera;
+                turned.set_axes(turntable(heading, elevation));
+                turned.fit(bounds.center(), bounds.radius(), size);
                 let request = RenderRequest {
                     scene: scene.clone(),
-                    camera: Camera { yaw, ..camera },
+                    camera: turned,
                     width: SIZE.0,
                     height: SIZE.1,
                     scale: 1.,
@@ -78,7 +84,7 @@ fn frame_times() {
                 renderer.recycle(frame.picks);
                 frame.stats
             };
-            let turn = |step: usize| camera.yaw + step as f32 * 0.02;
+            let turn = |step: usize| heading + step as f64 * 0.02;
             // The first frame uploads the cloud.
             frame(1, turn(0));
             let full: Vec<FrameStats> = (0..FRAMES).map(|step| frame(1, turn(step))).collect();

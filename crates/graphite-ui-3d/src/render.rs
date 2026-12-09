@@ -1,9 +1,9 @@
 //! The seam between a viewport and whatever draws its frames: the request, the
 //! frame that comes back, picking and the pacing of subsampled frames.
-use crate::backend::RenderBackend;
-use crate::camera::Camera;
+use crate::camera::{Camera, Projection, Projector};
 use crate::scene::{Content, Layer, Rgb, Scene};
-use glam::Vec2;
+use glam::{DAffine3, Vec2};
+use graphite_ui_view::{Capabilities, Quality, RenderBackend};
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,11 +56,64 @@ pub struct RenderRequest {
 /// Raised by the viewport when a newer request supersedes a render.
 pub use graphite_ui_view::Cancel;
 
+/// What a frame resolves once for every layer: the eye-relative projector,
+/// with its near plane fitted to what is drawn, and the depth range an
+/// orthographic depth buffer spans.
+pub(crate) struct FrameView {
+    pub(crate) projector: Projector,
+    pub(crate) depth_low: f32,
+    pub(crate) depth_span: f32,
+    /// The middle of the visible depths, where an orthographic eye-dome
+    /// matches the perspective one.
+    pub(crate) focus: f32,
+}
+
+impl FrameView {
+    pub(crate) fn new(request: &RenderRequest) -> Self {
+        let camera = &request.camera;
+        let bounds = request.scene.drawn_bounds();
+        let depths = bounds.corners().map(|corner| camera.depth(corner));
+        let (nearest, farthest) = depths.iter().fold((f64::MAX, f64::MIN), |(low, high), d| {
+            (low.min(*d), high.max(*d))
+        });
+        let (nearest, farthest) = if bounds.is_empty() {
+            (1., 1.)
+        } else {
+            (nearest, farthest)
+        };
+        let near = Camera::fitted_near(nearest, farthest);
+        let size = Vec2::new(request.width as f32, request.height as f32);
+        let projector = camera.projector(size, near);
+        let low = if camera.projection == Projection::Perspective {
+            nearest.max(near)
+        } else {
+            nearest
+        };
+        let span = (farthest - low).max(1e-6);
+        Self {
+            projector,
+            depth_low: (low - span * 0.01) as f32,
+            depth_span: (span * 1.02) as f32,
+            focus: ((low + farthest) * 0.5).max(1e-6) as f32,
+        }
+    }
+
+    /// The projector for a layer's own offsets.
+    pub(crate) fn placed(&self, camera: &Camera, layer: &Layer) -> Projector {
+        let placement = DAffine3::from_translation(-camera.eye) * layer.placement();
+        self.projector.placed(placement)
+    }
+}
+
+/// What a frame drew. Statistics only: a subsampled moving view is not a
+/// loss of quality.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameStats {
     /// Points in visible layers, and how many of them landed in the frame.
     pub points: usize,
     pub drawn: usize,
+    /// Triangles in visible layers.
+    pub triangles: usize,
     pub stride: usize,
     /// The time spent on points, which grows with how many are examined.
     pub points_ms: f32,
@@ -83,6 +136,8 @@ pub struct Frame {
     pub bgra: Vec<u8>,
     pub picks: Box<dyn Picks>,
     pub stats: FrameStats,
+    /// What this frame left out or drew with less than full fidelity.
+    pub quality: Quality,
 }
 
 /// A frame whose drawing has been submitted and whose pixels are still on
@@ -123,6 +178,21 @@ pub trait Renderer: Send + 'static {
     fn backend(&self) -> RenderBackend {
         RenderBackend::Custom
     }
+
+    /// What it draws, by kind: `points`, `lines` and `meshes`; an undeclared
+    /// kind is drawn in full.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+}
+
+/// The capability name of a kind of content.
+pub fn kind(content: &Content) -> &'static str {
+    match content {
+        Content::Points { .. } => "points",
+        Content::Lines { .. } => "lines",
+        Content::Mesh { .. } => "meshes",
+    }
 }
 
 /// The ids one layer owns in a pick buffer: `base..base + len`.
@@ -134,12 +204,16 @@ pub struct Span {
     pub pickable: bool,
 }
 
-/// The layers a frame draws, points first, each with the ids it owns, and
-/// the first id that is not a point: lines neither take nor cast eye-dome
-/// shade.
+/// The layers a frame draws, points first, then meshes, then lines, each
+/// with the ids it owns, and the first id that is not a point: only points
+/// take and cast eye-dome shade.
 pub(crate) fn spans(scene: &Scene) -> (Vec<(Span, &Layer)>, u32) {
     let mut layers: Vec<_> = scene.layers().iter().enumerate().collect();
-    layers.sort_by_key(|(_, layer)| matches!(layer.content, Content::Lines { .. }));
+    layers.sort_by_key(|(_, layer)| match layer.content {
+        Content::Points { .. } => 0,
+        Content::Mesh { .. } => 1,
+        _ => 2,
+    });
     let (mut base, mut lit_below, mut spans) = (0_u32, 0_u32, Vec::new());
     for (index, layer) in layers {
         let Some(end) = u32::try_from(layer.len())
@@ -153,7 +227,7 @@ pub(crate) fn spans(scene: &Scene) -> (Vec<(Span, &Layer)>, u32) {
             layer: index,
             base,
             len: end - base,
-            pickable: !layer.reference,
+            pickable: layer.pickable,
         };
         base = end;
         if matches!(layer.content, Content::Points { .. }) {
@@ -332,7 +406,7 @@ mod tests {
             stride: 10,
             points_ms,
             total_ms,
-            readback_ms: 0.,
+            ..FrameStats::default()
         };
         let mut pacer = Pacer::default();
         for _ in 0..40 {

@@ -14,6 +14,8 @@ flowchart LR
     app[your application] --> ui[graphite-ui<br/>components, theme, icons, gallery]
     app --> v3d[graphite-ui-3d<br/>Viewport3d, Scene, Renderer]
     v3d --> view[graphite-ui-view<br/>bindings, tools, snapping, jobs, cache]
+    app --> c2d[graphite-ui-canvas<br/>CanvasView, layers, tiles]
+    c2d --> view
     view --> ui
     app --> media[graphite-ui-media<br/>VideoPlayer, VideoSource]
     media --> ui
@@ -41,8 +43,8 @@ cargo run --locked --release -p graphite-ui-3d --example viewport
 
 ## Documentation
 
-- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [app shell](docs/guides/app-shell.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [media](docs/guides/media.md), [video](docs/guides/video.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [theme files](docs/guides/theme-files.md), [3D viewport](docs/guides/viewport-3d.md), [platform](docs/guides/platform.md), [testing](docs/guides/testing.md)
-- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [platform](docs/components/platform.md), [3D viewport](docs/components/viewport-3d.md)
+- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [app shell](docs/guides/app-shell.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [media](docs/guides/media.md), [video](docs/guides/video.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [theme files](docs/guides/theme-files.md), [3D viewport](docs/guides/viewport-3d.md), [2D canvas](docs/guides/canvas-2d.md), [platform](docs/guides/platform.md), [testing](docs/guides/testing.md)
+- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [platform](docs/components/platform.md), [3D viewport](docs/components/viewport-3d.md), [2D canvas](docs/components/canvas-2d.md)
 - [Contributing](docs/contributing.md): scripts and the example environment variables
 - [`llms.txt`](llms.txt) for AI models choosing a component, [`AGENTS.md`](AGENTS.md) for coding agents
 

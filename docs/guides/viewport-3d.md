@@ -1,100 +1,120 @@
 # 3D viewport
 
-`graphite-ui-3d` adds one component: a viewport for point clouds of millions of
-points, with lines for grids, axes and boxes, in the library's theme tokens.
-Use it to inspect scans and other large 3D data, not for 2D charts (see
-[data display](data-display.md)). Example:
+`graphite-ui-3d` adds a viewport for point clouds of millions of points,
+surfaces and line work. Geometry can sit anywhere, from the origin to UTM or
+Earth-centred coordinates, without jitter. Example:
 [`examples/viewport.rs`](../../crates/graphite-ui-3d/examples/viewport.rs), a
-point-cloud inspector with layers, colour modes, picking and callouts.
+site scan in UTM coordinates with a surface around it.
 
 | Need | Use |
 | --- | --- |
-| Show a point cloud or line work in 3D | `Viewport3d` over a `Scene` |
-| Buttons, legends or labels over the view | `ViewportPane` children |
-| A label pinned to a world position | `ViewportPane::anchor` |
-| React to clicks and hover on points | `ViewportEvent::Picked`, `Hovered` |
-| Know whether frames are on the GPU | `Viewport3d::backend`, `ViewportEvent::BackendChanged` |
-| A different drawing backend | implement `Renderer` |
+| Show points, surfaces or lines in 3D | `Viewport3d` over a `Scene` |
+| Overlays, or labels pinned to world points | `ViewportPane` children, `anchor` |
+| React to clicks and hover | `ViewportEvent::Picked`, `Hovered` |
+| Different mouse buttons or keys | `set_preset`, or a changed `presets3d::cad()` |
+| Different camera behaviour | `set_controller` with your `CameraController<Space3d>` |
+| Measure, draw or select with the mouse | push a `Tool<Space3d>` on `tools_mut()` |
 
-## Build a scene and show it
+## Build a scene
 
-A `Scene` is named `Layer`s: `Layer::points(name, cloud, PointStyle)` and
-`Layer::lines(name, lines, LineStyle)`. Geometry sits behind `Arc`s, so scenes
-clone cheaply. A `PointCloud` has positions and optionally colours and named
-scalar fields; `PointColor` picks `Uniform`, the cloud's own `Rgb`, a `Height`
-ramp or a `Scalar` ramp. `LineSet` has builders for `grid`, `axes`, `polyline`
-and `bounding_box`; `axis_colors()` gives the theme's X, Y and Z tones and
-`rgb(hsla)` turns a palette colour into the layer's `Rgb`.
+A `Scene` holds `Layer`s: `Layer::points`, `Layer::lines` and `Layer::mesh`.
+Each gets a stable `LayerId` from `Scene::push`, keeps it through reordering
+(`move_to`) and removal, and can carry a `transform`, a `group` and
+`reference()` (drawn, never picked). Geometry is shared, so scenes clone
+cheaply.
+
+Geometry stores `f32` offsets from an `f64` origin. Pass world points to
+`from_world` and the origin is chosen for you, or give offsets and call
+`with_origin`. Keep offsets within a few kilometres of their origin.
 
 ```rust
-let cloud = PointCloud::new(positions).with_scalar("intensity", values);
-let style = PointStyle { color: PointColor::Scalar { field: "intensity".into(),
-    ramp: Ramp::Viridis, range: None }, size: 2. };
-let scene = Scene::new().with(Layer::points("Scan", cloud, style));
+let origin = DVec3::new(500_000., 6_400_000., 0.);
+let scan = PointCloud::new(offsets).with_origin(origin).with_scalar("Intensity", values);
+let ground = Mesh::grid(origin, DVec2::splat(2.), [181, 181], &heights);
+let mut scene = Scene::new();
+let scan_id = scene.push(Layer::points("Scan", scan, PointStyle::default()));
+scene.push(Layer::mesh("Ground", ground, MeshStyle::new(
+    ColorBy::Height { ramp: Ramp::Terrain, range: None }, Shading::Smooth)));
 let viewport = cx.new(|cx| Viewport3d::new(scene, cx));
-// in render, so overlays can sit over it:
-ViewportPane::new(&viewport).anchor(glam::vec3(0., 0., 5.), graphite_ui::tag("Ridge"))
 ```
 
-`graphite_ui_3d::glam` is the re-exported vector maths. `Scene::legend()` returns a `Legend` (title, ramp, range) for a ramp-coloured
-layer; the viewport draws it when `ViewportOptions::legend` is on. Change the
-scene later with `set_scene` or `update_scene`.
+A `Mesh` is indexed triangles with smooth normals worked out for you, or your
+own via `with_normals`. `Mesh::grid` builds a height grid; a `NaN` height
+leaves a hole. `Shading` is `Smooth`, `Flat` (one normal per triangle) or
+`Unlit`. `ColorBy` colours points and meshes: `Uniform`, the geometry's `Own`
+colours, a `Height` ramp, or an `Attribute` ramp over values added with
+`with_scalar`. `LineSet` has `grid`, `axes`, `polyline` and `bounding_box`;
+`axis_colors()` gives the theme's X, Y and Z tones and `rgb(hsla)` turns a
+palette colour into an `Rgb`. Change the scene with `set_scene` or
+`update_scene`; `Scene::legend()` feeds the legend overlay.
 
-## Camera and input
+## Navigate
 
-The `Camera` is a Z-up orbit camera, perspective or orthographic. Left-drag
-orbits; Shift-drag, middle or right drag pans; the wheel zooms;
-a double-click centres on the point under it. In code: `fit`, `look(StandardView)`,
-`set_projection`, `set_camera`. A `Projector` (from `camera.projector(size)`)
-maps world to pixels, `unproject` and `Ray` go back; `screen_position(world)`
-and `pick_at(point)` do this for the current frame.
+Input goes to the tools first (`tools_mut`), then through the preset's
+bindings to the controller. The default preset, `presets3d::cad()`, is the
+drafting preset with orbit added:
 
-## Events
+| Input | Does |
+| --- | --- |
+| Middle drag, right drag | Pan; the point you grabbed stays under the cursor |
+| Left drag, Shift middle drag, Shift touchpad | Orbit about the point under the press |
+| Wheel, pinch, Ctrl middle drag | Zoom toward the point under the cursor |
+| Double click | Centre on the point; later orbits turn about it |
+| Home or F, middle double click | Fit everything |
+| 1, 3, 7 (Ctrl for the opposite), 0 | Front, right, top, isometric |
+| 5 | Switch perspective and orthographic, keeping the scale |
+
+When nothing is under the cursor, orbit and zoom use the last pivot, then
+the middle of the scene, at its depth under the cursor; `NavOptions::pivot`
+can put the pivot at the frame's centre or the selection instead. `Orbit` is a turntable about `up` (+Z
+by default; `Orbit::new(nav).up(DVec3::Y)` for Y-up data) that keeps the
+horizon level. Its numbers come from the preset's `NavOptions`.
 
 ```rust
-cx.subscribe(&viewport, |this, _, event: &ViewportEvent, cx| match event {
-    ViewportEvent::Picked(pick) => this.select(pick.layer, pick.index, pick.position),
-    ViewportEvent::Hovered(pick) => this.hover = *pick,
-    ViewportEvent::BackendChanged(backend) => this.note_backend(backend),
-    _ => {}
-}).detach();
+let mut preset = presets3d::cad();
+let left = Trigger::drag(Button::Left);
+preset.bindings.unbind(&left);
+preset.bindings = preset.bindings.with(left, actions::PAN);
+viewport.update(cx, |view, _| view.set_preset(preset));
 ```
 
-`Picked` is a click on an element, `Hovered` the element under the pointer.
-`CameraChanged` and `FramePresented(FrameStats)` report the view and each frame's
-cost. `ViewportOptions` (`update_options`) holds `max_pixels`, `frame_budget_ms`,
-`eye_dome`, `background`, `gizmo`, `legend`, `stats` and `backend_badge`.
-While the view moves, a cloud too large for the frame budget is subsampled and
-refined once it rests.
+The same commands run from code: `fit`, `look(StandardView)`,
+`set_projection`, `run_command(actions3d::VIEW_TOP)` and `set_camera`. They
+are answered for `RunCommand` too, so they can sit in a command palette.
+
+## Events and queries
+
+`Picked` is a click and `Hovered` the element under the pointer. A `Pick` has
+the `LayerId`, the `Element` (a point, segment or triangle by index) and the
+world `position`. `CameraChanged`, `FramePresented(FrameStats)` and
+`QualityChanged` report the view, each frame's cost and what was left out
+(`quality()`). Unbound actions arrive as `ViewportEvent::Action`.
+`screen_position(world)` and `pick_at(point)` map between the frame and the
+world. `ViewportOptions` (`update_options`) holds `max_pixels`,
+`frame_budget_ms`, `eye_dome`, `background`, `gizmo`, `legend`, `stats` and
+`backend_badge`. A cloud too large for the budget is subsampled while the view
+moves and refined once it rests.
 
 ## GPU first, CPU as a reported fallback
 
-`Viewport3d::new` draws on the GPU with wgpu (DX12, Vulkan, Metal or GL). It moves to the
-CPU `SoftwareRenderer` only when it must, and always says why:
+`Viewport3d::new` draws on the GPU with wgpu. It moves to the CPU
+`SoftwareRenderer` only when it must, and always says why:
 
 | Situation | Backend and reason |
 | --- | --- |
 | A hardware adapter works | GPU |
-| No adapter, or only a software one (WARP, llvmpipe) | CPU: `NoAdapter`, `SoftwareAdapter` |
-| The device cannot be set up, fails again once reopened, or runs out of memory | CPU: `DeviceFailed`, `DeviceLost`, `OutOfMemory` |
-| `GRAPHITE_3D_RENDERER=cpu` | CPU: `Forced` |
-| `GRAPHITE_3D_RENDERER=gpu` | GPU, accepting a software adapter |
+| No adapter, or only a software one | CPU: `NoAdapter`, `SoftwareAdapter` |
+| The device fails, fails again once reopened, or runs out of memory | CPU: `DeviceFailed`, `DeviceLost`, `OutOfMemory` |
+| `GRAPHITE_3D_RENDERER=cpu` (`RENDERER_VAR`) | CPU: `Forced` |
 
-The reason is in `viewport.backend()` (a `RenderBackend`; `Undecided` until the
-first frame has opened the GPU or fallen back), in
-`ViewportEvent::BackendChanged`, in a log warning, and in a "CPU rendering" badge
-with the reason as tooltip that `ViewportPane` shows unless
-`ViewportOptions::backend_badge` is off. Handle the event to show it in your own
-status bar. Set `GRAPHITE_3D_RENDERER` in the environment to test the fallback;
-any other value is ignored with a warning. The name is also the constant
-`RENDERER_VAR`.
+The reason is in `backend()`, `BackendChanged`, the log and a "CPU rendering"
+badge on `ViewportPane`. Views share one device; to use one your application
+opened, pass `WgpuRenderer::with_context(gpu)` to `Viewport3d::with_renderer`.
 
 ## Another renderer
 
-Implement `Renderer`: draw one `RenderRequest` (scene, camera, size, `RenderSettings`)
-into a `Frame` of BGRA pixels with `Picks`, off the UI thread, and return `None`
-when the `Cancel` is raised. Pass it to `Viewport3d::with_renderer`. A renderer
-that fills a `PickBuffer` with `Span`s per layer can answer `Hit`s, and `Pacer`
-chooses how many points an interactive frame draws. The built-ins:
-[`gpu.rs`](../../crates/graphite-ui-3d/src/gpu.rs) and
-[`software.rs`](../../crates/graphite-ui-3d/src/software.rs).
+Implement `Renderer`: draw a `RenderRequest` into a `Frame` (BGRA, `Picks`,
+`Quality`) off the UI thread, stopping when the `Cancel` is raised, each layer
+eye-relative via `camera.projector(size, near).placed(layer.placement())`. The
+built-ins, [`gpu.rs`](../../crates/graphite-ui-3d/src/gpu.rs) and
+[`software.rs`](../../crates/graphite-ui-3d/src/software.rs), draw the same pixels.

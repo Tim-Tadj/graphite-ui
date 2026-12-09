@@ -1,5 +1,6 @@
 //! A point-cloud inspector around a generated scan: terrain, a building and
-//! trees. `GRAPHITE_3D_POINTS=10000000` sizes the cloud, `GRAPHITE_UI_DARK=1`
+//! trees, at UTM-sized coordinates inside a surface of the surroundings with
+//! a hole where the scan is. `GRAPHITE_3D_POINTS=10000000` sizes the cloud, `GRAPHITE_UI_DARK=1`
 //! starts in the dark theme, `GRAPHITE_3D_COLOR=height` in that colour mode,
 //! and `GRAPHITE_3D_ORBIT=300` turns the camera that many steps, one per
 //! frame, then reports. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
@@ -10,16 +11,21 @@ use graphite_ui::gpui_kit::{
 };
 use graphite_ui::prelude::*;
 use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
-use graphite_ui_3d::glam::{Vec2, Vec3};
+use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
-    Aabb, Camera, EyeDome, Layer, LineSet, LineStyle, Pick, PointCloud, PointColor, PointStyle,
-    Projection, Ramp, Rgb, Scene, StandardView, Viewport3d, ViewportEvent, ViewportPane,
-    axis_colors, rgb,
+    Aabb, ColorBy, Element, EyeDome, Layer, LineSet, LineStyle, Mesh, MeshStyle, Orbit, Pick,
+    PointCloud, PointStyle, Projection, Ramp, Rgb, Scene, Shading, StandardView, Viewport3d,
+    ViewportEvent, ViewportPane, axis_colors, rgb, turntable,
 };
 use std::f32::consts::TAU;
 use std::ops::Range;
 
 const DEFAULT_POINTS: usize = 3_000_000;
+/// Where the site is: east and north in metres, as a UTM grid gives them.
+const ORIGIN: DVec3 = DVec3::new(500_000., 6_400_000., 0.);
+/// Grid points along each side of the surroundings surface.
+const SURFACE_SIDE: usize = 181;
+const SURFACE_COLOR: Rgb = [150, 144, 118];
 const SITE: f32 = 60.;
 const HOUSE: Vec3 = Vec3::new(13., 8., 6.5);
 const RIDGE: f32 = 4.;
@@ -27,11 +33,14 @@ const RIDGE: f32 = 4.;
 const FLOOR: f32 = 90.;
 const SIDE_PANEL: f32 = 264.;
 const CALLOUT_DOT: f32 = 8.;
-const ORBIT_STEP: f32 = 0.02;
+const ORBIT_STEP: f64 = 0.02;
 /// Tree keys are layer indices; a group's key is its index above this.
 const GROUP_KEY: usize = 100;
 const GROUPS: [(&str, &[&str]); 2] = [
-    ("Scan", &["Ground", "Building", "Vegetation"]),
+    (
+        "Scan",
+        &["Ground", "Building", "Vegetation", "Surroundings"],
+    ),
     ("Reference", &["Grid", "Axes", "Building bounds"]),
 ];
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
@@ -138,6 +147,7 @@ impl Cloud {
     }
     fn finish(self) -> PointCloud {
         PointCloud::new(self.positions)
+            .with_origin(ORIGIN)
             .with_colors(self.colors)
             .with_scalar("Intensity", self.intensity)
     }
@@ -262,15 +272,36 @@ fn reference_colors() -> [Rgb; 3] {
     [rgb(palette().border_strong), [0; 3], rgb(palette().accent)]
 }
 
+/// The ground out to the grid's edge, open where the scan covers it.
+fn surroundings() -> Mesh {
+    let spacing = 2. * FLOOR / (SURFACE_SIDE - 1) as f32;
+    let heights: Vec<f32> = (0..SURFACE_SIDE * SURFACE_SIDE)
+        .map(|at| {
+            let column = (at % SURFACE_SIDE) as f32;
+            let row = (at / SURFACE_SIDE) as f32;
+            let place = Vec2::new(column, row) * spacing - FLOOR;
+            if place.abs().max_element() < SITE - spacing {
+                f32::NAN
+            } else {
+                ground(place) - 0.05
+            }
+        })
+        .collect();
+    let corner = ORIGIN - DVec3::new(FLOOR.into(), FLOOR.into(), 0.);
+    let spacing = DVec2::splat(spacing.into());
+    Mesh::grid(corner, spacing, [SURFACE_SIDE; 2], &heights)
+}
+
 fn scan(points: usize) -> Scene {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let ground = terrain(points * 62 / 100, &mut random);
     let house = Aabb {
-        min: Vec3::new(-HOUSE.x, -HOUSE.y, 0.),
-        max: Vec3::new(HOUSE.x, HOUSE.y, HOUSE.z + RIDGE),
+        min: ORIGIN + DVec3::new((-HOUSE.x).into(), (-HOUSE.y).into(), 0.),
+        max: ORIGIN + Vec3::new(HOUSE.x, HOUSE.y, HOUSE.z + RIDGE).as_dvec3(),
     };
-    let floor = Vec3::new(0., 0., ground.bounds().min.z.floor());
-    let datum = floor - Vec3::new(SITE + 3., SITE + 3., 0.);
+    let floor = DVec3::new(ORIGIN.x, ORIGIN.y, ground.bounds().min.z.floor());
+    let datum = floor - DVec3::new((SITE + 3.).into(), (SITE + 3.).into(), 0.);
+    let surface = MeshStyle::new(ColorBy::Uniform(SURFACE_COLOR), Shading::Smooth);
     let cloud = |name, cloud| Layer::points(name, cloud, PointStyle::default());
     let lines = |name, lines, color, width| {
         Layer::lines(name, lines, LineStyle { color, width }).reference()
@@ -284,7 +315,13 @@ fn scan(points: usize) -> Scene {
             "Vegetation",
             vegetation(points * 14 / 100, &mut random),
         ))
-        .with(lines("Grid", LineSet::grid(floor, FLOOR, 10.), grid, 1.))
+        .with(Layer::mesh("Surroundings", surroundings(), surface))
+        .with(lines(
+            "Grid",
+            LineSet::grid(floor, FLOOR.into(), 10.),
+            grid,
+            1.,
+        ))
         .with(lines("Axes", axes, [0; 3], 2.))
         .with(lines(
             "Building bounds",
@@ -400,13 +437,18 @@ impl Inspector {
                     println!("orbit finished; last frame {stats:?}");
                 }
                 viewport.update(cx, |viewport, cx| {
-                    let camera = *viewport.camera();
-                    let yaw = camera.yaw + ORBIT_STEP;
-                    viewport.set_camera(Camera { yaw, ..camera }, cx);
+                    let mut camera = *viewport.camera();
+                    let orbit = Orbit::default();
+                    let (heading, elevation) = orbit.angles(&camera);
+                    let before = camera.orientation;
+                    camera.set_axes(turntable(heading + ORBIT_STEP, elevation));
+                    let turn = camera.orientation * before.inverse();
+                    camera.eye = ORIGIN + turn * (camera.eye - ORIGIN);
+                    viewport.set_camera(camera, cx);
                 });
             }
-            ViewportEvent::FramePresented(_) => {}
             ViewportEvent::BackendChanged(backend) => println!("renderer: {backend}"),
+            _ => {}
         }
         cx.notify();
     }
@@ -415,6 +457,16 @@ impl Inspector {
         let (coloring, ramp, size) = (self.coloring, self.ramp, self.point_size as f32);
         self.viewport.update(cx, |viewport, cx| {
             viewport.update_scene(cx, |scene| {
+                for style in scene
+                    .layers_mut()
+                    .iter_mut()
+                    .filter_map(Layer::mesh_style_mut)
+                {
+                    style.color = match coloring {
+                        Coloring::Height => ColorBy::Height { ramp, range: None },
+                        _ => ColorBy::Uniform(SURFACE_COLOR),
+                    };
+                }
                 let styles = scene
                     .layers_mut()
                     .iter_mut()
@@ -422,14 +474,14 @@ impl Inspector {
                 for (style, uniform) in styles.zip(LAYER_COLORS) {
                     style.size = size;
                     style.color = match coloring {
-                        Coloring::Rgb => PointColor::Rgb,
-                        Coloring::Height => PointColor::Height { ramp, range: None },
-                        Coloring::Intensity => PointColor::Scalar {
-                            field: "Intensity".into(),
+                        Coloring::Rgb => ColorBy::Own,
+                        Coloring::Height => ColorBy::Height { ramp, range: None },
+                        Coloring::Intensity => ColorBy::Attribute {
+                            name: "Intensity".into(),
                             ramp,
                             range: Some([0., 1.]),
                         },
-                        Coloring::Layer => PointColor::Uniform(uniform),
+                        Coloring::Layer => ColorBy::Uniform(uniform),
                     };
                 }
             });
@@ -624,19 +676,25 @@ fn short_count(count: usize) -> String {
     }
 }
 
+fn element(pick: Pick) -> String {
+    match pick.element {
+        Element::Point(index) => format!("point {index}"),
+        Element::Segment(index) => format!("segment {index}"),
+        Element::Triangle(index) => format!("triangle {index}"),
+        _ => String::new(),
+    }
+}
+
 fn point_line(pick: Pick, scene: &Scene) -> String {
     let [x, y, z] = pick.position.to_array();
-    format!(
-        "{} #{} · {x:.2}, {y:.2}, {z:.2}",
-        scene.layers()[pick.layer].name,
-        pick.index
-    )
+    let layer = scene.get(pick.layer).map_or("", |layer| &*layer.name);
+    format!("{layer} {} · {x:.2} E, {y:.2} N, {z:.2}", element(pick))
 }
 
 fn point_readout(pick: Option<Pick>, scene: &Scene) -> impl IntoElement {
     match pick {
         Some(pick) => text::mono(point_line(pick, scene)),
-        None => text::small("Click a point; double-click to orbit around it"),
+        None => text::small("Click a point; double-click to centre on it"),
     }
 }
 
@@ -646,11 +704,11 @@ impl Render for Inspector {
         let hover: Option<SharedString> = self
             .hover
             .map(|pick| point_line(pick, viewport.scene()).into());
-        let ridge = Vec3::new(0., 0., HOUSE.z + RIDGE);
+        let ridge = ORIGIN + DVec3::new(0., 0., (HOUSE.z + RIDGE).into());
         let mut pane = ViewportPane::new(&self.viewport)
             .anchor(ridge, callout(format!("Ridge {:.1} m", ridge.z)));
         if let Some(pick) = self.picked {
-            pane = pane.anchor(pick.position, callout(format!("#{}", pick.index)));
+            pane = pane.anchor(pick.position, callout(element(pick)));
         }
         let (toggle, label) = if theme::is_dark() {
             (Glyph::Sun, "Light theme")
@@ -659,7 +717,7 @@ impl Render for Inspector {
         };
         let status = StatusBar::new(
             Tone::Info,
-            "Drag orbits · Shift or right drag pans · wheel zooms · F fits · 1 3 7 0 views · 5 projection",
+            "Drag orbits · middle or right drag pans · wheel zooms · double-click centres · F fits · 1 3 7 0 views · 5 projection",
         );
         div()
             .size_full()

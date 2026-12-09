@@ -53,3 +53,10 @@ gallery page: nothing in it draws.
 | `Clock`, `FrameHook`, `run_hooks` | Playback time, and hooks that change a view before each plan. | [`frame.rs`](../../crates/graphite-ui-view/src/frame.rs) |
 | `ViewInfo` | What zoom controls, scale bars and statistics overlays read from a view. | [`frame.rs`](../../crates/graphite-ui-view/src/frame.rs) |
 | `nice_steps`, `nice_step`, `NiceTicks`, `Ticks`, `scale_bar` | Ticks at 1, 2 or 5 times a power of ten, and scale-bar lengths. | [`ticks.rs`](../../crates/graphite-ui-view/src/ticks.rs) |
+
+## GPU
+
+| Component | For | Module |
+| --- | --- | --- |
+| `RenderBackend`, `CpuReason` | The backend a view draws with, or why it is on the CPU. | [`backend.rs`](../../crates/graphite-ui-view/src/backend.rs) |
+| `GpuContext`, `GpuPreference`, `GpuFault`, `Mapping`, `wgpu` | With the `wgpu` feature: one device per process shared by every view, typed slots for each crate's pipelines, staging buffers, readback mapping, and the fault that sends views to the CPU. | [`gpu.rs`](../../crates/graphite-ui-view/src/gpu.rs) |

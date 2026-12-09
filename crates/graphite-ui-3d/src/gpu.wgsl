@@ -1,26 +1,30 @@
 // Mirrors the CPU renderer pixel for pixel where it can: points project and
 // count as its do, splats snap to the pixel grid as its discs do, lines are
-// clipped as its are and drawn as the same steps of such discs, and eye-dome
-// shading uses the same log2.
+// clipped as its are and drawn as the same steps of such discs, triangles
+// are shaded from the same light, and eye-dome shading uses the same log2.
+// Every draw reads offsets from its layer's origin and places them in
+// camera space with its own axes and shift, so nothing large reaches f32.
+// Depth is reversed: nearer is greater, and the target clears to zero.
 
 const EMPTY: u32 = 0xffffffffu;
 const FAR: f32 = 0.9999;
 const PAINT_EACH: u32 = 1u;
 const PAINT_HEIGHT: u32 = 2u;
 const PAINT_FIELD: u32 = 3u;
+const SHADE_FLAT: u32 = 0u;
+const SHADE_UNLIT: u32 = 2u;
+const AMBIENT: f32 = 0.3;
+const HEADLIGHT: f32 = 0.7;
 const COUNT_GROUP: u32 = 256u;
+
 struct View {
-    eye: vec3<f32>,
-    perspective: u32,
-    right: vec3<f32>,
-    scale: f32,
-    up: vec3<f32>,
-    near: f32,
-    forward: vec3<f32>,
-    depth_low: f32,
     center: vec2<f32>,
     size: vec2<f32>,
+    scale: f32,
+    near: f32,
+    depth_low: f32,
     depth_span: f32,
+    perspective: u32,
     lit_below: u32,
     dome: u32,
     gain: f32,
@@ -40,6 +44,20 @@ struct Draw {
     flat: u32,
     low: f32,
     scale: f32,
+    right: vec3<f32>,
+    shift_x: f32,
+    up: vec3<f32>,
+    shift_y: f32,
+    forward: vec3<f32>,
+    shift_z: f32,
+    normal_right: vec3<f32>,
+    shading: u32,
+    normal_up: vec3<f32>,
+    height_shift: f32,
+    normal_forward: vec3<f32>,
+    pad: u32,
+    height_row: vec3<f32>,
+    pad2: u32,
     ramp: array<vec4<u32>, 64>,
 }
 
@@ -48,9 +66,11 @@ struct Draw {
 @group(1) @binding(1) var<storage, read> positions: array<f32>;
 @group(1) @binding(2) var<storage, read> colors: array<u32>;
 @group(1) @binding(3) var<storage, read> values: array<f32>;
+@group(1) @binding(4) var<storage, read> indices: array<u32>;
+@group(1) @binding(5) var<storage, read> normals: array<f32>;
 @group(2) @binding(0) var<storage, read_write> counted: atomic<u32>;
-@group(1) @binding(5) var color_target: texture_2d<f32>;
-@group(1) @binding(6) var pick_target: texture_2d<u32>;
+@group(1) @binding(7) var color_target: texture_2d<f32>;
+@group(1) @binding(8) var pick_target: texture_2d<u32>;
 
 struct Splat {
     @builtin(position) clip: vec4<f32>,
@@ -61,6 +81,17 @@ struct Splat {
     @location(2) @interpolate(flat) id: u32,
     @location(3) @interpolate(flat) depth: vec2<f32>,
     @location(4) @interpolate(flat) half: f32,
+}
+
+struct Corner {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec3<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) value: f32,
+    @location(3) normal: vec3<f32>,
+    @location(4) @interpolate(flat) face: vec3<f32>,
+    @location(5) depth: f32,
+    @location(6) @interpolate(flat) id: u32,
 }
 
 struct Targets {
@@ -79,13 +110,19 @@ const CORNERS = array<vec2<f32>, 6>(
     vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
 );
 
+fn channels(color: u32) -> vec3<f32> {
+    return vec3<f32>(vec3((color >> 16u) & 255u, (color >> 8u) & 255u, color & 255u));
+}
+
 fn unpack(color: u32) -> vec4<f32> {
-    let channels = vec4((color >> 16u) & 255u, (color >> 8u) & 255u, color & 255u, 255u);
-    return vec4<f32>(channels) / 255.0;
+    return vec4(channels(color) / 255.0, 1.0);
 }
 
 fn depth_z(depth: f32) -> f32 {
-    return clamp((depth - view.depth_low) / view.depth_span, 0.0, 1.0) * FAR;
+    if view.perspective != 0u {
+        return view.near / depth;
+    }
+    return 1.0 - clamp((depth - view.depth_low) / view.depth_span, 0.0, 1.0) * FAR;
 }
 
 fn clip_at(pixel: vec2<f32>, z: f32) -> vec4<f32> {
@@ -93,34 +130,49 @@ fn clip_at(pixel: vec2<f32>, z: f32) -> vec4<f32> {
     return vec4(ndc.x, -ndc.y, z, 1.0);
 }
 
-fn view_depth(world: vec3<f32>) -> f32 {
-    return dot(world - view.eye, view.forward);
+fn to_camera(local: vec3<f32>) -> vec3<f32> {
+    return vec3(
+        dot(local, draw.right) + draw.shift_x,
+        dot(local, draw.up) + draw.shift_y,
+        dot(local, draw.forward) + draw.shift_z,
+    );
 }
 
-fn to_pixel(world: vec3<f32>, depth: f32) -> vec2<f32> {
-    let offset = world - view.eye;
+fn view_depth(local: vec3<f32>) -> f32 {
+    return dot(local, draw.forward) + draw.shift_z;
+}
+
+fn to_pixel(local: vec3<f32>, depth: f32) -> vec2<f32> {
     var scale = view.scale;
     if view.perspective != 0u {
         scale = view.scale / depth;
     }
-    return view.center + vec2(dot(offset, view.right), -dot(offset, view.up)) * scale;
+    let at = vec2(dot(local, draw.right) + draw.shift_x, -(dot(local, draw.up) + draw.shift_y));
+    return view.center + at * scale;
 }
 
 fn point_at(index: u32) -> vec3<f32> {
     return vec3(positions[index * 3u], positions[index * 3u + 1u], positions[index * 3u + 2u]);
 }
 
-fn paint(index: u32, height: f32) -> vec4<f32> {
+fn height(local: vec3<f32>) -> f32 {
+    return dot(local, draw.height_row) + draw.height_shift;
+}
+
+fn ramp(value: f32) -> vec3<f32> {
+    let step = u32(clamp(floor((value - draw.low) * draw.scale), 0.0, 255.0));
+    return channels(draw.ramp[step / 4u][step % 4u]);
+}
+
+fn paint(index: u32, local: vec3<f32>) -> vec4<f32> {
     if draw.paint == PAINT_EACH {
         return unpack(colors[index]);
     }
-    if draw.paint == PAINT_HEIGHT || draw.paint == PAINT_FIELD {
-        var value = height;
-        if draw.paint == PAINT_FIELD {
-            value = values[index];
-        }
-        let step = u32(clamp(floor((value - draw.low) * draw.scale), 0.0, 255.0));
-        return unpack(draw.ramp[step / 4u][step % 4u]);
+    if draw.paint == PAINT_HEIGHT {
+        return vec4(ramp(height(local)) / 255.0, 1.0);
+    }
+    if draw.paint == PAINT_FIELD {
+        return vec4(ramp(values[index]) / 255.0, 1.0);
     }
     return unpack(draw.flat);
 }
@@ -129,18 +181,18 @@ fn paint(index: u32, height: f32) -> vec4<f32> {
 fn point_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Splat {
     var out: Splat;
     let index = draw.first + instance * draw.stride;
-    let world = point_at(index);
-    let depth = view_depth(world);
+    let local = point_at(index);
+    let depth = view_depth(local);
     if !(depth >= view.near) {
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let pixel = to_pixel(world, depth);
+    let pixel = to_pixel(local, depth);
     let odd = (u32(draw.size) & 1u) == 1u;
     let centre = floor(pixel + select(0.5, 0.0, odd)) + select(0.0, 0.5, odd);
     let half = draw.size * 0.5;
     out.clip = clip_at(centre + CORNERS[vertex] * half, depth_z(depth));
-    out.color = paint(index, world.z);
+    out.color = paint(index, local);
     out.shape = vec4(centre, half * half, 0.0);
     out.id = draw.id_base + index;
     out.depth = vec2(depth, 0.0);
@@ -168,10 +220,10 @@ fn count_points(
 ) {
     let index = draw.first + ((group.y * groups.x + group.x) * COUNT_GROUP + lane) * draw.stride;
     if index * 3u < arrayLength(&positions) {
-        let world = point_at(index);
-        let depth = view_depth(world);
+        let local = point_at(index);
+        let depth = view_depth(local);
         if depth >= view.near {
-            let pixel = to_pixel(world, depth);
+            let pixel = to_pixel(local, depth);
             if all(pixel >= vec2(0.0)) && all(pixel < view.size) {
                 atomicAdd(&tally, 1u);
             }
@@ -198,21 +250,21 @@ fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let near = view.near * 1.001;
     let depth_a = view_depth(a);
     let depth_b = view_depth(b);
-    if depth_a < near && depth_b < near {
+    if depth_a != depth_a || depth_b != depth_b || (depth_a < near && depth_b < near) {
         return out;
     }
+    // A pulled end keeps the near depth itself, as the CPU's does.
     var near_a = a;
+    var from_depth = depth_a;
     if depth_a < near {
         near_a = a + (b - a) * ((near - depth_a) / (depth_b - depth_a));
+        from_depth = near;
     }
     var near_b = b;
+    var to_depth = depth_b;
     if depth_b < near {
         near_b = b + (a - b) * ((near - depth_b) / (depth_a - depth_b));
-    }
-    let from_depth = view_depth(near_a);
-    let to_depth = view_depth(near_b);
-    if !(from_depth >= view.near) || !(to_depth >= view.near) {
-        return out;
+        to_depth = near;
     }
     let start = to_pixel(near_a, from_depth);
     let delta = to_pixel(near_b, to_depth) - start;
@@ -249,7 +301,7 @@ fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let reach = half + 1.5;
     let end = select(head, tail, corner.x > 0.0);
     out.clip = clip_at(end + (along * corner.x + across * corner.y) * reach, 0.5);
-    out.color = paint(index, 0.0);
+    out.color = paint(index, a);
     out.shape = vec4(head, tail);
     out.id = draw.id_base + index;
     out.depth = vec2(near_end + (far_end - near_end) * enter, near_end + (far_end - near_end) * leave);
@@ -294,6 +346,82 @@ fn line_fragment(in: Splat) -> LineTargets {
         discard;
     }
     return LineTargets(in.color, vec2(in.id, bitcast<u32>(nearest)), depth_z(nearest));
+}
+
+fn normal_at(index: u32) -> vec3<f32> {
+    return vec3(normals[index * 3u], normals[index * 3u + 1u], normals[index * 3u + 2u]);
+}
+
+// Clip space whose divide lands on the CPU's pixel, with z over w the
+// reversed depth: near / depth in perspective, linear in orthographic.
+@vertex
+fn mesh_vertex(@builtin(vertex_index) vertex: u32) -> Corner {
+    var out: Corner;
+    let triangle = vertex / 3u;
+    let index = indices[vertex];
+    let local = point_at(index);
+    let at = to_camera(local);
+    let scaled = at.xy * view.scale;
+    if view.perspective != 0u {
+        out.clip = vec4(
+            2.0 * (view.center.x * at.z + scaled.x) / view.size.x - at.z,
+            -(2.0 * (view.center.y * at.z - scaled.y) / view.size.y - at.z),
+            view.near,
+            at.z,
+        );
+    } else {
+        let pixel = view.center + vec2(scaled.x, -scaled.y);
+        out.clip = clip_at(pixel, 1.0 - (at.z - view.depth_low) / view.depth_span * FAR);
+    }
+    let first = triangle * 3u;
+    let a = point_at(indices[first]);
+    out.face = cross(point_at(indices[first + 1u]) - a, point_at(indices[first + 2u]) - a);
+    out.local = local;
+    if draw.paint == PAINT_EACH {
+        out.color = channels(colors[index]);
+    }
+    if draw.paint == PAINT_FIELD {
+        out.value = values[index];
+    }
+    if draw.shading != SHADE_FLAT && draw.shading != SHADE_UNLIT {
+        out.normal = normal_at(index);
+    }
+    out.depth = at.z;
+    out.id = draw.id_base + triangle;
+    return out;
+}
+
+fn light(normal: vec3<f32>) -> f32 {
+    var seen = vec3(dot(draw.normal_right, normal), dot(draw.normal_up, normal), dot(draw.normal_forward, normal));
+    if dot(seen, seen) > 0.0 {
+        seen = normalize(seen);
+    } else {
+        seen = vec3(0.0, 0.0, -1.0);
+    }
+    if seen.z > 0.0 {
+        seen = -seen;
+    }
+    return AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z;
+}
+
+@fragment
+fn mesh_fragment(in: Corner) -> Targets {
+    var base = channels(draw.flat);
+    if draw.paint == PAINT_EACH {
+        base = in.color;
+    } else if draw.paint == PAINT_HEIGHT {
+        base = ramp(height(in.local));
+    } else if draw.paint == PAINT_FIELD {
+        base = ramp(in.value);
+    }
+    var lit = 1.0;
+    if draw.shading == SHADE_FLAT {
+        lit = light(in.face);
+    } else if draw.shading != SHADE_UNLIT {
+        lit = light(in.normal);
+    }
+    let color = min(floor(base * lit + 0.5), vec3(255.0)) / 255.0;
+    return Targets(vec4(color, 1.0), vec2(in.id, bitcast<u32>(in.depth)));
 }
 
 @vertex

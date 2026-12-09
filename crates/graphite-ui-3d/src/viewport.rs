@@ -1,32 +1,33 @@
-//! The viewport entity: it owns the camera, turns input into camera moves,
-//! keeps renders in flight off the UI thread and shows the latest frame.
-use crate::backend::{AutoRenderer, RenderBackend};
+//! The viewport entity: it owns the camera, routes input through its tools
+//! and bindings to a camera controller, keeps renders in flight off the UI
+//! thread and shows the latest frame.
+use crate::backend::AutoRenderer;
 use crate::camera::{Camera, Projection, StandardView};
+use crate::nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, Pacer, Picks, RenderRequest, RenderSettings, Renderer,
 };
-use crate::scene::{Rgb, Scene};
-use glam::{Vec2, Vec3};
+use crate::scene::{Content, LayerId, Rgb, Scene};
+use glam::{DVec2, DVec3, Vec2};
+use graphite_ui::RunCommand;
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Corners, DispatchPhase, Entity, EventEmitter,
     FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, RenderImage, RenderOnce, Rgba, ScrollEvent, Styled, Task, ViewElement, Window,
-    canvas, div, point, px,
+    KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, OperatingSystem, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
+    RenderOnce, Rgba, ScrollEvent, Styled, Task, ViewElement, Window, canvas, div, point, px,
 };
 use graphite_ui::theme::palette;
+use graphite_ui_view::{
+    Action, CameraController, DefaultClassifier, DeviceClassifier, Flow, InputPreset, InputRouter,
+    Phase, Quality, RenderBackend, Tool, ToolEvent, ToolStack, ViewInfo, ViewInput, ViewQueries,
+    actions,
+};
 use image::RgbaImage;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Radians of orbit per logical pixel dragged.
-const ORBIT_SPEED: f32 = 0.008;
-/// The distance kept per wheel notch towards the scene.
-const ZOOM_STEP: f32 = 0.85;
-const WHEEL_LINE: f32 = 20.;
-/// A press that moves less than this is a click.
-const CLICK_SLOP: f32 = 3.;
 const PICK_RADIUS: f32 = 4.;
 /// How long the view rests before a subsampled frame is refined.
 const REFINE_DELAY: Duration = Duration::from_millis(120);
@@ -40,16 +41,26 @@ pub fn rgb(color: Hsla) -> Rgb {
     [color.r, color.g, color.b].map(|channel| (channel * 255.).round() as u8)
 }
 
+/// What part of a layer a pick found, by its index in the layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Element {
+    Point(usize),
+    Segment(usize),
+    Triangle(usize),
+}
+
 /// An element under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pick {
-    pub layer: usize,
-    /// The point or segment within the layer.
-    pub index: usize,
-    pub position: Vec3,
+    pub layer: LayerId,
+    pub element: Element,
+    /// The point itself, or where the pointer meets a segment or triangle.
+    pub position: DVec3,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ViewportEvent {
     CameraChanged(Camera),
     /// A click on an element.
@@ -59,6 +70,10 @@ pub enum ViewportEvent {
     FramePresented(FrameStats),
     /// The renderer was chosen, or moved to the CPU after losing the GPU.
     BackendChanged(RenderBackend),
+    /// What the frame on screen left out changed; see [`Viewport3d::quality`].
+    QualityChanged(Quality),
+    /// A bound action the view does not handle itself.
+    Action(Action),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,17 +166,65 @@ struct Job {
     full: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DragMode {
-    Orbit,
-    Pan,
+/// The default tool: it passes everything on to the bindings.
+struct Navigate;
+
+impl Tool<Space3d> for Navigate {
+    fn id(&self) -> &str {
+        "navigate"
+    }
+    fn event(&mut self, _: &ToolEvent<DVec3>, _: &mut ToolContext) -> Flow {
+        Flow::Pass
+    }
 }
 
-struct Drag {
-    mode: DragMode,
-    button: MouseButton,
-    last: Vec2,
-    travelled: f32,
+/// What the controller may ask of the frame on screen.
+struct Queries<'a> {
+    shown: Option<&'a Shown>,
+    extent: Option<Extent>,
+    scene: &'a Scene,
+}
+
+impl Queries<'_> {
+    fn hit(&self, at: DVec2) -> Option<(&Shown, crate::render::Hit, DVec3)> {
+        let (shown, extent) = (self.shown?, self.extent?);
+        let ratio = f64::from(extent.ratio());
+        let pixel = (at * ratio).floor();
+        let radius = (f64::from(PICK_RADIUS) * ratio).round() as i32;
+        let hit = shown.picks.pick(pixel.x as i32, pixel.y as i32, radius)?;
+        let world = shown
+            .camera
+            .unproject(at, f64::from(hit.depth), extent.logical.as_dvec2());
+        Some((shown, hit, world))
+    }
+    fn pick(&self, at: DVec2) -> Option<Pick> {
+        let (shown, hit, world) = self.hit(at)?;
+        let layer = shown.scene.layers().get(hit.layer)?;
+        let (element, position) = match &layer.content {
+            Content::Points { .. } => (Element::Point(hit.index), layer.position(hit.index)?),
+            Content::Lines { .. } => (Element::Segment(hit.index), world),
+            Content::Mesh { .. } => (Element::Triangle(hit.index), world),
+        };
+        Some(Pick {
+            layer: layer.id,
+            element,
+            position,
+        })
+    }
+}
+
+impl ViewQueries<Space3d> for Queries<'_> {
+    fn size(&self) -> DVec2 {
+        self.extent
+            .map_or(DVec2::ONE, |extent| extent.logical.as_dvec2())
+    }
+    fn point_at(&self, screen: DVec2) -> Option<DVec3> {
+        self.hit(screen).map(|(.., world)| world)
+    }
+    fn bounds(&self) -> Option<[DVec3; 2]> {
+        let bounds = self.scene.bounds();
+        (!bounds.is_empty()).then_some([bounds.min, bounds.max])
+    }
 }
 
 pub struct Viewport3d {
@@ -188,7 +251,14 @@ pub struct Viewport3d {
     retired: Vec<Arc<RenderImage>>,
     spare: Option<Box<dyn Picks>>,
     pacer: Pacer,
-    drag: Option<Drag>,
+    quality: Quality,
+    preset: InputPreset,
+    router: InputRouter,
+    classifier: Box<dyn DeviceClassifier>,
+    controller: Box<dyn CameraController<Space3d>>,
+    tools: ToolStack<Space3d>,
+    tool_cx: ToolContext,
+    clock: Instant,
     hover: Option<Pick>,
     /// Where the pointer is over the viewport, in logical pixels.
     pointer: Option<Vec2>,
@@ -222,6 +292,7 @@ impl Viewport3d {
             }
         })
         .detach();
+        let preset = presets3d::cad();
         Self {
             scene: Arc::new(scene),
             camera: Camera::default(),
@@ -242,7 +313,14 @@ impl Viewport3d {
             retired: Vec::new(),
             spare: None,
             pacer: Pacer::default(),
-            drag: None,
+            quality: Quality::default(),
+            controller: Box::new(Orbit::new(preset.nav)),
+            preset,
+            router: InputRouter::new(),
+            classifier: Box::new(DefaultClassifier),
+            tools: ToolStack::new(Box::new(Navigate)),
+            tool_cx: ToolContext::default(),
+            clock: Instant::now(),
             hover: None,
             pointer: None,
         }
@@ -283,14 +361,72 @@ impl Viewport3d {
     }
     /// Centres the visible data and backs off until all of it is in view.
     pub fn fit(&mut self, cx: &mut Context<Self>) {
-        let bounds = self.scene.bounds();
-        self.move_camera(cx, |camera, size| camera.fit(bounds, size));
+        self.run_command(actions::FIT, cx);
     }
+    /// Turns to a standard view about the middle of the frame.
     pub fn look(&mut self, view: StandardView, cx: &mut Context<Self>) {
-        self.move_camera(cx, |camera, _| camera.look(view));
+        use actions3d::*;
+        let id = match view {
+            StandardView::Top => VIEW_TOP,
+            StandardView::Bottom => VIEW_BOTTOM,
+            StandardView::Front => VIEW_FRONT,
+            StandardView::Back => VIEW_BACK,
+            StandardView::Left => VIEW_LEFT,
+            StandardView::Right => VIEW_RIGHT,
+            _ => VIEW_ISOMETRIC,
+        };
+        self.run_command(id, cx);
     }
+    /// Switches projection, keeping the scale in the middle of the frame.
     pub fn set_projection(&mut self, projection: Projection, cx: &mut Context<Self>) {
-        self.move_camera(cx, |camera, _| camera.projection = projection);
+        if self.camera.projection != projection {
+            self.run_command(actions3d::PROJECTION, cx);
+        }
+    }
+    /// Runs a view command, such as [`actions::FIT`] or one of
+    /// [`actions3d`], about the middle of the frame; `false` when the view
+    /// has no such command.
+    pub fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if id == actions::CANCEL {
+            self.tools.cancel(&mut self.tool_cx);
+            return true;
+        }
+        if !self.controller.actions().contains(&id) {
+            return false;
+        }
+        let size = self.size();
+        self.navigate(
+            &Action {
+                id: id.to_owned().into(),
+                phase: Phase::Once,
+                delta: DVec2::ZERO,
+                amount: 0.,
+                position: size / 2.,
+                modifiers: Default::default(),
+                device: None,
+                params: Default::default(),
+            },
+            cx,
+        );
+        true
+    }
+    pub fn preset(&self) -> &InputPreset {
+        &self.preset
+    }
+    /// Replaces the bindings, shortcuts and the [`Orbit`] controller's options.
+    pub fn set_preset(&mut self, preset: InputPreset) {
+        self.controller = Box::new(Orbit::new(preset.nav));
+        self.preset = preset;
+    }
+    pub fn set_controller(&mut self, controller: Box<dyn CameraController<Space3d>>) {
+        self.controller = controller;
+    }
+    pub fn set_classifier(&mut self, classifier: Box<dyn DeviceClassifier>) {
+        self.classifier = classifier;
+    }
+    /// The tools that see input before the bindings, and what they act on.
+    pub fn tools_mut(&mut self) -> (&mut ToolStack<Space3d>, &mut ToolContext) {
+        (&mut self.tools, &mut self.tool_cx)
     }
     /// What draws the frames, once the first has been submitted.
     pub fn backend(&self) -> Option<&RenderBackend> {
@@ -300,41 +436,58 @@ impl Viewport3d {
     pub fn stats(&self) -> Option<FrameStats> {
         self.shown.as_ref().map(|shown| shown.stats)
     }
+    /// What the frame on screen left out or drew with less fidelity.
+    pub fn quality(&self) -> &Quality {
+        &self.quality
+    }
     /// Where `world` is drawn, relative to the viewport's top left corner, or
     /// `None` when it is out of view. It follows the frame on screen, so an
     /// element placed there stays on its point while the camera moves.
-    pub fn screen_position(&self, world: Vec3) -> Option<Point<Pixels>> {
-        let size = self.extent?.logical;
+    pub fn screen_position(&self, world: DVec3) -> Option<Point<Pixels>> {
+        let size = self.extent?.logical.as_dvec2();
         let camera = self
             .shown
             .as_ref()
             .map_or(self.camera, |shown| shown.camera);
-        let at = camera.project(world, size)?;
-        (at.cmpge(Vec2::ZERO).all() && at.cmple(size).all()).then(|| point(px(at.x), px(at.y)))
+        let at = camera.project(world, size)?.truncate();
+        (at.cmpge(DVec2::ZERO).all() && at.cmple(size).all())
+            .then(|| point(px(at.x as f32), px(at.y as f32)))
     }
     /// The element drawn at a position relative to the viewport's top left.
     pub fn pick_at(&self, position: Point<Pixels>) -> Option<Pick> {
-        self.pick(Vec2::new(position.x.into(), position.y.into()))
+        let at = DVec2::new(f32::from(position.x).into(), f32::from(position.y).into());
+        self.queries().pick(at)
     }
 
-    fn pick(&self, at: Vec2) -> Option<Pick> {
-        let (shown, ratio) = (self.shown.as_ref()?, self.extent?.ratio());
-        let at = (at * ratio).floor();
-        let radius = (PICK_RADIUS * ratio).round() as i32;
-        let hit = shown.picks.pick(at.x as i32, at.y as i32, radius)?;
-        Some(Pick {
-            layer: hit.layer,
-            index: hit.index,
-            position: shown.scene.layers().get(hit.layer)?.position(hit.index)?,
-        })
+    fn queries(&self) -> Queries<'_> {
+        Queries {
+            shown: self.shown.as_ref(),
+            extent: self.extent,
+            scene: &self.scene,
+        }
     }
 
-    fn move_camera(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Camera, Vec2)) {
+    fn size(&self) -> DVec2 {
+        self.extent
+            .map_or(DVec2::ONE, |extent| extent.logical.as_dvec2())
+    }
+
+    fn navigate(&mut self, action: &Action, cx: &mut Context<Self>) {
+        let queries = Queries {
+            shown: self.shown.as_ref(),
+            extent: self.extent,
+            scene: &self.scene,
+        };
+        if let Some(next) = self.controller.navigate(&self.camera, action, &queries) {
+            self.fit_pending = false;
+            self.move_camera(cx, |camera, _| *camera = next);
+        }
+    }
+
+    fn move_camera(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Camera, DVec2)) {
         let before = self.camera;
-        change(
-            &mut self.camera,
-            self.extent.map_or(Vec2::ONE, |extent| extent.logical),
-        );
+        let size = self.size();
+        change(&mut self.camera, size);
         if self.camera != before {
             cx.emit(ViewportEvent::CameraChanged(self.camera));
             self.invalidate(cx);
@@ -369,8 +522,12 @@ impl Viewport3d {
         }
         self.extent = extent;
         if std::mem::take(&mut self.fit_pending) {
-            self.camera.fit(self.scene.bounds(), logical);
-            cx.emit(ViewportEvent::CameraChanged(self.camera));
+            let bounds = self.scene.bounds();
+            if !bounds.is_empty() {
+                self.camera
+                    .fit(bounds.center(), bounds.radius(), logical.as_dvec2());
+                cx.emit(ViewportEvent::CameraChanged(self.camera));
+            }
         }
         self.invalidate(cx);
     }
@@ -513,6 +670,10 @@ impl Viewport3d {
             return;
         };
         self.pacer.record(&frame.stats);
+        if frame.quality != self.quality {
+            self.quality = frame.quality.clone();
+            cx.emit(ViewportEvent::QualityChanged(self.quality.clone()));
+        }
         let replaced = self.shown.replace(Shown {
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             picks: frame.picks,
@@ -546,168 +707,168 @@ impl Viewport3d {
         }
     }
 
-    /// The world point a zoom at `at` holds still: the surface drawn there,
-    /// or the point at the target's depth.
-    fn anchor(&self, at: Vec2, size: Vec2) -> Vec3 {
-        let drawn = self
-            .shown
-            .as_ref()
-            .zip(self.extent)
-            .and_then(|(shown, extent)| {
-                let ratio = extent.ratio();
-                let pixel = (at * ratio).floor();
-                let radius = (PICK_RADIUS * ratio).round() as i32;
-                let hit = shown.picks.pick(pixel.x as i32, pixel.y as i32, radius)?;
-                Some(shown.camera.projector(size).unproject(at, hit.depth))
-            });
-        drawn.unwrap_or_else(|| {
-            let projector = self.camera.projector(size);
-            projector.unproject(at, projector.target_depth())
-        })
-    }
-
-    fn mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        at: Vec2,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus, cx);
-        if event.button == MouseButton::Left && event.click_count == 2 {
-            if let Some(pick) = self.pick(at) {
-                self.move_camera(cx, |camera, _| camera.target = pick.position);
-            }
-            return;
+    fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
+        if let Some(at) = input.position() {
+            self.pointer = Some(at.as_vec2());
         }
-        let mode = match event.button {
-            MouseButton::Left if !event.modifiers.shift => DragMode::Orbit,
-            MouseButton::Left | MouseButton::Middle | MouseButton::Right => DragMode::Pan,
-            _ => return,
+        self.tool_cx.camera = self.camera;
+        self.tool_cx.size = self.size();
+        self.tool_cx.hover = self.hover;
+        let event = ToolEvent {
+            world: input.position().and_then(|at| self.queries().point_at(at)),
+            input: input.clone(),
+            time: self.clock.elapsed().as_secs_f64(),
         };
-        self.drag = Some(Drag {
-            mode,
-            button: event.button,
-            last: at,
-            travelled: 0.,
-        });
-    }
-
-    fn mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        at: Vec2,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.pointer = hovered.then_some(at);
-        let Some(drag) = &mut self.drag else {
-            let hover = if hovered { self.pick(at) } else { None };
+        let flow = self.tools.dispatch(&event, &mut self.tool_cx);
+        let routed = self.router.handle(
+            &input,
+            &self.preset.bindings,
+            self.classifier.as_ref(),
+            &self.preset.input,
+        );
+        if flow == Flow::Pass {
+            for action in routed {
+                self.act(action, cx);
+            }
+        }
+        if let ViewInput::Move { position, .. } = input
+            && !self.router.is_pressed()
+        {
+            let hover = self.queries().pick(position);
             if hover != self.hover {
                 self.hover = hover;
                 cx.emit(ViewportEvent::Hovered(hover));
             }
-            return;
-        };
-        if event.pressed_button != Some(drag.button) {
-            self.drag = None;
-            return;
         }
-        let (mode, delta) = (drag.mode, at - drag.last);
-        drag.last = at;
-        drag.travelled += delta.length();
-        self.move_camera(cx, |camera, size| match mode {
-            DragMode::Orbit => camera.orbit(Vec2::new(-delta.x, delta.y) * ORBIT_SPEED),
-            DragMode::Pan => camera.pan(delta, size),
-        });
     }
 
-    /// Returns whether a drag ended.
-    fn mouse_up(&mut self, event: &MouseUpEvent, at: Vec2, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.drag.take_if(|drag| drag.button == event.button) else {
-            return false;
-        };
-        if drag.button == MouseButton::Left
-            && drag.travelled < CLICK_SLOP
-            && let Some(pick) = self.pick(at)
-        {
-            cx.emit(ViewportEvent::Picked(pick));
+    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        match &*action.id {
+            actions::SELECT => {
+                if let Some(pick) = self.queries().pick(action.position) {
+                    cx.emit(ViewportEvent::Picked(pick));
+                }
+            }
+            id if self.controller.actions().contains(&id) => self.navigate(&action, cx),
+            _ if action.phase != Phase::Update => cx.emit(ViewportEvent::Action(action)),
+            _ => {}
         }
-        true
-    }
-
-    fn scroll(&mut self, event: &ScrollEvent, at: Vec2, cx: &mut Context<Self>) {
-        let lines = f32::from(event.delta.pixel_delta(px(WHEEL_LINE)).y) / WHEEL_LINE;
-        self.pointer = Some(at);
-        let size = self.extent.map_or(Vec2::ONE, |extent| extent.logical);
-        let anchor = self.anchor(at, size);
-        self.move_camera(cx, |camera, _| camera.zoom(ZOOM_STEP.powf(lines), anchor));
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
+        let command = self.preset.keymap.iter().find_map(|(id, keys)| {
+            keys.iter()
+                .any(|keys| same_stroke(keys, &event.keystroke))
+                .then(|| id.to_owned())
+        });
+        if let Some(id) = command
+            && self.run_command(&id, cx)
+        {
+            cx.stop_propagation();
             return;
         }
-        match event.keystroke.key.as_str() {
-            "f" => self.fit(cx),
-            "1" => self.look(StandardView::Front, cx),
-            "3" => self.look(StandardView::Right, cx),
-            "7" => self.look(StandardView::Top, cx),
-            "0" => self.look(StandardView::Isometric, cx),
-            "5" => self.set_projection(
-                match self.camera.projection {
-                    Projection::Perspective => Projection::Orthographic,
-                    Projection::Orthographic => Projection::Perspective,
-                },
-                cx,
-            ),
-            _ => return,
-        }
-        cx.stop_propagation();
+        self.handle(event.into(), cx);
+    }
+}
+
+/// Whether `keys`, one stroke in keystroke syntax, is `stroke`.
+fn same_stroke(keys: &str, stroke: &Keystroke) -> bool {
+    let host = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    };
+    let parsed = Keystroke::parse_with_os(keys, host).ok();
+    parsed.is_some_and(|parsed| parsed.key == stroke.key && parsed.modifiers == stroke.modifiers)
+}
+
+impl ViewInfo for Viewport3d {
+    /// Pixels per world unit in the middle of the frame.
+    fn zoom(&self) -> f64 {
+        self.units_per_pixel().map_or(1., f64::recip)
+    }
+    fn units_per_pixel(&self) -> Option<f64> {
+        let size = self.size();
+        let queries = self.queries();
+        let middle = queries
+            .point_at(size / 2.)
+            .or_else(|| queries.bounds().map(|[low, high]| (low + high) / 2.))?;
+        let depth = self.camera.depth(middle);
+        (depth > 0. || self.camera.projection == Projection::Orthographic)
+            .then(|| self.camera.pixels_per_unit(depth, size).recip())
+    }
+    fn quality(&self) -> Quality {
+        self.quality.clone()
     }
 }
 
 fn listen(view: &Entity<Viewport3d>, hitbox: &Hitbox, window: &mut Window) {
     let origin = hitbox.bounds.origin;
-    let local = move |position: Point<Pixels>| {
-        Vec2::new(
-            (position.x - origin.x).into(),
-            (position.y - origin.y).into(),
-        )
+    let relative = move |mut input: ViewInput, at: Point<Pixels>| {
+        let at = DVec2::new(
+            f32::from(at.x - origin.x).into(),
+            f32::from(at.y - origin.y).into(),
+        );
+        match &mut input {
+            ViewInput::Scroll(sample) => sample.position = at,
+            ViewInput::Pinch { position, .. }
+            | ViewInput::Down { position, .. }
+            | ViewInput::Move { position, .. }
+            | ViewInput::Up { position, .. } => *position = at,
+            _ => {}
+        }
+        input
     };
     let (target, area) = (view.clone(), hitbox.clone());
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase == DispatchPhase::Bubble && area.is_hovered(window) {
             window.capture_pointer(area.id);
+            let focus = target.read(cx).focus.clone();
+            window.focus(&focus, cx);
             target.update(cx, |this, cx| {
-                this.mouse_down(event, local(event.position), window, cx)
+                this.handle(relative(event.into(), event.position), cx)
             });
             cx.stop_propagation();
         }
     });
     let (target, area) = (view.clone(), hitbox.clone());
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-        if phase == DispatchPhase::Bubble {
-            let hovered = area.is_hovered(window);
+        let hovered = area.is_hovered(window);
+        if phase == DispatchPhase::Bubble && (hovered || target.read(cx).router.is_pressed()) {
             target.update(cx, |this, cx| {
-                this.mouse_move(event, local(event.position), hovered, cx)
+                this.handle(relative(event.into(), event.position), cx);
+                if !hovered {
+                    this.pointer = None;
+                }
             });
         }
     });
     let target = view.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-        let ended = phase == DispatchPhase::Bubble
-            && target.update(cx, |this, cx| {
-                this.mouse_up(event, local(event.position), cx)
+        if phase == DispatchPhase::Bubble && target.read(cx).router.is_pressed() {
+            target.update(cx, |this, cx| {
+                this.handle(relative(event.into(), event.position), cx)
             });
-        if ended {
             window.release_pointer();
         }
     });
     let (target, area) = (view.clone(), hitbox.clone());
     window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
         if phase == DispatchPhase::Bubble && area.should_handle_scroll(window) {
-            target.update(cx, |this, cx| this.scroll(event, local(event.position), cx));
+            target.update(cx, |this, cx| {
+                this.handle(relative(event.into(), event.position), cx)
+            });
+            cx.stop_propagation();
+        }
+    });
+    let (target, area) = (view.clone(), hitbox.clone());
+    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+        if phase == DispatchPhase::Bubble && area.is_hovered(window) {
+            target.update(cx, |this, cx| {
+                this.handle(relative(event.into(), event.position), cx)
+            });
             cx.stop_propagation();
         }
     });
@@ -743,6 +904,15 @@ impl Render for Viewport3d {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| this.handle(event.into(), cx)))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.handle(event.into(), cx)
+            }))
+            .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
+                if !this.run_command(&action.id, cx) {
+                    cx.propagate();
+                }
+            }))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -778,7 +948,7 @@ impl Render for Viewport3d {
 pub struct ViewportPane {
     view: Entity<Viewport3d>,
     children: Vec<AnyElement>,
-    anchored: Vec<(Vec3, AnyElement)>,
+    anchored: Vec<(DVec3, AnyElement)>,
 }
 
 impl ViewportPane {
@@ -791,7 +961,7 @@ impl ViewportPane {
     }
     /// Puts the top left corner of `element` where `world` is drawn, and
     /// leaves it out while that point is out of view.
-    pub fn anchor(mut self, world: Vec3, element: impl IntoElement) -> Self {
+    pub fn anchor(mut self, world: DVec3, element: impl IntoElement) -> Self {
         self.anchored.push((world, element.into_any_element()));
         self
     }
@@ -841,20 +1011,25 @@ impl RenderOnce for ViewportPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{Layer, PointCloud, PointStyle};
-    use graphite_ui::gpui_kit::{Modifiers, ScrollDelta, TestAppContext, VisualTestContext};
+    use crate::scene::{Layer, Mesh, MeshStyle, PointCloud, PointStyle};
+    use graphite_ui::gpui_kit::{
+        Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
+    };
     use std::cell::RefCell;
-    use std::f32::consts::FRAC_PI_2;
     use std::rc::Rc;
 
     type Events = Rc<RefCell<Vec<ViewportEvent>>>;
 
-    /// A plate of points a unit apart around the origin.
+    /// A plate of points a unit apart around the origin, over a surface.
     fn plate() -> Scene {
-        let points =
-            (-10..=10).flat_map(|x| (-10..=10).map(move |y| Vec3::new(x as f32, y as f32, 0.)));
-        let cloud = PointCloud::new(points.collect::<Vec<_>>());
-        Scene::new().with(Layer::points("plate", cloud, PointStyle::default()))
+        let points = (-10..=10)
+            .flat_map(|x| (-10..=10).map(move |y| DVec3::new(f64::from(x), f64::from(y), 0.)));
+        let cloud = PointCloud::from_world(&points.collect::<Vec<_>>());
+        let corner = DVec3::new(-10.5, -10.5, -0.01);
+        let floor = Mesh::grid(corner, DVec2::splat(21.), [2, 2], &[0.; 4]);
+        Scene::new()
+            .with(Layer::points("plate", cloud, PointStyle::default()))
+            .with(Layer::mesh("floor", floor, MeshStyle::default()))
     }
 
     fn settle(cx: &mut VisualTestContext) {
@@ -912,7 +1087,7 @@ mod tests {
         assert!(in_atlas(&images[0], cx));
         for step in 1..=6 {
             view.update(cx, |view, cx| {
-                view.move_camera(cx, |camera, _| camera.orbit(Vec2::new(0.1, 0.05)))
+                view.move_camera(cx, |camera, _| camera.eye.x += 0.1)
             });
             settle(cx);
             images.push(image(cx));
@@ -941,7 +1116,7 @@ mod tests {
         for (reading, starts) in [(0, true), (1, true), (IN_FLIGHT, false)] {
             let started = view.update(cx, |view, cx| {
                 view.reading += reading;
-                view.move_camera(cx, |camera, _| camera.orbit(Vec2::splat(0.1)));
+                view.move_camera(cx, |camera, _| camera.eye.y += 0.1);
                 let started = view.job.is_some();
                 view.reading -= reading;
                 view.resume(cx);
@@ -958,8 +1133,8 @@ mod tests {
     fn a_replaced_cloud_leaves_the_gpu(cx: &mut TestAppContext) {
         let (view, _, cx) = open(cx);
         let old = view.read_with(cx, |view, _| match &view.scene().layers()[0].content {
-            crate::scene::Content::Points { cloud, .. } => Arc::downgrade(cloud.shared_positions()),
-            crate::scene::Content::Lines { .. } => unreachable!("the plate is points"),
+            Content::Points { cloud, .. } => Arc::downgrade(cloud.shared_positions()),
+            _ => unreachable!("the plate is points"),
         });
         // The weak handle keeps the address from being reused by new data.
         let key = old.as_ptr().cast::<u8>() as usize;
@@ -977,87 +1152,90 @@ mod tests {
     fn pointer_wheel_and_keys_drive_the_camera(cx: &mut TestAppContext) {
         let (view, events, cx) = open(cx);
         let camera = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| *view.camera());
-        let on_screen = |world: Vec3, cx: &mut VisualTestContext| {
-            view.read_with(cx, |view, _| view.screen_position(world).expect("in view"))
+        let on_screen = |world: DVec3, cx: &mut VisualTestContext| {
+            let at = view.read_with(cx, |view, _| view.screen_position(world).expect("in view"));
+            DVec2::new(f32::from(at.x).into(), f32::from(at.y).into())
         };
+        let under = |at: DVec2, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.queries().point_at(at).expect("plate"))
+        };
+        let middle = view.read_with(cx, |view, _| view.size() / 2.);
         let none = Modifiers::default();
-        let shift = Modifiers {
-            shift: true,
-            ..none
-        };
+        let start = middle + DVec2::new(-60., 40.);
+        let at = |p: DVec2| point(px(p.x as f32), px(p.y as f32));
+        let (from, to) = (at(start), at(start + DVec2::new(50., -20.)));
         let drag = |button, modifiers, cx: &mut VisualTestContext| {
-            let (from, to) = (point(px(300.), px(300.)), point(px(350.), px(280.)));
             cx.simulate_mouse_down(from, button, modifiers);
             cx.simulate_mouse_move(to, button, modifiers);
             cx.simulate_mouse_up(to, button, modifiers);
             settle(cx);
         };
 
-        let fitted = camera(cx);
+        let orbit = Orbit::default();
+        let (fitted, pivot) = (camera(cx), under(start, cx));
         drag(MouseButton::Left, none, cx);
-        let orbited = camera(cx);
-        assert!((orbited.yaw - (fitted.yaw - 50. * ORBIT_SPEED)).abs() < 1e-5);
-        assert!((orbited.pitch - (fitted.pitch - 20. * ORBIT_SPEED)).abs() < 1e-5);
-        assert_eq!(orbited.target, fitted.target, "orbiting keeps the target");
+        let ((heading, elevation), turned) = (orbit.angles(&fitted), orbit.angles(&camera(cx)));
+        let rate = orbit.options.radians_per_pixel;
+        assert!((turned.0 - (heading - 50. * rate)).abs() < 1e-9);
+        assert!((turned.1 - (elevation - 20. * rate)).abs() < 1e-9);
+        assert!(
+            on_screen(pivot, cx).distance(start) < 0.5,
+            "it turns about the press"
+        );
 
-        for (button, modifiers) in [
-            (MouseButton::Right, none),
-            (MouseButton::Middle, none),
-            (MouseButton::Left, shift),
-        ] {
-            let before = camera(cx);
-            let held = on_screen(before.target, cx);
-            drag(button, modifiers, cx);
-            let (after, moved) = (camera(cx), on_screen(before.target, cx));
-            assert_eq!(
-                (after.yaw, after.pitch),
-                (before.yaw, before.pitch),
-                "{button:?} pans"
-            );
-            let travel = Vec2::new((moved.x - held.x).into(), (moved.y - held.y).into());
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let (before, grabbed) = (camera(cx), under(start, cx));
+            drag(button, none, cx);
+            let after = camera(cx);
+            assert_eq!(after.orientation, before.orientation, "{button:?} pans");
+            let travel = on_screen(grabbed, cx) - start;
             assert!(
-                travel.distance(Vec2::new(50., -20.)) < 0.5,
+                travel.distance(DVec2::new(50., -20.)) < 0.5,
                 "{button:?} moved {travel}"
             );
         }
 
         cx.simulate_keystrokes("7 f");
         settle(cx);
-        let top = camera(cx);
-        assert_eq!(
-            (top.pitch, top.target),
-            (FRAC_PI_2, Vec3::ZERO),
-            "7 looks down, F fits"
+        assert!(
+            camera(cx).forward().distance(DVec3::NEG_Z) < 1e-9,
+            "7 looks down"
         );
+        assert!(on_screen(DVec3::ZERO, cx).distance(middle) < 0.5, "F fits");
         cx.simulate_keystrokes("5");
         assert_eq!(camera(cx).projection, Projection::Orthographic);
         cx.simulate_keystrokes("5 1");
-        assert_eq!(
-            (camera(cx).projection, camera(cx).pitch),
-            (Projection::Perspective, 0.)
+        assert_eq!(camera(cx).projection, Projection::Perspective);
+        assert!(
+            camera(cx).forward().distance(DVec3::Y) < 1e-9,
+            "1 looks north"
         );
-        cx.simulate_keystrokes("7");
+        cx.simulate_keystrokes("7 f");
         settle(cx);
 
-        let corner = Vec3::new(4., 3., 0.);
+        let corner = DVec3::new(4., 3., 0.);
         let at = on_screen(corner, cx);
+        let position = point(px(at.x as f32), px(at.y as f32));
+        let distance = camera(cx).depth(corner);
         events.borrow_mut().clear();
-        cx.simulate_mouse_move(at, None, none);
+        cx.simulate_mouse_move(position, None, none);
         cx.simulate_event(ScrollEvent {
-            position: at,
+            position,
             delta: ScrollDelta::Lines(point(0., 1.)),
             ..ScrollEvent::default()
         });
         settle(cx);
-        assert!((camera(cx).distance - top.distance * ZOOM_STEP).abs() < 1e-3);
-        let held = on_screen(corner, cx);
-        let slip = Vec2::new((held.x - at.x).into(), (held.y - at.y).into()).length();
+        assert!((camera(cx).depth(corner) - distance / 1.2).abs() < 1e-6);
+        let slip = on_screen(corner, cx).distance(at);
         assert!(slip < 1., "the point under the cursor moved {slip} px");
 
+        let held = on_screen(corner, cx);
+        let held = point(px(held.x as f32), px(held.y as f32));
         cx.simulate_click(held, none);
+        let layer = view.read_with(cx, |view, _| view.scene().layers()[0].id);
         let pick = Pick {
-            layer: 0,
-            index: 14 * 21 + 13,
+            layer,
+            element: Element::Point(14 * 21 + 13),
             position: corner,
         };
         let found = |wanted: &ViewportEvent| events.borrow().contains(wanted);
@@ -1075,10 +1253,11 @@ mod tests {
             click_count: 2,
             first_mouse: false,
         });
-        assert_eq!(
-            camera(cx).target,
-            corner,
-            "a double-click orbits around the point"
+        cx.simulate_mouse_up(held, MouseButton::Left, none);
+        settle(cx);
+        assert!(
+            on_screen(corner, cx).distance(middle) < 0.5,
+            "a double click centres"
         );
     }
 }

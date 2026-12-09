@@ -138,6 +138,13 @@ texts! {
     ViewZoomIn, "view.zoom_in", "Zoom in";
     ViewZoomOut, "view.zoom_out", "Zoom out";
     ViewSnap, "view.snap", "Snap";
+    Viewport3dCpu, "viewport3d.cpu", "CPU rendering";
+    Viewport3dCpuTip, "viewport3d.cpu_tip", "Drawn on the CPU: {reason}.";
+    Viewport3dPoints, "viewport3d.points", "{drawn} of {points} points";
+    Viewport3dTriangles, "viewport3d.triangles", "{count} triangles";
+    Viewport3dPreview, "viewport3d.preview", "preview 1:{stride}";
+    Viewport3dMillis, "viewport3d.ms", "{ms} ms";
+    CanvasStats, "canvas.stats", "{items} items · {tiles} tiles · {labels} labels · {ms} ms";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

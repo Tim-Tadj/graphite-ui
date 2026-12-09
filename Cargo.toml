@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-media", "crates/graphite-ui-view"]
+members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-canvas", "crates/graphite-ui-media", "crates/graphite-ui-view"]
 
 [workspace.package]
 version = "0.1.1"
@@ -31,4 +31,23 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parki
 opt-level = 3
 
 [profile.release.package.graphite-ui-3d]
+opt-level = 3
+
+# Tiles are rasterised on the CPU, so the canvas and its rasteriser are always built for speed.
+[profile.dev.package.graphite-ui-canvas]
+opt-level = 3
+
+[profile.dev.package.vello_cpu]
+opt-level = 3
+
+[profile.dev.package.vello_common]
+opt-level = 3
+
+[profile.dev.package.fearless_simd]
+opt-level = 3
+
+[profile.dev.package.glifo]
+opt-level = 3
+
+[profile.dev.package.rstar]
 opt-level = 3
