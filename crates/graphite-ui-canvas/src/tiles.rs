@@ -12,6 +12,8 @@ pub(crate) struct TileGrid {
     pub scale: f64,
     pub rotation: f64,
     pub y_up: bool,
+    /// The y axis's scale relative to x.
+    pub aspect: f64,
     /// Device pixels per logical pixel.
     pub pixel: f64,
 }
@@ -23,14 +25,25 @@ impl TileGrid {
             scale: view.scale,
             rotation: view.rotation,
             y_up: view.y_up,
+            aspect: view.aspect,
             pixel,
+        }
+    }
+    /// The view's rotation as seen on screen, y down.
+    pub fn turn(&self) -> f64 {
+        if self.y_up {
+            -self.rotation
+        } else {
+            self.rotation
         }
     }
     /// World to device pixels about the world origin.
     pub fn linear(&self) -> DMat2 {
         let flip = if self.y_up { -1. } else { 1. };
         let k = self.scale * self.pixel;
-        DMat2::from_diagonal(DVec2::new(k, k * flip)) * DMat2::from_angle(self.rotation)
+        DMat2::from_diagonal(DVec2::new(1., flip))
+            * DMat2::from_angle(self.rotation)
+            * DMat2::from_diagonal(DVec2::new(k, k * self.aspect))
     }
     pub fn device(&self, world: DVec2) -> DVec2 {
         self.linear() * world
@@ -78,6 +91,7 @@ pub struct TileKey {
     pub(crate) set: u32,
     pub(crate) scale: u64,
     pub(crate) rotation: u64,
+    pub(crate) aspect: u64,
     pub(crate) pixel: u64,
     pub(crate) at: IVec2,
     pub(crate) revision: u64,
@@ -91,14 +105,19 @@ impl TileKey {
             set,
             scale: grid.scale.to_bits(),
             rotation: grid.rotation.to_bits(),
+            aspect: grid.aspect.to_bits(),
             pixel: grid.pixel.to_bits(),
             at,
             revision,
         }
     }
     /// The key without its revision: where on the grid it is.
-    pub(crate) fn place(&self) -> (u32, u64, u64, u64, IVec2) {
-        (self.set, self.scale, self.rotation, self.pixel, self.at)
+    pub(crate) fn place(&self) -> (u32, [u64; 4], IVec2) {
+        (
+            self.set,
+            [self.scale, self.rotation, self.aspect, self.pixel],
+            self.at,
+        )
     }
 }
 
@@ -144,12 +163,13 @@ impl Revisions {
 mod tests {
     use super::*;
 
-    fn grid(rotation: f64, y_up: bool) -> TileGrid {
+    fn grid(rotation: f64, y_up: bool, aspect: f64) -> TileGrid {
         TileGrid {
             size: 256,
             scale: 2.,
             rotation,
             y_up,
+            aspect,
             pixel: 1.5,
         }
     }
@@ -157,14 +177,21 @@ mod tests {
     #[test]
     fn tiles_map_world_to_screen_like_the_view() {
         let frame = DVec2::new(800., 600.);
-        for (rotation, y_up) in [(0., false), (0., true), (0.6, false), (-2.1, true)] {
+        for (rotation, y_up, aspect) in [
+            (0., false, 1.),
+            (0., true, 1.),
+            (0.6, false, 1.),
+            (-2.1, true, 1.),
+            (0.6, true, 0.1),
+        ] {
             let view = View2d {
                 center: DVec2::new(1e9 + 0.25, -3e8),
                 scale: 2.,
                 rotation,
                 y_up,
+                aspect,
             };
-            let grid = grid(rotation, y_up);
+            let grid = grid(rotation, y_up, aspect);
             let (stretch, offset) = grid.placement(&view, frame);
             for world in [view.center, view.center + DVec2::new(17.3, -40.1)] {
                 let device = grid.device(world) * stretch + offset;
@@ -186,7 +213,7 @@ mod tests {
                 );
             }
         }
-        let half = grid(0., false).placement(
+        let half = grid(0., false, 1.).placement(
             &View2d {
                 scale: 4.,
                 ..Default::default()

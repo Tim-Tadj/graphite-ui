@@ -1,4 +1,4 @@
-use crate::drawing::{Drawing, Op, Shape, is_level, text_on_screen};
+use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::linear_scale;
 use crate::paint::{Align, Baseline, Cap, Join, Length, Paint, Path, Seg, Stroke};
 use crate::text::{FontBytes, SystemText, TextEngine};
@@ -29,6 +29,9 @@ pub struct RasterJob {
     pub to_pixels: DAffine2,
     /// Device pixels per logical pixel, for sizes given in pixels.
     pub pixel: f64,
+    /// The view's rotation on screen: text keeps its angle to the screen
+    /// unless its style turns with the view.
+    pub turn: f64,
     pub layers: Vec<RasterLayer>,
     pub palette: Palette,
     /// The font of text that names none.
@@ -230,7 +233,7 @@ impl VelloCpu {
                     stroke,
                     transform,
                 } => {
-                    let full = job.to_pixels * drawing.transform(*transform);
+                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
                     ctx.set_transform(Affine::IDENTITY);
                     let path = bez(&shape.to_path(), &full);
                     if let Some(fill) = fill {
@@ -253,8 +256,9 @@ impl VelloCpu {
                     style,
                     transform,
                 } => {
-                    let item = drawing.transform(*transform);
-                    let (angle, size) = text_on_screen(style, &item, &job.to_pixels, job.pixel);
+                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
+                    let (angle, size) =
+                        drawing.text_on_screen(style, *transform, &full, job.turn, job.pixel);
                     let logical = size / job.pixel;
                     if logical < 1.
                         || (job.native_text && is_level(angle) && logical >= job.legibility)
@@ -265,7 +269,7 @@ impl VelloCpu {
                     let Some(shaped) = self.text.shape(text, Some(family), size) else {
                         continue;
                     };
-                    let anchor = job.to_pixels.transform_point2(item.transform_point2(*at));
+                    let anchor = full.transform_point2(*at);
                     let place = Affine::translate((anchor.x, anchor.y)) * Affine::rotate(angle);
                     let origin = text_origin(
                         style.align,
@@ -302,7 +306,7 @@ impl VelloCpu {
                         .fill_glyphs(glyphs);
                 }
                 Op::Clip { rect, transform } => {
-                    let full = job.to_pixels * drawing.transform(*transform);
+                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
                     ctx.set_transform(Affine::IDENTITY);
                     let outline = Shape::Rect {
                         rect: *rect,
@@ -341,6 +345,7 @@ mod tests {
             height: 16,
             to_pixels,
             pixel: 1.,
+            turn: 0.,
             layers: vec![RasterLayer {
                 opacity: 1.,
                 drawings: vec![Arc::new(drawing)],

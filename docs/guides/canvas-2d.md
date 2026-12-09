@@ -65,14 +65,17 @@ raster layers share one set of tiles.
 
 A `Paint` is a theme `Token` (optionally `Faded`) or your colour, so content
 follows the theme. Widths and text sizes are a `Length`: `Pixels`, constant
-at any zoom, or `World` units. A `TextStyle` has a size, paint, `Align`,
-`Baseline`, angle, `upright` and a priority. Text that is level on screen is
-drawn by GPUI as a label, culled by collision (higher priority wins) and
-capped at `LodPolicy::max_labels`; rotated text, and text in a rotated view,
-is drawn into the tiles by the `TextEngine`. Text below the legibility size
-becomes a bar, and under a pixel it is left out.
+at any zoom, or `World` units. `Painter::push_pixels` draws markers, pins and
+handles in pixels about a world point, the same size at any zoom. A
+`TextStyle` has a size, paint, `Align`, `Baseline`, angle, `upright`,
+`turns_with_view` and a priority. Text keeps its angle to the screen as the
+view turns, so level text stays level and is drawn by GPUI as a label,
+culled by collision (higher priority wins) and capped at
+`LodPolicy::max_labels`, above its own tile set. Text at an angle is drawn
+into the tiles by the `TextEngine`; below the legibility size it becomes a
+bar, and under a pixel it is left out.
 
-![The same canvas in a rotated view, labels drawn in the tiles](../images/canvas-rotated-light.png)
+![The same canvas in a rotated view, labels kept level](../images/canvas-rotated-light.png)
 
 ## Input, tools and selection
 
@@ -80,7 +83,7 @@ Input goes to the `ToolStack` first (`SelectTool` by default: click, Ctrl and
 Shift click, drag a box on empty space), then to the preset's bindings and
 the `PanZoom2d` controller. The default preset zooms with the wheel about the
 pointer, pans with the middle button or Space and drag, and pans and pinches
-on a touchpad; change any binding, or install a `map` or `image` preset.
+on a touchpad; change any binding, or install a `design`, `map`, `plot` or `image` preset.
 Register the view commands so their shortcuts work:
 
 ```rust
@@ -93,13 +96,17 @@ cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| match event {
 ```
 
 `fit`, `fit_items`, `fit_rect` and `zoom_to` ease the view; `set_view` jumps.
+For plots, `View2d::aspect` zooms the y axis apart from x (`zoom_axes_about`).
+A pan binding with glide coasts after release, unless reduced motion is on.
 `world_to_screen` and `screen_to_world` are exact inverses at any rotation.
 
 ## Rendering and statistics
 
 Tiles are 512 device pixels by default, keyed by scale, rotation and the
 revision of the newest change that touched them. A pan reuses them; while
-zooming, tiles of the last scale are stretched until the view rests. Tiles
+zooming, tiles of the last scale are stretched, and while turning a preview
+of the whole view is drawn, until the view rests. Native layers that hold
+angled text or rotated clips are drawn as cached sprites by the rasteriser. Tiles
 load through the view core's `SourceCache` under a memory budget, nearest the
 pointer first. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
 and pending, plan, raster and paint times), `CanvasOptions::stats` shows them

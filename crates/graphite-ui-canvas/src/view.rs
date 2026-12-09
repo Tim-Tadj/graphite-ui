@@ -1,16 +1,17 @@
 //! The canvas entity: layers, view and input; it plans frames, keeps tiles
 //! rasterising off the UI thread and paints tiles, native layers, labels
 //! and the interactive layer.
+use crate::drawing::Drawing;
 use crate::geom::WorldRect;
 use crate::layer::{CanvasLayer, DrawQuery, DrawSink, LayerCache, LayerId, LayerProps};
-use crate::native::{self, Painting};
+use crate::native::{self, Batch, Painting};
 use crate::paint::{Paint, Token};
-use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, plan};
+use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
-use crate::tiles::{Revisions, TileKey};
+use crate::tiles::{Revisions, TileGrid, TileKey};
 use crate::tools::SelectTool;
-use glam::{DVec2, IVec2};
+use glam::{DAffine2, DVec2, IVec2};
 use graphite_ui::RunCommand;
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::{
@@ -24,12 +25,12 @@ use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, Palette, palette};
 use graphite_ui_view::{
-    Action, CachePolicy, CameraController, DefaultClassifier, DeviceClassifier, Flow, InputPreset,
-    InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality, SelectOp, SourceCache, ToolEvent,
-    ToolStack, Transition, View2d, ViewInfo, ViewInput, actions, easing,
+    Action, CachePolicy, CameraController, Cancel, DefaultClassifier, DeviceClassifier, Flow,
+    Inertia, InputPreset, InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality, SelectOp,
+    SourceCache, ToolEvent, ToolStack, Transition, View2d, ViewInfo, ViewInput, actions, easing,
 };
 use image::RgbaImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ const TILE_OVERHANG: f64 = 64.;
 /// While zooming, tiles of the last scale are stretched up to this ratio
 /// before new ones are drawn.
 const STRETCH_LIMIT: f64 = 2.;
+/// Device pixels of the whole-view preview drawn while the view turns.
+const PREVIEW_PIXELS: f64 = (1 << 20) as f64;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -99,6 +102,25 @@ impl CanvasOptions {
 /// A loaded tile: its image, or nothing when the tile is empty.
 type TileImage = Option<Arc<RenderImage>>;
 
+/// A tile set drawn whole for one view, shown while the view turns.
+struct Preview {
+    view: View2d,
+    size: DVec2,
+    image: Option<Arc<RenderImage>>,
+}
+
+/// A native drawing GPUI cannot draw, rasterised for one placement.
+struct Sprite {
+    /// Held so that its address, the key, is not reused.
+    _drawing: Arc<Drawing>,
+    /// Logical pixels within the canvas.
+    rect: WorldRect,
+    image: Arc<RenderImage>,
+    used: bool,
+}
+
+type SpriteKey = (usize, [u64; 6], u32);
+
 pub struct CanvasView {
     state: CanvasState,
     tools: ToolStack<Space2d>,
@@ -113,13 +135,19 @@ pub struct CanvasView {
     next_layer: u32,
     tiles: SourceCache<TileKey, TileImage>,
     /// The newest tile loaded at each place, shown while a newer one draws.
-    latest: HashMap<(u32, u64, u64, u64, IVec2), TileKey>,
+    latest: HashMap<(u32, [u64; 4], IVec2), TileKey>,
     /// Images given to GPUI, so evicted ones leave its atlas.
     painted: HashMap<TileKey, Arc<RenderImage>>,
     retired: Vec<Arc<RenderImage>>,
     revisions: Revisions,
-    raster_scale: f64,
+    raster: RasterPose,
     rest: Option<Task<()>>,
+    previews: HashMap<u32, Preview>,
+    previewing: HashSet<u32>,
+    sprites: HashMap<SpriteKey, Sprite>,
+    inertia: Inertia,
+    /// The time of the last glide step, while the view glides.
+    glide: Option<f64>,
     plan: Option<Plan>,
     pixel: f64,
     palette: Palette,
@@ -182,8 +210,13 @@ impl CanvasView {
             painted: HashMap::new(),
             retired: Vec::new(),
             revisions: Revisions::default(),
-            raster_scale: 1.,
+            raster: RasterPose::of(&View2d::default()),
             rest: None,
+            previews: HashMap::new(),
+            previewing: HashSet::new(),
+            sprites: HashMap::new(),
+            inertia: Inertia::default(),
+            glide: None,
             plan: None,
             pixel: 1.,
             palette: palette(),
@@ -211,7 +244,7 @@ impl CanvasView {
     }
     pub fn with_view(mut self, view: View2d) -> Self {
         self.state.view = view;
-        self.raster_scale = view.scale;
+        self.raster = RasterPose::of(&view);
         self.fit_pending = false;
         self
     }
@@ -431,6 +464,13 @@ impl CanvasView {
         self.latest.clear();
         self.retired
             .extend(self.painted.drain().map(|(_, image)| image));
+        self.retired.extend(
+            self.previews
+                .drain()
+                .filter_map(|(_, preview)| preview.image),
+        );
+        self.retired
+            .extend(self.sprites.drain().map(|(_, sprite)| sprite.image));
         self.plan = None;
     }
     /// Turns what layers changed into tile revisions.
@@ -462,27 +502,34 @@ impl CanvasView {
             return;
         }
         self.state.view = view;
-        let ratio = view.scale / self.raster_scale;
-        if view.rotation != before.rotation
-            || !(1. / STRETCH_LIMIT..=STRETCH_LIMIT).contains(&ratio)
-        {
-            self.raster_scale = view.scale;
-        }
-        if view.scale != self.raster_scale {
-            let delay = Duration::from_secs_f64(self.options.rest_ms.max(0.) / 1e3);
-            self.rest = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(delay).await;
-                this.update(cx, |this, cx| {
-                    this.raster_scale = this.state.view.scale;
-                    this.plan = None;
-                    cx.notify();
-                })
-                .ok();
-            }));
-        }
+        self.follow_raster(cx);
         self.plan = None;
         self.state.emit(CanvasEvent::ViewChanged(view));
         self.flush(cx);
+    }
+
+    /// Keeps the tiles' pose within reach of the view: a zoom stretches tiles
+    /// up to a limit, a turn shows previews; at rest tiles take the exact pose.
+    fn follow_raster(&mut self, cx: &mut Context<Self>) {
+        let view = self.state.view;
+        let ratio = view.scale / self.raster.scale;
+        if !(1. / STRETCH_LIMIT..=STRETCH_LIMIT).contains(&ratio) {
+            self.raster.scale = view.scale;
+        }
+        if self.raster == RasterPose::of(&view) {
+            self.rest = None;
+            return;
+        }
+        let delay = Duration::from_secs_f64(self.options.rest_ms.max(0.) / 1e3);
+        self.rest = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.raster = RasterPose::of(&this.state.view);
+                this.plan = None;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Emits what tools and the state queued and repaints when needed.
@@ -509,6 +556,10 @@ impl CanvasView {
 
     fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
         self.transition = None;
+        if matches!(input, ViewInput::Down { .. } | ViewInput::Scroll(_)) {
+            self.glide = None;
+            self.inertia.stop();
+        }
         if let Some(at) = input.position() {
             self.pointer = Some(at);
         }
@@ -551,6 +602,22 @@ impl CanvasView {
                         }
                     }
                     actions::SNAP_OFF | actions::TOGGLE_SNAP => {}
+                    actions::PAN if action.params.glide => {
+                        let now = self.now();
+                        match action.phase {
+                            Phase::Begin => self.inertia.stop(),
+                            Phase::Update => self.inertia.track(now, action.delta),
+                            Phase::End
+                                if !graphite_ui::motion::reduced(cx)
+                                    && self.inertia.release(now, &self.preset.nav) =>
+                            {
+                                self.glide = Some(now);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                        self.navigate(&action, cx);
+                    }
                     id if self.controller.actions().contains(&id) => self.navigate(&action, cx),
                     _ => self
                         .state
@@ -599,7 +666,7 @@ impl CanvasView {
                     let mut view = self.state.view;
                     view.fit([bounds.min, bounds.max], self.state.size, &self.preset.nav);
                     self.state.view = self.constraint.constrain(view, self.state.size);
-                    self.raster_scale = self.state.view.scale;
+                    self.raster = RasterPose::of(&self.state.view);
                 }
             }
         }
@@ -612,7 +679,7 @@ impl CanvasView {
                     size: self.state.size,
                     pixel: self.pixel,
                 },
-                raster_scale: self.raster_scale,
+                raster: self.raster,
                 tile_size: self.options.tile_size,
                 revisions: &self.revisions,
                 lod: &self.options.lod,
@@ -622,6 +689,8 @@ impl CanvasView {
             let mut stats = made.stats;
             stats.plan_ms = start.elapsed().as_secs_f64() * 1e3;
             stats.tiles_uploaded = self.stats.tiles_uploaded;
+            stats.items_drawn = self.stats.items_drawn;
+            stats.items_dropped = self.stats.items_dropped;
             stats.raster_ms = self.stats.raster_ms;
             self.stats = stats;
             self.quality = made.quality.clone();
@@ -638,8 +707,15 @@ impl CanvasView {
             .copied()
             .collect();
         let now = self.now();
-        for load in self.tiles.plan(&wanted, now) {
+        let loads = self.tiles.plan(&wanted, now);
+        if !loads.is_empty() {
+            (self.stats.items_drawn, self.stats.items_dropped) = (0, 0);
+        }
+        for load in loads {
             self.start_tile(load, cx);
+        }
+        if self.plan.as_ref().is_some_and(|p| p.preview) {
+            self.start_previews(cx);
         }
         let evicted: Vec<TileKey> = self
             .painted
@@ -669,26 +745,8 @@ impl CanvasView {
         let region = grid
             .tile_bounds(load.key.at)
             .inflate(TILE_OVERHANG / grid.scale);
-        let mut raster_layers = Vec::new();
-        for &index in layers {
-            let entry = &self.state.layers[index];
-            let mut sink = DrawSink::default();
-            let query = DrawQuery {
-                region,
-                pixels_per_unit: grid.scale,
-                lod: &self.options.lod,
-                texts_only: false,
-            };
-            entry.layer.draw(&query, &mut sink);
-            self.stats.items_drawn += sink.len();
-            self.stats.items_dropped += sink.dropped;
-            if !sink.is_empty() {
-                raster_layers.push(RasterLayer {
-                    opacity: entry.props.opacity,
-                    drawings: sink.drawings,
-                });
-            }
-        }
+        let layers = layers.clone();
+        let raster_layers = self.raster_layers(&layers, region, grid.scale);
         let key = load.key;
         if raster_layers.is_empty() {
             self.tiles.finish(&key, Ok((None, 0)), self.now());
@@ -700,6 +758,7 @@ impl CanvasView {
             height: grid.size,
             to_pixels: grid.tile_transform(key.at),
             pixel: grid.pixel,
+            turn: grid.turn(),
             layers: raster_layers,
             palette: self.palette,
             family: theme::ui_family(),
@@ -721,6 +780,199 @@ impl CanvasView {
         .detach();
     }
 
+    /// The drawings of a tile set's layers over `region`, as the rasteriser takes them.
+    fn raster_layers(&mut self, layers: &[usize], region: WorldRect, ppu: f64) -> Vec<RasterLayer> {
+        let mut raster_layers = Vec::new();
+        for &index in layers {
+            let entry = &self.state.layers[index];
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region,
+                pixels_per_unit: ppu,
+                lod: &self.options.lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+            };
+            entry.layer.draw(&query, &mut sink);
+            self.stats.items_drawn += sink.len();
+            self.stats.items_dropped += sink.dropped;
+            if !sink.is_empty() {
+                raster_layers.push(RasterLayer {
+                    opacity: entry.props.opacity,
+                    drawings: sink.drawings,
+                });
+            }
+        }
+        raster_layers
+    }
+
+    fn job(&self, width: u32, height: u32, to_pixels: DAffine2, pixel: f64) -> RasterJob {
+        RasterJob {
+            width,
+            height,
+            to_pixels,
+            pixel,
+            turn: self.state.view.screen_turn(),
+            layers: Vec::new(),
+            palette: self.palette,
+            family: theme::ui_family(),
+            native_text: true,
+            legibility: self.options.lod.legibility_pixels,
+        }
+    }
+
+    /// Draws each tile set whole for the current view, while it turns.
+    fn start_previews(&mut self, cx: &mut Context<Self>) {
+        let (view, size) = (self.state.view, self.state.size);
+        let sets: Vec<(u32, Vec<usize>)> = self
+            .plan
+            .iter()
+            .flat_map(|plan| &plan.bands)
+            .filter_map(|band| match band {
+                Band::Tiles { set, layers, .. } => Some((*set, layers.clone())),
+                Band::Native { .. } => None,
+            })
+            .filter(|(set, _)| {
+                !self.previewing.contains(set)
+                    && !self
+                        .previews
+                        .get(set)
+                        .is_some_and(|p| p.view == view && p.size == size)
+            })
+            .collect();
+        if sets.is_empty() {
+            return;
+        }
+        let q = self
+            .pixel
+            .min((PREVIEW_PIXELS / (size.x * size.y)).sqrt())
+            .max(0.05);
+        let pixels = (size * q).ceil().min(DVec2::splat(f64::from(u16::MAX)));
+        let to_pixels = DAffine2::from_scale(DVec2::splat(q)) * view_transform(&view, size);
+        let visible = Frame {
+            view,
+            size,
+            pixel: self.pixel,
+        }
+        .visible()
+        .inflate(TILE_OVERHANG / view.scale);
+        for (set, layers) in sets {
+            let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
+            job.layers = self.raster_layers(&layers, visible, view.scale);
+            self.previewing.insert(set);
+            let rasterizer = self.rasterizer.clone();
+            let work = cx.background_spawn(async move {
+                if job.layers.is_empty() {
+                    return None;
+                }
+                rasterizer.rasterize(&job, &Cancel::default())
+            });
+            cx.spawn(async move |this, cx| {
+                let pixels = work.await;
+                this.update(cx, |this, cx| {
+                    this.previewing.remove(&set);
+                    let image = pixels.and_then(image_of);
+                    let old = this.previews.insert(set, Preview { view, size, image });
+                    this.retired.extend(old.and_then(|p| p.image));
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Rasterises a native drawing GPUI cannot draw and paints it; the
+    /// sprite is kept while the drawing and its placement stay the same.
+    fn paint_sprite(
+        &mut self,
+        drawing: &Arc<Drawing>,
+        painting: &Painting,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        let to_screen = painting.to_screen;
+        let mut margin: f64 = 16.;
+        for (text, _, style, index) in drawing.texts() {
+            let full = drawing.to_output(index, &to_screen, 1.);
+            let (_, size) = drawing.text_on_screen(style, index, &full, painting.turn, 1.);
+            margin = margin.max(size * (text.chars().count() as f64 * 0.7 + 1.));
+        }
+        let frame = WorldRect::new(DVec2::ZERO, self.state.size);
+        let rect = drawing
+            .bounds()
+            .transform(&to_screen)
+            .inflate(margin)
+            .intersect(frame);
+        if rect.is_empty() {
+            return;
+        }
+        let mut linear = [0; 6];
+        for (slot, value) in linear.iter_mut().zip(to_screen.to_cols_array()) {
+            *slot = value.to_bits();
+        }
+        let key = (
+            Arc::as_ptr(drawing) as usize,
+            linear,
+            painting.opacity.to_bits(),
+        );
+        if !self.sprites.contains_key(&key) {
+            let p = self.pixel;
+            let (low, high) = ((rect.min * p).floor(), (rect.max * p).ceil());
+            let size = (high - low).max(DVec2::ONE);
+            let to_pixels = DAffine2::from_translation(-low)
+                * DAffine2::from_scale(DVec2::splat(p))
+                * to_screen;
+            let mut job = self.job(size.x as u32, size.y as u32, to_pixels, p);
+            job.turn = painting.turn;
+            job.native_text = false;
+            job.layers = vec![RasterLayer {
+                opacity: painting.opacity,
+                drawings: vec![drawing.clone()],
+            }];
+            let Some(image) = self
+                .rasterizer
+                .rasterize(&job, &Cancel::default())
+                .and_then(image_of)
+            else {
+                return;
+            };
+            self.stats.sprites += 1;
+            self.sprites.insert(
+                key,
+                Sprite {
+                    _drawing: drawing.clone(),
+                    rect: WorldRect::new(low / p, (low + size) / p),
+                    image,
+                    used: false,
+                },
+            );
+        }
+        let Some(sprite) = self.sprites.get_mut(&key) else {
+            return;
+        };
+        sprite.used = true;
+        let at = sprite.rect.min;
+        let extent = sprite.rect.size();
+        let place = Bounds::new(
+            point(
+                bounds.origin.x + px(at.x as f32),
+                bounds.origin.y + px(at.y as f32),
+            ),
+            size(px(extent.x as f32), px(extent.y as f32)),
+        );
+        window
+            .paint_image(
+                place,
+                place,
+                Corners::default(),
+                sprite.image.clone(),
+                0,
+                false,
+            )
+            .ok();
+    }
+
     fn finish_tile(
         &mut self,
         key: TileKey,
@@ -734,10 +986,9 @@ impl CanvasView {
             return;
         };
         let bytes = pixels.bgra.len();
-        let Some(image) = RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra) else {
+        let Some(image) = image_of(pixels) else {
             return;
         };
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
         self.tiles.finish(&key, Ok((Some(image), bytes)), now);
         if self.tiles.get(&key).is_some() {
             self.latest.insert(key.place(), key);
@@ -759,16 +1010,52 @@ impl CanvasView {
         let palette = self.palette;
         let painting = |opacity| Painting {
             to_screen: plan.to_screen,
+            turn: plan.turn,
             origin: bounds.origin,
             palette: &palette,
             opacity,
         };
-        let (mut drawn, mut stretched, mut pending, mut uploaded) = (0, 0, 0, 0);
+        let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
+        self.stats.sprites = 0;
         let side = f64::from(plan.grid.size);
+        let image_at = |rect: WorldRect| {
+            Bounds::new(
+                point(
+                    bounds.origin.x + px(rect.min.x as f32),
+                    bounds.origin.y + px(rect.min.y as f32),
+                ),
+                size(px(rect.size().x as f32), px(rect.size().y as f32)),
+            )
+        };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for band in &plan.bands {
+            for (index, band) in plan.bands.iter().enumerate() {
                 match band {
-                    Band::Tiles { keys, .. } => {
+                    Band::Tiles { set, keys, .. } => {
+                        let missing = keys.iter().any(|key| self.tiles.get(key).is_none());
+                        let preview = self.previews.get(set).filter(|p| {
+                            p.size == self.state.size
+                                && (plan.preview || (missing && p.view == self.state.view))
+                        });
+                        if let Some(Preview {
+                            image: Some(image), ..
+                        }) = preview
+                        {
+                            let frame = image_at(WorldRect::new(DVec2::ZERO, self.state.size));
+                            if window
+                                .paint_image(
+                                    frame,
+                                    frame,
+                                    Corners::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                )
+                                .is_ok()
+                            {
+                                previews += 1;
+                            }
+                        }
+                        pending += usize::from(plan.preview && preview.is_none());
                         for key in keys {
                             let exact = self.tiles.get(key);
                             let shown = exact.or_else(|| {
@@ -784,14 +1071,8 @@ impl CanvasView {
                                     + plan.offset;
                                 device.round() / self.pixel
                             };
-                            let (low, high) = (corner(IVec2::ZERO), corner(IVec2::ONE));
-                            let tile = Bounds::new(
-                                point(
-                                    bounds.origin.x + px(low.x as f32),
-                                    bounds.origin.y + px(low.y as f32),
-                                ),
-                                size(px((high.x - low.x) as f32), px((high.y - low.y) as f32)),
-                            );
+                            let tile =
+                                image_at(WorldRect::new(corner(IVec2::ZERO), corner(IVec2::ONE)));
                             if window
                                 .paint_image(
                                     tile,
@@ -816,25 +1097,46 @@ impl CanvasView {
                                 self.painted.insert(key, image.clone());
                             }
                         }
+                        // A tile set's labels sit above it and below what follows.
+                        for label in plan.labels.iter().filter(|l| l.band == index) {
+                            native::paint_label(label, &painting(1.), window, cx);
+                        }
                     }
                     Band::Native { layer, drawings } => {
-                        let opacity = self.state.layers[*layer].props.opacity;
-                        for drawing in drawings {
-                            native::paint_drawing(drawing, &painting(opacity), window, cx);
-                        }
+                        let painting = painting(self.state.layers[*layer].props.opacity);
+                        window.paint_layer(bounds, |window| {
+                            let mut batch = Batch::new();
+                            for drawing in drawings {
+                                if native::needs_sprite(drawing, &painting) {
+                                    self.paint_sprite(drawing, &painting, bounds, window);
+                                } else {
+                                    native::paint_drawing(
+                                        drawing, &painting, &mut batch, window, cx,
+                                    );
+                                }
+                            }
+                            batch.finish(window);
+                        });
                     }
                 }
             }
-            for label in &plan.labels {
-                native::paint_label(label, &painting(1.), window, cx);
-            }
             self.paint_interactive(&painting(1.), window, cx);
         });
+        let unused: Vec<SpriteKey> = self
+            .sprites
+            .iter_mut()
+            .filter_map(|(key, sprite)| (!std::mem::take(&mut sprite.used)).then_some(*key))
+            .collect();
+        for key in unused {
+            self.retired
+                .extend(self.sprites.remove(&key).map(|s| s.image));
+        }
         self.plan = Some(plan);
         self.stats.tiles_drawn = drawn;
         self.stats.tiles_stretched = stretched;
         self.stats.tiles_pending = pending;
         self.stats.tiles_uploaded += uploaded;
+        self.stats.previews = previews;
         self.stats.paint_ms = start.elapsed().as_secs_f64() * 1e3;
     }
 
@@ -859,7 +1161,9 @@ impl CanvasView {
             outline(hover.key(), p.border_strong, 1., window);
         }
         if let Some(overlay) = &self.state.overlay {
-            native::paint_drawing(overlay, painting, window, cx);
+            let mut batch = Batch::new();
+            native::paint_drawing(overlay, painting, &mut batch, window, cx);
+            batch.finish(window);
         }
     }
 
@@ -902,6 +1206,17 @@ impl ViewInfo for CanvasView {
     fn stats(&self) -> Vec<(SharedString, SharedString)> {
         vec![(SharedString::default(), self.stats_line())]
     }
+}
+
+/// World to the canvas's logical pixels for `view`.
+fn view_transform(view: &View2d, size: DVec2) -> DAffine2 {
+    let linear = TileGrid::for_view(view, 1, 1.).linear();
+    DAffine2::from_mat2_translation(linear, size / 2. - linear * view.center)
+}
+
+fn image_of(pixels: TilePixels) -> Option<Arc<RenderImage>> {
+    let image = RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
 fn listen(view: &Entity<CanvasView>, hitbox: &Hitbox, window: &mut Window) {
@@ -995,13 +1310,29 @@ impl Render for CanvasView {
             let view = self.constraint.constrain(view, self.state.size);
             if view != self.state.view {
                 self.state.view = view;
-                self.raster_scale = if done { view.scale } else { self.raster_scale };
-                let ratio = view.scale / self.raster_scale;
-                if !(1. / STRETCH_LIMIT..=STRETCH_LIMIT).contains(&ratio) {
-                    self.raster_scale = view.scale;
+                if done {
+                    self.raster = RasterPose::of(&view);
+                } else {
+                    self.follow_raster(cx);
                 }
                 self.plan = None;
                 cx.emit(CanvasEvent::ViewChanged(view));
+            }
+        }
+        if let Some(last) = self.glide {
+            let now = self.now();
+            match self.inertia.step(now - last, &self.preset.nav) {
+                Some(delta) if !graphite_ui::motion::reduced(cx) => {
+                    self.glide = Some(now);
+                    let mut next = self.state.view;
+                    next.pan(delta);
+                    self.apply_view(next, cx);
+                    window.request_animation_frame();
+                }
+                _ => {
+                    self.glide = None;
+                    self.inertia.stop();
+                }
             }
         }
         let (sized, painted) = (cx.entity(), cx.entity());

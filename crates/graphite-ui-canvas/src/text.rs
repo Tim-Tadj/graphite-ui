@@ -28,8 +28,8 @@ pub trait TextEngine: Send + Sync {
     fn shape(&self, text: &str, family: Option<&str>, size: f64) -> Option<ShapedText>;
 }
 
-/// The default engine: installed fonts, fonts the application registers,
-/// one glyph per character with the font's advances.
+/// The default engine: installed fonts and fonts the application registers,
+/// shaped with kerning and ligatures.
 #[derive(Default)]
 pub struct SystemText {
     database: OnceLock<fontdb::Database>,
@@ -48,6 +48,13 @@ impl SystemText {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::new(data));
+    }
+
+    /// Whether a family of that name is installed or registered.
+    pub fn has_family(&self, name: &str) -> bool {
+        self.database()
+            .faces()
+            .any(|face| face.families.iter().any(|(family, _)| family == name))
     }
 
     fn database(&self) -> &fontdb::Database {
@@ -96,16 +103,20 @@ impl SystemText {
 impl TextEngine for SystemText {
     fn shape(&self, text: &str, family: Option<&str>, size: f64) -> Option<ShapedText> {
         let font = self.font(family)?;
-        let face = ttf_parser::Face::parse(&font.data, font.index).ok()?;
+        let face = rustybuzz::Face::from_slice(&font.data, font.index)?;
         let unit = size / f64::from(face.units_per_em());
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        let shaped = rustybuzz::shape(&face, &[], buffer);
         let mut pen = 0.;
-        let glyphs = text
-            .chars()
-            .map(|c| {
-                let id = face.glyph_index(c).unwrap_or(ttf_parser::GlyphId(0));
-                let at = pen;
-                pen += f64::from(face.glyph_hor_advance(id).unwrap_or(0)) * unit;
-                (u32::from(id.0), at)
+        let glyphs = shaped
+            .glyph_infos()
+            .iter()
+            .zip(shaped.glyph_positions())
+            .map(|(info, position)| {
+                let at = pen + f64::from(position.x_offset) * unit;
+                pen += f64::from(position.x_advance) * unit;
+                (info.glyph_id, at)
             })
             .collect();
         Some(ShapedText {
@@ -116,5 +127,25 @@ impl TextEngine for SystemText {
             descent: -f64::from(face.descender()) * unit,
             font,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaping_kerns_pairs() {
+        let text = SystemText::new();
+        let Some(pair) = text.shape("AV", None, 100.) else {
+            return;
+        };
+        let apart = |s: &str| text.shape(s, None, 100.).map_or(0., |t| t.width);
+        assert!(
+            pair.width < apart("A") + apart("V"),
+            "AV is kerned: {} vs {}",
+            pair.width,
+            apart("A") + apart("V")
+        );
     }
 }

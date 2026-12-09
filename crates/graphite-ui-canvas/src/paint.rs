@@ -201,6 +201,10 @@ pub struct TextStyle {
     pub angle: f64,
     /// Kept level on screen whatever the angle of the view or the item.
     pub upright: bool,
+    /// Turns with a rotated view. By default text keeps its angle to the
+    /// screen as the view turns, so level labels stay level and are drawn
+    /// by GPUI.
+    pub turns_with_view: bool,
     /// `None` is the theme's interface font.
     pub family: Option<SharedString>,
     /// Where labels collide, the higher priority is kept.
@@ -216,6 +220,7 @@ impl Default for TextStyle {
             baseline: Baseline::Middle,
             angle: 0.,
             upright: false,
+            turns_with_view: false,
             family: None,
             priority: 0,
         }
@@ -245,6 +250,10 @@ impl TextStyle {
     }
     pub fn upright(mut self, upright: bool) -> Self {
         self.upright = upright;
+        self
+    }
+    pub fn turns_with_view(mut self, turns: bool) -> Self {
+        self.turns_with_view = turns;
         self
     }
     pub fn family(mut self, family: impl Into<SharedString>) -> Self {

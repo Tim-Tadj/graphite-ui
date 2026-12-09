@@ -39,7 +39,7 @@ fn scene(count: usize) -> (ItemLayer, ItemLayer) {
     let at = |i: usize| {
         let (x, y) = ((i % side) as f64, (i / side) as f64);
         let jitter = ((i * 7919) % 13) as f64 - 6.;
-        DVec2::new(x * 140. + jitter, y * 90. - jitter)
+        DVec2::new(160. + x * 140. + jitter, 110. + y * 90. - jitter)
     };
     let mut nodes: Vec<(ItemId, Arc<dyn Item>, Placement)> = Vec::with_capacity(count * 2);
     let mut links: Vec<(ItemId, Arc<dyn Item>, Placement)> = Vec::with_capacity(count * 2);
@@ -89,11 +89,15 @@ impl Demo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let count = env("GRAPHITE_CANVAS_ITEMS").unwrap_or(2_000);
         let (links, nodes) = scene(count);
-        let origin = ImmediateLayer::new(|painter, query| {
-            let arm = 24. / query.pixels_per_unit;
-            let stroke = Stroke::new(Token::Danger, Length::Pixels(1.5));
-            painter.line(DVec2::new(-arm, 0.), DVec2::new(arm, 0.), &stroke);
-            painter.line(DVec2::new(0., -arm), DVec2::new(0., arm), &stroke);
+        // The world origin, a fixed size at any zoom: an immediate layer of
+        // shapes in pixels anchored at a world point.
+        let origin = ImmediateLayer::new(|painter, _| {
+            let stroke = Stroke::new(Token::Muted, Length::Pixels(1.));
+            painter.push_pixels(DVec2::ZERO);
+            painter.line(DVec2::new(-8., 0.), DVec2::new(8., 0.), &stroke);
+            painter.line(DVec2::new(0., -8.), DVec2::new(0., 8.), &stroke);
+            painter.ellipse(DVec2::ZERO, DVec2::splat(3.), &ShapeStyle::stroked(stroke));
+            painter.pop_transform();
         });
         let canvas = cx.new(|cx| {
             let mut canvas = CanvasView::new(cx)
@@ -108,10 +112,10 @@ impl Demo {
             if let Some(rotation) = env::<f64>("GRAPHITE_CANVAS_ROTATE") {
                 let scale = env("GRAPHITE_CANVAS_SCALE").unwrap_or(1.);
                 canvas = canvas.with_view(View2d {
-                    center: DVec2::new(420., 260.),
+                    center: DVec2::new(580., 370.),
                     scale,
                     rotation,
-                    y_up: false,
+                    ..View2d::default()
                 });
             }
             canvas
@@ -162,11 +166,12 @@ impl Render for Demo {
             .absolute()
             .top(px(theme::metrics().s8))
             .left(px(theme::metrics().s8))
+            .flex_none()
             .child(graphite_ui::text::small("0, 0"));
         div()
             .size_full()
             .bg(palette().background)
-            .child(CanvasPane::new(&self.canvas).anchor(DVec2::new(4., 4.), note))
+            .child(CanvasPane::new(&self.canvas).anchor(DVec2::new(2., 2.), note))
     }
 }
 

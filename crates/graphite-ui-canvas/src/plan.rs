@@ -1,4 +1,4 @@
-use crate::drawing::{Drawing, is_level, text_on_screen};
+use crate::drawing::{Drawing, is_level};
 use crate::geom::WorldRect;
 use crate::layer::{CanvasLayer, DrawQuery, DrawSink, LayerCache, LayerId, LayerProps};
 use crate::paint::{Align, Baseline, Paint};
@@ -31,9 +31,8 @@ impl LayerEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasStats {
-    /// Item drawings sent to the rasteriser for the tiles started since the
-    /// last plan (an item across two tiles counts twice), and items left out
-    /// as too small to draw.
+    /// Item drawings sent to the rasteriser for the last tiles started (an
+    /// item across two tiles counts twice), and items left out as too small.
     pub items_drawn: usize,
     pub items_dropped: usize,
     pub labels_drawn: usize,
@@ -49,6 +48,10 @@ pub struct CanvasStats {
     pub tiles_uploaded: usize,
     /// Groups painted in order: tile sets and native layers.
     pub bands: usize,
+    /// Tile sets shown from a whole-view preview while the view turns.
+    pub previews: usize,
+    /// Native drawings GPUI cannot draw, rasterised to sprites this frame.
+    pub sprites: usize,
     pub plan_ms: f64,
     /// The mean time of the tiles rasterised since the last plan.
     pub raster_ms: f64,
@@ -91,6 +94,25 @@ pub(crate) enum Band {
     },
 }
 
+/// The scale, rotation and aspect tiles are drawn at: the view's own once
+/// it rests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RasterPose {
+    pub scale: f64,
+    pub rotation: f64,
+    pub aspect: f64,
+}
+
+impl RasterPose {
+    pub fn of(view: &View2d) -> Self {
+        Self {
+            scale: view.scale,
+            rotation: view.rotation,
+            aspect: view.aspect,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LabelCandidate {
     pub text: SharedString,
@@ -102,6 +124,8 @@ pub(crate) struct LabelCandidate {
     pub priority: i32,
     pub paint: Paint,
     pub family: Option<SharedString>,
+    /// The band it is painted above.
+    pub band: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +139,7 @@ pub(crate) struct PlacedLabel {
     pub line_height: f64,
     pub paint: Paint,
     pub family: Option<SharedString>,
+    pub band: usize,
 }
 
 pub(crate) struct Plan {
@@ -124,6 +149,11 @@ pub(crate) struct Plan {
     pub offset: DVec2,
     /// World to logical screen pixels, exactly as the tiles are placed.
     pub to_screen: DAffine2,
+    /// The view's rotation on screen.
+    pub turn: f64,
+    /// The view turns or its aspect changes: tile sets are shown from a
+    /// preview of the whole view until it rests.
+    pub preview: bool,
     pub bands: Vec<Band>,
     pub labels: Vec<PlacedLabel>,
     pub stats: CanvasStats,
@@ -133,8 +163,8 @@ pub(crate) struct Plan {
 pub(crate) struct PlanInput<'a> {
     pub layers: &'a [LayerEntry],
     pub frame: Frame,
-    /// The scale the tiles are drawn at; the frame's own once it rests.
-    pub raster_scale: f64,
+    /// The pose tiles are drawn at; the frame's own once it rests.
+    pub raster: RasterPose,
     pub tile_size: u32,
     pub revisions: &'a Revisions,
     pub lod: &'a LodPolicy,
@@ -146,9 +176,15 @@ pub(crate) struct PlanInput<'a> {
 /// Plans a frame: tiles wanted per tile set, native drawings and labels. Pure.
 pub(crate) fn plan(input: &PlanInput) -> Plan {
     let frame = &input.frame;
-    let view = View2d {
-        scale: input.raster_scale,
-        ..frame.view
+    let preview =
+        input.raster.rotation != frame.view.rotation || input.raster.aspect != frame.view.aspect;
+    let view = if preview {
+        frame.view
+    } else {
+        View2d {
+            scale: input.raster.scale,
+            ..frame.view
+        }
     };
     let grid = TileGrid::for_view(&view, input.tile_size, frame.pixel);
     let (stretch, offset) = grid.placement(&frame.view, frame.size);
@@ -163,7 +199,12 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     let mut bands = Vec::new();
     let mut candidates = Vec::new();
 
-    let wanted = wanted_tiles(&grid, stretch, offset, frame, input.pointer);
+    let turn = frame.view.screen_turn();
+    let wanted = if preview {
+        Vec::new()
+    } else {
+        wanted_tiles(&grid, stretch, offset, frame, input.pointer)
+    };
     let shown: Vec<usize> = (0..input.layers.len())
         .filter(|&i| input.layers[i].props.visible && input.layers[i].props.opacity > 0.)
         .collect();
@@ -177,6 +218,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                 pixels_per_unit: ppu,
                 lod: input.lod,
                 texts_only: false,
+                max_texts: usize::MAX,
             };
             entry.layer.draw(&query, &mut sink);
             bands.push(Band::Native {
@@ -203,13 +245,17 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                 pixels_per_unit: ppu,
                 lod: input.lod,
                 texts_only: true,
+                max_texts: input.lod.max_labels.saturating_mul(4),
             };
             input.layers[layer].layer.draw(&query, &mut sink);
+            stats.labels_culled += sink.over_limit;
             for drawing in &sink.drawings {
                 level_texts(
                     drawing,
                     &to_screen,
+                    turn,
                     input.lod.legibility_pixels,
+                    bands.len(),
                     &mut candidates,
                 );
             }
@@ -218,11 +264,11 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     }
 
     let labels = if frame.view.scale < input.label_min_scale {
-        stats.labels_culled = candidates.len();
+        stats.labels_culled += candidates.len();
         Vec::new()
     } else {
         let (labels, culled) = place_labels(candidates, input.lod.max_labels, frame.size);
-        stats.labels_culled = culled;
+        stats.labels_culled += culled;
         labels
     };
     if stats.labels_culled > 0 {
@@ -230,6 +276,9 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     }
     stats.labels_drawn = labels.len();
     stats.bands = bands.len();
+    if preview {
+        quality.push("tiles", Degraded::Reduced, Cause::Other("preview".into()));
+    }
     stats.tiles_wanted = bands
         .iter()
         .map(|b| match b {
@@ -242,6 +291,8 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
         stretch,
         offset,
         to_screen,
+        turn,
+        preview,
         bands,
         labels,
         stats,
@@ -282,17 +333,21 @@ fn wanted_tiles(
 pub(crate) fn level_texts(
     drawing: &Drawing,
     to_screen: &DAffine2,
+    turn: f64,
     legibility: f64,
+    band: usize,
     out: &mut Vec<LabelCandidate>,
 ) {
-    for (text, at, style, transform) in drawing.texts() {
-        let (angle, size) = text_on_screen(style, &transform, to_screen, 1.);
+    for (text, at, style, index) in drawing.texts() {
+        let full = drawing.to_output(index, to_screen, 1.);
+        let (angle, size) = drawing.text_on_screen(style, index, &full, turn, 1.);
         if !is_level(angle) || size < legibility {
             continue;
         }
         out.push(LabelCandidate {
+            band,
             text: text.clone(),
-            anchor: to_screen.transform_point2(transform.transform_point2(at)),
+            anchor: full.transform_point2(at),
             size,
             align: style.align,
             baseline: style.baseline,
@@ -385,6 +440,7 @@ pub(crate) fn place_labels(
             line_height: size.y,
             paint: c.paint,
             family: c.family,
+            band: c.band,
         });
     }
     (placed, culled)
@@ -405,6 +461,7 @@ mod tests {
             priority,
             paint: Paint::Token(Token::Text),
             family: None,
+            band: 0,
         }
     }
 

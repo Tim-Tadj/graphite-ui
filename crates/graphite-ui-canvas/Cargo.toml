@@ -16,8 +16,9 @@ graphite-ui.workspace = true
 graphite-ui-view.workspace = true
 image.workspace = true
 log.workspace = true
+lyon_tessellation = "1.0.23"
 rstar = "0.12.2"
-ttf-parser = "0.25.1"
+rustybuzz = "0.20.1"
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 
 [dev-dependencies]

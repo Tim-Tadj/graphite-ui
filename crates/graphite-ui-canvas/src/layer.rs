@@ -81,6 +81,8 @@ pub struct DrawQuery<'a> {
     pub lod: &'a LodPolicy,
     /// Only drawings that hold text are wanted.
     pub texts_only: bool,
+    /// With `texts_only`, at most this many drawings, higher text priority first.
+    pub max_texts: usize,
 }
 
 impl DrawQuery<'_> {
@@ -102,6 +104,8 @@ pub struct DrawSink {
     pub dropped: usize,
     /// Items considered, drawn or not.
     pub considered: usize,
+    /// Drawings with text left out by `DrawQuery::max_texts`.
+    pub over_limit: usize,
 }
 
 impl DrawSink {
@@ -219,6 +223,8 @@ struct Entry {
     drawing: RefCell<Option<(usize, Arc<Drawing>)>>,
     /// The drawing's text scale, once recorded.
     text_scale: Cell<Option<f64>>,
+    /// The highest priority of its text, once recorded; `None` without text.
+    priority: Cell<Option<i32>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -259,6 +265,9 @@ pub struct ItemLayer {
     unrecorded: Cell<usize>,
     /// The largest text scale recorded; it never shrinks, so stays safe.
     text_scale: Cell<f64>,
+    /// Items with text, highest priority first, built when labels are
+    /// wanted over a large area; cleared by any change.
+    by_priority: RefCell<Option<Vec<(ItemId, WorldRect)>>>,
 }
 
 impl ItemLayer {
@@ -294,6 +303,7 @@ impl ItemLayer {
         self.insert_placed(id, Arc::new(item), Placement::default());
     }
     pub fn insert_placed(&mut self, id: ItemId, item: Arc<dyn Item>, placement: Placement) {
+        self.by_priority.take();
         let entry = self.entry(item, placement);
         self.change.dirty = self.change.dirty.union(entry.bounds);
         self.tree.insert(node(id, &entry.bounds));
@@ -309,6 +319,7 @@ impl ItemLayer {
     }
     pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
         let old = self.entries.remove(&id)?;
+        self.by_priority.take();
         self.forget(&old);
         self.tree.remove(&node(id, &old.bounds));
         self.change.dirty = self.change.dirty.union(old.bounds);
@@ -341,6 +352,7 @@ impl ItemLayer {
         self.unrecorded.set(self.unrecorded.get() + 1);
         Entry {
             text_scale: Cell::new(None),
+            priority: Cell::new(None),
             bounds: item.bounds().transform(&placement.transform),
             item,
             placement,
@@ -360,6 +372,9 @@ impl ItemLayer {
         entry.item.paint(&mut painter, &PaintCx { lod: level });
         let drawing = Arc::new(painter.finish());
         *entry.drawing.borrow_mut() = Some((level, drawing.clone()));
+        entry
+            .priority
+            .set(drawing.texts().map(|(_, _, style, _)| style.priority).max());
         if entry
             .text_scale
             .replace(Some(drawing.text_scale()))
@@ -370,6 +385,39 @@ impl ItemLayer {
         self.text_scale
             .set(self.text_scale.get().max(drawing.text_scale()));
         drawing
+    }
+
+    /// Items with text in `region`, highest priority first, at most `max`;
+    /// returns them and how many more there were.
+    fn by_priority(&self, region: &WorldRect, level: usize, max: usize) -> (Vec<ItemId>, usize) {
+        let mut index = self.by_priority.borrow_mut();
+        let index = index.get_or_insert_with(|| {
+            let mut ranked: Vec<(i32, u64, ItemId, WorldRect)> = self
+                .entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    if entry.priority.get().is_none() && entry.text_scale.get().is_none() {
+                        self.drawing(entry, level);
+                    }
+                    let priority = entry.priority.get()?;
+                    Some((priority, entry.order, *id, entry.bounds))
+                })
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            ranked.into_iter().map(|(_, _, id, b)| (id, b)).collect()
+        });
+        let mut found = Vec::new();
+        let mut over = 0;
+        for (id, bounds) in index.iter() {
+            if bounds.intersects(region) {
+                if found.len() < max {
+                    found.push(*id);
+                } else {
+                    over += 1;
+                }
+            }
+        }
+        (found, over)
     }
 
     fn sorted<'a>(&'a self, region: &WorldRect, sort: bool) -> Vec<(ItemId, &'a Entry)> {
@@ -406,7 +454,22 @@ impl CanvasLayer for ItemLayer {
         if query.texts_only && self.unrecorded.get() == 0 && !legible(self.text_scale.get()) {
             return;
         }
-        for (_, entry) in self.sorted(&query.region, !query.texts_only) {
+        // Over a large share of the layer, labels come from the priority
+        // index so the planner never visits every item at an overview.
+        let area = |r: WorldRect| r.size().x * r.size().y;
+        let wide = query.texts_only
+            && query.max_texts < self.entries.len()
+            && area(query.region.intersect(self.bounds())) > area(self.bounds()) / 4.;
+        let found = if wide {
+            let (ids, over) = self.by_priority(&query.region, level, query.max_texts);
+            out.over_limit += over;
+            ids.into_iter()
+                .filter_map(|id| Some((id, self.entries.get(&id)?)))
+                .collect()
+        } else {
+            self.sorted(&query.region, !query.texts_only)
+        };
+        for (_, entry) in found {
             if query.texts_only && entry.text_scale.get().is_some_and(|s| !legible(s)) {
                 continue;
             }

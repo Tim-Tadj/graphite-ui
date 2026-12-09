@@ -83,12 +83,33 @@ pub(crate) enum Op {
     PopClip,
 }
 
+/// The coordinates a run of operations is recorded in: the world through a
+/// transform, or logical pixels about a world point, upright on screen and
+/// the same size at any zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Space {
+    World(DAffine2),
+    Pixels { anchor: DVec2, local: DAffine2 },
+}
+
+impl Space {
+    fn then(self, transform: DAffine2) -> Self {
+        match self {
+            Self::World(t) => Self::World(t * transform),
+            Self::Pixels { anchor, local } => Self::Pixels {
+                anchor,
+                local: local * transform,
+            },
+        }
+    }
+}
+
 /// What [`Painter`] recorded: immutable and independent of resolution, the
 /// one input of rasterisers, the native painter and labels.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drawing {
     pub(crate) ops: Vec<Op>,
-    pub(crate) transforms: Vec<DAffine2>,
+    pub(crate) spaces: Vec<Space>,
     bounds: WorldRect,
     texts: usize,
     text_scale: f64,
@@ -110,25 +131,66 @@ impl Drawing {
     pub fn text_scale(&self) -> f64 {
         self.text_scale
     }
-    pub(crate) fn transform(&self, index: u32) -> DAffine2 {
-        self.transforms
+    fn space(&self, index: u32) -> Space {
+        self.spaces
             .get(index as usize)
             .copied()
-            .unwrap_or(DAffine2::IDENTITY)
+            .unwrap_or(Space::World(DAffine2::IDENTITY))
     }
-    /// Its text runs: the string, the world anchor, the style and the item transform.
+    /// Whether operations under `index` are sized in pixels about an anchor.
+    pub(crate) fn is_pixels(&self, index: u32) -> bool {
+        matches!(self.space(index), Space::Pixels { .. })
+    }
+    /// From the coordinates of operations under `index` to an output reached
+    /// from the world through `to_output`, with `pixel` output pixels per
+    /// logical pixel.
+    pub(crate) fn to_output(&self, index: u32, to_output: &DAffine2, pixel: f64) -> DAffine2 {
+        match self.space(index) {
+            Space::World(t) => *to_output * t,
+            Space::Pixels { anchor, local } => {
+                DAffine2::from_translation(to_output.transform_point2(anchor))
+                    * DAffine2::from_scale(DVec2::splat(pixel))
+                    * local
+            }
+        }
+    }
+    /// Its text runs: the string, the anchor, the style and the space index.
     pub(crate) fn texts(
         &self,
-    ) -> impl Iterator<Item = (&SharedString, DVec2, &Arc<TextStyle>, DAffine2)> {
+    ) -> impl Iterator<Item = (&SharedString, DVec2, &Arc<TextStyle>, u32)> {
         self.ops.iter().filter_map(|op| match op {
             Op::Text {
                 text,
                 at,
                 style,
                 transform,
-            } => Some((text, *at, style, self.transform(*transform))),
+            } => Some((text, *at, style, *transform)),
             _ => None,
         })
+    }
+    /// The on-screen angle and size of text under space `index`, through
+    /// `full` from [`Self::to_output`], with the view turned by `turn`.
+    pub(crate) fn text_on_screen(
+        &self,
+        style: &TextStyle,
+        index: u32,
+        full: &DAffine2,
+        turn: f64,
+        pixel: f64,
+    ) -> (f64, f64) {
+        let angle = if style.upright {
+            0.
+        } else {
+            let along = full.transform_vector2(DVec2::from_angle(style.angle));
+            let base = if self.is_pixels(index) { 0. } else { turn };
+            let follow = if style.turns_with_view { turn } else { 0. };
+            along.y.atan2(along.x) - base + follow
+        };
+        let size = match style.size {
+            Length::Pixels(px) => px * pixel,
+            Length::World(units) => units * linear_scale(full),
+        };
+        (angle, size)
     }
 }
 
@@ -149,24 +211,45 @@ impl Painter {
     pub fn new() -> Self {
         Self {
             drawing: Drawing {
-                transforms: vec![DAffine2::IDENTITY],
+                spaces: vec![Space::World(DAffine2::IDENTITY)],
                 ..Drawing::default()
             },
             stack: Vec::new(),
             current: 0,
         }
     }
-    /// The transform in force.
+    /// The transform in force: to the world, or to pixels about the anchor
+    /// inside [`Self::push_pixels`].
     pub fn transform(&self) -> DAffine2 {
-        self.drawing.transform(self.current)
+        match self.drawing.space(self.current) {
+            Space::World(t) => t,
+            Space::Pixels { local, .. } => local,
+        }
     }
     /// Draws what follows through `transform`, after the one in force.
     pub fn push_transform(&mut self, transform: DAffine2) {
-        self.stack.push(self.current);
-        let next = self.transform() * transform;
-        self.drawing.transforms.push(next);
-        self.current = (self.drawing.transforms.len() - 1) as u32;
+        let next = self.drawing.space(self.current).then(transform);
+        self.push_space(next);
     }
+    /// Draws what follows in logical pixels about `at`, upright on screen and
+    /// the same size at any zoom: markers, handles, pins. Inside it, `at` is
+    /// already in pixels and moves the anchor's origin.
+    pub fn push_pixels(&mut self, at: DVec2) {
+        let next = match self.drawing.space(self.current) {
+            Space::World(t) => Space::Pixels {
+                anchor: t.transform_point2(at),
+                local: DAffine2::IDENTITY,
+            },
+            pixels => pixels.then(DAffine2::from_translation(at)),
+        };
+        self.push_space(next);
+    }
+    fn push_space(&mut self, space: Space) {
+        self.stack.push(self.current);
+        self.drawing.spaces.push(space);
+        self.current = (self.drawing.spaces.len() - 1) as u32;
+    }
+    /// Ends the innermost [`Self::push_transform`] or [`Self::push_pixels`].
     pub fn pop_transform(&mut self) {
         self.current = self.stack.pop().unwrap_or(0);
     }
@@ -217,8 +300,10 @@ impl Painter {
         }
         self.drawing.texts += 1;
         let scale = match style.size {
-            Length::Pixels(_) => f64::INFINITY,
-            Length::World(units) => units * linear_scale(&self.transform()),
+            Length::World(units) if !self.drawing.is_pixels(self.current) => {
+                units * linear_scale(&self.transform())
+            }
+            _ => f64::INFINITY,
         };
         self.drawing.text_scale = self.drawing.text_scale.max(scale);
         let transform = self.current;
@@ -253,32 +338,12 @@ impl Painter {
         });
     }
     fn grow(&mut self, local: WorldRect) {
-        let world = local.transform(&self.transform());
+        let world = match self.drawing.space(self.current) {
+            Space::World(t) => local.transform(&t),
+            Space::Pixels { anchor, .. } => WorldRect::new(anchor, anchor),
+        };
         self.drawing.bounds = self.drawing.bounds.union(world);
     }
-}
-
-/// Where text with `style` at `transform` points on a screen reached
-/// through `to_screen` (y down): its angle there and its size in pixels of
-/// that screen for `pixel` pixels per logical pixel.
-pub(crate) fn text_on_screen(
-    style: &TextStyle,
-    transform: &DAffine2,
-    to_screen: &DAffine2,
-    pixel: f64,
-) -> (f64, f64) {
-    let full = *to_screen * *transform;
-    let angle = if style.upright {
-        0.
-    } else {
-        let along = full.transform_vector2(DVec2::from_angle(style.angle));
-        along.y.atan2(along.x)
-    };
-    let size = match style.size {
-        Length::Pixels(px) => px * pixel,
-        Length::World(units) => units * linear_scale(&full),
-    };
-    (angle, size)
 }
 
 /// Whether an angle in radians reads as level.

@@ -96,7 +96,7 @@ fn run(pixel_labels: bool) {
                 size,
                 pixel: 1.,
             },
-            raster_scale: view.scale,
+            raster: crate::plan::RasterPose::of(&view),
             tile_size: 512,
             revisions: &revisions,
             lod: &lod,
@@ -145,6 +145,7 @@ fn run(pixel_labels: bool) {
                 pixels_per_unit: grid.scale,
                 lod: &lod,
                 texts_only: false,
+                max_texts: usize::MAX,
             };
             state.layers[0].layer.draw(&query, &mut sink);
             RasterJob {
@@ -152,6 +153,7 @@ fn run(pixel_labels: bool) {
                 height: 512,
                 to_pixels: grid.tile_transform(key.at),
                 pixel: 1.,
+                turn: 0.,
                 layers: vec![RasterLayer {
                     opacity: 1.,
                     drawings: sink.drawings,
@@ -214,4 +216,110 @@ fn run(pixel_labels: bool) {
         made.labels.len(),
         jobs.len(),
     );
+}
+
+/// GPUI's per-frame cost of painting the same overview natively: the scene
+/// built on the CPU, which every pan frame repeats; tiles skip it.
+#[gpui::test]
+#[ignore = "a benchmark: run explicitly"]
+fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
+    use crate::native::{Batch, Painting, paint_drawing};
+    use graphite_ui::gpui_kit::{IntoElement, Render, Styled, canvas};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Bench {
+        drawings: Vec<Arc<crate::drawing::Drawing>>,
+        to_screen: DAffine2,
+        ms: Rc<Cell<f64>>,
+    }
+    impl Render for Bench {
+        fn render(
+            &mut self,
+            _: &mut graphite_ui::gpui_kit::Window,
+            _: &mut graphite_ui::gpui_kit::Context<Self>,
+        ) -> impl IntoElement {
+            let (drawings, to_screen, ms) =
+                (self.drawings.clone(), self.to_screen, self.ms.clone());
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    let palette = graphite_ui::theme::palette();
+                    let painting = Painting {
+                        to_screen,
+                        turn: 0.,
+                        origin: bounds.origin,
+                        palette: &palette,
+                        opacity: 1.,
+                    };
+                    let start = Instant::now();
+                    let mut batch = Batch::new();
+                    for drawing in &drawings {
+                        paint_drawing(drawing, &painting, &mut batch, window, cx);
+                    }
+                    let paths = batch.finish(window);
+                    ms.set(self::ms(start));
+                    std::hint::black_box(paths);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    cx.update(graphite_ui::init);
+    const N: usize = 100_000;
+    let side = (N as f64).sqrt() as usize;
+    let layer = ItemLayer::from_items((0..N).map(|i| {
+        let at = DVec2::new((i % side) as f64 * 100., (i / side) as f64 * 50.);
+        (
+            ItemId(i as u64),
+            Arc::new(Node(i, false)) as Arc<dyn Item>,
+            Placement::at(at),
+        )
+    }));
+    let bounds = layer.bounds();
+    let size = DVec2::new(1920., 1080.);
+    let mut view = View2d::default();
+    view.fit([bounds.min, bounds.max], size, &Default::default());
+    let lod = LodPolicy::default();
+    for (name, view) in [
+        ("overview", view),
+        ("close-up", View2d { scale: 1.5, ..view }),
+    ] {
+        let frame = Frame {
+            view,
+            size,
+            pixel: 1.,
+        };
+        let mut sink = DrawSink::default();
+        layer.draw(
+            &DrawQuery {
+                region: frame.visible(),
+                pixels_per_unit: view.scale,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+            },
+            &mut sink,
+        );
+        let count = sink.len();
+        let to_screen = DAffine2::from_translation(size / 2.)
+            * DAffine2::from_scale(DVec2::splat(view.scale))
+            * DAffine2::from_translation(-view.center);
+        let ms = Rc::new(Cell::new(0.));
+        let (_, window) = cx.add_window_view(|_, _| Bench {
+            drawings: sink.drawings,
+            to_screen,
+            ms: ms.clone(),
+        });
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            frames.push(ms.get());
+        }
+        println!(
+            "native painter, {name}: {count} item drawings, scene built in {:.1} ms per frame (first {:.1} ms)",
+            frames[2], frames[0]
+        );
+    }
 }
