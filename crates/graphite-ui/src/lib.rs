@@ -1,12 +1,15 @@
 //! A component library on GPUI Kit. Pages compose these and never set raw
 //! colours, font sizes, radii or control heights themselves.
+mod avatar;
 mod breakpoint;
 mod button;
+mod carousel;
 mod choice;
 mod clipboard;
 mod command;
 mod command_button;
 mod commands;
+mod description;
 mod desktop;
 mod display;
 mod drop;
@@ -16,13 +19,18 @@ mod form;
 mod form_model;
 #[cfg(feature = "gallery")]
 pub mod gallery;
+mod gauge;
 mod geo;
 mod history;
+mod hover_card;
 mod icons;
+mod ids;
+mod json_view;
 mod keymap;
 mod list;
 mod load;
 mod log;
+mod markdown;
 mod media;
 mod menu;
 pub mod motion;
@@ -42,6 +50,8 @@ mod phosphor_fill;
 mod phosphor_light;
 #[cfg(feature = "phosphor-thin")]
 mod phosphor_thin;
+mod ramp;
+mod rating;
 mod ribbon;
 mod row;
 mod section;
@@ -58,14 +68,17 @@ mod tags;
 pub mod testing;
 pub mod text;
 pub mod theme;
+mod timeline;
 mod title_bar;
 mod toolbar;
 mod tree;
 mod undo;
 mod virtual_list;
 
+pub use avatar::{Avatar, AvatarGroup, AvatarSize};
 pub use breakpoint::Breakpoint;
 pub use button::{Button, IconButton, Variant};
+pub use carousel::{Carousel, CarouselIndex, carousel_state};
 pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
 pub use clipboard::{COPY, tsv};
 pub use command::{CommandPalette, PaletteCommand};
@@ -73,6 +86,7 @@ pub use commands::{
     COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, RunCommand, ToggleRibbon,
     command_scope,
 };
+pub use description::{DescriptionList, LabelSide};
 pub use desktop::{add_recent_document, has_native_menus, set_native_menus};
 pub use display::{KeyValue, Stat, kbd, skeleton, skeleton_line};
 pub use drop::{DropState, DropZone, FileDrop};
@@ -84,13 +98,17 @@ pub use field::{
 };
 pub use form::{FormRow, FormSection, validated};
 pub use form_model::{Form, FormEvent, ValidateOn, Validator, bind_input};
+pub use gauge::Gauge;
 pub use geo::GeoGlyph;
 pub use history::HistoryList;
+pub use hover_card::HoverCard;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
+pub use json_view::{JsonPath, JsonSeg, JsonView, JsonViewState, json_path, json_state};
 pub use keymap::{Keymap, KeymapIssue};
 pub use list::{EmptyState, List, ListRow, drag_grip, list_section, scroll_area};
 pub use load::{LoadView, Loadable};
 pub use log::LogView;
+pub use markdown::Markdown;
 pub use media::{
     Fit, GridEvent, Image, ImageSource, ImageViewer, ImageViewerState, Nav, ThumbnailGrid,
     ThumbnailGridState, ThumbnailItem, ViewerBindings,
@@ -126,6 +144,8 @@ pub use phosphor_fill::PhosphorFill;
 pub use phosphor_light::PhosphorLight;
 #[cfg(feature = "phosphor-thin")]
 pub use phosphor_thin::PhosphorThin;
+pub use ramp::{ColorRamp, RampEditor, RampEvent, RampState, Stop, ramp_state};
+pub use rating::Rating;
 pub use ribbon::{Ribbon, RibbonGroup, RibbonTab};
 pub use row::{Check, CheckState};
 pub use section::{Accordion, Section};
@@ -139,6 +159,7 @@ pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRo
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;
+pub use timeline::{Timeline, TimelineEvent};
 pub use title_bar::{MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
@@ -165,6 +186,7 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
     theme::set(theme::ThemeSpec::default(), cx);
+    theme::init(cx);
     commands::init(cx);
     title_bar::init(cx);
     ribbon::init(cx);

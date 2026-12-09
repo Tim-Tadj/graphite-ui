@@ -4,12 +4,21 @@
 //! The active theme is resolved at run time and read through [`palette`],
 //! [`metrics`] and [`typography`] while elements are built. GPUI builds and
 //! paints on one thread, so the resolved theme lives in a thread-local slot:
-//! the accessors stay free functions, and a scope can later swap that slot
-//! around a subtree, or a window around its own draw.
+//! the accessors stay free functions, and [`scope`] swaps that slot around a
+//! subtree, or a window around its own draw.
 use crate::motion::{self, Motion};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, SharedString, Subscription, Window, px, rgb};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::rc::Rc;
+
+mod file;
+mod scope;
+
+pub use file::{ThemeFileError, load, parse, save, to_toml, watch_dir};
+pub(crate) use scope::init;
+pub use scope::{Scoped, clear_window, scope, set_window};
 
 const TINT: f32 = 0.14;
 const TONE_TEXT: f32 = 0.3;
@@ -26,15 +35,20 @@ pub enum Tone {
     Danger,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToneColors {
+    #[serde(with = "color")]
     pub solid: Hsla,
+    #[serde(with = "color")]
     pub text: Hsla,
+    #[serde(with = "color")]
     pub tint: Hsla,
 }
 
 /// Opacities applied over palette colours.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Alpha {
     pub disabled: f32,
     /// A disabled checkbox, which the Kit already mutes.
@@ -53,27 +67,48 @@ pub struct Alpha {
     pub scrim: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Palette {
+    #[serde(with = "color")]
     pub background: Hsla,
+    #[serde(with = "color")]
     pub surface: Hsla,
+    #[serde(with = "color")]
     pub sunken: Hsla,
+    #[serde(with = "color")]
     pub hover: Hsla,
+    #[serde(with = "color")]
     pub pressed: Hsla,
+    #[serde(with = "color")]
     pub selected: Hsla,
+    #[serde(with = "color")]
     pub row_selected: Hsla,
+    #[serde(with = "color")]
     pub row_inactive: Hsla,
+    #[serde(with = "color")]
     pub row_stripe: Hsla,
+    #[serde(with = "color")]
     pub border: Hsla,
+    #[serde(with = "color")]
     pub border_strong: Hsla,
+    #[serde(with = "color")]
     pub text: Hsla,
+    #[serde(with = "color")]
     pub muted: Hsla,
+    #[serde(with = "color")]
     pub faint: Hsla,
+    #[serde(with = "color")]
     pub accent: Hsla,
+    #[serde(with = "color")]
     pub accent_hover: Hsla,
+    #[serde(with = "color")]
     pub accent_active: Hsla,
+    #[serde(with = "color")]
     pub on_accent: Hsla,
+    #[serde(with = "color")]
     pub danger_hover: Hsla,
+    #[serde(with = "color")]
     pub danger_active: Hsla,
     pub neutral: ToneColors,
     pub info: ToneColors,
@@ -85,14 +120,22 @@ pub struct Palette {
 
 /// The few colours a whole palette is derived from, as `0xRRGGBB`. Each seed
 /// gives its roles their hue and colourfulness; the lightness of every role is
-/// fixed, so derived palettes keep the default contrast.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// fixed, so derived palettes keep the default contrast. Theme files write
+/// them as `"#rrggbb"`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Seeds {
+    #[serde(with = "hex")]
     pub accent: u32,
+    #[serde(with = "hex")]
     pub neutral: u32,
+    #[serde(with = "hex")]
     pub info: u32,
+    #[serde(with = "hex")]
     pub success: u32,
+    #[serde(with = "hex")]
     pub warning: u32,
+    #[serde(with = "hex")]
     pub danger: u32,
 }
 
@@ -178,6 +221,46 @@ impl PaletteSource {
         on_accent: 0x0b1420,
         tones: [0x5a96d7, 0x58a674, 0xd69e4c, 0xcf5b62],
         scrim: 0.5,
+    };
+
+    /// The light palette of [`Contrast::High`]: black text, dark borders.
+    pub const LIGHT_HIGH_CONTRAST: Self = Self {
+        background: 0xffffff,
+        surface: 0xffffff,
+        sunken: 0xf2f2f2,
+        hover: 0xe3e3e3,
+        selected: 0xd3e3fd,
+        row_selected: 0xb3d1ff,
+        row_inactive: 0xd9d9d9,
+        border: 0x5c5c5c,
+        border_strong: 0x1a1a1a,
+        text: 0x000000,
+        muted: 0x262626,
+        faint: 0x4d4d4d,
+        accent: [0x003e99, 0x002f75, 0x00245c],
+        on_accent: 0xffffff,
+        tones: [0x003e99, 0x005c29, 0x703c00, 0x9e0012],
+        scrim: 0.5,
+    };
+
+    /// The dark palette of [`Contrast::High`]: white text, light borders.
+    pub const DARK_HIGH_CONTRAST: Self = Self {
+        background: 0x000000,
+        surface: 0x000000,
+        sunken: 0x0d0d0d,
+        hover: 0x262626,
+        selected: 0x0b2e5c,
+        row_selected: 0x0f3a73,
+        row_inactive: 0x333333,
+        border: 0xa6a6a6,
+        border_strong: 0xe6e6e6,
+        text: 0xffffff,
+        muted: 0xe6e6e6,
+        faint: 0xbfbfbf,
+        accent: [0x7cc0ff, 0xa8d5ff, 0x5aaaf5],
+        on_accent: 0x000000,
+        tones: [0x7cc0ff, 0x6fdc8c, 0xffc561, 0xff8f8f],
+        scrim: 0.6,
     };
 
     /// The light or dark palette for `seeds`: each role of the default palette
@@ -323,6 +406,19 @@ impl Palette {
         }
     }
 
+    /// The built-in high-contrast palette: borders as strong as text allows,
+    /// and focus rings and banner borders drawn solid.
+    pub fn high_contrast(dark: bool) -> Self {
+        let mut palette = Self::new(&if dark {
+            PaletteSource::DARK_HIGH_CONTRAST
+        } else {
+            PaletteSource::LIGHT_HIGH_CONTRAST
+        });
+        palette.alpha.focus_ring = 1.;
+        palette.alpha.tone_border = 1.;
+        palette
+    }
+
     pub fn tone(&self, tone: Tone) -> ToneColors {
         match tone {
             Tone::Neutral => self.neutral,
@@ -341,7 +437,8 @@ macro_rules! metrics {
     ) => {
         /// Sizes in pixels at a `ui_scale` of 1. Heights and spacing above
         /// `icon` follow [`Density`] too.
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
         pub struct Metrics {
             $($(#[$da])* pub $d: f32,)*
             $($(#[$fa])* pub $f: f32,)*
@@ -451,8 +548,9 @@ impl Default for Metrics {
 }
 
 /// Font sizes and line heights in pixels at a `ui_scale` of 1, and the
-/// monospace families.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// interface and monospace families.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Typography {
     pub title: f32,
     pub body: f32,
@@ -469,7 +567,12 @@ pub struct Typography {
     /// moved by this so they read as centred beside icons and inside controls.
     pub ink_lift: f32,
     /// In preference order: the first one installed is used, else the last.
+    #[serde(with = "families")]
     pub mono_families: &'static [&'static str],
+    /// The interface font in preference order: the first one installed is
+    /// used, else the Kit's system font. Empty keeps the system font.
+    #[serde(with = "families")]
+    pub ui_families: &'static [&'static str],
 }
 
 impl Typography {
@@ -486,6 +589,7 @@ impl Typography {
         stat_line: 28.,
         ink_lift: -1.,
         mono_families: &MONO_FAMILIES,
+        ui_families: &[],
     };
 
     fn resolve(self, scale: f32) -> Self {
@@ -502,11 +606,8 @@ impl Typography {
             stat_line: self.stat_line * scale,
             ink_lift: self.ink_lift * scale,
             mono_families: self.mono_families,
+            ui_families: self.ui_families,
         }
-    }
-
-    fn fallback_mono(&self) -> &'static str {
-        self.mono_families.last().unwrap_or(&MONO_FAMILIES[1])
     }
 }
 
@@ -517,7 +618,8 @@ impl Default for Typography {
 }
 
 /// How much room controls, rows and spacing take.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Density {
     Compact,
     #[default]
@@ -536,7 +638,8 @@ impl Density {
 }
 
 /// Light, dark, or whichever the operating system uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Appearance {
     #[default]
     System,
@@ -550,8 +653,100 @@ impl Appearance {
     }
 }
 
+/// Standard colours, or the built-in high-contrast palettes in place of
+/// `light` and `dark`. GPUI does not report the operating system's
+/// high-contrast setting, so the application chooses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contrast {
+    #[default]
+    Standard,
+    High,
+}
+
+/// Sizes of one component in pixels at a `ui_scale` of 1. `None` follows the
+/// metric named on each field; [`components`] gives them resolved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
+pub struct ButtonTokens<T = Option<f32>> {
+    /// `radius`.
+    pub radius: T,
+    /// `control`, for regular buttons and icon buttons; follows density.
+    pub height: T,
+    /// `s12`, the side inset of a regular button; follows density.
+    pub padding: T,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
+pub struct PanelTokens<T = Option<f32>> {
+    /// `panel_radius`.
+    pub radius: T,
+    /// `s12`, around a `panel_body`; follows density.
+    pub padding: T,
+    /// `panel_header`; follows density.
+    pub header: T,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
+pub struct TableTokens<T = Option<f32>> {
+    /// `row`, for body and header rows; follows density.
+    pub row: T,
+}
+
+/// Per-component looks that override the shared metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+    default,
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de> + Default")
+)]
+pub struct ComponentTokens<T = Option<f32>> {
+    pub button: ButtonTokens<T>,
+    pub panel: PanelTokens<T>,
+    pub table: TableTokens<T>,
+}
+
+impl ComponentTokens {
+    fn resolve(&self, m: &Metrics, density: Density, scale: f32) -> ComponentTokens<f32> {
+        let dense =
+            |v: Option<f32>, metric| v.map_or(metric, |v| (v * density.factor()).round() * scale);
+        let fixed = |v: Option<f32>, metric| v.map_or(metric, |v| v * scale);
+        let (b, p, t) = (self.button, self.panel, self.table);
+        ComponentTokens {
+            button: ButtonTokens {
+                radius: fixed(b.radius, m.radius),
+                height: dense(b.height, m.control),
+                padding: dense(b.padding, m.s12),
+            },
+            panel: PanelTokens {
+                radius: fixed(p.radius, m.panel_radius),
+                padding: dense(p.padding, m.s12),
+                header: dense(p.header, m.panel_header),
+            },
+            table: TableTokens {
+                row: dense(t.row, m.row),
+            },
+        }
+    }
+}
+
 /// Everything a theme is made of; change any field and pass it to [`set`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThemeSpec {
     pub light: Palette,
     pub dark: Palette,
@@ -563,6 +758,8 @@ pub struct ThemeSpec {
     /// Multiplies every size, font and line.
     pub ui_scale: f32,
     pub appearance: Appearance,
+    pub contrast: Contrast,
+    pub components: ComponentTokens,
 }
 
 impl ThemeSpec {
@@ -577,6 +774,8 @@ impl ThemeSpec {
             density: Density::Regular,
             ui_scale: 1.,
             appearance: Appearance::System,
+            contrast: Contrast::Standard,
+            components: ComponentTokens::default(),
         }
     }
 }
@@ -594,25 +793,71 @@ struct Active {
     palette: Palette,
     metrics: Metrics,
     typography: Typography,
+    components: ComponentTokens<f32>,
     mono_family: SharedString,
+    ui_family: SharedString,
 }
 
 impl Active {
-    fn new(spec: ThemeSpec, dark: bool, mono_family: Option<SharedString>) -> Self {
+    /// `spec` resolved against the installed fonts; `dark` is used when its
+    /// appearance follows the system.
+    fn resolve(spec: ThemeSpec, dark: bool) -> Self {
+        let dark = match spec.appearance {
+            Appearance::System => dark,
+            appearance => appearance == Appearance::Dark,
+        };
         let typography = spec.typography.resolve(spec.ui_scale);
+        let metrics = spec.metrics.resolve(spec.density, spec.ui_scale);
+        let (mono, ui) = FONTS.with(|fonts| {
+            let fonts = fonts.borrow();
+            (
+                fonts.pick(typography.mono_families),
+                fonts.pick(typography.ui_families),
+            )
+        });
+        let fallback_mono = typography.mono_families.last().unwrap_or(&MONO_FAMILIES[1]);
         Self {
             dark,
-            palette: if dark { spec.dark } else { spec.light },
-            metrics: spec.metrics.resolve(spec.density, spec.ui_scale),
-            mono_family: mono_family.unwrap_or_else(|| typography.fallback_mono().into()),
+            palette: match (spec.contrast, dark) {
+                (Contrast::High, dark) => Palette::high_contrast(dark),
+                (Contrast::Standard, true) => spec.dark,
+                (Contrast::Standard, false) => spec.light,
+            },
+            components: spec
+                .components
+                .resolve(&metrics, spec.density, spec.ui_scale),
+            metrics,
+            mono_family: mono.unwrap_or_else(|| SharedString::new_static(fallback_mono)),
+            ui_family: ui.unwrap_or_else(|| FONTS.with(|fonts| fonts.borrow().system.clone())),
             typography,
             spec,
         }
     }
 }
 
+/// The installed font families, and the Kit's own interface font, as of the
+/// last [`set`].
+struct Fonts {
+    installed: Vec<String>,
+    system: SharedString,
+}
+
+impl Fonts {
+    fn pick(&self, families: &[&'static str]) -> Option<SharedString> {
+        families
+            .iter()
+            .find(|name| self.installed.iter().any(|font| font == *name))
+            .map(|name| SharedString::new_static(name))
+    }
+}
+
 thread_local! {
-    static ACTIVE: RefCell<Active> = RefCell::new(Active::new(ThemeSpec::default(), false, None));
+    static ACTIVE: RefCell<Rc<Active>> =
+        RefCell::new(Rc::new(Active::resolve(ThemeSpec::default(), false)));
+    static FONTS: RefCell<Fonts> = const { RefCell::new(Fonts {
+        installed: Vec::new(),
+        system: SharedString::new_static(".SystemUIFont"),
+    }) };
 }
 
 fn read<T>(f: impl FnOnce(&Active) -> T) -> T {
@@ -631,6 +876,11 @@ pub fn typography() -> Typography {
     read(|a| a.typography)
 }
 
+/// The per-component sizes, resolved against metrics, density and scale.
+pub fn components() -> ComponentTokens<f32> {
+    read(|a| a.components)
+}
+
 pub fn motion() -> Motion {
     read(|a| a.spec.motion)
 }
@@ -641,6 +891,11 @@ pub fn is_dark() -> bool {
 
 pub fn mono_family() -> SharedString {
     read(|a| a.mono_family.clone())
+}
+
+/// The interface font family in force.
+pub fn ui_family() -> SharedString {
+    read(|a| a.ui_family.clone())
 }
 
 /// The spec in force, to change and pass back to [`set`].
@@ -683,107 +938,216 @@ fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
     motion::apply(spec.motion.reduce, cx);
-    let fonts = cx.text_system().all_font_names();
-    let mono = spec
-        .typography
-        .mono_families
-        .iter()
-        .find(|name| fonts.iter().any(|font| font == *name))
-        .map(|name| SharedString::from(*name));
-    let active = Active::new(spec, Theme::global(cx).is_dark(), mono);
-    let m_motion = spec.motion;
-    let (p, m, t, mono) = (
-        active.palette,
-        active.metrics,
-        active.typography,
-        active.mono_family.clone(),
-    );
-    ACTIVE.with(|slot| *slot.borrow_mut() = active);
-    Theme::update(cx, |theme| {
-        // Kit text is 0.875rem; this rem makes it land on the body size exactly.
-        theme.font_size = px(t.body / KIT_TEXT_SCALE);
-        theme.mono_font_size = px(t.mono);
-        theme.mono_font_family = mono;
-        theme.radius = px(m.radius);
-        theme.radius_lg = px(m.panel_radius);
-        theme.focus_ring = true;
-        m_motion.project(&mut theme.motion);
-        theme.sheet.margin_top = px(0.);
-        let c = &mut theme.colors;
-        c.background = p.surface;
-        c.foreground = p.text;
-        c.border = p.border;
-        c.input = p.border_strong;
-        c.caret = p.accent;
-        c.ring = p.accent;
-        c.selection = p.selected;
-        c.muted = p.hover;
-        c.muted_foreground = p.muted;
-        c.accent = p.hover;
-        c.accent_foreground = p.text;
-        c.secondary = p.hover;
-        c.secondary_foreground = p.text;
-        c.secondary_hover = p.pressed;
-        c.secondary_active = p.selected;
-        c.list = p.surface;
-        c.list_even = p.surface;
-        c.list_hover = p.hover;
-        c.list_active = p.selected;
-        c.list_active_border = p.accent;
-        c.button = p.surface;
-        c.button_foreground = p.text;
-        c.button_hover = p.hover;
-        c.button_active = p.pressed;
-        c.primary = p.accent;
-        c.primary_foreground = p.on_accent;
-        c.primary_hover = p.accent_hover;
-        c.primary_active = p.accent_active;
-        c.button_primary = p.accent;
-        c.button_primary_foreground = p.on_accent;
-        c.button_primary_hover = p.accent_hover;
-        c.button_primary_active = p.accent_active;
-        c.danger = p.danger.solid;
-        c.danger_foreground = p.on_accent;
-        c.danger_hover = p.danger_hover;
-        c.danger_active = p.danger_active;
-        c.button_danger = p.danger.solid;
-        c.button_danger_foreground = p.on_accent;
-        c.button_danger_hover = p.danger_hover;
-        c.button_danger_active = p.danger_active;
-        c.success = p.success.solid;
-        c.warning = p.warning.solid;
-        c.info = p.info.solid;
-        c.overlay = gpui_kit::hsla(0., 0., 0., p.alpha.scrim);
-        c.popover = p.surface;
-        c.popover_foreground = p.text;
-        c.sidebar = p.surface;
-        c.sidebar_foreground = p.text;
-        c.sidebar_border = p.border;
-        c.sidebar_accent = p.hover;
-        c.sidebar_accent_foreground = p.text;
-        c.status_bar = p.surface;
-        c.status_bar_border = p.border;
-        c.title_bar = p.surface;
-        c.title_bar_border = p.border;
-        c.scrollbar = p.surface.opacity(0.);
-        c.scrollbar_thumb = p.border_strong;
-        c.scrollbar_thumb_hover = p.faint;
-        c.switch = p.border_strong;
-        c.switch_thumb = p.surface;
-        c.progress_bar = p.accent;
-        c.slider_bar = p.accent;
-        c.slider_thumb = p.surface;
-        c.skeleton = p.pressed;
-        c.chart_1 = p.accent;
-        c.chart_2 = p.success.text;
-        c.chart_3 = p.warning.text;
-        c.chart_4 = p.danger.text;
-        c.chart_5 = p.faint;
-        c.chart_grid = p.border;
-        c.link = p.accent;
-        c.link_hover = p.accent_hover;
-        c.link_active = p.accent_active;
+    let installed = cx.text_system().all_font_names();
+    FONTS.with(|fonts| {
+        let mut fonts = fonts.borrow_mut();
+        // The Kit's family before any theme names one is its system font.
+        if fonts.installed.is_empty() {
+            fonts.system = Theme::global(cx).font_family.clone();
+        }
+        fonts.installed = installed;
     });
+    let active = Rc::new(Active::resolve(spec, Theme::global(cx).is_dark()));
+    ACTIVE.with(|slot| *slot.borrow_mut() = active.clone());
+    Theme::update(cx, |theme| project(theme, &active));
+}
+
+/// The Kit rem that makes Kit text, 0.875rem, land on the body size exactly.
+fn kit_rem(t: &Typography) -> f32 {
+    t.body / KIT_TEXT_SCALE
+}
+
+/// Writes the resolved tokens over the Kit theme's.
+fn project(theme: &mut Theme, a: &Active) {
+    let (p, m, t) = (a.palette, a.metrics, a.typography);
+    theme.font_family = a.ui_family.clone();
+    theme.mono_font_family = a.mono_family.clone();
+    theme.font_size = px(kit_rem(&t));
+    theme.mono_font_size = px(t.mono);
+    theme.radius = px(m.radius);
+    theme.radius_lg = px(m.panel_radius);
+    theme.focus_ring = true;
+    a.spec.motion.project(&mut theme.motion);
+    theme.sheet.margin_top = px(0.);
+    let c = &mut theme.colors;
+    c.background = p.surface;
+    c.foreground = p.text;
+    c.border = p.border;
+    c.input = p.border_strong;
+    c.caret = p.accent;
+    c.ring = p.accent;
+    c.selection = p.selected;
+    c.muted = p.hover;
+    c.muted_foreground = p.muted;
+    c.accent = p.hover;
+    c.accent_foreground = p.text;
+    c.secondary = p.hover;
+    c.secondary_foreground = p.text;
+    c.secondary_hover = p.pressed;
+    c.secondary_active = p.selected;
+    c.list = p.surface;
+    c.list_even = p.surface;
+    c.list_hover = p.hover;
+    c.list_active = p.selected;
+    c.list_active_border = p.accent;
+    c.button = p.surface;
+    c.button_foreground = p.text;
+    c.button_hover = p.hover;
+    c.button_active = p.pressed;
+    c.primary = p.accent;
+    c.primary_foreground = p.on_accent;
+    c.primary_hover = p.accent_hover;
+    c.primary_active = p.accent_active;
+    c.button_primary = p.accent;
+    c.button_primary_foreground = p.on_accent;
+    c.button_primary_hover = p.accent_hover;
+    c.button_primary_active = p.accent_active;
+    c.danger = p.danger.solid;
+    c.danger_foreground = p.on_accent;
+    c.danger_hover = p.danger_hover;
+    c.danger_active = p.danger_active;
+    c.button_danger = p.danger.solid;
+    c.button_danger_foreground = p.on_accent;
+    c.button_danger_hover = p.danger_hover;
+    c.button_danger_active = p.danger_active;
+    c.success = p.success.solid;
+    c.warning = p.warning.solid;
+    c.info = p.info.solid;
+    c.overlay = gpui_kit::hsla(0., 0., 0., p.alpha.scrim);
+    c.popover = p.surface;
+    c.popover_foreground = p.text;
+    c.sidebar = p.surface;
+    c.sidebar_foreground = p.text;
+    c.sidebar_border = p.border;
+    c.sidebar_accent = p.hover;
+    c.sidebar_accent_foreground = p.text;
+    c.status_bar = p.surface;
+    c.status_bar_border = p.border;
+    c.title_bar = p.surface;
+    c.title_bar_border = p.border;
+    c.scrollbar = p.surface.opacity(0.);
+    c.scrollbar_thumb = p.border_strong;
+    c.scrollbar_thumb_hover = p.faint;
+    c.switch = p.border_strong;
+    c.switch_thumb = p.surface;
+    c.progress_bar = p.accent;
+    c.slider_bar = p.accent;
+    c.slider_thumb = p.surface;
+    c.skeleton = p.pressed;
+    c.chart_1 = p.accent;
+    c.chart_2 = p.success.text;
+    c.chart_3 = p.warning.text;
+    c.chart_4 = p.danger.text;
+    c.chart_5 = p.faint;
+    c.chart_grid = p.border;
+    c.link = p.accent;
+    c.link_hover = p.accent_hover;
+    c.link_active = p.accent_active;
+}
+
+/// Colours exactly as `{ h, s, l, a }`, or read from `"#rrggbb"` or
+/// `"#rrggbbaa"` in a theme file.
+mod color {
+    use gpui_kit::{Hsla, Rgba};
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Exact {
+        h: f32,
+        s: f32,
+        l: f32,
+        a: f32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Hex(String),
+        Exact(Exact),
+    }
+
+    pub fn serialize<S: Serializer>(c: &Hsla, s: S) -> Result<S::Ok, S::Error> {
+        let (h, s_, l, a) = (c.h, c.s, c.l, c.a);
+        Exact { h, s: s_, l, a }.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Hsla, D::Error> {
+        match Written::deserialize(d)? {
+            Written::Exact(Exact { h, s, l, a }) => Ok(Hsla { h, s, l, a }),
+            Written::Hex(text) => parse(&text)
+                .ok_or_else(|| D::Error::custom(format!("`{text}` is not #rrggbb or #rrggbbaa"))),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Hsla> {
+        let digits = text.strip_prefix('#')?;
+        let value = u32::from_str_radix(digits, 16).ok()?;
+        match digits.len() {
+            6 => Some(gpui_kit::rgb(value).into()),
+            8 => Some(gpui_kit::rgba(value).into()),
+            _ => None,
+        }
+    }
+
+    pub fn hex(c: Hsla) -> String {
+        let c = Rgba::from(c);
+        let byte = |v: f32| (v * 255.).round().clamp(0., 255.) as u8;
+        let [r, g, b, a] = [c.r, c.g, c.b, c.a].map(byte);
+        if a == 255 {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        }
+    }
+}
+
+/// Seeds as `"#rrggbb"`.
+mod hex {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("#{value:06x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let text = String::deserialize(d)?;
+        text.strip_prefix('#')
+            .filter(|digits| digits.len() == 6)
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .ok_or_else(|| D::Error::custom(format!("`{text}` is not #rrggbb")))
+    }
+}
+
+/// Font family lists. Families read from files are kept for the life of the
+/// program, once per distinct list, so the spec stays `Copy`.
+mod families {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Mutex;
+
+    static KNOWN: Mutex<Vec<&'static [&'static str]>> = Mutex::new(Vec::new());
+
+    pub fn serialize<S: Serializer>(names: &&[&str], s: S) -> Result<S::Ok, S::Error> {
+        names.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<&'static [&'static str], D::Error> {
+        let names = Vec::<String>::deserialize(d)?;
+        let mut known = KNOWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(found) = known.iter().find(|list| list.iter().eq(names.iter())) {
+            return Ok(found);
+        }
+        let list: &'static [&'static str] =
+            Vec::leak(names.into_iter().map(|name| &*String::leak(name)).collect());
+        known.push(list);
+        Ok(list)
+    }
 }
 
 #[cfg(test)]
@@ -809,11 +1173,12 @@ mod tests {
 
     #[test]
     fn text_pairs_meet_contrast_targets() {
-        for (theme, source) in [
-            ("light", PaletteSource::LIGHT),
-            ("dark", PaletteSource::DARK),
+        for (theme, p, high) in [
+            ("light", Palette::new(&PaletteSource::LIGHT), false),
+            ("dark", Palette::new(&PaletteSource::DARK), false),
+            ("high light", Palette::high_contrast(false), true),
+            ("high dark", Palette::high_contrast(true), true),
         ] {
-            let p = Palette::new(&source);
             let mut pairs = vec![
                 ("on accent", p.on_accent, p.accent, 4.5),
                 ("on accent hover", p.on_accent, p.accent_hover, 4.5),
@@ -848,6 +1213,13 @@ mod tests {
                 pairs.push(("tone text on tint", colors.text, colors.tint, 4.5));
                 pairs.push(("tone text on surface", colors.text, p.surface, 4.5));
                 pairs.push(("tone solid on surface", colors.solid, p.surface, 3.0));
+            }
+            if high {
+                pairs.push(("text on surface", p.text, p.surface, 7.0));
+                pairs.push(("muted on surface", p.muted, p.surface, 7.0));
+                pairs.push(("border on surface", p.border, p.surface, 3.0));
+                pairs.push(("border on hover", p.border, p.hover, 3.0));
+                pairs.push(("focus ring on surface", p.accent, p.surface, 3.0));
             }
             for (name, fg, bg, minimum) in pairs {
                 let ratio = contrast(fg, bg);
@@ -894,5 +1266,173 @@ mod tests {
                 "{density:?} {scale}"
             );
         }
+    }
+
+    #[test]
+    fn theme_files_layer_over_a_base() {
+        let d = ThemeSpec::default();
+        let purple = ThemeSpec::from_seeds(Seeds {
+            accent: 0x7a3fb0,
+            ..Seeds::DEFAULT
+        });
+        let with = |edit: fn(&mut ThemeSpec)| {
+            let mut spec = d;
+            edit(&mut spec);
+            spec
+        };
+        let saved = with(|s| {
+            s.density = Density::Compact;
+            s.metrics.radius = 3.;
+            s.components.table.row = Some(22.);
+            s.typography.ui_families = &["Inter"];
+        });
+        for (name, text, base, expected) in [
+            ("empty", String::new(), d, d),
+            ("empty over seeds", String::new(), purple, purple),
+            (
+                "one metric",
+                "[metrics]
+radius = 2"
+                    .into(),
+                d,
+                with(|s| s.metrics.radius = 2.),
+            ),
+            (
+                "integer as float",
+                "ui_scale = 2".into(),
+                d,
+                with(|s| s.ui_scale = 2.),
+            ),
+            (
+                "density",
+                "density = \"compact\"".into(),
+                d,
+                with(|s| s.density = Density::Compact),
+            ),
+            (
+                "contrast",
+                "contrast = \"high\"".into(),
+                d,
+                with(|s| s.contrast = Contrast::High),
+            ),
+            (
+                "seeds",
+                "[seeds]
+accent = \"#7a3fb0\""
+                    .into(),
+                d,
+                purple,
+            ),
+            (
+                "one colour",
+                "[light]
+accent = \"#ff0000\""
+                    .into(),
+                d,
+                with(|s| s.light.accent = rgb(0xff0000).into()),
+            ),
+            (
+                "component token",
+                "[components.button]
+radius = 0"
+                    .into(),
+                d,
+                with(|s| s.components.button.radius = Some(0.)),
+            ),
+            (
+                "motion in ms",
+                "[motion]
+fast = 0"
+                    .into(),
+                d,
+                with(|s| s.motion.fast = std::time::Duration::ZERO),
+            ),
+            ("saved file", to_toml(&saved), d, saved),
+        ] {
+            assert_eq!(parse(&text, base), Ok(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn bad_theme_files_report_errors() {
+        for (name, text, mentions) in [
+            ("syntax", "[metrics", ""),
+            (
+                "unknown key",
+                "[metrics]
+radiuss = 2",
+                "radiuss",
+            ),
+            (
+                "unknown section",
+                "[metric]
+radius = 2",
+                "metric",
+            ),
+            (
+                "wrong type",
+                "[metrics]
+radius = \"big\"",
+                "big",
+            ),
+            (
+                "bad colour",
+                "[light]
+accent = \"#zz0000\"",
+                "#zz0000",
+            ),
+            (
+                "short colour",
+                "[dark]
+text = \"#fff\"",
+                "#fff",
+            ),
+            (
+                "unknown seed",
+                "[seeds]
+brand = \"#7a3fb0\"",
+                "brand",
+            ),
+            ("unknown density", "density = \"tiny\"", "tiny"),
+        ] {
+            let error = parse(text, ThemeSpec::default()).expect_err(name);
+            assert!(error.message.contains(mentions), "{name}: {error}");
+        }
+        let missing = load("no/such/theme.toml", ThemeSpec::default()).expect_err("missing");
+        assert!(missing.path.is_some(), "{missing}");
+    }
+
+    #[test]
+    fn scopes_nest_and_restore() {
+        let red: Hsla = rgb(0xff0000).into();
+        let outer = (
+            metrics().control,
+            components().button.height,
+            palette().accent,
+        );
+        scope::layered(
+            |s| s.density = Density::Compact,
+            || {
+                assert_eq!((metrics().control, components().button.height), (24., 24.));
+                scope::layered(
+                    |s| {
+                        s.light.accent = red;
+                        s.components.button.height = Some(40.);
+                    },
+                    || {
+                        assert_eq!(palette().accent, red, "inner accent");
+                        assert_eq!(metrics().control, 24., "outer density kept");
+                        assert_eq!(components().button.height, 34., "token follows density");
+                    },
+                );
+                assert_ne!(palette().accent, red, "inner scope restored");
+            },
+        );
+        let after = (
+            metrics().control,
+            components().button.height,
+            palette().accent,
+        );
+        assert_eq!(after, outer, "outer scope restored");
     }
 }

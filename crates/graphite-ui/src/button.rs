@@ -113,7 +113,7 @@ pub(super) fn control(
     let solid = matches!(variant, Variant::Primary | Variant::Danger);
     BaseButton::new(id)
         .flex_none()
-        .rounded(px(theme::metrics().radius))
+        .rounded(px(theme::components().button.radius))
         .border_1()
         .border_color(skin.border)
         .map(|this| match join {
@@ -237,11 +237,8 @@ impl RenderOnce for Button {
                 theme::metrics().icon_sm,
             )
         } else {
-            (
-                theme::metrics().control,
-                theme::metrics().s12,
-                theme::metrics().icon,
-            )
+            let button = theme::components().button;
+            (button.height, button.padding, theme::metrics().icon)
         };
         let button = control(
             self.id,
@@ -337,7 +334,7 @@ impl RenderOnce for IconButton {
         let (size, glyph) = if self.small {
             (theme::metrics().control_sm, theme::metrics().icon_sm)
         } else {
-            (theme::metrics().control, theme::metrics().icon)
+            (theme::components().button.height, theme::metrics().icon)
         };
         let button = control(
             self.id,

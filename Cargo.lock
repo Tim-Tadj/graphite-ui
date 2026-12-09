@@ -2944,6 +2944,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "toml 1.1.6+spec-1.1.0",
 ]
 
 [[package]]
@@ -2958,6 +2959,15 @@ dependencies = [
  "log",
  "pollster 0.4.0",
  "wgpu",
+]
+
+[[package]]
+name = "graphite-ui-media"
+version = "0.1.1"
+dependencies = [
+ "gpui-pre",
+ "graphite-ui",
+ "image",
 ]
 
 [[package]]

@@ -36,7 +36,9 @@ Banner::new(Tone::Warning, "Two sheets have no title block.")
 
 `LogView::new(id)` is virtualised and monospaced: add `line(tone, text)` or
 `lines(..)`, `search(query)` to highlight matches, `placeholder` for no lines,
-and `internal(fn)` to dim byte ranges the reader should skip. Show a
+and `internal(fn)` to dim byte ranges the reader should skip. `filters(true)`
+adds level toggles with counts, a search that keeps matching lines and a
+`follow(true)` switch for the newest line. Show a
 `EmptyState::new(glyph, title).hint(..)` where a list would be, rather than a
 blank area.
 

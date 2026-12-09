@@ -13,7 +13,7 @@ pub fn panel() -> Div {
     let p = palette();
     text::column()
         .overflow_hidden()
-        .rounded(px(theme::metrics().panel_radius))
+        .rounded(px(theme::components().panel.radius))
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
@@ -32,7 +32,7 @@ pub fn panel_toolbar() -> Div {
 /// Padded panel content for anything that is not a list.
 pub fn panel_body() -> Div {
     text::column()
-        .p(px(theme::metrics().s12))
+        .p(px(theme::components().panel.padding))
         .gap(px(theme::metrics().s8))
 }
 
@@ -75,7 +75,7 @@ impl RenderOnce for PanelHeader {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         text::row()
             .flex_none()
-            .h(px(theme::metrics().panel_header))
+            .h(px(theme::components().panel.header))
             .pl(px(theme::metrics().s12))
             .pr(px(theme::metrics().s6))
             .gap(px(theme::metrics().s8))

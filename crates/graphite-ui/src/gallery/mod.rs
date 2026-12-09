@@ -13,6 +13,7 @@ mod layout;
 mod lists;
 mod media;
 mod menus;
+mod more;
 mod overlays;
 mod panes;
 mod picks;
@@ -37,11 +38,12 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point, Render, Styled,
-    Window, div, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
+    Render, Styled, Window, div, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 const TONES: [(Tone, &str); 5] = [
     (Tone::Neutral, "Neutral"),
@@ -92,6 +94,8 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (FACTS, "Facts and placeholders"),
             (CHARTS, "Stats and charts"),
             (MEDIA, "Media"),
+            (MORE, "More components"),
+            (TOOLS, "Viewers and editors"),
         ],
     ),
     (
@@ -117,9 +121,11 @@ const DOCKS: usize = 17;
 const MEDIA: usize = 18;
 const PANES: usize = 19;
 const PLATFORM: usize = 20;
-const PAGES: usize = 21;
+const MORE: usize = 21;
+const TOOLS: usize = 22;
+const PAGES: usize = 23;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 23] = [
+pub const OVERLAYS: [(&str, usize); 24] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -143,6 +149,7 @@ pub const OVERLAYS: [(&str, usize); 23] = [
     ("command-palette", FINDERS),
     ("menu-bar", CHROME),
     ("ribbon-collapsed", CHROME),
+    ("hover-card", MORE),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -189,6 +196,7 @@ pub struct GalleryPage {
     docks: docks::Docks,
     panes: panes::Panes,
     platform: platform::Platform,
+    more: more::More,
     task_status: Entity<ui::TaskStatus>,
 }
 
@@ -287,6 +295,7 @@ impl GalleryPage {
             docks: docks::Docks::new(window, cx),
             panes: panes::Panes::new(cx),
             platform: platform::Platform::new(window, cx),
+            more: more::More::new(window, cx),
             task_status: ui::task_status(cx),
         }
     }
@@ -360,7 +369,20 @@ impl GalleryPage {
                 {
                     opening.set(None);
                     let (at, right) = (bounds.center(), name == "context-menu");
-                    window.defer(cx, move |window, cx| click(at, right, window, cx));
+                    if name == "hover-card" {
+                        window
+                            .spawn(cx, async move |cx| {
+                                // After the capture script has parked the window, whose move
+                                // would otherwise end the hover before the shot.
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(600))
+                                    .await;
+                                cx.update(|window, cx| hover(at, window, cx)).ok();
+                            })
+                            .detach();
+                    } else {
+                        window.defer(cx, move |window, cx| click(at, right, window, cx));
+                    }
                 }
             })
     }
@@ -370,6 +392,16 @@ impl GalleryPage {
 pub fn overlay_page(name: &str) -> Option<usize> {
     let known = OVERLAYS.iter().find(|(known, _)| *known == name);
     known.map(|(_, page)| *page)
+}
+
+/// The pointer moved onto `at`, which is all a hover card waits for.
+fn hover(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let moved = MouseMoveEvent {
+        position: at,
+        pressed_button: None,
+        modifiers: Modifiers::default(),
+    };
+    window.dispatch_event(PlatformInput::MouseMove(moved), cx);
 }
 
 /// A press and release at `at`, sent to the window as the platform sends them.
@@ -474,6 +506,8 @@ impl Render for GalleryPage {
             CHROME => self.chrome(window, cx),
             MEDIA => columns(self.media(cx), window),
             PLATFORM => columns(self.platform(window, cx), window),
+            MORE => columns(self.more(), window),
+            TOOLS => columns(self.tools(cx), window),
             DOCKS => self.docks(window, cx),
             PANES => self.panes(window, cx),
             ICONS => div().child(self.icons(cx)),

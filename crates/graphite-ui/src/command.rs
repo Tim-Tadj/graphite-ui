@@ -83,7 +83,12 @@ impl PaletteCommand {
                 Commands::dispatch_to(run_id.clone(), target.clone(), window, cx)
             });
         entry.glyph = command.glyph();
-        entry.shortcut = command.shortcut_keys().map(key_label);
+        let labels: Vec<_> = command
+            .all_shortcut_keys()
+            .iter()
+            .map(|k| key_label(k))
+            .collect();
+        entry.shortcut = (!labels.is_empty()).then(|| labels.join(", ").into());
         entry
     }
 

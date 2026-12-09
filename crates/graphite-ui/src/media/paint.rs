@@ -23,7 +23,8 @@ pub enum Fit {
 }
 
 impl Fit {
-    fn object_fit(self) -> ObjectFit {
+    /// The GPUI fit that draws a picture this way.
+    pub fn object_fit(self) -> ObjectFit {
         match self {
             Self::Contain => ObjectFit::Contain,
             Self::Cover => ObjectFit::Cover,

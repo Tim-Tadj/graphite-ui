@@ -20,7 +20,7 @@ Example: [`gallery/menus.rs`](../../crates/graphite-ui/src/gallery/menus.rs).
 | `SplitButton` | A default action joined to a chevron that opens the alternatives. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `context_menu` | Wraps an element so that a right-click on it opens a `Menu`. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `ShortcutSheet` | A cheat sheet of every registered command that has a shortcut, grouped by id prefix and following the keymap. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
-| `HotkeyInput`, `HotkeyState`, `HotkeyChanged` | A field that records the next key combination; for a command it rebinds it at once and shows what else uses the keys. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
+| `HotkeyInput`, `HotkeyState`, `HotkeyChanged` | A field that records the next key combination, with a plus to add bindings and a cross to remove one; for a command it rebinds at once and shows what else uses the keys. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
 | `Toolbar` | Buttons in groups with separators and a trailing slot; arrow keys move along it. It has no surface: put it in a `panel_toolbar`, a header or over a viewport. | [`toolbar.rs`](../../crates/graphite-ui/src/toolbar.rs) |
 
 An open `MenuButton` and a context menu:

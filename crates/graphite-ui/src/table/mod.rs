@@ -133,7 +133,8 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .collect();
 
         let (table, clicked) = (self.table.clone(), key.clone());
-        RowFrame::new(("row", index), crate::theme::metrics().row, Role::Row)
+        let height = crate::theme::components().table.row;
+        RowFrame::new(("row", index), height, Role::Row)
             .state(RowState {
                 selected: state.selected,
                 cursor: state.row_cursor(),
@@ -249,7 +250,7 @@ impl<K: Ord + Clone + 'static> Shell<K> {
             state.h_scroll.clone(),
         );
         let top = if self.header.is_some() {
-            crate::theme::metrics().row
+            crate::theme::components().table.row
         } else {
             0.
         };

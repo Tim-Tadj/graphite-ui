@@ -1,6 +1,6 @@
 # Graphite UI
 
-> Graphite UI is a Rust component library for desktop applications on GPUI through GPUI Kit (`gpui-kit =0.9.0`): crate `graphite-ui` holds themed buttons, fields, menus, overlays, lists, tables, trees, forms, layout bands and icons; crate `graphite-ui-3d` holds a GPU-rendered (wgpu, with a CPU fallback) 3D viewport for point clouds. Components are builders that take every colour and size from `graphite_ui::theme`; the application owns the data and receives changes as events. The code is the documentation: each entry below links the module that defines a component and names the gallery source file that is its runnable usage example. Licence `MIT OR Apache-2.0`.
+> Graphite UI is a Rust component library for desktop applications on GPUI through GPUI Kit (`gpui-kit =0.9.0`): crate `graphite-ui` holds themed buttons, fields, menus, overlays, lists, tables, trees, forms, layout bands and icons; crate `graphite-ui-3d` holds a GPU-rendered (wgpu, with a CPU fallback) 3D viewport for point clouds; crate `graphite-ui-media` holds a video player over a `VideoSource` the application implements (no decoder bundled). Components are builders that take every colour and size from `graphite_ui::theme`; the application owns the data and receives changes as events. The code is the documentation: each entry below links the module that defines a component and names the gallery source file that is its runnable usage example. Licence `MIT OR Apache-2.0`.
 
 Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Starting an application (dependency, `graphite_ui::init`, first window) and running the gallery: [getting started](docs/guides/getting-started.md).
 
@@ -17,13 +17,15 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Platform](docs/guides/platform.md): file dialogs, drop zones, copy as text and TSV, macOS menu bar, recent documents; [catalogue](docs/components/platform.md)
 - [Testing](docs/guides/testing.md): `test-support` feature, `testing::open_view`, `By`, clicks, keys, commands, accessibility snapshots; the [starter](crates/graphite-ui/examples/starter.rs) is a minimal application to copy
 - [Icons](docs/guides/icons.md): `Glyph`, `GeoGlyph`, `Phosphor` and its weight features, `icon_set!`
-- [Theming](docs/guides/theming.md): runtime theme, seeds, density and scale, follow-system, code highlighter, log spans, 3D renderer
+- [Theming](docs/guides/theming.md): runtime theme, seeds, density and scale, follow-system, `theme::scope` and window themes, component tokens, UI font, high contrast, code highlighter, log spans, 3D renderer; [theme files](docs/guides/theme-files.md): TOML themes, layering, save, hot reload
+- [Video](docs/guides/video.md): `VideoPlayer`, `VideoSource` over your decoder, `AudioSink`, `TestPattern`, keys, frame timing
 - [3D viewport](docs/guides/viewport-3d.md): scene, camera, events, GPU and CPU fallback, `GRAPHITE_3D_RENDERER`, custom renderers
-- Catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
+- Catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [more components](docs/components/more.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
 - [README](README.md): what the library is, the two crates, build and run commands
 - [Contributing](docs/contributing.md): scripts and the example environment variables
 - [AGENTS](AGENTS.md): conventions, where a new component goes, verification commands, documentation rules
 - [graphite-ui crate](crates/graphite-ui/README.md): how the parts of the component crate fit
+- [graphite-ui-media crate](crates/graphite-ui-media/README.md): how the source, decoder thread, clock and player fit
 - [graphite-ui-3d crate](crates/graphite-ui-3d/README.md): how the viewport, scene and renderer fit, and why frames are images
 - [Third-party notices](THIRD_PARTY_NOTICES.md): Phosphor, Lucide and GPUI licences
 
@@ -36,8 +38,11 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Show rows](docs/guides/data-display.md): one main text per row → `List` of `ListRow`; columns, sorting, cell editing → `Table`; nesting → `Tree`; nesting with columns → `Tree` with `columns`; name and value editing → `Tree::inspector`
 - [Pick rows with Ctrl or Shift click](docs/guides/data-display.md): `List` or `Table` with `Selection`, or `Tree::multi_select`; never a checkbox column
 - [Tick a subset of a hierarchy](docs/guides/data-display.md): `Tree::checkable`
+- [Show people, scores or readings](docs/guides/data-display.md): person → `Avatar`, a group → `AvatarGroup`; score → `Rating`; value on a range → `Gauge`; labelled values in columns → `DescriptionList`
+- [Show rich or structured content](docs/guides/data-display.md): Markdown → `Markdown`; JSON → `JsonView`; events in time → `Timeline`; one of several slides → `Carousel`; detail on hover → `HoverCard`
+- [Edit a colour scale](docs/guides/data-display.md): stops on a gradient → `RampEditor` over a `ColorRamp`
 - [Show facts and numbers](docs/guides/data-display.md): label and value → `KeyValue`; headline number → `Stat`; series → `chart`; shortcut → `kbd`
-- [Show state](docs/guides/feedback-layout.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`
+- [Show state](docs/guides/feedback-layout.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`, with level filters, search and follow → `LogView::filters`
 - [Tell the user something](docs/guides/overlays.md): it happened → `notify`; with a title, action or progress → `Toast`; a job that takes a while → `TaskSpec` (`toast_job` for one shot) and `task_status`; tied to a place on the page → `Banner`
 - [Ask the user something](docs/guides/overlays.md): yes or no → `confirm`; a note or a typed value → `alert`, `prompt`; ordered steps → `open_wizard`; a task to finish or cancel → `Dialog`; details beside the page → `Sheet`; a few controls on one button → `popover`
 - [Open commands](docs/guides/app-chrome.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`; one definition for all of these → `Commands`; window menus → `TitleBar` with a `MenuBar`; many commands in tabs → `Ribbon`
@@ -47,6 +52,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Validate and submit a form](docs/guides/forms.md): values, dirty, errors, submit gating → `Form` with `Validator`s and `bind_input`; data that arrives later → `Loadable` and `LoadView`
 - [Show 3D points or lines](docs/guides/viewport-3d.md): `Viewport3d` over a `Scene`, inside a `ViewportPane` for overlays
 - [Arrange an application window](docs/guides/app-shell.md): panels around tabbed documents, saved window and layout → `Shell`, `AppState`; N resizable panes → `PaneGroup`; navigation rail → `Sidebar`; long mixed-height content → `VirtualListState`; width classes → `Breakpoint`
+- [Play video](docs/guides/video.md): your decoder behind `VideoSource` → `VideoPlayerState`, drawn by `VideoPlayer`; no codec at hand → `TestPattern`
 - [Show pictures](docs/guides/media.md): one image with loading and error states → `Image`; zoom and pan → `ImageViewer`; many → `ThumbnailGrid`
 - [Work with files and the clipboard](docs/guides/platform.md): open or save → `pick_path`, `PathField`; dragged-in files → `DropZone`, `FileDrop`; copy rows → `Table` and `Tree` on `edit.copy`
 - [Animate or respect reduced motion](docs/guides/theming.md): `motion`, `ReduceMotion`

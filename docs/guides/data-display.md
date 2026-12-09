@@ -100,3 +100,21 @@ is a headline number with unit and toned change; `chart` re-exports Kit's
 charts, coloured by the theme. Use `skeleton()` and `skeleton_line(width)` the
 size of what is loading, and `EmptyState::new(glyph, title).hint(..).action(..)`
 in place of a list or table with no rows.
+
+## Avatars, readings, events and documents
+
+```rust
+AvatarGroup::new().avatars(names.map(Avatar::new)).limit(4)
+Gauge::radial("cpu", "CPU", 78.).unit("%")
+    .bands([(0., Tone::Success), (70., Tone::Warning), (90., Tone::Danger)])
+let json = json_state(serde_json::from_str(&text)?, window, cx);
+JsonView::new("doc", &json) // inside a parent with a height
+```
+
+`Avatar` shows initials without a picture; `Rating` is read-only until
+`on_change`. `Markdown` themes headings, tables and code; give it
+`code_highlighter` for a language highlighter. `DescriptionList` is `KeyValue`
+with columns and spans. `HoverCard` holds detail nobody needs to act. `Carousel`
+shows one slide of a `carousel_state`; `Timeline` lists events. `JsonView`
+makes children when a node opens and copies a row's path or value. `RampEditor`
+edits a `ColorRamp`; `samples(n)` gives a lookup table.

@@ -116,7 +116,7 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .flex()
             .flex_none()
             .w_full()
-            .h(px(crate::theme::metrics().row))
+            .h(px(crate::theme::components().table.row))
             .bg(p.sunken)
             .border_b_1()
             .border_color(p.border)

@@ -26,4 +26,4 @@ Example: [`gallery/status.rs`](../../crates/graphite-ui/src/gallery/status.rs).
 | `spinner` | An indeterminate activity mark, usually beside a line of text. | [`status.rs`](../../crates/graphite-ui/src/status.rs) |
 | `Banner` | A toned band with an icon, a message and optional trailing actions. | [`status.rs`](../../crates/graphite-ui/src/status.rs) |
 | `EmptyState` | An icon, a title, a hint and an optional action in place of missing content. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
-| `LogView` | A virtualised monospaced log: per-line tone, highlighted paths, search matches, and optionally console commands and prompts. | [`log.rs`](../../crates/graphite-ui/src/log.rs) |
+| `LogView` | A virtualised monospaced log: per-line tone, highlighted paths, search matches, and optionally console commands and prompts; `filters` adds level toggles, a search and follow-the-tail. | [`log.rs`](../../crates/graphite-ui/src/log.rs) |

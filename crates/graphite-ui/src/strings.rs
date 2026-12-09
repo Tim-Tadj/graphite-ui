@@ -70,6 +70,8 @@ texts! {
     NumberAtMost, "number.at_most", "Enter {max} or less.";
     HotkeyPrompt, "hotkey.prompt", "Press a shortcut";
     HotkeyNone, "hotkey.none", "None";
+    HotkeyAdd, "hotkey.add", "Add a shortcut";
+    HotkeyRemove, "hotkey.remove", "Remove {keys}";
     HotkeyInUse, "hotkey.in_use", "Also used by {commands}";
     HotkeyInvalid, "hotkey.invalid", "Not a valid shortcut";
     ShortcutsEmpty, "shortcuts.empty", "No shortcuts";
@@ -100,6 +102,38 @@ texts! {
     UndoStep, "edit.undo_step", "Undo {step}";
     RedoStep, "edit.redo_step", "Redo {step}";
     HistoryStart, "history.start", "Start";
+    VideoPlay, "video.play", "Play";
+    VideoPause, "video.pause", "Pause";
+    VideoSeek, "video.seek", "Seek";
+    VideoMute, "video.mute", "Mute";
+    VideoUnmute, "video.unmute", "Unmute";
+    VideoVolume, "video.volume", "Volume";
+    VideoFullscreen, "video.fullscreen", "Fullscreen";
+    VideoExitFullscreen, "video.exit_fullscreen", "Exit fullscreen";
+    VideoFit, "video.fit", "Fit: {mode}";
+    FitContain, "fit.contain", "Contain";
+    FitCover, "fit.cover", "Cover";
+    FitFill, "fit.fill", "Fill";
+    FitScaleDown, "fit.scale_down", "Scale down";
+    FitActual, "fit.actual", "Actual size";
+    RatingValue, "rating.value", "Rating {value} of {max}";
+    AvatarMore, "avatar.more", "{count} more";
+    SlideOf, "carousel.slide", "Slide {index} of {count}";
+    Previous, "carousel.previous", "Previous";
+    Carousel, "carousel.label", "Carousel";
+    CopyPath, "json.copy_path", "Copy path";
+    CopyValue, "json.copy_value", "Copy value";
+    JsonInvalid, "json.invalid", "Not valid JSON.";
+    LogErrors, "log.errors", "Errors";
+    LogWarnings, "log.warnings", "Warnings";
+    LogSuccess, "log.success", "Succeeded";
+    LogInfo, "log.info", "Other";
+    LogFollow, "log.follow", "Follow";
+    LogNoMatches, "log.no_matches", "No lines match";
+    LogLevels, "log.levels", "Show lines by level";
+    RampStop, "ramp.stop", "Stop at {position}%";
+    RampRemove, "ramp.remove", "Remove stop";
+    RampBar, "ramp.bar", "Colour ramp";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

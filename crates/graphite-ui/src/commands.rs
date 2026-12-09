@@ -55,8 +55,8 @@ pub struct Command {
     label: SharedString,
     label_with: Option<Label>,
     glyph: Option<SharedString>,
-    shortcut: Option<SharedString>,
-    rebound: Option<Option<SharedString>>,
+    shortcuts: Vec<SharedString>,
+    rebound: Option<Vec<SharedString>>,
     enabled: Option<Test>,
     checked: Option<Test>,
     run: Option<Run>,
@@ -69,7 +69,7 @@ impl Command {
             label: label.into(),
             label_with: None,
             glyph: None,
-            shortcut: None,
+            shortcuts: Vec::new(),
             rebound: None,
             enabled: None,
             checked: None,
@@ -87,9 +87,18 @@ impl Command {
         self
     }
     /// The default shortcut in keystroke syntax, such as `ctrl-s`; registering
-    /// binds it unless the application's [`Keymap`] says otherwise.
-    pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(keys.into());
+    /// binds it unless the application's [`Keymap`] says otherwise. Use
+    /// `secondary-` for the platform's main modifier: Ctrl, or Cmd on macOS.
+    pub fn shortcut(self, keys: impl Into<SharedString>) -> Self {
+        self.shortcuts([keys.into()])
+    }
+    /// Several default shortcuts, the first the primary one that menus,
+    /// tooltips and the ribbon show.
+    pub fn shortcuts<S: Into<SharedString>>(mut self, keys: impl IntoIterator<Item = S>) -> Self {
+        let keys = keys.into_iter().map(Into::into);
+        self.shortcuts = keys
+            .filter(|keys: &SharedString| !keys.is_empty())
+            .collect();
         self
     }
     /// Asked at every render, after any [`Commands::provide`]r of the focus.
@@ -117,14 +126,17 @@ impl Command {
     pub(crate) fn glyph(&self) -> Option<SharedString> {
         self.glyph.clone()
     }
-    /// The shortcut in effect: the keymap's, else the default.
+    /// The primary shortcut in effect: the keymap's, else the default.
     pub fn shortcut_keys(&self) -> Option<&str> {
-        let keys = self.rebound.as_ref().unwrap_or(&self.shortcut);
-        keys.as_deref().filter(|keys| !keys.is_empty())
+        self.all_shortcut_keys().first().map(|keys| &**keys)
     }
-    /// The shortcut the command was defined with.
+    /// Every shortcut in effect, the primary first.
+    pub fn all_shortcut_keys(&self) -> &[SharedString] {
+        self.rebound.as_deref().unwrap_or(&self.shortcuts)
+    }
+    /// The primary shortcut the command was defined with.
     pub fn default_shortcut(&self) -> Option<&str> {
-        self.shortcut.as_deref()
+        self.shortcuts.first().map(|keys| &**keys)
     }
     fn resolved(mut self, window: &Window, cx: &App) -> Self {
         if let Some(label) = &self.label_with {
@@ -159,10 +171,7 @@ struct Registry {
 
 impl Registry {
     fn with_keymap(&self, mut command: Command) -> Command {
-        command.rebound = self
-            .keymap
-            .get(&command.id)
-            .map(|keys| Some(keys.to_owned().into()));
+        command.rebound = self.keymap.get(&command.id).map(<[_]>::to_vec);
         command
     }
     fn token(&mut self) -> usize {
@@ -251,15 +260,21 @@ impl Commands {
         issues
     }
 
-    /// Overrides one command's shortcut, or unbinds it with `None`; see
-    /// [`Self::set_keymap`].
+    /// Overrides one command's shortcut, or unbinds it with `None`; commas
+    /// separate several, the first the primary. See [`Self::set_keymap`].
     pub fn bind(id: &str, keys: Option<&str>, cx: &mut App) -> Vec<KeymapIssue> {
-        let keymap = Self::keymap(cx);
-        let keymap = keymap.bind(id.to_owned(), keys.unwrap_or("").to_owned());
+        let keymap = Self::keymap(cx).bind(id.to_owned(), keys.unwrap_or(""));
         Self::set_keymap(keymap, cx)
     }
 
-    /// Returns `id` to the shortcut it was defined with.
+    /// Like [`Self::bind`] for a list of shortcuts, the first the primary;
+    /// an empty list unbinds the command.
+    pub fn bind_all(id: &str, keys: &[SharedString], cx: &mut App) -> Vec<KeymapIssue> {
+        let keymap = Self::keymap(cx).bind_all(id.to_owned(), keys.iter().cloned());
+        Self::set_keymap(keymap, cx)
+    }
+
+    /// Returns `id` to the shortcuts it was defined with.
     pub fn reset_binding(id: &str, cx: &mut App) -> Vec<KeymapIssue> {
         Self::set_keymap(Self::keymap(cx).reset(id), cx)
     }
@@ -437,27 +452,30 @@ fn sync_bindings(registry: &Rc<RefCell<Registry>>, cx: &mut App) -> Vec<KeymapIs
             .collect()
     };
     for command in commands {
-        let Some(keys) = command.shortcut_keys() else {
-            continue;
-        };
-        let action = RunCommand {
-            id: command.id.clone(),
-        };
-        let load = KeyBinding::load(keys, Box::new(action), scope.clone(), false, None, cx);
-        let Some((spelled, binding)) = keymap::canonical(keys).zip(load.ok()) else {
-            let invalid = KeymapIssue::Invalid {
+        for keys in command.all_shortcut_keys() {
+            let action = RunCommand {
                 id: command.id.clone(),
-                keys: keys.to_owned().into(),
             };
-            if !issues.contains(&invalid) {
-                issues.push(invalid);
+            let load = KeyBinding::load(keys, Box::new(action), scope.clone(), false, None, cx);
+            let Some((spelled, binding)) = keymap::canonical(keys).zip(load.ok()) else {
+                let invalid = KeymapIssue::Invalid {
+                    id: command.id.clone(),
+                    keys: keys.clone(),
+                };
+                if !issues.contains(&invalid) {
+                    issues.push(invalid);
+                }
+                continue;
+            };
+            if used
+                .iter()
+                .any(|(s, id, _)| *id == command.id && *s == spelled)
+            {
+                continue;
             }
-            continue;
-        };
-        if !used.iter().any(|(_, id, _)| *id == command.id) {
-            used.push((spelled, command.id.clone(), keys.to_owned().into()));
+            used.push((spelled, command.id.clone(), keys.clone()));
+            wanted.push(binding);
         }
-        wanted.push(binding);
     }
     issues.extend(conflicts(&used));
     cx.clear_key_bindings();
@@ -624,6 +642,9 @@ mod tests {
             Command::new("edit.copy", "Copy")
                 .shortcut("ctrl-c")
                 .on_run(|_, cx| ran(cx, "copy")),
+            Command::new("edit.redo", "Redo")
+                .shortcuts(["ctrl-y", "secondary-shift-z"])
+                .on_run(|_, cx| ran(cx, "redo")),
             Command::new("view.grid", "Grid")
                 .shortcut("f9")
                 .enabled_when(|_, _| false)
@@ -829,5 +850,75 @@ mod tests {
             Commands::keymap(cx)
         });
         assert!(kept.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_command_with_several_shortcuts_binds_and_checks_each(cx: &mut TestAppContext) {
+        let (host, window) = host(cx);
+        let _commands = window.update(|window, cx| Commands::register_in(window, commands(), cx));
+        let other = window.update(|_, cx| host.read(cx).other.clone());
+        window.update(|window, cx| other.focus(window, cx));
+        let secondary = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-shift-z"
+        };
+        for (keymap, shortcuts, issues, pressed) in [
+            (
+                Keymap::new(),
+                vec!["ctrl-y", "secondary-shift-z"],
+                vec![],
+                vec![("ctrl-y", Some("redo")), (secondary, Some("redo"))],
+            ),
+            (
+                Keymap::new().bind("edit.redo", "ctrl-r, ctrl-shift-r"),
+                vec!["ctrl-r", "ctrl-shift-r"],
+                vec![],
+                vec![
+                    ("ctrl-y", None),
+                    ("ctrl-r", Some("redo")),
+                    ("ctrl-shift-r", Some("redo")),
+                ],
+            ),
+            (
+                Keymap::new().bind("edit.redo", "ctrl-y, ctrl-s"),
+                vec!["ctrl-y", "ctrl-s"],
+                vec!["ctrl-s is used by file.save, edit.redo"],
+                vec![("ctrl-y", Some("redo"))],
+            ),
+            (
+                Keymap::new().bind("edit.redo", "ctrl-y, hyper-s"),
+                vec!["ctrl-y", "hyper-s"],
+                vec!["edit.redo: `hyper-s` is not a shortcut"],
+                vec![("ctrl-y", Some("redo"))],
+            ),
+            (
+                Keymap::new().bind("edit.redo", "ctrl-shift-y, shift-ctrl-y"),
+                vec!["ctrl-shift-y", "shift-ctrl-y"],
+                vec![],
+                vec![("ctrl-shift-y", Some("redo")), ("ctrl-y", None)],
+            ),
+            (
+                Keymap::new().unbind("edit.redo"),
+                vec![],
+                vec![],
+                vec![("ctrl-y", None), (secondary, None)],
+            ),
+        ] {
+            let found = window.update(|window, cx| {
+                let found = Commands::set_keymap(keymap.clone(), cx);
+                let command = Commands::get("edit.redo", window, cx).unwrap();
+                let keys: Vec<_> = command.all_shortcut_keys().iter().map(|k| &**k).collect();
+                assert_eq!(keys, shortcuts, "{keymap:?}");
+                assert_eq!(command.shortcut_keys(), shortcuts.first().copied());
+                found.iter().map(ToString::to_string).collect::<Vec<_>>()
+            });
+            assert_eq!(found, issues, "{keymap:?}");
+            for (keys, expected) in pressed {
+                window.update(|_, cx| cx.default_global::<Log>().0.clear());
+                window.simulate_keystrokes(keys);
+                assert_eq!(first(window), expected, "{keymap:?} {keys}");
+            }
+        }
     }
 }

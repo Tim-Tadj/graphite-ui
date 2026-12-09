@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/graphite-ui", "crates/graphite-ui-3d"]
+members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-media"]
 
 [workspace.package]
 version = "0.1.1"

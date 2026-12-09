@@ -53,8 +53,9 @@ and look at both images, then `check-docs.ps1`.
 
 ## Example environment variables
 
-The gallery (`cargo run -p graphite-ui --example gallery --features gallery`)
-and the 3D example (`cargo run --release -p graphite-ui-3d --example viewport`)
+The gallery (`cargo run -p graphite-ui --example gallery --features gallery`),
+the 3D example (`cargo run --release -p graphite-ui-3d --example viewport`)
+and the video example (`cargo run -p graphite-ui-media --example player`)
 read these; the scripts set them to take their screenshots.
 
 | Variable | Example | Used by | Effect |
@@ -64,6 +65,7 @@ read these; the scripts set them to take their screenshots.
 | `GRAPHITE_UI_OPEN` | `menu` | gallery | Open one of the gallery's overlays on its page |
 | `GRAPHITE_UI_SIZE` | `1280x960` | both | Window size in logical pixels |
 | `GRAPHITE_UI_BACKGROUND` | `1` | both | Open without taking keyboard focus |
+| `GRAPHITE_VIDEO_AT` | `12.3` | video | Open the player paused at that second |
 | `GRAPHITE_3D_POINTS` | `10000000` | 3D | Number of points in the sample cloud |
 | `GRAPHITE_3D_COLOR` | `height` | 3D | Start in a colour mode: `rgb`, `height`, `intensity` or `layer` |
 | `GRAPHITE_3D_ORBIT` | `300` | 3D | Turn the camera that many steps, one per frame, then print the last frame's timings |

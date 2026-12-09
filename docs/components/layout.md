@@ -43,6 +43,7 @@ in the [forms guide](../guides/forms.md).
 | `panel`, `PanelHeader`, `panel_toolbar`, `panel_body` | A bordered surface, its title row with a count and actions, a filter row, and padded content. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `split`, `SplitSizes` | Two resizable panes on either axis, with bounds, on Kit's `ResizableState`. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
 | `PaneGroup`, `Pane` | Any number of panes with starting size, minimum, maximum, collapse and saved sizes. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
+| `theme::scope`, `Scoped`, `theme::set_window` | A subtree or a whole window under its own palette, density, typography, contrast or component tokens; scopes nest. Shown on the Icons page. | [`theme/scope.rs`](../../crates/graphite-ui/src/theme/scope.rs) |
 | `is_compact` | Whether the window is narrow enough to stack panes and form rows. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `Breakpoint` | Compact, medium or wide window, with thresholds from the theme metrics. | [`breakpoint.rs`](../../crates/graphite-ui/src/breakpoint.rs) |
 | `text`, `TextExt` | Typography helpers (`title`, `heading`, `label`, `body`, `small`, `mono`, `paragraph`, `hint`) and the muted, faint and tabular modifiers. | [`text.rs`](../../crates/graphite-ui/src/text.rs) |

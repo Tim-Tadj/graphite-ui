@@ -1,14 +1,17 @@
 //! A monospaced, sunken, virtualized log readout with per-line tone colouring,
 //! path and command spans, and search-match backgrounds.
 use super::text;
+use crate::ids::part_id;
 use crate::strings::Text;
 use crate::theme::{self, Tone, palette};
+use crate::{Button, InputState, search_field, switch};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    App, ElementId, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, Styled, StyledText, UniformListScrollHandle, Window, div, px,
-    uniform_list,
+    App, AppContext, Context, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, ScrollStrategy, SharedString, Styled, StyledText,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
+use gpui_kit::{Role as Aria, StatefulInteractiveElement};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -266,6 +269,77 @@ pub struct LogView {
     internal: Option<Internal>,
     search: SharedString,
     placeholder: SharedString,
+    filters: bool,
+    follow: bool,
+}
+
+/// The level a line is filtered under: errors, warnings, successes, the rest.
+fn level(tone: Tone) -> usize {
+    match tone {
+        Tone::Danger => 0,
+        Tone::Warning => 1,
+        Tone::Success => 2,
+        Tone::Neutral | Tone::Info => 3,
+    }
+}
+
+const LEVELS: [Text; 4] = [
+    Text::LogErrors,
+    Text::LogWarnings,
+    Text::LogSuccess,
+    Text::LogInfo,
+];
+
+/// The indices of the lines whose level is on and that contain `query`
+/// ignoring case, and how many lines of each level contain it.
+fn filter_lines(
+    lines: &[(Tone, SharedString)],
+    levels: [bool; 4],
+    query: &str,
+) -> (Vec<usize>, [usize; 4]) {
+    let needle = query.trim().to_lowercase();
+    let mut counts = [0; 4];
+    let mut shown = Vec::new();
+    for (at, (tone, line)) in lines.iter().enumerate() {
+        if !needle.is_empty() && !line.to_lowercase().contains(&needle) {
+            continue;
+        }
+        counts[level(*tone)] += 1;
+        if levels[level(*tone)] {
+            shown.push(at);
+        }
+    }
+    (shown, counts)
+}
+
+struct Filtered {
+    lines: Lines,
+    levels: [bool; 4],
+    query: SharedString,
+    shown: Arc<Vec<usize>>,
+    counts: [usize; 4],
+}
+
+/// What a console keeps between frames: the filters, follow and what they
+/// last selected, so a quiet log is not filtered again every frame.
+struct Console {
+    levels: [bool; 4],
+    follow: bool,
+    search: Entity<InputState>,
+    filtered: Option<Filtered>,
+}
+
+impl Console {
+    fn new(follow: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(Text::Search.get()));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        Self {
+            levels: [true; 4],
+            follow,
+            search,
+            filtered: None,
+        }
+    }
 }
 
 impl LogView {
@@ -277,7 +351,22 @@ impl LogView {
             internal: None,
             search: SharedString::default(),
             placeholder: Text::NoActivity.get(),
+            filters: false,
+            follow: false,
         }
+    }
+    /// A bar above the log: toggles that hide errors, warnings, successes or
+    /// the rest, a search that keeps only the lines containing it, and a
+    /// switch that follows the newest line. Their state is kept by the view.
+    pub fn filters(mut self, filters: bool) -> Self {
+        self.filters = filters;
+        self
+    }
+    /// Keeps the newest line in view; with [`LogView::filters`] it is the
+    /// initial state of the follow switch.
+    pub fn follow(mut self, follow: bool) -> Self {
+        self.follow = follow;
+        self
     }
     pub fn line(mut self, tone: Tone, text: impl Into<SharedString>) -> Self {
         Arc::make_mut(&mut self.lines).push((tone, text.into()));
@@ -321,6 +410,46 @@ impl LogView {
 impl RenderOnce for LogView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette();
+        let console = self.filters.then(|| {
+            let follow = self.follow;
+            window.use_keyed_state((self.id.clone(), "console"), cx, move |window, cx| {
+                Console::new(follow, window, cx)
+            })
+        });
+        let (levels, follow, query, shown, counts) = match &console {
+            Some(console) => {
+                let query = console.read(cx).search.read(cx).value();
+                let (levels, follow) = {
+                    let state = console.read(cx);
+                    (state.levels, state.follow)
+                };
+                let cached = console.read(cx).filtered.as_ref().filter(|f| {
+                    Arc::ptr_eq(&f.lines, &self.lines) && f.levels == levels && f.query == query
+                });
+                let (shown, counts) = match cached {
+                    Some(f) => (f.shown.clone(), f.counts),
+                    None => {
+                        let (shown, counts) = filter_lines(&self.lines, levels, &query);
+                        let shown = Arc::new(shown);
+                        let (lines, text) = (self.lines.clone(), query.clone());
+                        let kept = (shown.clone(), counts);
+                        console.update(cx, |state, _| {
+                            state.filtered = Some(Filtered {
+                                lines,
+                                levels,
+                                query: text,
+                                shown: kept.0,
+                                counts: kept.1,
+                            })
+                        });
+                        (shown, counts)
+                    }
+                };
+                (levels, follow, query, Some(shown), counts)
+            }
+            None => ([true; 4], self.follow, self.search.clone(), None, [0; 4]),
+        };
+        let total = shown.as_ref().map_or(self.lines.len(), |shown| shown.len());
         let frame = text::column()
             .flex_1()
             .rounded(px(theme::metrics().radius))
@@ -328,61 +457,132 @@ impl RenderOnce for LogView {
             .border_color(p.border)
             .bg(p.sunken)
             .overflow_hidden();
-        if self.lines.is_empty() {
-            return frame.child(
-                text::column()
-                    .px(px(theme::metrics().s8))
-                    .py(px(theme::metrics().s6))
-                    .child(text::small(self.placeholder)),
+        let bar = console.as_ref().map(|console| {
+            let m = theme::metrics();
+            let chips = LEVELS.iter().enumerate().map(|(at, label)| {
+                let console = console.clone();
+                Button::new(
+                    part_id(&self.id, format!("level-{at}")),
+                    format!("{} {}", label.get(), counts[at]),
+                )
+                .small()
+                .ghost()
+                .selected(levels[at])
+                .on_click(move |_, _, cx| {
+                    console.update(cx, |state, cx| {
+                        state.levels[at] = !state.levels[at];
+                        cx.notify();
+                    })
+                })
+            });
+            let follow_state = console.clone();
+            let search = console.read(cx).search.clone();
+            text::row()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(m.s8))
+                .child(
+                    text::row()
+                        .id(part_id(&self.id, "levels"))
+                        .role(Aria::Group)
+                        .aria_label(Text::LogLevels.get())
+                        .gap(px(m.s4))
+                        .children(chips),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(m.name_column))
+                        .child(search_field(&search)),
+                )
+                .child(
+                    switch(part_id(&self.id, "follow"), Text::LogFollow.get(), follow).on_click(
+                        move |on, _, cx| {
+                            follow_state.update(cx, |state, cx| {
+                                state.follow = *on;
+                                cx.notify();
+                            })
+                        },
+                    ),
+                )
+        });
+        let with_bar = |content: gpui_kit::Div| match bar {
+            Some(bar) => text::column()
+                .flex_1()
+                .gap(px(theme::metrics().s6))
+                .child(bar)
+                .child(content),
+            None => content,
+        };
+        if total == 0 {
+            let empty = if self.lines.is_empty() {
+                self.placeholder
+            } else {
+                Text::LogNoMatches.get()
+            };
+            return with_bar(
+                frame.child(
+                    text::column()
+                        .px(px(theme::metrics().s8))
+                        .py(px(theme::metrics().s6))
+                        .child(text::small(empty)),
+                ),
             );
         }
         let scroll = window.use_keyed_state((self.id.clone(), "scroll"), cx, |_, _| {
             UniformListScrollHandle::new()
         });
         let handle = scroll.read(cx).clone();
-        let (lines, raw, search) = (self.lines.clone(), self.raw, self.search);
+        if follow {
+            handle.scroll_to_item(total - 1, ScrollStrategy::Bottom);
+        }
+        let (lines, raw) = (self.lines.clone(), self.raw);
+        let search = if console.is_some() {
+            query
+        } else {
+            self.search
+        };
         let internal = self.internal;
-        let rows = uniform_list(
-            (self.id.clone(), "rows"),
-            lines.len(),
-            move |range, _, _| {
-                lines[range]
-                    .iter()
-                    .map(|(tone, line)| {
-                        #[cfg(test)]
-                        tests::ROWS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let styled = StyledText::new(line.clone());
-                        let spans = spans(line, raw, internal, &search);
-                        let styled = if spans.is_empty() {
-                            styled
-                        } else {
-                            styled.with_highlights(highlights(spans))
-                        };
-                        div()
-                            .h(px(theme::metrics().log_row))
-                            .px(px(theme::metrics().s8))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .line_height(px(theme::metrics().log_row))
-                            .text_size(px(theme::typography().mono))
-                            .font_family(theme::mono_family())
-                            .text_color(tone_color(*tone))
-                            .child(styled)
-                    })
-                    .collect()
-            },
-        )
+        let rows = uniform_list((self.id.clone(), "rows"), total, move |range, _, _| {
+            range
+                .map(|at| shown.as_ref().map_or(at, |shown| shown[at]))
+                .map(|at| {
+                    let (tone, line) = &lines[at];
+                    #[cfg(test)]
+                    tests::ROWS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let styled = StyledText::new(line.clone());
+                    let spans = spans(line, raw, internal, &search);
+                    let styled = if spans.is_empty() {
+                        styled
+                    } else {
+                        styled.with_highlights(highlights(spans))
+                    };
+                    div()
+                        .h(px(theme::metrics().log_row))
+                        .px(px(theme::metrics().s8))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .line_height(px(theme::metrics().log_row))
+                        .text_size(px(theme::typography().mono))
+                        .font_family(theme::mono_family())
+                        .text_color(tone_color(*tone))
+                        .child(styled)
+                })
+                .collect()
+        })
         .track_scroll(&handle)
         .size_full()
         .py(px(theme::metrics().s4));
-        frame.child(
-            div()
-                .id(self.id)
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(rows)
-                .vertical_scrollbar(&handle),
+        with_bar(
+            frame.child(
+                div()
+                    .id(self.id)
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rows)
+                    .vertical_scrollbar(&handle),
+            ),
         )
     }
 }
@@ -422,6 +622,38 @@ mod tests {
             started.elapsed()
         );
         assert!(built > 0 && built < 500, "{built} rows built");
+    }
+
+    #[test]
+    fn filters_keep_the_levels_that_are_on_and_the_lines_that_match() {
+        let lines: Vec<(Tone, SharedString)> = [
+            (Tone::Danger, "Open failed"),
+            (Tone::Warning, "Layer missing"),
+            (Tone::Success, "Open done"),
+            (Tone::Neutral, "Open queued"),
+            (Tone::Info, "Opened note"),
+        ]
+        .map(|(tone, text)| (tone, text.into()))
+        .into();
+        let cases = [
+            ([true; 4], "", vec![0, 1, 2, 3, 4], [1, 1, 1, 2]),
+            (
+                [false, true, true, true],
+                "",
+                vec![1, 2, 3, 4],
+                [1, 1, 1, 2],
+            ),
+            ([true; 4], " OPEN ", vec![0, 2, 3, 4], [1, 0, 1, 2]),
+            ([true, false, false, false], "open", vec![0], [1, 0, 1, 2]),
+            ([true; 4], "zzz", vec![], [0; 4]),
+        ];
+        for (levels, query, shown, counts) in cases {
+            assert_eq!(
+                filter_lines(&lines, levels, query),
+                (shown, counts),
+                "{query}"
+            );
+        }
     }
 
     #[test]

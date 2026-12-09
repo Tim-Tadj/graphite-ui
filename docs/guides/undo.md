@@ -10,7 +10,7 @@ and makes every change itself; the stack never sees it. The gallery's
 | --- | --- |
 | One change with its way back and forward | `Edit` |
 | The steps, the position among them and the saved mark | `UndoStack`, an entity |
-| Ctrl+Z, Ctrl+Y and "Undo Move" in every menu, ribbon and palette | `UndoStack::commands` with [`Commands`](app-chrome.md) |
+| Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z (Cmd on macOS) and "Undo Move" in every menu, ribbon and palette | `UndoStack::commands` with [`Commands`](app-chrome.md) |
 | The steps as a list that jumps when clicked | `HistoryList` |
 | Know when to react, such as a dirty marker | `UndoEvent` |
 
@@ -47,7 +47,7 @@ pushed inside one step. The limit drops the oldest steps (100 by default).
 
 ## 2. Bind the commands
 
-`UndoStack::commands` returns `edit.undo` (Ctrl+Z) and `edit.redo` (Ctrl+Y).
+`UndoStack::commands` returns `edit.undo` (Ctrl+Z) and `edit.redo` (Ctrl+Y and Ctrl+Shift+Z; Cmd+Z and Cmd+Shift+Z on macOS).
 Their labels read "Undo Move" and "Redo Move", they are disabled with nothing
 to do, and users can [rebind](keymap.md) them. The closure names the stack they
 act on, so one registration serves an app-wide stack or, for a stack per

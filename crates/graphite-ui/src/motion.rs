@@ -11,13 +11,14 @@ use gpui_kit::component::theme::MotionTokens;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, ElementId, Global, IntoElement, Styled, px,
 };
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// How far, in pixels, a section's body settles on opening.
 pub(crate) const SECTION_RISE: f32 = -4.;
 
 /// A cubic Bézier easing as CSS writes it: `x1, y1, x2, y2`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Curve(pub f32, pub f32, pub f32, pub f32);
 
 impl Curve {
@@ -41,7 +42,8 @@ impl Curve {
 }
 
 /// Who decides whether the interface moves.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReduceMotion {
     /// The operating system's setting, followed live where the platform allows.
     #[default]
@@ -50,13 +52,18 @@ pub enum ReduceMotion {
     Never,
 }
 
-/// Durations and curves for every transition a component makes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Durations and curves for every transition a component makes. Theme files
+/// give durations in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Motion {
     /// Hover and press feedback.
+    #[serde(with = "millis")]
     pub fast: Duration,
     /// Popovers, dialogs, sheets and sections.
+    #[serde(with = "millis")]
     pub normal: Duration,
+    #[serde(with = "millis")]
     pub slow: Duration,
     /// Things arriving: decelerates into place.
     pub enter: Curve,
@@ -65,6 +72,19 @@ pub struct Motion {
     /// Things already on screen that move.
     pub shift: Curve,
     pub reduce: ReduceMotion,
+}
+
+mod millis {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(duration: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        (duration.as_millis() as u64).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        u64::deserialize(d).map(Duration::from_millis)
+    }
 }
 
 /// One transition: how long it runs and how it eases.

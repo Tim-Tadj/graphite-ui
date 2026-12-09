@@ -270,7 +270,8 @@ impl UndoStack {
         self.done
     }
 
-    /// `edit.undo` (Ctrl+Z) and `edit.redo` (Ctrl+Y) for
+    /// `edit.undo` (Ctrl+Z, Cmd+Z on macOS) and `edit.redo` (Ctrl+Y and
+    /// Ctrl+Shift+Z; Cmd+Shift+Z on macOS) for
     /// [`Commands::register_in`](crate::Commands::register_in). Labels read
     /// "Undo Move" and "Redo Move", and they are disabled with nothing to do.
     /// `active` names the stack they act on, so one registration serves an
@@ -283,7 +284,7 @@ impl UndoStack {
         let ways = [
             Way {
                 id: "edit.undo",
-                keys: "ctrl-z",
+                keys: &["secondary-z"],
                 glyph: Glyph::Undo,
                 plain: Text::Undo,
                 named: Text::UndoStep,
@@ -293,7 +294,11 @@ impl UndoStack {
             },
             Way {
                 id: "edit.redo",
-                keys: "ctrl-y",
+                keys: if cfg!(target_os = "macos") {
+                    &["secondary-shift-z"]
+                } else {
+                    &["ctrl-y", "secondary-shift-z"]
+                },
                 glyph: Glyph::Redo,
                 plain: Text::Redo,
                 named: Text::RedoStep,
@@ -308,7 +313,7 @@ impl UndoStack {
                 let Way { plain, named, .. } = way;
                 Command::new(way.id, plain.get())
                     .icon(way.glyph)
-                    .shortcut(way.keys)
+                    .shortcuts(way.keys.iter().copied())
                     .label_when(move |window, cx| {
                         let stack = on_label(window, cx);
                         let step = stack.and_then(|stack| (way.label)(stack.read(cx)).cloned());
@@ -334,7 +339,7 @@ impl UndoStack {
 #[derive(Clone, Copy)]
 struct Way {
     id: &'static str,
-    keys: &'static str,
+    keys: &'static [&'static str],
     glyph: Glyph,
     plain: Text,
     named: Text,
@@ -564,13 +569,16 @@ mod tests {
         };
         let keys = window.update(|window, cx| {
             ["edit.undo", "edit.redo"].map(|id| {
-                Commands::get(id, window, cx)
-                    .unwrap()
-                    .shortcut_keys()
-                    .map(str::to_owned)
+                let command = Commands::get(id, window, cx).unwrap();
+                command.all_shortcut_keys().to_vec()
             })
         });
-        assert_eq!(keys, [Some("ctrl-z".into()), Some("ctrl-y".into())]);
+        let expected: [&[&str]; 2] = if cfg!(target_os = "macos") {
+            [&["secondary-z"], &["secondary-shift-z"]]
+        } else {
+            [&["secondary-z"], &["ctrl-y", "secondary-shift-z"]]
+        };
+        assert_eq!(keys, expected);
         assert_eq!(
             shown(window),
             [("Undo".into(), false), ("Redo".into(), false)]

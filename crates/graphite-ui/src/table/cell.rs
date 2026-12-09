@@ -578,7 +578,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
             Input::new(self.input)
                 .aria_label(self.column.label.clone())
                 .appearance(false),
-            px(theme::metrics().row - 2.),
+            px(theme::components().table.row - 2.),
         )
         .px(px(theme::metrics().s8))
         .pt(px(0.))
