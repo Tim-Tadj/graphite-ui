@@ -1,6 +1,6 @@
 //! A mock application window: title bar with menus, ribbon, workspace and
 //! status bar, all reading one command registry.
-use super::{FIELD_WIDTH, GalleryPage, sample, sample_group};
+use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group};
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand,
@@ -26,6 +26,33 @@ pub struct Drafting {
     running: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Aid {
+    Grid,
+    Snap,
+    Ortho,
+    Lineweights,
+}
+
+impl Drafting {
+    fn flag(&mut self, aid: Aid) -> &mut bool {
+        match aid {
+            Aid::Grid => &mut self.grid,
+            Aid::Snap => &mut self.snap,
+            Aid::Ortho => &mut self.ortho,
+            Aid::Lineweights => &mut self.lineweights,
+        }
+    }
+    fn is_on(&self, aid: Aid) -> bool {
+        match aid {
+            Aid::Grid => self.grid,
+            Aid::Snap => self.snap,
+            Aid::Ortho => self.ortho,
+            Aid::Lineweights => self.lineweights,
+        }
+    }
+}
+
 pub struct Chrome {
     drafting: Entity<Drafting>,
     strip: Entity<MenuBar>,
@@ -33,23 +60,19 @@ pub struct Chrome {
     _commands: Subscription,
 }
 
-fn said(what: &'static str) -> impl Fn(&mut Window, &mut App) {
-    move |window, cx| ui::notify(Tone::Neutral, what, window, cx)
-}
-
 fn toggle(
     drafting: &Entity<Drafting>,
-    field: fn(&mut Drafting) -> &mut bool,
+    aid: Aid,
 ) -> (
     impl Fn(&Window, &App) -> bool + 'static,
     impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let (read, write) = (drafting.clone(), drafting.clone());
     (
-        move |_: &Window, cx: &App| *field(&mut read.read(cx).clone()),
+        move |_: &Window, cx: &App| read.read(cx).is_on(aid),
         move |_: &mut Window, cx: &mut App| {
             write.update(cx, |drafting, cx| {
-                let value = field(drafting);
+                let value = drafting.flag(aid);
                 *value = !*value;
                 cx.notify();
             })
@@ -63,8 +86,8 @@ fn register(
     window: &Window,
     cx: &mut App,
 ) -> Subscription {
-    let checked = |field: fn(&mut Drafting) -> &mut bool, command: Command| {
-        let (is_on, flip) = toggle(drafting, field);
+    let checked = |aid: Aid, command: Command| {
+        let (is_on, flip) = toggle(drafting, aid);
         command.checked_when(is_on).on_run(flip)
     };
     let (running, start, stop) = (drafting.clone(), drafting.clone(), drafting.clone());
@@ -96,17 +119,17 @@ fn register(
                 .icon(Glyph::Remove)
                 .shortcut("delete")
                 .on_run(said("Deleted")),
-            checked(|d| &mut d.grid, Command::new("view.grid", "Grid"))
+            checked(Aid::Grid, Command::new("view.grid", "Grid"))
                 .icon(Glyph::Grid)
                 .shortcut("f7"),
-            checked(|d| &mut d.snap, Command::new("view.snap", "Snap"))
+            checked(Aid::Snap, Command::new("view.snap", "Snap"))
                 .icon(Glyph::Snap)
                 .shortcut("f9"),
-            checked(|d| &mut d.ortho, Command::new("view.ortho", "Ortho"))
+            checked(Aid::Ortho, Command::new("view.ortho", "Ortho"))
                 .icon(Glyph::Ruler)
                 .shortcut("f8"),
             checked(
-                |d| &mut d.lineweights,
+                Aid::Lineweights,
                 Command::new("view.lineweights", "Lineweights"),
             )
             .icon(Glyph::Layers),
@@ -160,20 +183,8 @@ fn set_running(drafting: &mut Drafting, running: bool, cx: &mut Context<Drafting
     cx.notify();
 }
 
-fn items<'a>(
-    menu: Menu,
-    ids: impl IntoIterator<Item = &'a str>,
-    window: &Window,
-    cx: &App,
-) -> Menu {
-    ids.into_iter().fold(menu, |menu, id| match id {
-        "-" => menu.separator(),
-        id => menu.item(MenuItem::command(id, window, cx)),
-    })
-}
-
 fn file_menu(window: &mut Window, cx: &mut App) -> Menu {
-    items(
+    command_items(
         Menu::new(),
         ["file.new", "file.open", "file.save"],
         window,
@@ -189,7 +200,7 @@ fn file_menu(window: &mut Window, cx: &mut App) -> Menu {
 }
 
 fn edit_menu(window: &mut Window, cx: &mut App) -> Menu {
-    items(
+    command_items(
         Menu::new(),
         ["edit.copy", "edit.paste", "-", "edit.delete"],
         window,
@@ -205,15 +216,15 @@ fn view_menu(window: &mut Window, cx: &mut App) -> Menu {
         "-",
         "view.palette",
     ]);
-    items(Menu::new().label("Drafting aids"), ids, window, cx)
+    command_items(Menu::new().label("Drafting aids"), ids, window, cx)
 }
 
 fn run_menu(window: &mut Window, cx: &mut App) -> Menu {
-    items(Menu::new(), ["run.batch", "run.stop"], window, cx)
+    command_items(Menu::new(), ["run.batch", "run.stop"], window, cx)
 }
 
 fn help_menu(window: &mut Window, cx: &mut App) -> Menu {
-    items(Menu::new(), ["help.about"], window, cx)
+    command_items(Menu::new(), ["help.about"], window, cx)
 }
 
 fn zoom_menu(_: &mut Window, _: &mut App) -> Menu {
@@ -396,7 +407,7 @@ impl GalleryPage {
                 .child(text::body("A-101 Ground Floor Plan").muted())
                 .child(text::small("Right-click for the same commands; the ribbon, toolbar, menus and palette share one registry.").faint()),
             |window, cx| {
-                items(Menu::new(), ["edit.copy", "edit.paste", "-"], window, cx)
+                command_items(Menu::new(), ["edit.copy", "edit.paste", "-"], window, cx)
                     .item(MenuItem::command("view.grid", window, cx))
                     .item(MenuItem::command("view.snap", window, cx))
             },

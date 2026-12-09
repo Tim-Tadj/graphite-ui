@@ -173,6 +173,17 @@ fn report(result: &MessageResult, window: &mut Window, cx: &mut App) {
     ui::notify(Tone::Neutral, text, window, cx);
 }
 
+/// A success toast once the box closes confirmed.
+pub(super) fn confirmed_notice(
+    text: &'static str,
+) -> impl Fn(&MessageResult, &mut Window, &mut App) + 'static {
+    move |result, window, cx| {
+        if result.confirmed {
+            ui::notify(Tone::Success, text, window, cx);
+        }
+    }
+}
+
 fn sample_alert(window: &mut Window, cx: &mut App) {
     ui::alert(
         "Plot finished",
@@ -232,7 +243,7 @@ fn sample_busy(window: &mut Window, cx: &mut App) {
     )
     .confirm_label("Purge")
     .run(|_, _, cx| work(WORK, Ok(()), cx))
-    .on_confirm(|window, cx| ui::notify(Tone::Success, "Purged 37 blocks.", window, cx))
+    .on_result(confirmed_notice("Purged 37 blocks."))
     .open(window, cx);
 }
 
@@ -255,7 +266,7 @@ pub(super) fn sample_danger(window: &mut Window, cx: &mut App) {
     .require_text(SHEET_SET)
     .confirm_label("Delete sheet set")
     .cancel_label("Keep")
-    .on_confirm(|window, cx| ui::notify(Tone::Success, "Deleted sheet set Riverside.", window, cx))
+    .on_result(confirmed_notice("Deleted sheet set Riverside."))
     .open(window, cx);
 }
 
@@ -368,7 +379,7 @@ pub(super) fn sample_notice(window: &mut Window, cx: &mut App) {
          support paths, so sheets plot in colour until it is restored or another style \
          is chosen for the sheet set. Plots already queued keep the style they started with.",
     )
-    .persistent(true)
+    .duration(None)
     .action("Ignore", |_, _| {})
     .action("Choose plot style", |_, _| {})
     .show(window, cx);

@@ -4,7 +4,8 @@
 use crate::backend::{CpuReason, RenderBackend};
 use crate::camera::Projector;
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, PickBuffer, Picks, RenderRequest, Renderer, Span, spans,
+    Cancel, EyeDome, Frame, FrameStats, PickBuffer, Picks, RenderRequest, Renderer, Span,
+    elapsed_ms, spans,
 };
 use crate::scene::{Content, LineSet, NO_COLOR, PointCloud, PointColor, Ramp, Rgb};
 use glam::{Vec2, Vec3};
@@ -401,10 +402,6 @@ impl<'a> Pass<'a> {
                 .map(|settings| Dome::new(settings, request.scale, &projector, lit_below)),
         }
     }
-}
-
-fn elapsed_ms(since: Instant) -> f32 {
-    since.elapsed().as_secs_f32() * 1e3
 }
 
 /// What the threads of one frame share.

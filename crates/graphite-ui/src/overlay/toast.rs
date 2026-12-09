@@ -7,8 +7,6 @@ use crate::status::{count_badge, progress_bar, spinner, tone_glyph};
 use crate::text;
 use crate::theme::{self, Tone, palette};
 use gpui_kit::base::{Root, RootPlugin};
-use gpui_kit::component::WindowExt;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, FontWeight, Global,
@@ -162,14 +160,6 @@ impl Toast {
         self.duration = Some(duration);
         self
     }
-    /// Stays until dismissed, whatever its tone.
-    pub fn persistent(self, persistent: bool) -> Self {
-        if persistent {
-            self.duration(None)
-        } else {
-            self
-        }
-    }
     /// A determinate bar at `fraction` (0..=1); the toast stays while it shows.
     pub fn progress(mut self, fraction: f32) -> Self {
         self.progress = Some(Progress::Done(fraction.clamp(0., 1.)));
@@ -204,37 +194,11 @@ impl Toast {
         }
     }
 
-    /// Show it in `window`. Without the Graphite root layer (see
-    /// [`crate::init`]) it falls back to a Kit notification.
+    /// Show it in `window`. [`crate::init`] registers the layer it needs.
     pub fn show(self, window: &mut Window, cx: &mut App) {
-        match toast_layer(window, cx) {
-            Some(layer) => layer.update(cx, |layer, cx| layer.push(self, window, cx)),
-            None => self.show_in_kit(window, cx),
+        if let Some(layer) = toast_layer(window, cx) {
+            layer.update(cx, |layer, cx| layer.push(self, window, cx));
         }
-    }
-
-    fn show_in_kit(self, window: &mut Window, cx: &mut App) {
-        let autohide = self.timeout(&ToastSettings::get(cx)).is_some();
-        let glyph = icon(tone_glyph(self.tone), theme::ICON).text_color(tone_color(self.tone));
-        let on_close = self.on_close;
-        window.push_notification(
-            Notification::new()
-                .icon(glyph)
-                .when(!self.message.is_empty(), |note| {
-                    note.title(self.title.clone())
-                })
-                .message(if self.message.is_empty() {
-                    self.title
-                } else {
-                    self.message
-                })
-                .text_color(palette().text)
-                .autohide(autohide)
-                .when_some(on_close, |note, f| {
-                    note.on_close(move |window, cx| f(window, cx))
-                }),
-            cx,
-        );
     }
 }
 
@@ -866,7 +830,7 @@ mod tests {
             (toast(Tone::Warning), s.long, true),
             (toast(Tone::Danger), s.long * 10, false),
             (toast(Tone::Info).busy(), s.long, false),
-            (toast(Tone::Info).persistent(true), s.long, false),
+            (toast(Tone::Info).duration(None), s.long, false),
             (toast(Tone::Danger).duration(Some(s.short)), s.short, true),
         ];
         for (at, (toast, after, gone)) in cases.into_iter().enumerate() {

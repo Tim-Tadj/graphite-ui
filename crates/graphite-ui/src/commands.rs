@@ -575,4 +575,50 @@ mod tests {
             assert!(!bound.iter().any(|b| b.action().as_any().is::<RunCommand>()));
         });
     }
+
+    #[gpui_kit::test]
+    fn a_command_reports_its_enabled_and_checked_state(cx: &mut TestAppContext) {
+        let (_host, window) = host(cx);
+        let _commands = window.update(|window, cx| {
+            Commands::register_in(
+                window,
+                [
+                    Command::new("plain", "Plain"),
+                    Command::new("off", "Off").enabled_when(|_, _| false),
+                    Command::new("on", "On").checked_when(|_, _| true),
+                    Command::new("unchecked", "Unchecked").checked_when(|_, _| false),
+                ],
+                cx,
+            )
+        });
+        window.update(|window, cx| {
+            for (id, enabled, checked) in [
+                ("plain", Some(true), None),
+                ("off", Some(false), None),
+                ("on", Some(true), Some(true)),
+                ("unchecked", Some(true), Some(false)),
+                ("missing", None, None),
+            ] {
+                let state = Commands::state(id, None, window, cx);
+                assert_eq!(state.map(|s| s.enabled), enabled, "{id} enabled");
+                assert_eq!(state.and_then(|s| s.checked), checked, "{id} checked");
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_command_keeps_its_shortcut(cx: &mut TestAppContext) {
+        let (_host, window) = host(cx);
+        let _commands = window.update(|window, cx| Commands::register_in(window, commands(), cx));
+        window.update(|window, cx| {
+            for (id, keys) in [
+                ("file.save", Some("ctrl-s")),
+                ("view.grid", Some("f9")),
+                ("missing", None),
+            ] {
+                let found = Commands::get(id, window, cx);
+                assert_eq!(found.and_then(|c| c.shortcut_keys()), keys, "{id}");
+            }
+        });
+    }
 }

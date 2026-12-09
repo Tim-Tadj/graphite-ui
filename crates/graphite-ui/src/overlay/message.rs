@@ -70,7 +70,6 @@ pub struct MessageResult {
     pub dont_ask: bool,
 }
 
-type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 type OnResult = Rc<dyn Fn(&MessageResult, &mut Window, &mut App)>;
 type Validate = Rc<dyn Fn(&str) -> Result<(), SharedString>>;
 type Start = Rc<dyn Fn(&MessageResult, &mut Window, &mut App) -> Job>;
@@ -93,26 +92,19 @@ pub struct MessageBox {
     validate: Option<Validate>,
     start: Option<Start>,
     on_result: Option<OnResult>,
-    on_confirm: Option<Run>,
 }
-
-/// The confirmation builder: [`MessageBox::new`] is a confirm box.
-pub type Confirm = MessageBox;
 
 pub fn alert(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
     MessageBox::of(Kind::Alert, title, message).confirm_label("OK")
 }
 pub fn confirm(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
-    MessageBox::new(title, message)
+    MessageBox::of(Kind::Confirm, title, message)
 }
 pub fn prompt(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
     MessageBox::of(Kind::Prompt, title, message).confirm_label("OK")
 }
 
 impl MessageBox {
-    pub fn new(title: impl Into<SharedString>, message: impl Into<SharedString>) -> Self {
-        Self::of(Kind::Confirm, title, message)
-    }
     fn of(kind: Kind, title: impl Into<SharedString>, message: impl Into<SharedString>) -> Self {
         Self {
             kind,
@@ -128,7 +120,6 @@ impl MessageBox {
             validate: None,
             start: None,
             on_result: None,
-            on_confirm: None,
         }
     }
     /// `Tone::Danger` makes the confirming button a danger button.
@@ -183,11 +174,6 @@ impl MessageBox {
         f: impl Fn(&MessageResult, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_result = Some(Rc::new(f));
-        self
-    }
-    /// Runs after the box has closed confirmed.
-    pub fn on_confirm(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_confirm = Some(Rc::new(f));
         self
     }
 
@@ -351,13 +337,10 @@ impl MessageView {
         if close {
             window.close_dialog(cx);
         }
-        let (on_result, on_confirm) = (self.spec.on_result.clone(), self.spec.on_confirm.clone());
+        let on_result = self.spec.on_result.clone();
         window.defer(cx, move |window, cx| {
             if let Some(f) = on_result {
                 f(&result, window, cx);
-            }
-            if let (true, Some(f)) = (result.confirmed, on_confirm) {
-                f(window, cx);
             }
         });
     }

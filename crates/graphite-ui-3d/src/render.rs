@@ -7,6 +7,7 @@ use glam::Vec2;
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 const EMPTY: u64 = u64::MAX;
 const SIGN: u32 = 1 << 31;
@@ -327,6 +328,10 @@ impl Pacer {
         self.points_per_ms = blend(self.points_per_ms, rate, rate > self.points_per_ms);
         self.overhead_ms = blend(self.overhead_ms, overhead, overhead < self.overhead_ms);
     }
+}
+
+pub(crate) fn elapsed_ms(since: Instant) -> f32 {
+    since.elapsed().as_secs_f32() * 1e3
 }
 
 #[cfg(test)]

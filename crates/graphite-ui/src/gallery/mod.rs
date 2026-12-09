@@ -22,8 +22,9 @@ pub use overlays::show_sample_toast;
 
 use crate::theme;
 use crate::{
-    self as ui, Breadcrumb, EditorState, InputState, PageBar, PanelHeader, ResizableState,
-    SelectModel, TitleBar, Tone, Tree, TreeEvent, TreeItem, TreeState, Variant, text,
+    self as ui, Breadcrumb, EditorState, InputState, Menu, MenuItem, PageBar, PanelHeader,
+    ResizableState, SelectModel, TitleBar, Tone, Tree, TreeEvent, TreeItem, TreeState, Variant,
+    text,
 };
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
@@ -358,6 +359,24 @@ fn click(at: Point<Pixels>, right: bool, window: &mut Window, cx: &mut App) {
     };
     window.dispatch_event(PlatformInput::MouseDown(down), cx);
     window.dispatch_event(PlatformInput::MouseUp(up), cx);
+}
+
+/// A neutral toast naming what a command or menu entry would do.
+fn said(what: &'static str) -> impl Fn(&mut Window, &mut App) {
+    move |window, cx| ui::notify(Tone::Neutral, what, window, cx)
+}
+
+/// `menu` followed by one entry per command id; `"-"` is a separator.
+fn command_items<'a>(
+    menu: Menu,
+    ids: impl IntoIterator<Item = &'a str>,
+    window: &Window,
+    cx: &App,
+) -> Menu {
+    ids.into_iter().fold(menu, |menu, id| match id {
+        "-" => menu.separator(),
+        id => menu.item(MenuItem::command(id, window, cx)),
+    })
 }
 
 fn wrap() -> Div {

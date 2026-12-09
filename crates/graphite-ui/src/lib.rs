@@ -67,12 +67,12 @@ pub use log::LogView;
 pub use menu::{Menu, MenuButton, MenuItem, SplitButton, context_menu};
 pub use number::{NumberField, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
-    ButtonOrder, Confirm, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox,
-    MessageResult, MessageView, Sheet, Toast, ToastLayer, ToastPlacement, ToastRecord,
-    ToastSettings, ToolWindow, ToolWindowLayer, Wizard, WizardView, alert, close_sheet,
-    close_tool_window, code_editor, code_editor_state, confirm, dismiss_toast, notification_button,
-    notify, open_dialog, open_notification_center, open_sheet, open_tool_window, open_wizard,
-    popover, prompt, toast_job, toast_layer,
+    ButtonOrder, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox, MessageResult,
+    MessageView, Sheet, Toast, ToastLayer, ToastPlacement, ToastRecord, ToastSettings, ToolWindow,
+    ToolWindowLayer, Wizard, WizardView, alert, close_sheet, close_tool_window, code_editor,
+    code_editor_state, confirm, dismiss_toast, notification_button, notify, open_dialog,
+    open_notification_center, open_sheet, open_tool_window, open_wizard, popover, prompt,
+    toast_job, toast_layer,
 };
 pub use panel::{
     ActionBar, PageBar, PanelHeader, StatusBar, is_compact, page, panel, panel_body, panel_toolbar,

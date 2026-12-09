@@ -1,10 +1,10 @@
 //! The gallery's own window chrome: a title bar with menus, a ribbon and a
 //! command palette, all on one registry, around the sidebar and pages.
-use super::{CATEGORIES, GalleryPage};
+use super::{CATEGORIES, GalleryPage, command_items, said};
 use crate::theme;
 use crate::{
-    self as ui, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand,
-    Ribbon, RibbonGroup, RibbonTab, Tone,
+    Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand, Ribbon,
+    RibbonGroup, RibbonTab,
 };
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, WeakEntity, Window};
 
@@ -32,10 +32,6 @@ fn category_glyph(category: &str) -> Glyph {
         "Layout" => Glyph::Grid,
         _ => Glyph::Star,
     }
-}
-
-fn said(what: &'static str) -> impl Fn(&mut Window, &mut App) {
-    move |window, cx| ui::notify(Tone::Neutral, what, window, cx)
 }
 
 fn register(page: WeakEntity<GalleryPage>, window: &Window, cx: &mut App) -> Subscription {
@@ -83,17 +79,6 @@ fn register(page: WeakEntity<GalleryPage>, window: &Window, cx: &mut App) -> Sub
             .on_run(said("Every Graphite UI component, in both themes")),
     ];
     Commands::register_in(window, frame.into_iter().chain(pages), cx)
-}
-
-fn command_items<'a>(
-    menu: Menu,
-    ids: impl IntoIterator<Item = &'a str>,
-    window: &Window,
-    cx: &App,
-) -> Menu {
-    ids.into_iter().fold(menu, |menu, id| {
-        menu.item(MenuItem::command(id, window, cx))
-    })
 }
 
 fn view_menu(window: &mut Window, cx: &mut App) -> Menu {

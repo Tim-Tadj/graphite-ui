@@ -186,3 +186,55 @@ impl RenderOnce for CommandButton {
         tooltip(button, Some(self.tooltip))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::Command;
+    use gpui_kit::{Context, Render, TestAppContext};
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_button_follows_its_command(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, window) = cx.add_window_view(|_, _| Empty);
+        let _commands = window.update(|window, cx| {
+            Commands::register_in(
+                window,
+                [
+                    Command::new("plain", "Plain"),
+                    Command::new("off", "Off").enabled_when(|_, _| false),
+                    Command::new("on", "On").checked_when(|_, _| true),
+                    Command::new("keyed", "Keyed").shortcut("ctrl-k"),
+                ],
+                cx,
+            )
+        });
+        window.update(|window, cx| {
+            for (id, label, selected, disabled, tooltip) in [
+                ("plain", "Plain", false, false, "Plain"),
+                ("off", "Off", false, true, "Off"),
+                ("on", "On", true, false, "On"),
+                ("keyed", "Keyed", false, false, "Keyed (Ctrl+K)"),
+                ("missing", "missing", false, true, "missing"),
+            ] {
+                let button =
+                    CommandButton::command("b".into(), id, ButtonSize::Small, None, window, cx);
+                let found = (
+                    &*button.label,
+                    button.selected,
+                    button.disabled,
+                    &*button.tooltip,
+                );
+                assert_eq!(found, (label, selected, disabled, tooltip), "{id}");
+            }
+        });
+    }
+}

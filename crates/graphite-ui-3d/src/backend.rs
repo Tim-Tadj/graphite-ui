@@ -27,6 +27,9 @@ pub enum RenderBackend {
     Cpu(CpuReason),
     /// A renderer the application supplied.
     Custom,
+    /// The default renderer before its first frame, which is when it opens
+    /// the GPU or falls back to the CPU.
+    Undecided,
 }
 
 impl RenderBackend {
@@ -41,6 +44,7 @@ impl fmt::Display for RenderBackend {
             Self::Gpu { adapter, api } => write!(f, "GPU: {adapter} ({api})"),
             Self::Cpu(reason) => write!(f, "CPU: {}", reason.describe()),
             Self::Custom => f.write_str("custom renderer"),
+            Self::Undecided => f.write_str("renderer not chosen yet"),
         }
     }
 }
@@ -164,7 +168,7 @@ impl Renderer for AutoRenderer {
     fn backend(&self) -> RenderBackend {
         self.0
             .as_ref()
-            .map_or(RenderBackend::Custom, WgpuRenderer::backend)
+            .map_or(RenderBackend::Undecided, WgpuRenderer::backend)
     }
 }
 
@@ -172,6 +176,24 @@ impl Renderer for AutoRenderer {
 mod tests {
     use super::*;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+
+    #[test]
+    fn the_default_renderer_reports_what_it_has_chosen() {
+        let cpu = |reason| AutoRenderer(Some(WgpuRenderer::cpu(Preference::Auto, reason)));
+        for (renderer, expected) in [
+            (AutoRenderer::default(), RenderBackend::Undecided),
+            (
+                cpu(CpuReason::NoAdapter),
+                RenderBackend::Cpu(CpuReason::NoAdapter),
+            ),
+            (
+                cpu(CpuReason::Forced),
+                RenderBackend::Cpu(CpuReason::Forced),
+            ),
+        ] {
+            assert_eq!(renderer.backend(), expected);
+        }
+    }
 
     #[test]
     fn the_environment_and_the_adapter_decide_the_backend() {

@@ -9,7 +9,8 @@
 use crate::backend::{CpuReason, Preference, RenderBackend, report, screen};
 use crate::camera::Projector;
 use crate::render::{
-    Cancel, Frame, FrameStats, Hit, Pending, Picks, RenderRequest, Renderer, Span, nearest, spans,
+    Cancel, Frame, FrameStats, Hit, Pending, Picks, RenderRequest, Renderer, Span, elapsed_ms,
+    nearest, spans,
 };
 use crate::scene::{Aabb, Content, Layer, PointCloud, PointColor, Rgb};
 use crate::software::{Bgr, Dome, Paint, SUBSAMPLE_GROWTH, SoftwareRenderer, Splat, Values};
@@ -53,10 +54,6 @@ static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn elapsed_ms(since: Instant) -> f32 {
-    since.elapsed().as_secs_f32() * 1e3
 }
 
 fn pack([red, green, blue]: Rgb) -> u32 {
@@ -1350,12 +1347,16 @@ impl WgpuRenderer {
             }
             Err(reason) => {
                 report(reason);
-                Self {
-                    preference,
-                    mode: Mode::Cpu(reason, SoftwareRenderer::default()),
-                    reopened: true,
-                }
+                Self::cpu(preference, reason)
             }
+        }
+    }
+
+    pub(crate) fn cpu(preference: Preference, reason: CpuReason) -> Self {
+        Self {
+            preference,
+            mode: Mode::Cpu(reason, SoftwareRenderer::default()),
+            reopened: true,
         }
     }
 
@@ -1485,10 +1486,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
     fn the_gpu_draws_what_the_cpu_draws() {
         let mut gpu = match WgpuRenderer::new() {
             Ok(gpu) => gpu,
-            Err(reason) => return eprintln!("skipped: {}", reason.describe()),
+            Err(reason) => return println!("GPU skipped: {}", reason.describe()),
         };
         let scene = Arc::new(scene());
         let mut cpu = SoftwareRenderer::with_threads(2);

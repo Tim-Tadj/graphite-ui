@@ -1,9 +1,9 @@
 //! Menu buttons, split buttons, context menus, menu entries and toolbars.
-use super::{FIELD_WIDTH, GalleryPage, sample, sample_group, wrap};
+use super::{FIELD_WIDTH, GalleryPage, said, sample, sample_group, wrap};
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Button, Glyph, IconButton, InputState, Menu, MenuButton, MenuItem, PanelHeader,
-    Segmented, SplitButton, TextExt, Tone, Toolbar, text,
+    Segmented, SplitButton, TextExt, Toolbar, text,
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
@@ -55,10 +55,6 @@ impl Menus {
     }
 }
 
-fn said(what: &'static str) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) {
-    move |_, window, cx| ui::notify(Tone::Neutral, what, window, cx)
-}
-
 fn update(
     page: &WeakEntity<GalleryPage>,
     edit: impl FnOnce(&mut Menus),
@@ -83,13 +79,13 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
             MenuItem::new("New layer")
                 .icon(Glyph::Add)
                 .shortcut("ctrl-n")
-                .on_click(said("New layer")),
+                .on_click(|_, window, cx| said("New layer")(window, cx)),
         )
         .item(
             MenuItem::new("Duplicate")
                 .icon(Glyph::Copy)
                 .shortcut("ctrl-d")
-                .on_click(said("Duplicate")),
+                .on_click(|_, window, cx| said("Duplicate")(window, cx)),
         )
         .item(MenuItem::new("Rename").icon(Glyph::Edit).shortcut("f2"))
         .item(
@@ -115,7 +111,10 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
         .submenu(
             MenuItem::new("Export").icon(Glyph::External),
             Menu::new()
-                .item(MenuItem::new("Layer states (.las)").on_click(said("Layer states")))
+                .item(
+                    MenuItem::new("Layer states (.las)")
+                        .on_click(|_, window, cx| said("Layer states")(window, cx)),
+                )
                 .item(MenuItem::new("Standards file (.dws)"))
                 .separator()
                 .item(MenuItem::new("CSV report").shortcut("ctrl-e")),
@@ -126,7 +125,7 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
                 .icon(Glyph::Remove)
                 .shortcut("delete")
                 .danger()
-                .on_click(said("Delete layer")),
+                .on_click(|_, window, cx| said("Delete layer")(window, cx)),
         )
 }
 
@@ -185,13 +184,13 @@ impl GalleryPage {
                         SplitButton::new("split-run", "Run batch")
                             .icon(Glyph::Run)
                             .primary()
-                            .on_click(said("Run batch"))
+                            .on_click(|_, window, cx| said("Run batch")(window, cx))
                             .menu(run_menu),
                     )
                     .child(
                         SplitButton::new("split-save", "Save")
                             .icon(Glyph::Save)
-                            .on_click(said("Save"))
+                            .on_click(|_, window, cx| said("Save")(window, cx))
                             .menu(run_menu),
                     )
                     .child(

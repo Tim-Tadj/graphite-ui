@@ -6,8 +6,8 @@ mod toast;
 mod tool_window;
 
 pub use message::{
-    ButtonOrder, Confirm, MessageBox, MessageResult, MessageView, Wizard, WizardView, alert,
-    confirm, open_wizard, prompt,
+    ButtonOrder, MessageBox, MessageResult, MessageView, Wizard, WizardView, alert, confirm,
+    open_wizard, prompt,
 };
 pub use toast::{
     Job, Toast, ToastLayer, ToastPlacement, ToastRecord, ToastSettings, dismiss_toast,
@@ -505,6 +505,58 @@ mod tests {
                 assert!(!window.has_active_dialog(cx), "{key} on {tone:?} closes");
                 assert!(opener.is_focused(window), "{key} on {tone:?} refocuses");
             });
+        }
+    }
+
+    /// What the box reports is what the field held and which button ended it.
+    #[gpui_kit::test]
+    fn a_message_box_reports_its_text_and_how_it_ended(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Opener(cx.focus_handle()));
+            Root::new(view, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let result = |confirmed, text: &str| MessageResult {
+            confirmed,
+            text: text.to_string().into(),
+            dont_ask: false,
+        };
+        let cases = [
+            (message::alert("T", "M"), "", "enter", result(true, "")),
+            (message::prompt("T", "M"), "ab", "enter", result(true, "ab")),
+            (
+                message::prompt("T", "M").initial("a"),
+                "",
+                "escape",
+                result(false, "a"),
+            ),
+            (
+                message::confirm("T", "M").require_text("ok"),
+                "ok",
+                "enter",
+                result(true, "ok"),
+            ),
+            (
+                message::confirm("T", "M").require_text("ok"),
+                "no",
+                "escape",
+                result(false, "no"),
+            ),
+        ];
+        for (at, (spec, typed, key, expected)) in cases.into_iter().enumerate() {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let log = seen.clone();
+            cx.update(|window, cx| {
+                spec.on_result(move |result, _, _| log.borrow_mut().push(result.clone()))
+                    .open(window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes(key);
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(*seen.borrow(), [expected], "case {at}");
         }
     }
 }
