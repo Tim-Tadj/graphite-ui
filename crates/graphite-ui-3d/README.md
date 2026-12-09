@@ -1,7 +1,7 @@
 # graphite-ui-3d
 
 A 3D viewport for [`graphite-ui`](../graphite-ui): point clouds of millions of
-points, surfaces, and lines for grids, axes and boxes, at `f64` origins, in the
+points, surfaces and CAD line work, cut by sections, at `f64` origins, in the
 library's theme tokens, drawn with wgpu and on the CPU when no GPU can.
 Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md); usage: [guide](../../docs/guides/viewport-3d.md). Licensed `MIT OR Apache-2.0`.
 
@@ -20,12 +20,14 @@ flowchart LR
     viewport -->|ViewportEvent| host
 ```
 
-- **`Scene`** holds layers of points, meshes and lines as `f32` offsets from
+- **`Scene`** holds layers of points, meshes and line sets, and the sections
+  that cut them, as `f32` offsets from
   `f64` origins; geometry sits behind `Arc`s, so a scene clones cheaply for the
   render thread. **`Camera`** is an `f64` pose; its `Projector`, placed per
   layer, draws eye-relative in `f32`, so far-off data does not jitter.
 - **`Renderer`** turns a `RenderRequest` into a `Frame`. `WgpuRenderer` draws
-  points as instanced discs, lines as stepped discs and meshes as lit
+  points as instanced discs, lines as stepped discs sized, dashed and cut per
+  step, and meshes as lit
   triangles, then shades eye-dome lighting in a full-screen pass; `SoftwareRenderer` does the same on every
   core and is the reference the GPU output is tested against.
 - **`Viewport3d`** picks the GPU unless there is no adapter, only a software

@@ -16,6 +16,14 @@ const SHADE_UNLIT: u32 = 2u;
 const AMBIENT: f32 = 0.3;
 const HEADLIGHT: f32 = 0.7;
 const COUNT_GROUP: u32 = 256u;
+const MAX_SPLAT: f32 = 32.0;
+const LINE_BIAS: f32 = 2e-3;
+const WORLD_WIDTH: u32 = 1u;
+const WORLD_DASHES: u32 = 2u;
+const ARROW_START: u32 = 4u;
+const DASHED: u32 = 16u;
+const STARTS_RUN: u32 = 1u;
+const ENDS_RUN: u32 = 2u;
 
 struct View {
     center: vec2<f32>,
@@ -59,6 +67,12 @@ struct Draw {
     height_row: vec3<f32>,
     pad2: u32,
     ramp: array<vec4<u32>, 64>,
+    planes: array<vec4<f32>, 8>,
+    cut_count: u32,
+    cut_outside: u32,
+    line_flags: u32,
+    arrow_length: f32,
+    dashes: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -75,12 +89,29 @@ struct Draw {
 struct Splat {
     @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    // The snapped centre, and the squared radius in x for points; the
-    // segment's ends for lines.
+    // The snapped centre, and the squared radius in x for points.
     @location(1) @interpolate(flat) shape: vec4<f32>,
     @location(2) @interpolate(flat) id: u32,
     @location(3) @interpolate(flat) depth: vec2<f32>,
-    @location(4) @interpolate(flat) half: f32,
+}
+
+// A segment as the CPU's ScreenSegment holds it, with its ends in offsets.
+struct Stroke {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) ends: vec4<f32>,
+    @location(2) @interpolate(flat) id: u32,
+    // Warped depths, then places along the segment, at the two ends.
+    @location(3) @interpolate(flat) depths: vec4<f32>,
+    // Pixels from the polyline's start at the two ends, its distance in
+    // offsets to the segment's start, and the segment's length.
+    @location(4) @interpolate(flat) dash: vec4<f32>,
+    @location(5) @interpolate(flat) a: vec3<f32>,
+    @location(6) @interpolate(flat) b: vec3<f32>,
+    // Arrowheads wanted at the two ends.
+    @location(7) @interpolate(flat) arrows: u32,
+    // The widest stamp along the segment, in whole pixels.
+    @location(8) @interpolate(flat) widest: f32,
 }
 
 struct Corner {
@@ -177,13 +208,38 @@ fn paint(index: u32, local: vec3<f32>) -> vec4<f32> {
     return unpack(draw.flat);
 }
 
+// The CPU's LocalCuts::keeps_by over values of each plane.
+fn kept_by(values: array<f32, 8>) -> bool {
+    var inside_box = draw.cut_outside != 0u;
+    for (var i = 0u; i < draw.cut_count; i++) {
+        let on = values[i] >= 0.0;
+        if ((draw.cut_outside >> i) & 1u) == 1u {
+            inside_box = inside_box && on;
+        } else if !on {
+            return false;
+        }
+    }
+    return !inside_box;
+}
+
+fn kept(local: vec3<f32>) -> bool {
+    if draw.cut_count == 0u {
+        return true;
+    }
+    var values: array<f32, 8>;
+    for (var i = 0u; i < draw.cut_count; i++) {
+        values[i] = dot(draw.planes[i].xyz, local) + draw.planes[i].w;
+    }
+    return kept_by(values);
+}
+
 @vertex
 fn point_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Splat {
     var out: Splat;
     let index = draw.first + instance * draw.stride;
     let local = point_at(index);
     let depth = view_depth(local);
-    if !(depth >= view.near) {
+    if !(depth >= view.near) || !kept(local) {
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
@@ -222,7 +278,7 @@ fn count_points(
     if index * 3u < arrayLength(&positions) {
         let local = point_at(index);
         let depth = view_depth(local);
-        if depth >= view.near {
+        if depth >= view.near && kept(local) {
             let pixel = to_pixel(local, depth);
             if all(pixel >= vec2(0.0)) && all(pixel < view.size) {
                 atomicAdd(&tally, 1u);
@@ -238,15 +294,85 @@ fn count_points(
     }
 }
 
+fn unwarp(depth: f32) -> f32 {
+    if view.perspective != 0u {
+        return 1.0 / depth;
+    }
+    return depth;
+}
+
+fn per_unit(depth: f32) -> f32 {
+    if view.perspective != 0u {
+        return view.scale / depth;
+    }
+    return view.scale;
+}
+
+fn biased(depth: f32) -> f32 {
+    return depth - abs(depth) * LINE_BIAS;
+}
+
+// The CPU's step_size: a whole diameter, rounded half up.
+fn step_size(diameter: f32) -> f32 {
+    return clamp(floor(diameter + 0.5), 1.0, MAX_SPLAT);
+}
+
+fn width_at(depth: f32) -> f32 {
+    if (draw.line_flags & WORLD_WIDTH) != 0u {
+        return draw.size * per_unit(depth);
+    }
+    return draw.size;
+}
+
+// The CPU's dash_on.
+fn dash_on(distance: f32) -> bool {
+    let total = draw.dashes.x + draw.dashes.y + draw.dashes.z + draw.dashes.w;
+    if total <= 0.0 {
+        return true;
+    }
+    var at = distance - floor(distance / total) * total;
+    for (var i = 0; i < 4; i++) {
+        if at < draw.dashes[i] {
+            return i % 2 == 0;
+        }
+        at -= draw.dashes[i];
+    }
+    return true;
+}
+
+// Whether a disc of `size` whole pixels stamped at `at` covers `pixel`, a
+// pixel centre: odd sizes centre on a pixel, even ones on a corner.
+fn covers(pixel: vec2<f32>, at: vec2<f32>, size: f32) -> bool {
+    let odd = (u32(size) & 1u) == 1u;
+    let stamp = floor(at + select(0.5, 0.0, odd)) + select(0.0, 0.5, odd);
+    let away = pixel - stamp;
+    let half = size * 0.5;
+    return dot(away, away) <= half * half;
+}
+
+// The step along `path` from `head` whose stamp lies nearest `pixel` on the
+// path's major axis.
+fn middle_step(pixel: vec2<f32>, head: vec2<f32>, path: vec2<f32>, steps: f32) -> f32 {
+    let major = abs(path.x) >= abs(path.y);
+    let run = select(path.y, path.x, major);
+    let offset = select(pixel.y - head.y, pixel.x - head.x, major);
+    if abs(run) > 0.0 {
+        return clamp(round(offset / run * steps), 0.0, steps);
+    }
+    return 0.0;
+}
+
 // The CPU's ScreenSegment: ends pulled in front of the near plane, projected,
-// and clipped to the frame grown by the stamp's reach.
+// and clipped to the frame grown by the widest stamp.
 @vertex
-fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Splat {
-    var out: Splat;
+fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Stroke {
+    var out: Stroke;
     out.clip = vec4(2.0, 2.0, 2.0, 1.0);
     let index = draw.first + instance * draw.stride;
     let a = point_at(index * 2u);
     let b = point_at(index * 2u + 1u);
+    let along = bitcast<f32>(indices[index * 2u]);
+    let run = indices[index * 2u + 1u];
     let near = view.near * 1.001;
     let depth_a = view_depth(a);
     let depth_b = view_depth(b);
@@ -256,23 +382,28 @@ fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     // A pulled end keeps the near depth itself, as the CPU's does.
     var near_a = a;
     var from_depth = depth_a;
+    var pulled_a = 0.0;
     if depth_a < near {
-        near_a = a + (b - a) * ((near - depth_a) / (depth_b - depth_a));
+        pulled_a = (near - depth_a) / (depth_b - depth_a);
+        near_a = a + (b - a) * pulled_a;
         from_depth = near;
     }
     var near_b = b;
     var to_depth = depth_b;
+    var pulled_b = 0.0;
     if depth_b < near {
-        near_b = b + (a - b) * ((near - depth_b) / (depth_a - depth_b));
+        pulled_b = (near - depth_b) / (depth_a - depth_b);
+        near_b = b + (a - b) * pulled_b;
         to_depth = near;
     }
     let start = to_pixel(near_a, from_depth);
-    let delta = to_pixel(near_b, to_depth) - start;
+    let finish = to_pixel(near_b, to_depth);
+    let delta = finish - start;
     var enter = 0.0;
     var leave = 1.0;
     for (var axis = 0; axis < 2; axis++) {
-        let low = -draw.size - start[axis];
-        let high = view.size[axis] + draw.size - start[axis];
+        let low = -MAX_SPLAT - start[axis];
+        let high = view.size[axis] + MAX_SPLAT - start[axis];
         if delta[axis] == 0.0 {
             if low > 0.0 || high < 0.0 {
                 return out;
@@ -291,55 +422,138 @@ fn line_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let tail = start + delta * leave;
     let near_end = unwarp(from_depth);
     let far_end = unwarp(to_depth);
-    var along = vec2(1.0, 0.0);
-    if distance(head, tail) > 0.0 {
-        along = normalize(tail - head);
+    var place_a = pulled_a;
+    var place_b = 1.0 - pulled_b;
+    if view.perspective != 0u {
+        place_a *= near_end;
+        place_b *= far_end;
     }
-    let across = vec2(-along.y, along.x);
+    let screen = distance(start, finish);
+    let world = distance(a, b) * (1.0 - pulled_a - pulled_b);
+    var per = 0.0;
+    if world > 0.0 {
+        per = screen / world;
+    }
+    let first = (along + pulled_a * distance(a, b)) * per;
+    var arrows = 0u;
+    if (draw.line_flags & ARROW_START) != 0u && (run & STARTS_RUN) != 0u && enter == 0.0 && pulled_a == 0.0 {
+        arrows |= 1u;
+    }
+    if (draw.line_flags & (ARROW_START << 1u)) != 0u && (run & ENDS_RUN) != 0u && leave == 1.0 && pulled_b == 0.0 {
+        arrows |= 2u;
+    }
+    var along_screen = vec2(1.0, 0.0);
+    if distance(head, tail) > 0.0 {
+        along_screen = normalize(tail - head);
+    }
+    let across = vec2(-along_screen.y, along_screen.x);
     let corner = CORNERS[vertex];
-    let half = draw.size * 0.5;
-    let reach = half + 1.5;
+    let widest = step_size(max(width_at(unwarp(near_end)), width_at(unwarp(far_end))));
+    var reach = widest;
+    if arrows != 0u {
+        var scale = 1.0;
+        if (draw.line_flags & WORLD_WIDTH) != 0u {
+            scale = max(per_unit(unwarp(near_end)), per_unit(unwarp(far_end)));
+        }
+        reach = max(reach, step_size(draw.arrow_length * scale * 0.5));
+    }
+    reach = reach * 0.5 + 1.5;
     let end = select(head, tail, corner.x > 0.0);
-    out.clip = clip_at(end + (along * corner.x + across * corner.y) * reach, 0.5);
+    out.clip = clip_at(end + (along_screen * corner.x + across * corner.y) * reach, 0.5);
     out.color = paint(index, a);
-    out.shape = vec4(head, tail);
-    out.id = draw.id_base + index;
-    out.depth = vec2(near_end + (far_end - near_end) * enter, near_end + (far_end - near_end) * leave);
-    out.half = half;
+    out.ends = vec4(head, tail);
+    out.id = draw.id_base + instance;
+    out.depths = vec4(
+        mix(near_end, far_end, enter),
+        mix(near_end, far_end, leave),
+        mix(place_a, place_b, enter),
+        mix(place_a, place_b, leave),
+    );
+    out.dash = vec4(first + enter * screen, first + leave * screen, along, distance(a, b));
+    out.a = a;
+    out.b = b;
+    out.arrows = arrows;
+    out.widest = widest;
     return out;
 }
 
-fn unwarp(depth: f32) -> f32 {
+// The warped depth and the place along the segment at `t` of the way.
+fn stroke_at(in: Stroke, t: f32) -> vec2<f32> {
+    let depth = mix(in.depths.x, in.depths.y, t);
+    var place = mix(in.depths.z, in.depths.w, t);
     if view.perspective != 0u {
-        return 1.0 / depth;
+        place /= depth;
     }
-    return depth;
+    return vec2(depth, place);
 }
 
-// The CPU stamps a disc every pixel along the major axis; this finds the
-// stamps that could cover the pixel and keeps the nearest that does.
+// The CPU stamps a disc every pixel along the major axis, sized, cut and
+// dashed per step; this finds the stamps that could cover the pixel and
+// keeps the nearest that does, then does the same along each arrowhead.
 @fragment
-fn line_fragment(in: Splat) -> LineTargets {
-    let head = in.shape.xy;
-    let path = in.shape.zw - head;
+fn line_fragment(in: Stroke) -> LineTargets {
+    let head = in.ends.xy;
+    let path = in.ends.zw - head;
     let steps = max(ceil(max(abs(path.x), abs(path.y))), 1.0);
     let pixel = floor(in.clip.xy) + 0.5;
-    let odd = (u32(in.half * 2.0) & 1u) == 1u;
-    let major = abs(path.x) >= abs(path.y);
-    let run = select(path.y, path.x, major);
-    let offset = select(pixel.y - head.y, pixel.x - head.x, major);
-    var middle = 0.0;
-    if abs(run) > 0.0 {
-        middle = round(offset / run * steps);
-    }
-    let reach = ceil(in.half) + 1.0;
+    let middle = middle_step(pixel, head, path, steps);
+    let reach = ceil(in.widest * 0.5) + 1.0;
     var nearest = 3.4e38;
+    let dashed = (draw.line_flags & DASHED) != 0u;
     for (var step = max(middle - reach, 0.0); step <= min(middle + reach, steps); step += 1.0) {
-        let along = step / steps;
-        let stamp = floor(head + path * along + select(0.5, 0.0, odd)) + select(0.0, 0.5, odd);
-        let away = pixel - stamp;
-        if dot(away, away) <= in.half * in.half {
-            nearest = min(nearest, unwarp(mix(in.depth.x, in.depth.y, along)));
+        let t = step / steps;
+        let at = stroke_at(in, t);
+        let depth = unwarp(at.x);
+        if !covers(pixel, head + path * t, step_size(width_at(depth))) {
+            continue;
+        }
+        if !kept(in.a + (in.b - in.a) * at.y) {
+            continue;
+        }
+        if dashed {
+            var gone = mix(in.dash.x, in.dash.y, t);
+            if (draw.line_flags & WORLD_DASHES) != 0u {
+                gone = in.dash.z + at.y * in.dash.w;
+            }
+            if !dash_on(gone) {
+                continue;
+            }
+        }
+        nearest = min(nearest, biased(depth));
+    }
+    for (var end = 0u; end < 2u; end++) {
+        if ((in.arrows >> end) & 1u) == 0u || distance(head, in.ends.zw) == 0.0 {
+            continue;
+        }
+        var tip = head;
+        var back = in.ends.zw;
+        var end_point = in.a;
+        if end == 1u {
+            tip = in.ends.zw;
+            back = head;
+            end_point = in.b;
+        }
+        if !kept(end_point) {
+            continue;
+        }
+        let towards = normalize(tip - back);
+        let depth = unwarp(select(in.depths.x, in.depths.y, end == 1u));
+        var scale = 1.0;
+        if (draw.line_flags & WORLD_WIDTH) != 0u {
+            scale = per_unit(depth);
+        }
+        let length = draw.arrow_length * scale;
+        let sharp = tip + towards * width_at(depth) * 0.5;
+        let base = sharp - towards * length;
+        let arrow = sharp - base;
+        let count = max(ceil(max(abs(arrow.x), abs(arrow.y))), 1.0);
+        let centre = middle_step(pixel, base, arrow, count);
+        let wide = ceil(step_size(length * 0.5) * 0.5) + 1.0;
+        for (var step = max(centre - wide, 0.0); step <= min(centre + wide, count); step += 1.0) {
+            let t = step / count;
+            if covers(pixel, base + arrow * t, step_size(length * 0.5 + (1.0 - length * 0.5) * t)) {
+                nearest = min(nearest, biased(depth));
+            }
         }
     }
     if nearest == 3.4e38 || veiled(in.clip.xy) {
@@ -406,7 +620,7 @@ fn light(normal: vec3<f32>) -> f32 {
 
 @fragment
 fn mesh_fragment(in: Corner) -> Targets {
-    if veiled(in.clip.xy) {
+    if veiled(in.clip.xy) || !kept(in.local) {
         discard;
     }
     var base = channels(draw.flat);

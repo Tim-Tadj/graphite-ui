@@ -4,6 +4,7 @@
 use crate::camera::{Projection, Projector};
 use crate::plan::{DrawItem, DrawList, PlanStats};
 use crate::scene::Rgb;
+use crate::section::LocalCuts;
 use glam::Vec2;
 use graphite_ui_view::{Capabilities, Quality, RenderBackend};
 use std::any::Any;
@@ -35,6 +36,9 @@ impl Default for EyeDome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
     pub background: Rgb,
+    /// Leaves pixels where nothing is drawn clear, for an image to lay
+    /// over something else.
+    pub transparent: bool,
     pub eye_dome: Option<EyeDome>,
     /// Bytes a frame may upload; chunks beyond wait for a later frame.
     pub upload_bytes: usize,
@@ -46,6 +50,7 @@ impl RenderSettings {
     pub fn new(background: Rgb, eye_dome: Option<EyeDome>) -> Self {
         Self {
             background,
+            transparent: false,
             eye_dome,
             upload_bytes: usize::MAX,
             memory_bytes: usize::MAX,
@@ -125,6 +130,38 @@ impl FrameView {
     pub(crate) fn placed(&self, item: &DrawItem) -> Projector {
         self.projector.placed(item.eye_relative)
     }
+}
+
+/// The list's cuts in an item's own offsets; none for an item they keep
+/// whole.
+pub(crate) fn item_cuts(list: &DrawList, item: &DrawItem) -> LocalCuts {
+    if item.clipped {
+        list.cuts.local(item.eye_relative)
+    } else {
+        LocalCuts::default()
+    }
+}
+
+/// Lines are drawn this share nearer the eye, so that edges on a surface
+/// do not fight it.
+pub(crate) const LINE_BIAS: f32 = 2e-3;
+
+/// Whether `distance` along a line falls on a dash of `lengths`, on and off
+/// in turn; all zero is solid.
+#[inline(always)]
+pub(crate) fn dash_on(lengths: [f32; 4], distance: f32) -> bool {
+    let total: f32 = lengths.iter().sum();
+    if total <= 0. {
+        return true;
+    }
+    let mut at = distance - (distance / total).floor() * total;
+    for (index, length) in lengths.iter().enumerate() {
+        if at < *length {
+            return index % 2 == 0;
+        }
+        at -= length;
+    }
+    true
 }
 
 /// Whether a pixel of a layer drawn at `opacity` is kept: a 4 by 4 ordered

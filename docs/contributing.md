@@ -69,7 +69,7 @@ read these; the scripts set them to take their screenshots.
 | `GRAPHITE_3D_POINTS` | `10000000` | 3D | Number of points in the sample cloud |
 | `GRAPHITE_3D_COLOR` | `height` | 3D | Start in a colour mode: `rgb`, `height`, `intensity` or `layer` |
 | `GRAPHITE_3D_ORBIT` | `300` | 3D | Turn the camera that many steps, one per frame, then print the last frame's timings |
-| `GRAPHITE_3D_RENDERER` | `cpu` | 3D | Force `gpu` or `cpu` rendering, see [viewport-3d](guides/viewport-3d.md) |
+| `GRAPHITE_3D_RENDERER` | `cpu` | 3D | Force `gpu` or `cpu` rendering, see [viewport-3d output](guides/viewport-3d-output.md) |
 
 ```powershell
 $env:GRAPHITE_UI_DARK = '1'; $env:GRAPHITE_UI_TAB = '5'

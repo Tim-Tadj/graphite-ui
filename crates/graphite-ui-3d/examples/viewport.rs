@@ -13,11 +13,12 @@ use graphite_ui::prelude::*;
 use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
 use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
-    Aabb, ColorBy, Element, EyeDome, Layer, LineSet, LineStyle, Mesh, MeshStyle, Orbit, Pick,
-    PointCloud, PointStyle, Projection, Ramp, Rgb, Scene, Shading, StandardView, Viewport3d,
-    ViewportEvent, ViewportPane, axis_colors, rgb, turntable,
+    Aabb, ColorBy, Dashes, Element, EyeDome, Layer, LineSet, LineStyle, LineUnit, Mesh, MeshStyle,
+    Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene, Shading,
+    StandardView, Viewport3d, ViewportEvent, ViewportPane, axis_colors, rgb, turntable,
 };
 use std::f32::consts::TAU;
+use std::f64::consts::FRAC_PI_2;
 use std::ops::Range;
 
 const DEFAULT_POINTS: usize = 3_000_000;
@@ -36,12 +37,13 @@ const CALLOUT_DOT: f32 = 8.;
 const ORBIT_STEP: f64 = 0.02;
 /// Tree keys are layer indices; a group's key is its index above this.
 const GROUP_KEY: usize = 100;
-const GROUPS: [(&str, &[&str]); 2] = [
+const GROUPS: [(&str, &[&str]); 3] = [
     (
         "Scan",
         &["Ground", "Building", "Vegetation", "Surroundings"],
     ),
     ("Reference", &["Grid", "Axes", "Building bounds"]),
+    ("Survey", &["Boundary", "Set-out"]),
 ];
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
 const RAMPS: [(Ramp, &str); 4] = [
@@ -304,7 +306,7 @@ fn scan(points: usize) -> Scene {
     let surface = MeshStyle::new(ColorBy::Uniform(SURFACE_COLOR), Shading::Smooth);
     let cloud = |name, cloud| Layer::points(name, cloud, PointStyle::default());
     let lines = |name, lines, color, width| {
-        Layer::lines(name, lines, LineStyle { color, width }).reference()
+        Layer::lines(name, lines, LineStyle::new(color, width)).reference()
     };
     let axes = LineSet::axes(datum, 15., axis_colors().map(rgb));
     let [grid, _, bounds] = reference_colors();
@@ -329,6 +331,64 @@ fn scan(points: usize) -> Scene {
             bounds,
             1.,
         ))
+        .with(Layer::lines("Boundary", boundary(), survey_styles().0))
+        .with(Layer::lines("Set-out", set_out(), survey_styles().1))
+}
+
+/// The boundary in world-unit dashes, and the set-out lines with arrows.
+fn survey_styles() -> (LineStyle, LineStyle) {
+    let p = palette();
+    let boundary = LineStyle::new(rgb(p.danger.solid), 0.35)
+        .unit(LineUnit::World)
+        .dashes(Dashes::new(&[4., 1.5, 0.6, 1.5], LineUnit::World));
+    let set_out = LineStyle::new(rgb(p.accent), 2.)
+        .dashes(Dashes::new(&[10., 5.], LineUnit::Pixels))
+        .arrows(false, true);
+    (boundary, set_out)
+}
+
+/// `line` resampled a metre apart and laid half a metre above the ground.
+fn drape(line: Polyline) -> Polyline {
+    let lift = |p: DVec3| {
+        let place = Vec2::new((p.x - ORIGIN.x) as f32, (p.y - ORIGIN.y) as f32);
+        DVec3::new(p.x, p.y, ORIGIN.z + f64::from(ground(place)) + 0.5)
+    };
+    let mut points: Vec<DVec3> = line
+        .points
+        .windows(2)
+        .flat_map(|pair| {
+            let steps = pair[0].distance(pair[1]).ceil().max(1.) as usize;
+            (0..steps).map(move |at| pair[0].lerp(pair[1], at as f64 / steps as f64))
+        })
+        .map(lift)
+        .collect();
+    points.extend(line.points.last().copied().map(lift));
+    Polyline { points, ..line }
+}
+
+/// A site boundary around the scan: straight sides and a rounded corner.
+fn boundary() -> LineSet {
+    let at = |x: f64, y: f64| ORIGIN + DVec3::new(x, y, 0.);
+    let corner = Polyline::arc(at(40., 40.), at(52., 40.), DVec3::Z, FRAC_PI_2, 0.05);
+    let sides = Polyline::new(vec![at(-52., 52.), at(-52., -52.), at(52., -52.)]);
+    let closing = Polyline::new(vec![at(-52., 52.)]);
+    LineSet::from_polylines([drape(sides.then(corner).then(closing)).id(1)])
+}
+
+/// A driveway centreline from the road to the building, and a curved path.
+fn set_out() -> LineSet {
+    let at = |x: f64, y: f64| ORIGIN + DVec3::new(x, y, 0.);
+    let drive = [
+        at(-48., -30.),
+        at(-30., -24.),
+        at(-20., -12.),
+        at(-14., -9.),
+    ];
+    let path = [at(30., -45.), at(24., -26.), at(16., -10.)];
+    LineSet::from_polylines([
+        drape(Polyline::spline(&drive, 0.05)).id(2),
+        drape(Polyline::spline(&path, 0.05)).id(3),
+    ])
 }
 
 /// A label up and right of the point it is anchored to, with a dot on it.
@@ -689,7 +749,10 @@ fn short_count(count: usize) -> String {
 fn element(pick: Pick) -> String {
     match pick.element {
         Element::Point(index) => format!("point {index}"),
-        Element::Segment(index) => format!("segment {index}"),
+        Element::Segment { index, polyline } => match pick.id {
+            Some(id) => format!("segment {index} of line {id}"),
+            None => format!("segment {index} of polyline {polyline}"),
+        },
         Element::Triangle(index) => format!("triangle {index}"),
         _ => String::new(),
     }

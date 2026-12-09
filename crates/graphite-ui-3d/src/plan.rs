@@ -3,9 +3,11 @@
 //! to their footprint and to the frame's budget, resolves styles to ramp
 //! tables, assigns pick ids and fits the depth range to what is left.
 use crate::camera::{Camera, Projection};
+use crate::lines::{CHUNK_SEGMENTS, LineUnit};
 use crate::render::Span;
 use crate::scene::{Aabb, ColorBy, Content, Layer, LayerId, Rgb, Scene, Shading};
-use crate::source::{Geometry, NodeId};
+use crate::section::Cuts;
+use crate::source::{Geometry, NodeId, Refine, SourceNode};
 use glam::{DAffine3, DVec2};
 use graphite_ui_view::{
     Budgets, CacheKey, Capabilities, Cause, Degraded, LodPolicy, PlanMode, Quality, SourceCache,
@@ -75,14 +77,31 @@ pub enum Coloring {
     },
 }
 
+/// A line style resolved for drawing: lengths in frame pixels, or in world
+/// units where flagged.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineDraw {
+    /// The width in `DrawStyle::size` is in world units.
+    pub world_width: bool,
+    /// On and off lengths in turn; all zero is solid.
+    pub dashes: [f32; 4],
+    pub world_dashes: bool,
+    /// Arrowheads at the start and end of each polyline.
+    pub arrows: [bool; 2],
+    /// A head's length, in the width's unit.
+    pub arrow_length: f32,
+}
+
 /// A style resolved for drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawStyle {
     pub color: Coloring,
-    /// A point's diameter or a line's width, in frame pixels.
+    /// A point's diameter or a line's width, in frame pixels unless the
+    /// line's width is in world units.
     pub size: f32,
     pub shading: Shading,
     pub opacity: f32,
+    pub line: LineDraw,
 }
 
 /// One chunk of one layer's geometry, ready to draw.
@@ -95,7 +114,8 @@ pub struct DrawItem {
     /// The source node it came from, for a streamed layer.
     pub node: Option<NodeId>,
     pub geometry: Geometry,
-    /// A point cloud's chunk; nought for other kinds.
+    /// A point cloud's chunk, or a line set's, whose segments start at
+    /// `chunk * CHUNK_SEGMENTS`; nought for meshes.
     pub chunk: usize,
     /// How many elements to draw: a prefix of a point chunk, all of others.
     pub count: usize,
@@ -107,6 +127,8 @@ pub struct DrawItem {
     /// The pick id of its first element.
     pub pick_base: u32,
     pub pickable: bool,
+    /// Whether the list's cuts may remove part of it; chunks they keep
+    /// whole are not tested.
     pub clipped: bool,
 }
 
@@ -183,6 +205,11 @@ pub struct DrawList {
     pub quality: Quality,
     /// Source nodes to load, most important first.
     pub wanted: Vec<NodeKey>,
+    /// Source nodes whose children the planner would descend into, once
+    /// they are listed.
+    pub listing: Vec<NodeKey>,
+    /// The scene's sections, for items marked `clipped`.
+    pub cuts: Cuts,
 }
 
 /// A node of a streamed layer.
@@ -197,6 +224,10 @@ impl CacheKey for NodeKey {}
 /// The loaded nodes of streamed layers, as the planner reads them.
 pub trait NodeLookup {
     fn node(&self, key: &NodeKey) -> Option<Geometry>;
+    /// The children of a node, once listed.
+    fn children(&self, _key: &NodeKey) -> Option<Arc<[SourceNode]>> {
+        None
+    }
 }
 
 impl NodeLookup for () {
@@ -250,8 +281,9 @@ pub fn kind(geometry: &Geometry) -> &'static str {
 }
 
 /// Where a box falls in a frame: `None` when out of view, else the frame
-/// pixels it covers, at most the whole frame.
-fn footprint(camera: &Camera, size: DVec2, bounds: &Aabb) -> Option<f64> {
+/// pixels it covers, at most the whole frame, and its larger side in
+/// pixels.
+fn footprint(camera: &Camera, size: DVec2, bounds: &Aabb) -> Option<(f64, f64)> {
     let [right, up, forward] = camera.basis();
     let focal = camera.pixels_per_unit(1., size);
     let perspective = camera.projection == Projection::Perspective;
@@ -272,20 +304,109 @@ fn footprint(camera: &Camera, size: DVec2, bounds: &Aabb) -> Option<f64> {
     match behind {
         8 => return None,
         0 => {}
-        _ => return Some(whole),
+        _ => return Some((whole, f64::INFINITY)),
     }
     let out = high.cmplt(DVec2::splat(-MARGIN)).any() || low.cmpgt(size + MARGIN).any();
     if out {
         return None;
     }
     let seen = (high.min(size) - low.max(DVec2::ZERO)).max(DVec2::ONE);
-    Some((seen.x * seen.y).min(whole))
+    Some(((seen.x * seen.y).min(whole), (high - low).max_element()))
+}
+
+/// The pixels a node's geometric error spans at its nearest, or `None` when
+/// it is out of view.
+fn error_pixels(camera: &Camera, size: DVec2, node: &SourceNode, place: DAffine3) -> Option<f64> {
+    let world = node.bounds.transformed(place);
+    footprint(camera, size, &world)?;
+    let reach = world.radius();
+    let depth = (camera.depth(world.center()) - reach).max(reach * 1e-3);
+    let stretch = place.matrix3.x_axis.length().max(1e-12);
+    Some(node.error * stretch * camera.pixels_per_unit(depth.max(1e-9), size))
+}
+
+/// A streamed layer's walk down its tree: what it draws, what it wants
+/// loaded or listed, and whether anything it needs is missing.
+struct Descent<'a> {
+    layer: LayerId,
+    place: DAffine3,
+    camera: &'a Camera,
+    size: DVec2,
+    threshold: f64,
+    nodes: &'a dyn NodeLookup,
+    drawn: Vec<(Option<NodeId>, Geometry)>,
+    wanted: Vec<(f64, NodeKey)>,
+    listing: Vec<NodeKey>,
+    missing: bool,
+}
+
+impl Descent<'_> {
+    fn key(&self, node: &SourceNode) -> NodeKey {
+        NodeKey {
+            layer: self.layer,
+            node: node.id,
+        }
+    }
+    /// Draws `node` if it is loaded, else asks for it.
+    fn take(&mut self, node: &SourceNode, error: f64) -> bool {
+        let key = self.key(node);
+        match self.nodes.node(&key) {
+            Some(geometry) => {
+                self.drawn.push((Some(node.id), geometry));
+                true
+            }
+            None => {
+                self.wanted.push((error, key));
+                self.missing = true;
+                false
+            }
+        }
+    }
+    /// Descends while the error shows; a replaced node stays until all of
+    /// its children in view are loaded.
+    fn visit(&mut self, node: &SourceNode) {
+        let Some(error) = error_pixels(self.camera, self.size, node, self.place) else {
+            return;
+        };
+        let key = self.key(node);
+        let finer = error > self.threshold;
+        let children = finer.then(|| self.nodes.children(&key)).flatten();
+        if finer && children.is_none() {
+            self.listing.push(key);
+        }
+        let Some(children) = children.filter(|children| !children.is_empty()) else {
+            self.take(node, error);
+            return;
+        };
+        if node.refine == Refine::Add {
+            self.take(node, error);
+            children.iter().for_each(|child| self.visit(child));
+            return;
+        }
+        let waiting: Vec<(f64, NodeKey)> = children
+            .iter()
+            .filter_map(|child| {
+                let error = error_pixels(self.camera, self.size, child, self.place)?;
+                let key = self.key(child);
+                self.nodes.node(&key).is_none().then_some((error, key))
+            })
+            .collect();
+        if waiting.is_empty() {
+            children.iter().for_each(|child| self.visit(child));
+        } else {
+            self.wanted.extend(waiting);
+            self.missing = true;
+            self.take(node, error);
+        }
+    }
 }
 
 /// A chunk that is in view, before the budget is applied.
 struct Candidate {
     layer: usize,
     node: Option<NodeId>,
+    area: f64,
+    clipped: bool,
     geometry: Geometry,
     chunk: usize,
     len: usize,
@@ -337,86 +458,142 @@ impl Planner {
             rested: !interactive,
             ..PlanStats::default()
         };
-        let (mut quality, mut wanted, mut candidates) =
-            (Quality::default(), Vec::new(), Vec::new());
+        let (mut quality, mut wanted, mut listing, mut candidates) =
+            (Quality::default(), Vec::new(), Vec::new(), Vec::new());
+        let (cuts, left) = Cuts::resolve(scene.sections(), camera.eye);
+        if left > 0 {
+            quality.push("sections".to_owned(), Degraded::Reduced, Cause::Capability);
+        }
         for (index, layer) in scene.layers().iter().enumerate() {
             if !layer.visible || layer.opacity <= 0. {
                 continue;
             }
             let geometries = match (&layer.content, layer.geometry()) {
                 (Content::Source { source, .. }, _) => {
-                    let key = NodeKey {
+                    let mut descent = Descent {
                         layer: layer.id,
-                        node: source.root().id,
+                        place: layer.transform,
+                        camera,
+                        size,
+                        threshold: self.lod.pixel_error,
+                        nodes,
+                        drawn: Vec::new(),
+                        wanted: Vec::new(),
+                        listing: Vec::new(),
+                        missing: false,
                     };
-                    wanted.push(key);
-                    let loaded = nodes.node(&key);
-                    if loaded.is_none() {
+                    descent.visit(&source.root());
+                    if descent.missing {
                         quality.push(layer.name.to_string(), Degraded::Pending, Cause::Source);
                     }
-                    loaded.map(|geometry| (Some(key.node), geometry))
+                    wanted.extend(descent.wanted);
+                    listing.extend(descent.listing);
+                    descent.drawn
                 }
-                (_, geometry) => geometry.map(|geometry| (None, geometry)),
+                (_, geometry) => geometry
+                    .map(|geometry| (None, geometry))
+                    .into_iter()
+                    .collect(),
             };
-            let Some((node, geometry)) = geometries else {
-                continue;
-            };
-            let kind = Kind::of(&geometry);
-            match capabilities.support(kind.name()) {
-                Support::Unsupported => {
-                    let name = layer.name.to_string();
-                    quality.push(name, Degraded::Unsupported, Cause::Capability);
-                    continue;
-                }
-                Support::Reduced => {
-                    let name = layer.name.to_string();
-                    quality.push(name, Degraded::Reduced, Cause::Capability);
-                }
-                Support::Full => {}
-            }
-            let style = Arc::new(self.style(layer, &geometry, height, view.scale));
-            let mut add = |chunk: usize, bounds: Aabb, len: usize, origin| {
-                let counts = kind.stats(&mut stats);
-                counts.elements += len;
-                counts.chunks += 1;
-                let world = bounds.transformed(layer.transform);
-                let Some(area) = footprint(camera, size, &world).filter(|_| len > 0) else {
-                    counts.culled += 1;
-                    return;
-                };
-                let thinned = (area * self.lod.density).ceil() as usize;
-                let want = if interactive && kind == Kind::Points {
-                    len.min(thinned.max(1))
-                } else {
-                    len
-                };
-                candidates.push(Candidate {
-                    layer: index,
-                    node,
-                    geometry: geometry.clone(),
-                    chunk,
-                    len,
-                    want,
-                    kind,
-                    bounds: world,
-                    eye_relative: DAffine3::from_translation(-camera.eye)
-                        * layer.transform
-                        * DAffine3::from_translation(origin),
-                    style: style.clone(),
-                });
-            };
-            match &geometry {
-                Geometry::Points(cloud) => {
-                    for (chunk, part) in cloud.chunks().iter().enumerate() {
-                        add(chunk, part.bounds(), part.len(), part.origin());
+            for (node, geometry) in geometries {
+                let kind = Kind::of(&geometry);
+                match capabilities.support(kind.name()) {
+                    Support::Unsupported => {
+                        let name = layer.name.to_string();
+                        quality.push(name, Degraded::Unsupported, Cause::Capability);
+                        continue;
                     }
+                    Support::Reduced => {
+                        let name = layer.name.to_string();
+                        quality.push(name, Degraded::Reduced, Cause::Capability);
+                    }
+                    Support::Full => {}
                 }
-                Geometry::Lines(lines) => {
-                    add(0, lines.bounds(), lines.segments().len(), lines.origin())
+                let style = Arc::new(self.style(layer, &geometry, height, view.scale));
+                let mut add = |chunk: usize, bounds: Aabb, len: usize, origin| {
+                    let counts = kind.stats(&mut stats);
+                    counts.elements += len;
+                    counts.chunks += 1;
+                    let world = bounds.transformed(layer.transform);
+                    let seen = footprint(camera, size, &world).filter(|&(_, extent)| {
+                        len > 0 && (kind != Kind::Lines || extent >= self.lod.drop_pixels)
+                    });
+                    let cut = (layer.clipped && !cuts.is_empty())
+                        .then(|| cuts.classify(&world.corners().map(|c| c - camera.eye)));
+                    let (Some((area, _)), false) = (seen, cut.is_some_and(|(removed, _)| removed))
+                    else {
+                        counts.culled += 1;
+                        return;
+                    };
+                    let thinned = (area * self.lod.density).ceil() as usize;
+                    let want = if interactive && kind == Kind::Points {
+                        len.min(thinned.max(1))
+                    } else {
+                        len
+                    };
+                    candidates.push(Candidate {
+                        layer: index,
+                        node,
+                        area,
+                        clipped: cut.is_some_and(|(_, kept)| !kept),
+                        geometry: geometry.clone(),
+                        chunk,
+                        len,
+                        want,
+                        kind,
+                        bounds: world,
+                        eye_relative: DAffine3::from_translation(-camera.eye)
+                            * layer.transform
+                            * DAffine3::from_translation(origin),
+                        style: style.clone(),
+                    });
+                };
+                match &geometry {
+                    Geometry::Points(cloud) => {
+                        for (chunk, part) in cloud.chunks().iter().enumerate() {
+                            add(chunk, part.bounds(), part.len(), part.origin());
+                        }
+                    }
+                    Geometry::Lines(lines) => {
+                        let total = lines.segments().len();
+                        for chunk in 0..lines.chunk_count() {
+                            let len = (total - chunk * CHUNK_SEGMENTS).min(CHUNK_SEGMENTS);
+                            add(chunk, lines.chunk_bounds(chunk), len, lines.origin());
+                        }
+                    }
+                    Geometry::Mesh(mesh) => add(0, mesh.bounds(), mesh.len(), mesh.origin()),
                 }
-                Geometry::Mesh(mesh) => add(0, mesh.bounds(), mesh.len(), mesh.origin()),
             }
         }
+        wanted.sort_by(|a: &(f64, NodeKey), b| b.0.total_cmp(&a.0));
+        let wanted: Vec<NodeKey> = wanted.into_iter().map(|(_, key)| key).collect();
+
+        // Lines are never thinned: chunks that overspend the budget wait,
+        // the smallest on screen first.
+        let mesh_cost: f64 = candidates
+            .iter()
+            .filter(|c| c.kind == Kind::Meshes)
+            .map(|c| c.len as f64 * self.unit(c.kind))
+            .sum();
+        let mut lines: Vec<usize> = (0..candidates.len())
+            .filter(|&at| candidates[at].kind == Kind::Lines)
+            .collect();
+        lines.sort_by(|&a, &b| candidates[b].area.total_cmp(&candidates[a].area));
+        let mut spare = budgets.draw_units - mesh_cost;
+        let mut deferred = vec![false; candidates.len()];
+        for at in lines {
+            let cost = candidates[at].len as f64 * self.costs.segment;
+            if cost > spare {
+                deferred[at] = true;
+                stats.deferred_cost += cost;
+                let name = scene.layers()[candidates[at].layer].name.to_string();
+                quality.push(name, Degraded::Deferred, Cause::Budget);
+            } else {
+                spare -= cost;
+            }
+        }
+        let mut kept = deferred.iter();
+        candidates.retain(|_| !kept.next().copied().unwrap_or(false));
 
         let (points, fixed): (Vec<&Candidate>, Vec<&Candidate>) =
             candidates.iter().partition(|c| c.kind == Kind::Points);
@@ -499,7 +676,7 @@ impl Planner {
                 style,
                 pick_base: base,
                 pickable: layer.pickable,
-                clipped: layer.clipped,
+                clipped: candidate.clipped,
             });
             base = end;
             if candidate.kind == Kind::Points {
@@ -521,6 +698,8 @@ impl Planner {
             stats,
             quality,
             wanted,
+            listing,
+            cuts,
         }
     }
 
@@ -562,6 +741,7 @@ impl Planner {
                 },
             }
         };
+        let mut line = LineDraw::default();
         let (color, size, shading) = match (geometry, &layer.content) {
             (Geometry::Points(cloud), content) => {
                 let style = points(match content {
@@ -595,7 +775,19 @@ impl Planner {
                     Some(_) => Coloring::Own,
                     None => Coloring::Uniform(style.color),
                 };
-                (color, style.width * scale, Shading::Unlit)
+                let to_frame = |unit: LineUnit| match unit {
+                    LineUnit::Pixels => scale,
+                    LineUnit::World => 1.,
+                };
+                let (width, dashes) = (to_frame(style.unit), to_frame(style.dashes.unit));
+                line = LineDraw {
+                    world_width: style.unit == LineUnit::World,
+                    dashes: style.dashes.lengths.map(|length| length * dashes),
+                    world_dashes: style.dashes.unit == LineUnit::World,
+                    arrows: [style.arrows.start, style.arrows.end],
+                    arrow_length: style.arrows.length * width,
+                };
+                (color, style.width * width, Shading::Unlit)
             }
         };
         let style = DrawStyle {
@@ -603,6 +795,7 @@ impl Planner {
             size,
             shading,
             opacity: layer.opacity.clamp(0., 1.),
+            line,
         };
         (style, size)
     }
@@ -641,7 +834,8 @@ pub(crate) fn rested(scene: &Scene, camera: Camera, (width, height): (u32, u32))
 mod tests {
     use super::*;
     use crate::cloud::PointCloud;
-    use crate::scene::{LineSet, LineStyle, PointStyle};
+    use crate::lines::{LineSet, LineStyle};
+    use crate::scene::PointStyle;
     use crate::source::MemorySource;
     use glam::{DVec3, Vec3};
     use std::time::Instant;
@@ -737,47 +931,185 @@ mod tests {
         assert!(few.items[0].style.size > 2., "thinned points grow");
     }
 
+    /// Loaded nodes and listed children by node id, for every layer.
+    struct Tree {
+        loaded: Vec<(u64, Geometry)>,
+        listed: Vec<(u64, Vec<SourceNode>)>,
+    }
+
+    impl NodeLookup for Tree {
+        fn node(&self, key: &NodeKey) -> Option<Geometry> {
+            let found = self.loaded.iter().find(|(id, _)| *id == key.node.0);
+            found.map(|(_, geometry)| geometry.clone())
+        }
+        fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
+            let found = self.listed.iter().find(|(id, _)| *id == key.node.0);
+            found.map(|(_, children)| children.as_slice().into())
+        }
+    }
+
     #[test]
-    fn sources_are_wanted_then_drawn_and_unsupported_kinds_reported() {
-        let cloud = lattice(10, DVec3::ZERO);
-        let source = Arc::new(MemorySource::new(Geometry::Points(Arc::new(cloud))));
-        let mut scene = Scene::new();
-        let id = scene.push(Layer::source("streamed", source, Default::default()));
+    fn sources_descend_by_error_and_keep_parents_until_children_land() {
+        let cloud = Geometry::Points(Arc::new(lattice(10, DVec3::ZERO)));
+        let node = |id, error, refine| SourceNode {
+            id: NodeId(id),
+            bounds: cloud.bounds(),
+            error,
+            refine,
+        };
         let view = looking_down(DVec3::ZERO, 5.);
         let planner = Planner::default();
-        let full = Capabilities::default();
-        let plan = |caps: &Capabilities, nodes: &dyn NodeLookup| {
-            planner.plan(
-                &scene,
-                view,
-                &budget(f64::INFINITY),
-                caps,
-                PlanMode::Rested,
-                nodes,
-            )
-        };
-        let waiting = plan(&full, &());
-        assert_eq!(
-            waiting.wanted,
-            [NodeKey {
-                layer: id,
-                node: NodeId(0)
-            }]
-        );
-        assert_eq!(waiting.quality.0[0].what, Degraded::Pending);
-        struct Loaded(Geometry);
-        impl NodeLookup for Loaded {
-            fn node(&self, _: &NodeKey) -> Option<Geometry> {
-                Some(self.0.clone())
-            }
+        let children = vec![node(1, 0., Refine::Replace), node(2, 0., Refine::Replace)];
+        let all = [0, 1, 2].map(|id| (id, cloud.clone())).to_vec();
+        let (rough, fine, add) = (1., 1e-6, Refine::Add);
+        use Degraded::Pending;
+        // Root error, refine, loaded, listed: drawn, wanted, listing, pending.
+        for (error, refine, loaded, listed, drawn, wanted, listing, pending) in [
+            (
+                rough,
+                Refine::Replace,
+                vec![],
+                false,
+                vec![],
+                vec![0],
+                vec![0],
+                true,
+            ),
+            (
+                fine,
+                Refine::Replace,
+                all[..1].to_vec(),
+                false,
+                vec![0],
+                vec![],
+                vec![],
+                false,
+            ),
+            (
+                rough,
+                Refine::Replace,
+                all[..1].to_vec(),
+                false,
+                vec![0],
+                vec![],
+                vec![0],
+                false,
+            ),
+            (
+                rough,
+                Refine::Replace,
+                all[..2].to_vec(),
+                true,
+                vec![0],
+                vec![2],
+                vec![],
+                true,
+            ),
+            (
+                rough,
+                Refine::Replace,
+                all.clone(),
+                true,
+                vec![1, 2],
+                vec![],
+                vec![],
+                false,
+            ),
+            (
+                rough,
+                add,
+                all.clone(),
+                true,
+                vec![0, 1, 2],
+                vec![],
+                vec![],
+                false,
+            ),
+        ] {
+            let mut source = MemorySource::new(cloud.clone());
+            let root = node(0, error, refine);
+            source.set_root(root);
+            let mut scene = Scene::new();
+            scene.push(Layer::source(
+                "streamed",
+                Arc::new(source),
+                Default::default(),
+            ));
+            let tree = Tree {
+                loaded,
+                listed: if listed {
+                    vec![(0, children.clone())]
+                } else {
+                    vec![]
+                },
+            };
+            let budgets = budget(f64::INFINITY);
+            let caps = Capabilities::default();
+            let list = planner.plan(&scene, view, &budgets, &caps, PlanMode::Rested, &tree);
+            let case = format!("{error} {refine:?} listed {listed}");
+            let ids = |keys: &[NodeKey]| keys.iter().map(|k| k.node.0).collect::<Vec<_>>();
+            let shown: Vec<u64> = list
+                .items
+                .iter()
+                .filter_map(|i| i.node)
+                .map(|n| n.0)
+                .collect();
+            assert_eq!(shown, drawn, "{case}");
+            assert_eq!(ids(&list.wanted), wanted, "{case}");
+            assert_eq!(ids(&list.listing), listing, "{case}");
+            let waits = list.quality.0.iter().any(|d| d.what == Pending);
+            assert_eq!(waits, pending, "{case}");
         }
-        let loaded = Loaded(Geometry::Points(Arc::new(lattice(10, DVec3::ZERO))));
-        let drawn = plan(&full, &loaded);
-        assert!(drawn.quality.is_full() && drawn.items[0].node == Some(NodeId(0)));
-        let without = full.with("points", Support::Unsupported);
-        let refused = plan(&without, &loaded);
+        let mut scene = Scene::new();
+        scene.push(Layer::source(
+            "streamed",
+            Arc::new(MemorySource::new(cloud.clone())),
+            Default::default(),
+        ));
+        let without = Capabilities::default().with("points", Support::Unsupported);
+        let tree = Tree {
+            loaded: all,
+            listed: vec![],
+        };
+        let refused = planner.plan(
+            &scene,
+            view,
+            &budget(f64::INFINITY),
+            &without,
+            PlanMode::Rested,
+            &tree,
+        );
         assert!(refused.items.is_empty());
         assert_eq!(refused.quality.0[0].cause, Cause::Capability);
+    }
+
+    #[test]
+    fn line_chunks_are_never_thinned_but_wait_for_budget_and_drop_below_a_pixel() {
+        let long = LineSet::new(vec![[Vec3::ZERO, Vec3::X]; CHUNK_SEGMENTS + 10]);
+        let speck = LineSet::new(vec![[Vec3::ZERO, Vec3::X * 1e-5]]).with_origin(DVec3::Y);
+        let scene = Scene::new()
+            .with(Layer::lines("long", long, LineStyle::default()))
+            .with(Layer::lines("speck", speck, LineStyle::default()));
+        let view = looking_down(DVec3::ZERO, 20.);
+        let caps = Capabilities::default();
+        for (units, planned, deferred) in [
+            (f64::INFINITY, CHUNK_SEGMENTS + 10, false),
+            (100., 10, true),
+        ] {
+            let list = Planner::default().plan(
+                &scene,
+                view,
+                &budget(units),
+                &caps,
+                PlanMode::Interactive,
+                &(),
+            );
+            let lines = list.stats.lines;
+            assert_eq!((lines.chunks, lines.culled), (3, 1), "{units}: the speck");
+            assert_eq!(lines.planned, planned, "{units}");
+            let waiting = list.quality.0.iter().any(|d| d.what == Degraded::Deferred);
+            assert_eq!(waiting, deferred, "{units}");
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! the rest are reported `Pending`. Where the data comes from is the
 //! source's business.
 use crate::cloud::PointCloud;
-use crate::scene::{Aabb, LineSet, Mesh};
+use crate::lines::LineSet;
+use crate::scene::{Aabb, Mesh};
 use graphite_ui::gpui_kit::BackgroundExecutor;
 use graphite_ui_view::Job;
 use std::fmt::Debug;
@@ -121,6 +122,11 @@ impl MemorySource {
         };
         self.nodes.push((node, Some(parent), geometry));
         id
+    }
+    /// Replaces the root's description, such as its error, keeping its
+    /// geometry and children.
+    pub fn set_root(&mut self, root: SourceNode) {
+        self.nodes[0].0 = root;
     }
     fn geometry(&self, node: NodeId) -> Option<Geometry> {
         let (_, _, geometry) = self.nodes.get(node.0 as usize)?;

@@ -7,11 +7,13 @@ mod backend;
 mod camera;
 mod cloud;
 mod gpu;
+mod lines;
 mod nav;
 mod overlay;
 mod plan;
 mod render;
 mod scene;
+mod section;
 mod snapshot;
 mod software;
 mod source;
@@ -22,20 +24,22 @@ pub use camera::{Camera, Projection, Projector, Ray, StandardView, turntable};
 pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
 pub use gpu::WgpuRenderer;
 pub use graphite_ui_view::{CpuReason, RenderBackend};
+pub use lines::{Arrows, CHUNK_SEGMENTS, Dashes, LineSet, LineStyle, LineUnit, Polyline};
 pub use nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 pub use overlay::axis_colors;
 pub use plan::{
-    Coloring, CostModel, DrawItem, DrawList, DrawStyle, KindStats, NodeKey, NodeLookup, Pass,
-    PlanStats, PlanView, Planner, kind,
+    Coloring, CostModel, DrawItem, DrawList, DrawStyle, KindStats, LineDraw, NodeKey, NodeLookup,
+    Pass, PlanStats, PlanView, Planner, kind,
 };
 pub use render::{
     Cancel, EyeDome, Frame, FrameStats, Hit, Pending, PickBuffer, Picks, RenderRequest,
     RenderSettings, Renderer, Span,
 };
 pub use scene::{
-    Aabb, Attribute, ColorBy, Content, Layer, LayerId, Legend, LineSet, LineStyle, Mesh, MeshStyle,
-    PointStyle, RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
+    Aabb, Attribute, ColorBy, Content, Layer, LayerId, Legend, Mesh, MeshStyle, PointStyle,
+    RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
 };
+pub use section::{Cuts, Keep, MAX_PLANES, Section};
 pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};

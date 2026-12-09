@@ -3,12 +3,14 @@
 //! turns each pixel's id into a colour, shading surfaces from the triangle
 //! under the pixel and applying eye-dome lighting to points.
 use crate::camera::Projector;
-use crate::plan::{Coloring, DrawItem};
+use crate::lines::{CHUNK_SEGMENTS, ENDS_RUN, STARTS_RUN};
+use crate::plan::{Coloring, DrawItem, LineDraw};
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, FrameView, PickBuffer, Picks, RenderRequest, Renderer,
-    Span, dithered, elapsed_ms,
+    Cancel, EyeDome, Frame, FrameStats, FrameView, LINE_BIAS, PickBuffer, Picks, RenderRequest,
+    Renderer, Span, dash_on, dithered, elapsed_ms, item_cuts,
 };
-use crate::scene::{LineSet, Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
+use crate::scene::{Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
+use crate::section::{LocalCuts, MAX_PLANES};
 use crate::source::Geometry;
 use glam::{DAffine3, DMat3, Vec2, Vec3};
 use graphite_ui_view::{CpuReason, RenderBackend};
@@ -21,7 +23,7 @@ use std::time::Instant;
 const CHUNK: usize = 1 << 14;
 const TRIANGLES: usize = 1 << 11;
 const BAND: usize = 16;
-const MAX_SPLAT: i32 = 32;
+pub(crate) const MAX_SPLAT: i32 = 32;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -201,14 +203,18 @@ struct PointJob<'a> {
     splat: Splat,
     projector: Projector,
     opacity: f32,
+    cuts: LocalCuts,
 }
 
 struct LineJob<'a> {
-    lines: &'a LineSet,
+    segments: &'a [[Vec3; 2]],
+    marks: &'a [[u32; 2]],
     base: u32,
-    splat: Splat,
+    size: f32,
+    line: LineDraw,
     projector: Projector,
     opacity: f32,
+    cuts: LocalCuts,
 }
 
 struct MeshJob<'a> {
@@ -216,6 +222,21 @@ struct MeshJob<'a> {
     base: u32,
     projector: Projector,
     opacity: f32,
+    cuts: LocalCuts,
+}
+
+/// A disc of each diameter a step may take, from one pixel up.
+fn splats() -> Vec<Splat> {
+    (1..=MAX_SPLAT)
+        .map(|size| Splat::new(size as f32))
+        .collect()
+}
+
+/// The whole-pixel diameter a line step of `diameter` stamps, rounded half
+/// up as the GPU rounds it.
+#[inline(always)]
+pub(crate) fn step_size(diameter: f32) -> usize {
+    ((diameter + 0.5).floor() as i32).clamp(1, MAX_SPLAT) as usize
 }
 
 /// An item's positions, if a ramp may read them, and its own colours.
@@ -226,7 +247,11 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
             (chunk.positions(), chunk.colors())
         }
         Geometry::Mesh(mesh) => (mesh.positions(), mesh.colors()),
-        Geometry::Lines(lines) => (&[], lines.colors()),
+        Geometry::Lines(lines) => {
+            let first = item.chunk * CHUNK_SEGMENTS;
+            let colors = lines.colors().map(|c| &c[first..first + item.count]);
+            (&[], colors)
+        }
     }
 }
 
@@ -527,7 +552,9 @@ struct Pass<'a> {
     shaders: Vec<Shader<'a>>,
     work: Vec<Work>,
     background: Bgr,
+    alpha: u8,
     dome: Option<Dome>,
+    splats: Vec<Splat>,
 }
 
 impl<'a> Pass<'a> {
@@ -541,6 +568,7 @@ impl<'a> Pass<'a> {
             let projector = view.placed(item);
             let paint = Paint::of(item, view.eye_z);
             let (base, opacity) = (span.base, item.style.opacity);
+            let cuts = item_cuts(list, item);
             let mut surface = None;
             match &item.geometry {
                 Geometry::Points(cloud) => points.push(PointJob {
@@ -549,20 +577,29 @@ impl<'a> Pass<'a> {
                     splat: Splat::new(item.style.size),
                     projector,
                     opacity,
+                    cuts,
                 }),
-                Geometry::Lines(set) => lines.push(LineJob {
-                    lines: set,
-                    base,
-                    splat: Splat::new(item.style.size),
-                    projector,
-                    opacity,
-                }),
+                Geometry::Lines(set) => {
+                    let first = item.chunk * CHUNK_SEGMENTS;
+                    let range = first..first + item.count;
+                    lines.push(LineJob {
+                        segments: &set.segments()[range.clone()],
+                        marks: &set.shared_marks()[range],
+                        base,
+                        size: item.style.size,
+                        line: item.style.line,
+                        projector,
+                        opacity,
+                        cuts,
+                    });
+                }
                 Geometry::Mesh(mesh) => {
                     meshes.push(MeshJob {
                         mesh,
                         base,
                         projector,
                         opacity,
+                        cuts,
                     });
                     surface = Some(Surface {
                         mesh,
@@ -593,6 +630,12 @@ impl<'a> Pass<'a> {
             meshes,
             shaders,
             background: bgr(request.settings.background),
+            alpha: if request.settings.transparent {
+                0
+            } else {
+                u8::MAX
+            },
+            splats: splats(),
             dome: request
                 .settings
                 .eye_dome
@@ -626,7 +669,7 @@ impl Job {
         if self.splatted.wait().is_leader() {
             self.points_ms.get_or_init(|| elapsed_ms(self.splatting));
             for job in &pass.lines {
-                draw_lines(job, &self.picks);
+                draw_lines(job, &pass.splats, &self.picks);
             }
         }
         self.outlined.wait();
@@ -650,6 +693,9 @@ impl Job {
                     let job = &pass.points[job];
                     let end = (start + CHUNK).min(job.positions.len());
                     for index in start..end {
+                        if !job.cuts.keeps(job.positions[index]) {
+                            continue;
+                        }
                         if let Some(pixel) = job.projector.project(job.positions[index]) {
                             let key = PickBuffer::key(pixel.z, job.base + index as u32);
                             drawn += usize::from(job.splat.stamp(
@@ -681,6 +727,11 @@ impl Job {
             }
             let rows = &mut rows[..band.len() * 4];
             for (cell, pixel) in band.zip(rows.chunks_exact_mut(4)) {
+                let alpha = if picks.cell(cell).is_some() {
+                    u8::MAX
+                } else {
+                    pass.alpha
+                };
                 let color = picks.cell(cell).map_or(pass.background, |(depth, id)| {
                     if id.wrapping_sub(shaders[current].span.base) >= shaders[current].span.len {
                         current = shaders
@@ -704,7 +755,7 @@ impl Job {
                         _ => color,
                     }
                 });
-                pixel.copy_from_slice(&[color[0], color[1], color[2], u8::MAX]);
+                pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
             bgra[first * 4..][..rows.len()].copy_from_slice(rows);
@@ -712,20 +763,36 @@ impl Job {
     }
 }
 
+/// A triangle corner in camera space with its value for each cut plane.
+#[derive(Clone, Copy)]
+struct Corner {
+    at: Vec3,
+    cuts: [f32; MAX_PLANES],
+}
+
+impl Corner {
+    fn lerp(self, to: Self, along: f32) -> Self {
+        Self {
+            at: self.at + (to.at - self.at) * along,
+            cuts: std::array::from_fn(|i| self.cuts[i] + (to.cuts[i] - self.cuts[i]) * along),
+        }
+    }
+}
+
 /// The part of a triangle in front of the near plane, as up to four
-/// corners in camera space.
-fn clip_near(corners: [Vec3; 3], near: f32) -> ([Vec3; 4], usize) {
-    let mut out = [Vec3::ZERO; 4];
+/// corners.
+fn clip_near(corners: [Corner; 3], near: f32) -> ([Corner; 4], usize) {
+    let mut out = [corners[0]; 4];
     let mut count = 0;
     for k in 0..3 {
         let (from, to) = (corners[k], corners[(k + 1) % 3]);
-        let (inside, next_inside) = (from.z >= near, to.z >= near);
+        let (inside, next_inside) = (from.at.z >= near, to.at.z >= near);
         if inside {
             out[count] = from;
             count += 1;
         }
         if inside != next_inside {
-            out[count] = from + (to - from) * ((near - from.z) / (to.z - from.z));
+            out[count] = from.lerp(to, (near - from.at.z) / (to.at.z - from.at.z));
             count += 1;
         }
     }
@@ -745,23 +812,26 @@ fn edge(a: Vec2, b: Vec2, p: Vec2) -> f32 {
 }
 
 /// Fills a triangle given in camera space, writing depth and `id` where
-/// its pixel centres fall, with the top-left rule GPUs use.
-fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer, opacity: f32) {
-    let screen = corners.map(|at| {
-        let pixel = projector.screen_of(at);
+/// its pixel centres fall and the cuts keep it, with the top-left rule GPUs
+/// use.
+fn raster(
+    corners: [Corner; 3],
+    projector: &Projector,
+    id: u32,
+    picks: &PickBuffer,
+    opacity: f32,
+    cuts: &LocalCuts,
+) {
+    let screen = corners.map(|corner| {
+        let pixel = projector.screen_of(corner.at);
         (pixel * SUBPIXEL).round() / SUBPIXEL
     });
     let [a, mut b, mut c] = screen;
-    let [mut da, mut db, mut dc] = corners.map(|at| {
-        if projector.perspective {
-            at.z.recip()
-        } else {
-            at.z
-        }
-    });
+    let warp = |z: f32| if projector.perspective { z.recip() } else { z };
+    let [mut ca, mut cb, mut cc] = corners;
     let mut area = edge(a, b, c);
     if area < 0. {
-        (b, c, db, dc) = (c, b, dc, db);
+        (b, c, cb, cc) = (c, b, cc, cb);
         area = -area;
     }
     if area.is_nan() || area <= 0. {
@@ -779,7 +849,24 @@ fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer
     }
     let owned = [owns_edge(b, c), owns_edge(c, a), owns_edge(a, b)];
     let inside = |w: f32, owns: bool| w > 0. || (w == 0. && owns);
-    (da, db, dc) = (da / area, db / area, dc / area);
+    // Depth, and each cut's value over depth in perspective, are linear
+    // across the screen.
+    for corner in [&mut ca, &mut cb, &mut cc]
+        .into_iter()
+        .filter(|_| cuts.count > 0)
+    {
+        let scale = if projector.perspective {
+            corner.at.z.recip()
+        } else {
+            1.
+        } / area;
+        corner.cuts = corner.cuts.map(|value| value * scale);
+    }
+    let (da, db, dc) = (
+        warp(ca.at.z) / area,
+        warp(cb.at.z) / area,
+        warp(cc.at.z) / area,
+    );
     for row in low.y as i32..high.y as i32 {
         for column in low.x as i32..high.x as i32 {
             let p = Vec2::new(column as f32 + 0.5, row as f32 + 0.5);
@@ -787,16 +874,14 @@ fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer
             if !(0..3).all(|k| inside(w[k], owned[k])) {
                 continue;
             }
-            let along = w[0] * da + w[1] * db + w[2] * dc;
-            let depth = if projector.perspective {
-                along.recip()
-            } else {
-                along
-            };
-            if dithered(column, row, opacity) {
-                let cell = column as usize + row as usize * width as usize;
-                picks.write(cell, PickBuffer::key(depth, id));
+            let kept = cuts.count == 0
+                || cuts.keeps_by(|i| w[0] * ca.cuts[i] + w[1] * cb.cuts[i] + w[2] * cc.cuts[i]);
+            if !kept || !dithered(column, row, opacity) {
+                continue;
             }
+            let depth = warp(w[0] * da + w[1] * db + w[2] * dc);
+            let cell = column as usize + row as usize * width as usize;
+            picks.write(cell, PickBuffer::key(depth, id));
         }
     }
 }
@@ -805,22 +890,25 @@ fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
     let (mesh, projector) = (job.mesh, &job.projector);
     let (positions, triangles) = (mesh.positions(), mesh.triangles());
     let end = (start + TRIANGLES).min(triangles.len());
+    let (planes, cut) = (&job.cuts.planes, job.cuts.count);
     for (index, triangle) in triangles[start..end].iter().enumerate() {
         let id = job.base + (start + index) as u32;
-        let corners = triangle.map(|corner| to_camera(projector, positions[corner as usize]));
+        let corners = triangle.map(|corner| {
+            let local = positions[corner as usize];
+            let value = |i: usize| planes[i].truncate().dot(local) + planes[i].w;
+            Corner {
+                at: to_camera(projector, local),
+                cuts: std::array::from_fn(|i| if i < cut { value(i) } else { 0. }),
+            }
+        });
         if !projector.perspective {
-            raster(corners, projector, id, picks, job.opacity);
+            raster(corners, projector, id, picks, job.opacity, &job.cuts);
             continue;
         }
         let (clipped, count) = clip_near(corners, projector.near);
         for k in 1..count.saturating_sub(1) {
-            raster(
-                [clipped[0], clipped[k], clipped[k + 1]],
-                projector,
-                id,
-                picks,
-                job.opacity,
-            );
+            let part = [clipped[0], clipped[k], clipped[k + 1]];
+            raster(part, projector, id, picks, job.opacity, &job.cuts);
         }
     }
 }
@@ -846,17 +934,27 @@ fn clip_to_frame(from: Vec2, to: Vec2, size: Vec2, margin: f32) -> Option<(f32, 
 }
 
 /// A segment as drawn: projected, pulled in front of the near plane and
-/// clipped to the frame grown by `margin`, with depths that interpolate
-/// linearly along the screen.
+/// clipped to the frame grown by `margin`. Along the screen its depth, its
+/// place along the segment and its distance in pixels from the polyline's
+/// start interpolate linearly, each in the form stored here.
 pub(crate) struct ScreenSegment {
     pub(crate) from: Vec2,
     pub(crate) to: Vec2,
+    /// [`warp`](Self::warp)ed depths.
     pub(crate) depths: [f32; 2],
+    /// The place along the segment, `0..=1`, times the warped depth in
+    /// perspective.
+    pub(crate) places: [f32; 2],
+    /// Pixels from the start of the polyline, for dashes in pixels.
+    pub(crate) pixels: [f32; 2],
+    /// Whether each end is the segment's own, neither pulled nor clipped.
+    pub(crate) whole: [bool; 2],
 }
 
 impl ScreenSegment {
     pub(crate) fn new(
         [a, b]: [Vec3; 2],
+        along: f32,
         projector: &Projector,
         size: Vec2,
         margin: f32,
@@ -870,22 +968,36 @@ impl ScreenSegment {
         // from the moved point could round it behind a tiny near plane.
         let pull = |from: Vec3, to: Vec3, depth: f32, other: f32| {
             if depth < near {
-                let at = from + (to - from) * ((near - depth) / (other - depth));
-                projector.to_pixel(at, near)
+                let share = (near - depth) / (other - depth);
+                (projector.to_pixel(from + (to - from) * share, near), share)
             } else {
-                projector.to_pixel(from, depth)
+                (projector.to_pixel(from, depth), 0.)
             }
         };
-        let from = pull(a, b, depth_a, depth_b);
-        let to = pull(b, a, depth_b, depth_a);
+        let (from, pulled_a) = pull(a, b, depth_a, depth_b);
+        let (to, pulled_b) = pull(b, a, depth_b, depth_a);
         let (start, end) = (Vec2::new(from.x, from.y), Vec2::new(to.x, to.y));
         let (enter, leave) = clip_to_frame(start, end, size, margin)?;
         let (near_end, far_end) = (Self::warp(projector, from.z), Self::warp(projector, to.z));
-        let depth = |along: f32| near_end + (far_end - near_end) * along;
+        let depth = |at: f32| near_end + (far_end - near_end) * at;
+        let (place_a, place_b) = (pulled_a, 1. - pulled_b);
+        let (place_a, place_b) = if projector.perspective {
+            (place_a * near_end, place_b * far_end)
+        } else {
+            (place_a, place_b)
+        };
+        let place = |at: f32| place_a + (place_b - place_a) * at;
+        let screen = start.distance(end);
+        let world = a.distance(b) * (1. - pulled_a - pulled_b);
+        let per_unit = if world > 0. { screen / world } else { 0. };
+        let first = (along + pulled_a * a.distance(b)) * per_unit;
         Some(Self {
             from: start + (end - start) * enter,
             to: start + (end - start) * leave,
             depths: [depth(enter), depth(leave)],
+            places: [place(enter), place(leave)],
+            pixels: [first + enter * screen, first + leave * screen],
+            whole: [enter == 0. && pulled_a == 0., leave == 1. && pulled_b == 0.],
         })
     }
 
@@ -898,24 +1010,109 @@ impl ScreenSegment {
             depth
         }
     }
+
+    /// The warped depth and place along the segment at `at` of the way.
+    #[inline(always)]
+    fn at(&self, projector: &Projector, at: f32) -> (f32, f32) {
+        let depth = self.depths[0] + (self.depths[1] - self.depths[0]) * at;
+        let place = self.places[0] + (self.places[1] - self.places[0]) * at;
+        let place = if projector.perspective {
+            place / depth
+        } else {
+            place
+        };
+        (depth, place)
+    }
 }
 
-fn draw_lines(job: &LineJob, picks: &PickBuffer) {
+/// Pixels per unit of offset at `depth`.
+#[inline(always)]
+pub(crate) fn per_unit(projector: &Projector, depth: f32) -> f32 {
+    if projector.perspective {
+        projector.scale / depth
+    } else {
+        projector.scale
+    }
+}
+
+#[inline(always)]
+pub(crate) fn biased(depth: f32) -> f32 {
+    depth - depth.abs() * LINE_BIAS
+}
+
+fn draw_lines(job: &LineJob, splats: &[Splat], picks: &PickBuffer) {
     let projector = &job.projector;
     let size = Vec2::new(picks.width() as f32, picks.height() as f32);
-    for (index, segment) in job.lines.segments().iter().enumerate() {
-        let Some(line) = ScreenSegment::new(*segment, projector, size, job.splat.reach) else {
+    let line = &job.line;
+    let width = |depth: f32| {
+        if line.world_width {
+            job.size * per_unit(projector, depth)
+        } else {
+            job.size
+        }
+    };
+    let dashed = line.dashes.iter().any(|length| *length > 0.);
+    for (index, (&[a, b], &[along, flags])) in job.segments.iter().zip(job.marks).enumerate() {
+        let along = f32::from_bits(along);
+        let Some(seen) = ScreenSegment::new([a, b], along, projector, size, MAX_SPLAT as f32)
+        else {
             continue;
         };
-        let steps = (line.to - line.from).abs().max_element().ceil().max(1.);
         let id = job.base + index as u32;
-        let [near, far] = line.depths;
+        let length = a.distance(b);
+        let path = seen.to - seen.from;
+        let steps = path.abs().max_element().ceil().max(1.);
         for step in 0..=steps as usize {
-            let along = step as f32 / steps;
-            let at = line.from + (line.to - line.from) * along;
-            let depth = ScreenSegment::warp(projector, near + (far - near) * along);
-            let key = PickBuffer::key(depth, id);
-            job.splat.stamp(picks, at.x, at.y, key, job.opacity);
+            let t = step as f32 / steps;
+            let (warped, place) = seen.at(projector, t);
+            let depth = ScreenSegment::warp(projector, warped);
+            if !job.cuts.keeps(a + (b - a) * place) {
+                continue;
+            }
+            if dashed {
+                let distance = if line.world_dashes {
+                    along + place * length
+                } else {
+                    seen.pixels[0] + (seen.pixels[1] - seen.pixels[0]) * t
+                };
+                if !dash_on(line.dashes, distance) {
+                    continue;
+                }
+            }
+            let at = seen.from + path * t;
+            let key = PickBuffer::key(biased(depth), id);
+            let splat = &splats[step_size(width(depth)) - 1];
+            splat.stamp(picks, at.x, at.y, key, job.opacity);
+        }
+        let ends = [(0, STARTS_RUN, a), (1, ENDS_RUN, b)];
+        for (end, flag, point) in ends {
+            let (tip, back) = if end == 0 {
+                (seen.from, seen.to)
+            } else {
+                (seen.to, seen.from)
+            };
+            let towards = (tip - back).normalize_or_zero();
+            let wanted = line.arrows[end] && flags & flag != 0 && seen.whole[end];
+            if !wanted || towards == Vec2::ZERO || !job.cuts.keeps(point) {
+                continue;
+            }
+            let depth = ScreenSegment::warp(projector, seen.depths[end]);
+            let scale = if line.world_width {
+                per_unit(projector, depth)
+            } else {
+                1.
+            };
+            let head = line.arrow_length * scale;
+            let tip = tip + towards * width(depth) * 0.5;
+            let base = tip - towards * head;
+            let steps = (tip - base).abs().max_element().ceil().max(1.);
+            let key = PickBuffer::key(biased(depth), id);
+            for step in 0..=steps as usize {
+                let t = step as f32 / steps;
+                let at = base + (tip - base) * t;
+                let splat = &splats[step_size(head * 0.5 + (1. - head * 0.5) * t) - 1];
+                splat.stamp(picks, at.x, at.y, key, job.opacity);
+            }
         }
     }
 }
@@ -1004,9 +1201,11 @@ mod tests {
     use super::*;
     use crate::camera::{Camera, Projection, StandardView, turntable};
     use crate::cloud::PointCloud;
+    use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::plan::{CostModel, DrawList, PlanView, Planner, rested};
     use crate::render::RenderSettings;
-    use crate::scene::{ColorBy, Layer, LineStyle, MeshStyle, PointStyle, Ramp, Scene};
+    use crate::scene::{ColorBy, Layer, MeshStyle, PointStyle, Ramp, Scene};
+    use crate::section::Section;
     use glam::DVec3;
     use graphite_ui_view::{Budgets, Capabilities, LodPolicy, PlanMode};
     use std::sync::Arc;
@@ -1293,10 +1492,7 @@ mod tests {
     fn budgets_thin_points_lines_draw_and_cancelled_renders_stop() {
         let row = |z: f32| (0..40).map(move |x| Vec3::new(x as f32 * 0.1 - 2., 0., z));
         let line = LineSet::new(vec![[Vec3::new(-3., -2., 0.), Vec3::new(3., -2., 0.)]]);
-        let style = LineStyle {
-            color: [9, 9, 9],
-            width: 1.,
-        };
+        let style = LineStyle::new([9, 9, 9], 1.);
         let scene = Scene::new()
             .with(uniform("row", row(0.).collect(), [255, 255, 255], 1.))
             .with(Layer::lines("line", line, style).reference());
@@ -1342,6 +1538,43 @@ mod tests {
     }
 
     #[test]
+    fn lines_take_their_width_dashes_arrows_and_sections() {
+        let camera = top_down(Projection::Orthographic, DVec3::ZERO);
+        let per_unit = camera.pixels_per_unit(10., glam::DVec2::splat(SIZE as f64)) as f32;
+        let reach = f64::from(SIZE as f32 * 0.4 / per_unit);
+        let ends = vec![DVec3::new(-reach, 0., 0.), DVec3::new(reach, 0., 0.)];
+        let ink = [9, 9, 9];
+        let solid = LineStyle::new(ink, 1.);
+        let dashes = Dashes::new(&[4., 4.], LineUnit::Pixels);
+        let world = LineStyle::new(ink, 4. / per_unit).unit(LineUnit::World);
+        let cut = vec![Section::plane(DVec3::ZERO, DVec3::X)];
+        for (case, style, sections, (low, high), thickest) in [
+            ("solid", solid, vec![], (0.99, 1.), 1),
+            ("wide", LineStyle::new(ink, 3.), vec![], (0.99, 1.), 3),
+            ("world width", world, vec![], (0.99, 1.), 4),
+            ("dashed", solid.dashes(dashes), vec![], (0.45, 0.55), 1),
+            ("arrow", solid.arrows(false, true), vec![], (0.99, 1.), 6),
+            ("cut", solid, cut, (0.45, 0.55), 1),
+        ] {
+            let lines = LineSet::from_polylines([Polyline::new(ends.clone())]);
+            let mut scene = Scene::new().with(Layer::lines("line", lines, style));
+            scene.set_sections(sections);
+            let (frame, _) = render(scene, camera, None);
+            let lit = |x: usize, y: usize| pixel(&frame, x, y) == [9, 9, 9, 255];
+            let row = (0..SIZE)
+                .max_by_key(|y| (0..SIZE).filter(|x| lit(*x, *y)).count())
+                .unwrap();
+            let inner = SIZE / 8..SIZE * 7 / 8;
+            let share = inner.clone().filter(|x| lit(*x, row)).count() as f32 / inner.len() as f32;
+            assert!((low..=high).contains(&share), "{case}: {share}");
+            let widest = (0..SIZE)
+                .map(|x| (0..SIZE).filter(|y| lit(x, *y)).count())
+                .max();
+            assert_eq!(widest, Some(thickest), "{case}");
+        }
+    }
+
+    #[test]
     fn eye_dome_lighting_darkens_points_behind_their_neighbours_but_not_beside_lines() {
         for projection in [Projection::Perspective, Projection::Orthographic] {
             let plate = |z: f32, from: i32, to: i32| {
@@ -1353,10 +1586,7 @@ mod tests {
             let (white, ink) = ([255, 255, 255], [9, 9, 9]);
             let scene = || {
                 let wire = [Vec3::new(-1.6, -3., 0.2), Vec3::new(-1.6, 3., 0.2)];
-                let style = LineStyle {
-                    color: ink,
-                    width: 1.,
-                };
+                let style = LineStyle::new(ink, 1.);
                 Scene::new()
                     .with(Layer::lines("wire", LineSet::new(vec![wire]), style))
                     .with(uniform("step", points.clone(), white, 3.))

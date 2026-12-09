@@ -3,15 +3,16 @@
 //! thread and shows the latest frame.
 use crate::backend::AutoRenderer;
 use crate::camera::{Camera, Projection, StandardView};
+use crate::lines::CHUNK_SEGMENTS;
 use crate::nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
-use crate::plan::{DrawList, NodeKey, PlanView, Planner};
+use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, Picks, RenderRequest, RenderSettings, Renderer, elapsed_ms,
 };
 use crate::scene::{Content, LayerId, Rgb, Scene};
 use crate::snapshot::{self, Overlays, Snapshot, SnapshotContent};
-use crate::source::{Geometry, NodeId};
+use crate::source::{Geometry, NodeId, SourceNode};
 use glam::{DVec2, DVec3, Vec2};
 use graphite_ui::RunCommand;
 use graphite_ui::gpui_kit::{
@@ -29,6 +30,7 @@ use graphite_ui_view::{
     ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing,
 };
 use image::RgbaImage;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -64,7 +66,11 @@ pub fn rgb(color: Hsla) -> Rgb {
 #[non_exhaustive]
 pub enum Element {
     Point(usize),
-    Segment(usize),
+    /// A segment by its index in the line set, and the polyline it is in.
+    Segment {
+        index: usize,
+        polyline: usize,
+    },
     Triangle(usize),
 }
 
@@ -75,6 +81,8 @@ pub struct Pick {
     /// The source node it was loaded with, in a streamed layer.
     pub node: Option<NodeId>,
     pub element: Element,
+    /// The caller's id for what was picked, such as a polyline's.
+    pub id: Option<u64>,
     /// The point itself, or where the pointer meets a segment or triangle.
     pub position: DVec3,
 }
@@ -223,6 +231,30 @@ impl Tool<Space3d> for Navigate {
     }
 }
 
+/// Loaded nodes and listed children, as the planner reads them.
+struct Tree<'a> {
+    nodes: &'a SourceCache<NodeKey, Geometry>,
+    listed: &'a HashMap<NodeKey, Option<Arc<[SourceNode]>>>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(
+        nodes: &'a SourceCache<NodeKey, Geometry>,
+        listed: &'a HashMap<NodeKey, Option<Arc<[SourceNode]>>>,
+    ) -> Self {
+        Self { nodes, listed }
+    }
+}
+
+impl NodeLookup for Tree<'_> {
+    fn node(&self, key: &NodeKey) -> Option<Geometry> {
+        self.nodes.node(key)
+    }
+    fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
+        self.listed.get(key)?.clone()
+    }
+}
+
 /// What the controller may ask of the frame on screen.
 struct Queries<'a> {
     shown: Option<&'a Shown>,
@@ -246,6 +278,7 @@ impl Queries<'_> {
         let (shown, hit, world) = self.hit(at)?;
         let item = shown.list.items.get(hit.item)?;
         let layer = shown.scene.layers().get(item.layer)?;
+        let mut id = None;
         let (element, position) = match &item.geometry {
             Geometry::Points(cloud) => {
                 let index = cloud.chunks().get(item.chunk)?.index(hit.index);
@@ -255,13 +288,19 @@ impl Queries<'_> {
                     layer.transform.transform_point3(local),
                 )
             }
-            Geometry::Lines(_) => (Element::Segment(hit.index), world),
+            Geometry::Lines(lines) => {
+                let index = item.chunk * CHUNK_SEGMENTS + hit.index;
+                let polyline = lines.polyline_of(index)?;
+                id = lines.id(polyline);
+                (Element::Segment { index, polyline }, world)
+            }
             Geometry::Mesh(_) => (Element::Triangle(hit.index), world),
         };
         Some(Pick {
             layer: layer.id,
             node: item.node,
             element,
+            id,
             position,
         })
     }
@@ -310,6 +349,8 @@ pub struct Viewport3d {
     capabilities: Capabilities,
     /// Loaded nodes of streamed layers.
     nodes: SourceCache<NodeKey, Geometry>,
+    /// The children of source nodes, once listed; `None` while listing.
+    listed: HashMap<NodeKey, Option<Arc<[SourceNode]>>>,
     transition: Option<Transition<Camera>>,
     inertia: Inertia,
     /// While gliding: when it last stepped and the action it continues.
@@ -380,6 +421,7 @@ impl Viewport3d {
             pacer: Pacer::default(),
             capabilities: Capabilities::default(),
             nodes: SourceCache::default(),
+            listed: HashMap::new(),
             transition: None,
             inertia: Inertia::default(),
             glide: None,
@@ -401,6 +443,7 @@ impl Viewport3d {
     }
     pub fn set_scene(&mut self, scene: Scene, cx: &mut Context<Self>) {
         self.scene = Arc::new(scene);
+        self.listed.clear();
         self.invalidate(cx);
     }
     /// Changes layers in place: visibility, styles, or the layers themselves.
@@ -538,7 +581,7 @@ impl Viewport3d {
             &budgets,
             &self.capabilities,
             PlanMode::Rested,
-            &self.nodes,
+            &Tree::new(&self.nodes, &self.listed),
         );
         let area = options
             .region
@@ -558,9 +601,6 @@ impl Viewport3d {
                 [left, top, (right - left).max(1), (bottom - top).max(1)]
             });
         let mut left_out = Vec::new();
-        if options.transparent {
-            left_out.push("transparent background".to_owned());
-        }
         let overlays = (content == SnapshotContent::Composited).then(|| {
             self.overlays(
                 options,
@@ -568,7 +608,10 @@ impl Viewport3d {
                 &mut left_out,
             )
         });
-        let settings = RenderSettings::new(self.background, self.options.eye_dome);
+        let settings = RenderSettings {
+            transparent: options.transparent,
+            ..RenderSettings::new(self.background, self.options.eye_dome)
+        };
         let renderer = self.renderer.clone();
         Job::spawn(cx.background_executor(), move |_| {
             let cancel = Cancel::default();
@@ -803,10 +846,11 @@ impl Viewport3d {
             &budgets,
             &self.capabilities,
             mode,
-            &self.nodes,
+            &Tree::new(&self.nodes, &self.listed),
         );
         list.stats.plan_ms = elapsed_ms(planning);
         self.load(&list.wanted, cx);
+        self.list(&list.listing, cx);
         let settings = RenderSettings {
             upload_bytes: budgets.upload_bytes,
             memory_bytes: self.options.gpu_memory_bytes,
@@ -865,6 +909,33 @@ impl Viewport3d {
         })
         .detach();
         self.job = Some(Pass { cancel, full });
+    }
+
+    /// Lists the children of the nodes the latest plan would descend into;
+    /// each list that lands redraws.
+    fn list(&mut self, keys: &[NodeKey], cx: &mut Context<Self>) {
+        for key in keys {
+            if self.listed.contains_key(key) {
+                continue;
+            }
+            let layer = self.scene.layers().iter().find(|l| l.id == key.layer);
+            let Some(Content::Source { source, .. }) = layer.map(|layer| &layer.content) else {
+                continue;
+            };
+            self.listed.insert(*key, None);
+            let (key, job) = (*key, source.children(key.node, cx.background_executor()));
+            cx.spawn(async move |this, cx| {
+                let children = job.await.unwrap_or_default();
+                this.update(cx, |this, cx| {
+                    if let Some(slot) = this.listed.get_mut(&key) {
+                        *slot = Some(children.into());
+                        this.invalidate(cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// Starts the loads the latest plan wants; each one that lands redraws.
@@ -1516,11 +1587,8 @@ mod tests {
         let mut options = SnapshotOptions::default();
         (options.size, options.scale, options.transparent) = (Some((300, 200)), 2., true);
         for (content, left_out) in [
-            (SnapshotContent::Frame, &["transparent background"][..]),
-            (
-                SnapshotContent::Composited,
-                &["transparent background", "stats", "zoom_control"][..],
-            ),
+            (SnapshotContent::Frame, &[][..]),
+            (SnapshotContent::Composited, &["stats", "zoom_control"][..]),
         ] {
             let job = view.update(cx, |view, cx| view.snapshot(&options, content, cx));
             let taken = Rc::new(RefCell::new(None));
@@ -1533,6 +1601,11 @@ mod tests {
             let snapshot = taken.borrow_mut().take().expect("a snapshot");
             assert_eq!(snapshot.image.dimensions(), (600, 400));
             assert_eq!(snapshot.left_out, left_out, "{content:?}");
+            assert_eq!(
+                snapshot.image.get_pixel(0, 0)[3],
+                0,
+                "the background is clear"
+            );
         }
     }
 
@@ -1644,6 +1717,7 @@ mod tests {
             layer,
             node: None,
             element: Element::Point(14 * 21 + 13),
+            id: None,
             position: corner,
         };
         let found = |wanted: &ViewportEvent| events.borrow().contains(wanted);

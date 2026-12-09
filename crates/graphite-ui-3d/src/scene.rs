@@ -3,6 +3,8 @@
 //! `Arc`s, so a scene clones cheaply for the render thread and precision does
 //! not depend on where in the world the data is.
 use crate::cloud::PointCloud;
+use crate::lines::{LineSet, LineStyle};
+use crate::section::Section;
 use crate::source::{Geometry, GeometrySource};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::borrow::Cow;
@@ -67,7 +69,7 @@ impl Aabb {
 }
 
 /// Local bounds of `f32` offsets, placed at an origin.
-fn local_bounds(points: impl IntoIterator<Item = Vec3>, origin: DVec3) -> Aabb {
+pub(crate) fn local_bounds(points: impl IntoIterator<Item = Vec3>, origin: DVec3) -> Aabb {
     let (min, max) = points
         .into_iter()
         .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(min, max), p| {
@@ -275,128 +277,6 @@ pub struct Legend {
     pub title: Arc<str>,
     pub ramp: Ramp,
     pub range: [f64; 2],
-}
-
-/// Independent segments with an optional colour each.
-#[derive(Clone, Debug)]
-pub struct LineSet {
-    origin: DVec3,
-    segments: Arc<[[Vec3; 2]]>,
-    colors: Option<Arc<[Rgb]>>,
-    bounds: Aabb,
-}
-
-impl LineSet {
-    /// Segments at these offsets from the world origin.
-    pub fn new(segments: impl Into<Arc<[[Vec3; 2]]>>) -> Self {
-        let segments = segments.into();
-        Self {
-            origin: DVec3::ZERO,
-            bounds: local_bounds(segments.iter().flatten().copied(), DVec3::ZERO),
-            segments,
-            colors: None,
-        }
-    }
-    /// Segments in world coordinates, stored as offsets from their centre.
-    pub fn from_world(segments: &[[DVec3; 2]]) -> Self {
-        let ends: Vec<DVec3> = segments.iter().flatten().copied().collect();
-        let (origin, offsets) = offsets(&ends);
-        let pairs: Vec<[Vec3; 2]> = offsets.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
-        Self::new(pairs).with_origin(origin)
-    }
-    pub fn with_origin(mut self, origin: DVec3) -> Self {
-        self.bounds = local_bounds(self.segments.iter().flatten().copied(), origin);
-        self.origin = origin;
-        self
-    }
-    /// # Panics
-    /// When there is not one colour per segment.
-    pub fn with_colors(mut self, colors: impl Into<Arc<[Rgb]>>) -> Self {
-        let colors = colors.into();
-        assert_eq!(colors.len(), self.segments.len(), "one colour per segment");
-        self.colors = Some(colors);
-        self
-    }
-    pub fn polyline(points: &[DVec3], closed: bool) -> Self {
-        let mut segments: Vec<[DVec3; 2]> =
-            points.windows(2).map(|pair| [pair[0], pair[1]]).collect();
-        if let (true, [first, .., last]) = (closed, points) {
-            segments.push([*last, *first]);
-        }
-        Self::from_world(&segments)
-    }
-    /// A square grid in the XY plane through `center`, `step` apart.
-    pub fn grid(center: DVec3, half_extent: f64, step: f64) -> Self {
-        let count = (half_extent / step).floor() as i32;
-        let reach = (f64::from(count) * step) as f32;
-        let segments: Vec<[Vec3; 2]> = (-count..=count)
-            .flat_map(|line| {
-                let at = (f64::from(line) * step) as f32;
-                [
-                    [Vec3::new(at, -reach, 0.), Vec3::new(at, reach, 0.)],
-                    [Vec3::new(-reach, at, 0.), Vec3::new(reach, at, 0.)],
-                ]
-            })
-            .collect();
-        Self::new(segments).with_origin(center)
-    }
-    /// The X, Y and Z axes from `origin`, coloured by `colors` in that order.
-    pub fn axes(origin: DVec3, length: f64, colors: [Rgb; 3]) -> Self {
-        let segments = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| [Vec3::ZERO, axis * length as f32]);
-        Self::new(segments).with_origin(origin).with_colors(colors)
-    }
-    /// The twelve edges of `bounds`.
-    pub fn bounding_box(bounds: Aabb) -> Self {
-        let center = bounds.center();
-        let corners = bounds.corners().map(|corner| (corner - center).as_vec3());
-        let segments: Vec<[Vec3; 2]> = (0..8)
-            .flat_map(|from| (0..3).map(move |axis| (from, from | 1 << axis)))
-            .filter(|(from, to)| from != to)
-            .map(|(from, to)| [corners[from], corners[to]])
-            .collect();
-        Self::new(segments).with_origin(center)
-    }
-    pub fn origin(&self) -> DVec3 {
-        self.origin
-    }
-    /// Offsets from the origin.
-    pub fn segments(&self) -> &[[Vec3; 2]] {
-        &self.segments
-    }
-    /// Segment `index` in world coordinates.
-    pub fn segment(&self, index: usize) -> Option<[DVec3; 2]> {
-        let ends = self.segments.get(index)?;
-        Some(ends.map(|end| self.origin + end.as_dvec3()))
-    }
-    pub fn colors(&self) -> Option<&[Rgb]> {
-        self.colors.as_deref()
-    }
-    pub(crate) fn shared_segments(&self) -> &Arc<[[Vec3; 2]]> {
-        &self.segments
-    }
-    pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
-        self.colors.as_ref()
-    }
-    pub fn bounds(&self) -> Aabb {
-        self.bounds
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LineStyle {
-    /// Used by segments without a colour of their own.
-    pub color: Rgb,
-    /// In logical pixels.
-    pub width: f32,
-}
-
-impl Default for LineStyle {
-    fn default() -> Self {
-        Self {
-            color: NO_COLOR,
-            width: 1.,
-        }
-    }
 }
 
 /// Indexed triangles with a normal per vertex, and optional colours and
@@ -817,6 +697,7 @@ impl Layer {
 pub struct Scene {
     layers: Vec<Layer>,
     next: u64,
+    sections: Vec<Section>,
 }
 
 impl Scene {
@@ -836,6 +717,13 @@ impl Scene {
     }
     pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+    /// The sections that cut every layer marked `clipped`.
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+    pub fn set_sections(&mut self, sections: impl Into<Vec<Section>>) {
+        self.sections = sections.into();
     }
     pub fn layers_mut(&mut self) -> &mut [Layer] {
         &mut self.layers

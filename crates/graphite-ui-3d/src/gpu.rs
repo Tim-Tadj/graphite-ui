@@ -10,12 +10,14 @@
 //! the GPU until a pick needs it.
 use crate::backend::{preference, report};
 use crate::camera::Projector;
-use crate::plan::{Coloring, DrawItem, DrawList};
+use crate::lines::CHUNK_SEGMENTS;
+use crate::plan::{Coloring, DrawItem, DrawList, LineDraw};
 use crate::render::{
     Cancel, Frame, FrameStats, FrameView, Hit, Pending, Picks, RenderRequest, Renderer, Span,
-    elapsed_ms, nearest,
+    elapsed_ms, item_cuts, nearest,
 };
 use crate::scene::{Rgb, Shading};
+use crate::section::{LocalCuts, MAX_PLANES};
 use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
 use crate::source::Geometry;
 use graphite_ui_view::{
@@ -36,7 +38,8 @@ const EMPTY: u32 = u32::MAX;
 const TILE: f32 = 64.;
 const PICK_BYTES: u32 = 8;
 const VIEW_WORDS: usize = 48;
-const DRAW_WORDS: usize = 36 + 256;
+/// Placement and paint, the ramp, the cuts, then the line style.
+const DRAW_WORDS: usize = 36 + 256 + 4 * MAX_PLANES + 8;
 /// Storage buffers a mesh draw reads.
 const STORAGE: u32 = 5;
 /// Pick textures kept per size between frames.
@@ -547,7 +550,15 @@ fn floats<T: bytemuck::Pod>(data: &[T]) -> Cow<'_, [u8]> {
     Cow::Borrowed(bytemuck::cast_slice(data))
 }
 
-/// The uniform words of one draw: ids, paint, placement and lighting.
+/// What a draw is cut and styled with, beyond its paint.
+struct Extras<'a> {
+    cuts: &'a LocalCuts,
+    line: &'a LineDraw,
+}
+
+/// The uniform words of one draw: ids, paint, placement, lighting, cuts and
+/// line style.
+#[allow(clippy::too_many_arguments)]
 fn draw_words(
     [id_base, first, stride]: [u32; 3],
     size: f32,
@@ -556,6 +567,7 @@ fn draw_words(
     axes: [glam::Vec3; 3],
     shading: u32,
     opacity: f32,
+    extras: &Extras,
 ) -> Vec<u32> {
     let (kind, flat, ramp, low, scale, row, shift) = match paint {
         Paint::Flat(color) => (
@@ -607,10 +619,29 @@ fn draw_words(
     words.extend(vector(axes[1], f32::to_bits(shift)));
     words.extend(vector(axes[2], opacity.to_bits()));
     words.extend(vector(row, 0));
-    words.resize(DRAW_WORDS, 0);
+    words.resize(36 + 256, 0);
     for (word, color) in words[36..].iter_mut().zip(ramp.into_iter().flatten()) {
         *word = pack_bgr(*color);
     }
+    let (cuts, line) = (extras.cuts, extras.line);
+    words.extend(
+        cuts.planes
+            .iter()
+            .flat_map(|plane| plane.to_array().map(f32::to_bits)),
+    );
+    let flags = u32::from(line.world_width)
+        | u32::from(line.world_dashes) << 1
+        | u32::from(line.arrows[0]) << 2
+        | u32::from(line.arrows[1]) << 3
+        | u32::from(line.dashes.iter().any(|length| *length > 0.)) << 4;
+    words.extend([
+        cuts.count as u32,
+        cuts.outside,
+        flags,
+        line.arrow_length.to_bits(),
+    ]);
+    words.extend(line.dashes.map(f32::to_bits));
+    debug_assert_eq!(words.len(), DRAW_WORDS);
     words
 }
 
@@ -635,14 +666,7 @@ fn draws(
 ) -> Result<(Vec<Draw>, usize), CpuReason> {
     let (mut draws, mut waiting) = (Vec::new(), 0);
     for (item, span) in list.items.iter().zip(&list.spans) {
-        match item_draws(
-            uploader,
-            kit,
-            item,
-            span.base,
-            view,
-            list.view.camera.basis(),
-        ) {
+        match item_draws(uploader, kit, list, item, span.base, view) {
             Ok(more) => draws.extend(more),
             Err(Skip::Wait) => waiting += 1,
             Err(Skip::TooLarge) => {
@@ -662,25 +686,28 @@ fn draws(
 fn item_draws(
     up: &mut Uploader,
     kit: &Kit,
+    list: &DrawList,
     item: &DrawItem,
     base: u32,
     view: &FrameView,
-    basis: [glam::DVec3; 3],
 ) -> Result<Vec<Draw>, Skip> {
+    let basis = list.view.camera.basis();
     let projector = view.placed(item);
     let paint = Paint::of(item, view.eye_z);
     let kind = paint_kind(&paint);
-    let words = |start: usize, size: f32, axes: [glam::Vec3; 3], shading: u32| {
-        let ids = [base + start as u32, 0, 1];
+    let cuts = item_cuts(list, item);
+    let extras = Extras {
+        cuts: &cuts,
+        line: &item.style.line,
+    };
+    let placed = |ids: [u32; 3], size: f32, axes: [glam::Vec3; 3], shading: u32| {
+        let opacity = item.style.opacity;
         draw_words(
-            ids,
-            size,
-            &paint,
-            &projector,
-            axes,
-            shading,
-            item.style.opacity,
+            ids, size, &paint, &projector, axes, shading, opacity, &extras,
         )
+    };
+    let words = |start: usize, size: f32, axes: [glam::Vec3; 3], shading: u32| {
+        placed([base + start as u32, 0, 1], size, axes, shading)
     };
     let flat = [glam::Vec3::ZERO; 3];
     let first = |buffers: &Option<Vec<wgpu::Buffer>>, part: usize| {
@@ -718,30 +745,35 @@ fn item_draws(
             }]
         }
         Geometry::Lines(lines) => {
+            // Parts hold whole chunks, so a chunk is one draw.
             let segments = lines.shared_segments();
-            let items = (kit.binding / 24).max(1);
+            let items = (kit.binding / 24 / CHUNK_SEGMENTS).max(1) * CHUNK_SEGMENTS;
             let places = up.get(segments, 24, items, || floats(segments))?;
+            let marks = lines.shared_marks();
+            let marks = up.get(marks, 8, items, || floats(marks))?;
             let colors = lines.shared_colors().filter(|_| kind == PAINT_EACH);
             let colors = colors
                 .map(|c| up.get(c, 4, items, || packed(c)))
                 .transpose()?;
-            let reach = Splat::new(item.style.size).reach;
-            (0..segments.len())
-                .step_by(items)
-                .enumerate()
-                .map(|(part, start)| Draw {
-                    words: words(start, reach, flat, 0),
-                    reads: [
-                        places.get(part).cloned(),
-                        first(&colors, part),
-                        None,
-                        None,
-                        None,
-                    ],
-                    count: ((start + items).min(segments.len()) - start) as u32,
-                    pass: Pass::Lines,
-                })
-                .collect()
+            let start = item.chunk * CHUNK_SEGMENTS;
+            let (part, first_index) = (start / items, (start % items) as u32);
+            let size = if item.style.line.world_width {
+                item.style.size
+            } else {
+                Splat::new(item.style.size).reach
+            };
+            vec![Draw {
+                words: placed([base, first_index, 1], size, flat, 0),
+                reads: [
+                    places.get(part).cloned(),
+                    first(&colors, part),
+                    None,
+                    marks.get(part).cloned(),
+                    None,
+                ],
+                count: item.count as u32,
+                pass: Pass::Lines,
+            }]
         }
         Geometry::Mesh(mesh) => {
             let vertices = mesh.shared_positions();
@@ -811,6 +843,7 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
         .settings
         .background
         .map(|channel| f32::from(channel) / 255.);
+    let alpha = if request.settings.transparent { 0. } else { 1. };
     let mut words = vec![
         projector.center.x.to_bits(),
         projector.center.y.to_bits(),
@@ -834,7 +867,7 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
         red.to_bits(),
         green.to_bits(),
         blue.to_bits(),
-        1_f32.to_bits(),
+        f32::to_bits(alpha),
     ];
     let offsets = dome.as_ref().map_or([(0, 0); 8], |dome| dome.offsets);
     words.extend(offsets.iter().flat_map(|&(x, y)| [x as u32, y as u32]));
@@ -1470,10 +1503,10 @@ mod tests {
     use super::*;
     use crate::camera::{Camera, Projection, StandardView, turntable};
     use crate::cloud::PointCloud;
+    use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::render::{EyeDome, RenderSettings};
-    use crate::scene::{
-        Aabb, ColorBy, Layer, LineSet, LineStyle, Mesh, MeshStyle, PointStyle, Ramp, Scene,
-    };
+    use crate::scene::{Aabb, ColorBy, Layer, Mesh, MeshStyle, PointStyle, Ramp, Scene};
+    use crate::section::{Keep, Section};
     use glam::{DVec2, DVec3, Vec2};
 
     const SIZE: u32 = 200;
@@ -1526,10 +1559,7 @@ mod tests {
             ramp: Ramp::Viridis,
             range: None,
         };
-        let ink = LineStyle {
-            color: [40, 40, 40],
-            width: 1.,
-        };
+        let ink = LineStyle::new([40, 40, 40], 1.);
         let axes = LineSet::axes(
             far + DVec3::new(-6., -6., 2.5),
             5.,
@@ -1539,7 +1569,40 @@ mod tests {
             min: far + DVec3::new(-3., -3., -1.),
             max: far + DVec3::new(3., 3., 60.),
         });
-        Scene::new()
+        // CAD line work: a dashed spline with an arrow, an arc in world
+        // widths and dashes with arrows at both ends, and a ring of two
+        // chunks.
+        let dashed = LineSet::from_polylines([Polyline::spline(
+            &[(-5., 5.), (-2., 3.), (1., 5.5), (5., 3.)].map(|(x, y)| far + DVec3::new(x, y, 2.2)),
+            0.01,
+        )
+        .id(41)]);
+        let dashed_style = LineStyle::new([200, 90, 30], 3.)
+            .dashes(Dashes::new(&[8., 4., 2., 4.], LineUnit::Pixels))
+            .arrows(false, true);
+        let world = LineSet::from_polylines([Polyline::arc(
+            far + DVec3::new(0., 0., 1.8),
+            far + DVec3::new(4., 0., 1.8),
+            DVec3::Z,
+            2.4,
+            0.01,
+        )]);
+        let mut world_style = LineStyle::new([30, 140, 90], 0.12)
+            .unit(LineUnit::World)
+            .dashes(Dashes::new(&[0.7, 0.3], LineUnit::World))
+            .arrows(true, true);
+        world_style.arrows.length = 0.6;
+        let ring = Polyline::new(
+            (0..CHUNK_SEGMENTS + 500)
+                .map(|at| {
+                    let turn = at as f64 / (CHUNK_SEGMENTS + 500) as f64 * std::f64::consts::TAU;
+                    far + DVec3::new(turn.cos() * 5.5, turn.sin() * 5.5, 3.)
+                })
+                .collect::<Vec<_>>(),
+        )
+        .closed();
+        let dense = LineSet::from_polylines([ring.id(9)]);
+        let mut scene = Scene::new()
             .with(Layer::points(
                 "terrain",
                 PointCloud::from_world(&terrain),
@@ -1581,17 +1644,26 @@ mod tests {
                 .reference(),
             )
             .with(Layer::lines("axes", axes, LineStyle { width: 2., ..ink }))
-            .with(
-                Layer::lines(
-                    "box",
-                    reaching,
-                    LineStyle {
-                        color: [90, 30, 120],
-                        width: 3.,
-                    },
-                )
-                .reference(),
-            )
+            .with(Layer::lines("box", reaching, LineStyle::new([90, 30, 120], 3.)).reference())
+            .with(Layer::lines("dashed", dashed, dashed_style))
+            .with(Layer::lines("world", world, world_style))
+            .with(Layer::lines(
+                "dense",
+                dense,
+                LineStyle::new([20, 120, 160], 2.),
+            ));
+        // A plane through the surface and a box keeping its outside, which
+        // opens a hole in the terrain.
+        scene.set_sections([
+            Section::plane(far + DVec3::new(4.5, 0., 0.), -DVec3::X),
+            Section::Box {
+                center: far + DVec3::new(-4.5, -4.5, 0.),
+                half: DVec3::new(1., 1., 5.),
+                rotation: glam::DQuat::from_rotation_z(0.4),
+                keep: Keep::Outside,
+            },
+        ]);
+        scene
     }
 
     #[test]

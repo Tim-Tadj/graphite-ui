@@ -159,12 +159,15 @@ impl Canvas<'_> {
         if !inside {
             return;
         }
+        // Straight alpha: over a clear pixel the colour is the overlay's own.
         let pixel = self.image.get_pixel_mut(x as u32, y as u32);
+        let below = f32::from(pixel[3]) / 255. * (1. - alpha);
+        let total = alpha + below;
         for channel in 0..3 {
             let (under, over) = (f32::from(pixel[channel]), f32::from(color[channel]));
-            pixel[channel] = (under + (over - under) * alpha).round() as u8;
+            pixel[channel] = ((over * alpha + under * below) / total.max(1e-6)).round() as u8;
         }
-        pixel[3] = pixel[3].max((alpha * 255.) as u8);
+        pixel[3] = (total * 255.).round() as u8;
     }
     fn fill(&mut self, [x, y, width, height]: [f32; 4], color: Rgb, alpha: f32) {
         let s = self.scale;
