@@ -11,7 +11,15 @@ description = "Reusable GPUI Kit component library: themed controls, lists, form
 
 [features]
 default = []
-gallery = []
+gallery = ["phosphor"]
+# Every Phosphor regular icon as the `Phosphor` enum (about 600 KB of SVG).
+phosphor = []
+# The other Phosphor weights, each about 0.55 to 0.75 MB of SVG.
+phosphor-bold = []
+phosphor-fill = []
+phosphor-duotone = []
+phosphor-light = []
+phosphor-thin = []
 
 [[example]]
 name = "gallery"

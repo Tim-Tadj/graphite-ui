@@ -5,13 +5,14 @@ work below, which stays under its own licence.
 
 | Work | Where | Licence |
 | --- | --- | --- |
-| [Phosphor Icons](https://github.com/phosphor-icons/core) regular SVG subset, unmodified | `crates/graphite-ui/assets/phosphor` | MIT, Copyright (c) 2023 Phosphor Icons; text in [`LICENSE`](crates/graphite-ui/assets/phosphor/LICENSE), provenance in its [`README.md`](crates/graphite-ui/assets/phosphor/README.md) |
+| [Phosphor Icons](https://github.com/phosphor-icons/core) v2.0.8, all six weights, unmodified (each embedded whole only with its `phosphor*` feature) | `crates/graphite-ui/assets/phosphor*` | MIT, Copyright (c) 2023 Phosphor Icons; text in [`LICENSE`](crates/graphite-ui/assets/phosphor/LICENSE), provenance in its [`README.md`](crates/graphite-ui/assets/phosphor/README.md) |
 | [Lucide](https://lucide.dev) icons | compiled in through `gpui-kit-assets` | ISC, with MIT for the icons derived from Feather; text below |
 | [`gpui-kit`, `gpui-component`, `gpui-base`, `gpui-kit-assets`](https://github.com/longbridge/gpui-kit) | Cargo dependencies | Apache-2.0; text in [`LICENSE-APACHE`](LICENSE-APACHE) |
 | [`gpui-pre`](https://github.com/zed-industries/zed) (GPUI) | Cargo dependency | Apache-2.0; text in [`LICENSE-APACHE`](LICENSE-APACHE) |
 
-The two lock icons in `crates/graphite-ui/assets/graphite` are original to this
-project and carry its licence.
+The icons in `crates/graphite-ui/assets/graphite` (the two locks and the
+`GeoGlyph` drawings in Phosphor's style) are original to this project and carry
+its licence.
 
 Other Cargo dependencies keep the licences recorded in their crates;
 `cargo metadata` lists them from `Cargo.lock`.

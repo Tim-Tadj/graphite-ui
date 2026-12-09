@@ -1,24 +1,13 @@
-# Phosphor Icons regular SVG subset
+# Phosphor Icons
 
-Source: https://github.com/phosphor-icons/core/tree/v2.0.8/assets/regular
-Tag: v2.0.8
-Commit: d42782b2abe747d904b971ccab48b182a1455f86
-License: MIT; Copyright (c) 2023 Phosphor Icons. See LICENSE.
+Source: https://github.com/phosphor-icons/core/tree/v2.0.8/assets
+Version: 2.0.8 (tag v2.0.8, commit d42782b2abe747d904b971ccab48b182a1455f86)
+License: MIT; Copyright (c) 2023 Phosphor Icons. See LICENSE; it covers this
+folder (regular) and the sibling `phosphor-bold`, `phosphor-fill`,
+`phosphor-duotone`, `phosphor-light` and `phosphor-thin` folders.
 
-Unmodified upstream files; SHA-256:
-
-cc6416ae83e20660f14b11f5525c6d05ee679c3f26cee41b696cb37aa905d4f5  arrow-down.svg
-361aa9f9c52a759bf598faf6ed38ccd426f949f541d662c65b5b5d868fa76980  arrow-up.svg
-e04885c469577dcfbe872f02f146b0f20468bed072959a1175913f4bdb8bc8be  arrows-clockwise.svg
-53f0cf2d0b144ac3cb07e353e0cd0853ffb3ed432d741460ce288edfcb0924b1  caret-down.svg
-e6dec01e074807965b7f3146b976a9b5e82c31d9c2c88aeb52e77cc2ab16c1d7  caret-right.svg
-cbb89a8c42f283d4f846eb935e05d88c1be04462f16480e068c0f82b9ce40b12  check.svg
-23b8aaad26fc02886eecb58ef755eaefa7a1beb8c14d66a7d2e2bd11884fa59a  floppy-disk.svg
-942efb250dee7be742d1891cc3e34d1cc7a0ee715d983ae3514b8b0e5dc156b8  folder-open.svg
-2bb05ec80cc37505a3f21c74989dbb297ab8442a668f5ffbd6a8f7c1d5794c7b  gear-six.svg
-999530da442f44d8cf0054364373d16150f3e082c2ac294a4988a9c3a4295c28  pencil-simple.svg
-885b3ed2095889c4ff063dac35dc424cb9f6c00273ab44e2f90dc9dadbee661a  play.svg
-d688feb9dd2e41c1721d6906a05a2a42e18cd774762fe706d72b2bdfd91cddc4  plus.svg
-3aa57ade001f7c6e4f83f900adeee5b794dabaf5cd5fbeff211983df23ae2038  stop.svg
-e6a830c0409f9e101e3695c981eef98427d39fd01f502b9cbd6900930b01f19c  trash.svg
-e48a90760a68659fd3f06dd9187e471aead4877c72e915339071b2c7f7bd714c  warning-circle.svg
+All 1,248 files of each weight, unmodified; each folder lists its SHA-256 sums
+in `SHA256SUMS`. `Glyph` and `GeoGlyph` embed a curated regular subset; the
+`phosphor` and `phosphor-<weight>` cargo features embed a whole weight as
+`Phosphor` or `Phosphor<Weight>`. Regenerate a weight's files and its
+`src/phosphor*.rs` with `scripts/phosphor.ps1 -Source <checkout>/assets -Weight <weight>`.
