@@ -14,13 +14,16 @@ Transient notices are toasts, see [overlays](overlays.md).
 | The state of one row or object | `Badge::new(label, tone)` |
 | A count beside a title; a neutral label | `count_badge`; `tag` |
 | A status with no room for words | `dot(tone)`, `tone_icon(tone)` |
-| Known progress; unknown | `progress_bar(id, fraction, tone)`; `spinner` |
+| Known progress; unknown | `progress_bar(id, name, fraction, tone)`; `spinner` |
 | A message tied to a place on the page, optionally with an action | `Banner::new(tone, message)` |
 | A list, table or tree with nothing in it | `EmptyState` |
 | Output of a run, line by line | `LogView` |
 | The root of a page and its padded middle | `page`, `workspace` |
 | A title with context and actions; a summary with actions; one status line | `PageBar`; `ActionBar`; `StatusBar` |
-| A bordered group of content; two resizable panes | `panel`; `split` |
+| A bordered group of content; two panes; any number of panes | `panel`; `split`; `PaneGroup` of `Pane`s |
+| Navigation down the side, with an icon-only rail | `Sidebar` of `SidebarGroup`s of `SidebarItem`s |
+| Thousands of rows of different heights, with section headers that stay put | `VirtualListState` of `VirtualRow`s |
+| A layout that changes with the window width | `Breakpoint::of(window)` |
 | Labelled settings | `FormSection` of `FormRow` |
 | Text at a token size | the `text` helpers |
 
@@ -64,7 +67,7 @@ page()
   `stacked(is_compact(window))` stacks them in a narrow window.
 - `split(id, axis, &resizable_state, first, second, SplitSizes { initial, first_min,
   second_min })` makes two panes with an invisible handle; keep the `ResizableState`
-  in your view.
+  in your view. It is `PaneGroup` with two panes, see below.
 
 ## Forms and typography
 
@@ -81,3 +84,35 @@ height: take it from [`theme`](theming.md).
 `Section::new(id, title)` is one collapsible header over its body; `Accordion`
 stacks several with one (`single()`) or many open. Both can share an
 `Expansion` set of keys with a `Tree`, so the application owns what is open.
+
+## Panes, sidebars and long lists
+
+`PaneGroup` is `split` for any number of panes. A `Pane` has a starting `size`, a
+`min` and a `max`, and can be `collapsed`: it leaves the layout, the others share
+its space, and expanding it restores its size. `on_resize` reports every pane's
+size when a drag ends; keep them and pass them back to `Pane::size` to restore.
+
+```rust
+PaneGroup::new("main", Axis::Horizontal, &self.panes)
+    .pane(Pane::new(tree).size(220.).min(160.).max(320.))
+    .pane(Pane::new(canvas).min(240.))
+    .pane(Pane::new(inspector).size(260.).min(200.).collapsed(self.hide_inspector))
+    .on_resize(move |sizes, _, cx| save(sizes, cx))
+```
+
+`Sidebar` takes `SidebarGroup`s of `SidebarItem`s; `SidebarItem::command(id, ..)`
+reads icon, label and state from a registered command, and `toggle(id)` adds the
+command that flips `collapsed` at the foot. You own `collapsed` and `active`.
+
+```rust
+Sidebar::new("nav")
+    .group(SidebarGroup::new([SidebarItem::new(Glyph::Folder, "Drawings").active(true)]).label("Project"))
+    .collapsed(self.collapsed)
+    .toggle("view.sidebar")
+```
+
+`VirtualListState` shows `VirtualRow`s of declared heights, building only those in
+view; `VirtualRow::header` rows stay at the top while their section is on screen.
+`set_rows` replaces the rows and keeps the scroll, `scroll_to(row)` moves it.
+`Breakpoint` is `Compact`, `Medium` or `Wide`, ordered, from the `compact_width`
+and `wide_width` of `ThemeSpec::metrics`; `is_compact` is `Compact`.

@@ -35,6 +35,19 @@ Example: [`gallery/layout.rs`](../../crates/graphite-ui/src/gallery/layout.rs).
 | `StatusBar` | A thin band with a toned status and a trailing note. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `panel`, `PanelHeader`, `panel_toolbar`, `panel_body` | A bordered surface, its title row with a count and actions, a filter row, and padded content. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `split`, `SplitSizes` | Two resizable panes on either axis, with bounds, on Kit's `ResizableState`. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
+| `PaneGroup`, `Pane` | Any number of panes with starting size, minimum, maximum, collapse and saved sizes. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
 | `is_compact` | Whether the window is narrow enough to stack panes and form rows. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
+| `Breakpoint` | Compact, medium or wide window, with thresholds from the theme metrics. | [`breakpoint.rs`](../../crates/graphite-ui/src/breakpoint.rs) |
 | `text`, `TextExt` | Typography helpers (`title`, `heading`, `label`, `body`, `small`, `mono`, `paragraph`, `hint`) and the muted, faint and tabular modifiers. | [`text.rs`](../../crates/graphite-ui/src/text.rs) |
 | `divider`, `v_divider`, `spacer` | Hairlines and the flexible gap of a row. | [`text.rs`](../../crates/graphite-ui/src/text.rs) |
+
+## Panes and sidebars
+
+![Panes and sidebars](../images/gallery/panes-and-sidebars-light.png)
+
+Example: [`gallery/panes.rs`](../../crates/graphite-ui/src/gallery/panes.rs).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Sidebar`, `SidebarGroup`, `SidebarItem` | Navigation on Kit's sidebar that collapses to an icon rail with label tooltips; items can be commands. | [`sidebar.rs`](../../crates/graphite-ui/src/sidebar.rs) |
+| `VirtualListState`, `VirtualRow` | A list of rows of any height built only in view, with section headers that stay at the top. | [`virtual_list.rs`](../../crates/graphite-ui/src/virtual_list.rs) |
