@@ -1,0 +1,182 @@
+//! Every English string the library draws itself. A lookup follows Kit's
+//! locale (`gpui_kit::component::set_locale`): an exact match such as `pt-BR`,
+//! then its language `pt`, then an override for every locale, then English.
+//! The table is process-wide because validators and builders have no `App`.
+use gpui_kit::SharedString;
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::sync::RwLock;
+
+macro_rules! texts {
+    ($($name:ident, $key:literal, $english:literal;)*) => {
+        /// A built-in string; `{name}` marks a value filled in by [`Text::fill`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum Text { $($name),* }
+
+        impl Text {
+            pub const ALL: &'static [Text] = &[$(Text::$name),*];
+            /// The stable key used by [`load`].
+            pub fn key(self) -> &'static str {
+                match self { $(Text::$name => $key),* }
+            }
+            /// The default text.
+            pub fn english(self) -> &'static str {
+                match self { $(Text::$name => $english),* }
+            }
+        }
+    };
+}
+
+texts! {
+    Ok, "dialog.ok", "OK";
+    Confirm, "dialog.confirm", "Confirm";
+    Cancel, "dialog.cancel", "Cancel";
+    Close, "dialog.close", "Close";
+    Working, "dialog.working", "Working…";
+    TypeToConfirm, "dialog.type_to_confirm", "Type {text} to confirm";
+    Steps, "wizard.steps", "Steps";
+    Back, "wizard.back", "Back";
+    Next, "wizard.next", "Next";
+    Finish, "wizard.finish", "Finish";
+    StepOf, "wizard.step_of", "Step {step} of {count}";
+    Undo, "toast.undo", "Undo";
+    Dismiss, "toast.dismiss", "Dismiss";
+    ToastMore, "toast.more", "+{count} more";
+    Notifications, "toast.notifications", "Notifications";
+    NothingYet, "toast.empty", "Nothing yet.";
+    Clear, "toast.clear", "Clear";
+    Search, "field.search", "Search";
+    NotSelected, "field.not_selected", "Not selected";
+    Choose, "field.choose", "Choose…";
+    Browse, "field.browse", "Browse…";
+    DateFormat, "field.date_format", "%d %b %Y";
+    RemoveTag, "tags.remove", "Remove {tag}";
+    NoActivity, "log.empty", "No activity yet";
+    MoreOptions, "menu.more_options", "More {label} options";
+    PinRibbon, "ribbon.pin", "Pin the ribbon";
+    CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
+    Property, "tree.property", "Property";
+    Value, "tree.value", "Value";
+    EnterNumber, "number.enter", "Enter a number";
+    NotANumber, "number.invalid", "Enter a number.";
+    NumberBetween, "number.between", "Enter a number from {min} to {max}.";
+    NumberAtLeast, "number.at_least", "Enter {min} or more.";
+    NumberAtMost, "number.at_most", "Enter {max} or less.";
+    HotkeyPrompt, "hotkey.prompt", "Press a shortcut";
+    HotkeyNone, "hotkey.none", "None";
+    HotkeyInUse, "hotkey.in_use", "Also used by {commands}";
+    HotkeyInvalid, "hotkey.invalid", "Not a valid shortcut";
+    ShortcutsEmpty, "shortcuts.empty", "No shortcuts";
+    CloseTab, "shell.close_tab", "Close {title}";
+    AllTabs, "shell.all_tabs", "All tabs";
+    ViewUnavailable, "shell.unavailable", "This view is no longer available.";
+    NextRegion, "shell.next_region", "Next region";
+    PreviousRegion, "shell.previous_region", "Previous region";
+    CloseDocument, "shell.close_document", "Close document";
+    Documents, "shell.documents", "Documents";
+    LeftPanel, "shell.left_panel", "Left panel";
+    RightPanel, "shell.right_panel", "Right panel";
+    BottomPanel, "shell.bottom_panel", "Bottom panel";
+}
+
+type Table = BTreeMap<(String, &'static str), String>;
+
+static TABLE: RwLock<Table> = RwLock::new(BTreeMap::new());
+
+/// Overrides `text` for `locale`, or for every locale with `None`.
+pub fn set(locale: Option<&str>, text: Text, value: impl Into<String>) {
+    let mut table = TABLE.write().unwrap_or_else(|e| e.into_inner());
+    table.insert((locale.unwrap_or("").to_owned(), text.key()), value.into());
+}
+
+/// Reads `key = value` lines (blank lines and `#` comments are skipped) for
+/// `locale` or, with `None`, every locale. Returns the lines it could not use.
+pub fn load(locale: Option<&str>, source: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for line in source.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let found = line.split_once('=').and_then(|(key, value)| {
+            let text = Text::ALL.iter().find(|t| t.key() == key.trim())?;
+            Some((*text, value.trim()))
+        });
+        match found {
+            Some((text, value)) => set(locale, text, value),
+            None => problems.push(line.to_owned()),
+        }
+    }
+    problems
+}
+
+/// Removes every override.
+pub fn reset() {
+    TABLE.write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+impl Text {
+    /// The text for Kit's current locale.
+    pub fn get(self) -> SharedString {
+        let locale = gpui_kit::component::locale();
+        let language = locale.split(['-', '_']).next().unwrap_or("");
+        let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
+        [&*locale, language, ""]
+            .into_iter()
+            .find_map(|scope| table.get(&(scope.to_owned(), self.key())))
+            .map_or_else(|| self.english().into(), |text| text.clone().into())
+    }
+
+    /// [`Self::get`] with each `{name}` replaced by its value.
+    pub fn fill(self, values: &[(&str, &dyn Display)]) -> SharedString {
+        let mut text = self.get().to_string();
+        for (name, value) in values {
+            text = text.replace(&format!("{{{name}}}"), &value.to_string());
+        }
+        text.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_prefers_the_exact_locale_then_the_language_then_any_then_english() {
+        let english: Vec<_> = Text::ALL.iter().map(|t| t.english()).collect();
+        assert!(english.iter().all(|e| !e.is_empty()));
+        set(None, Text::HotkeyNone, "Any");
+        set(Some("qq"), Text::HotkeyNone, "Language");
+        set(Some("qq-ZZ"), Text::HotkeyNone, "Exact");
+        let problems = load(
+            Some("qq-YY"),
+            "# note\nhotkey.prompt = Drücke\nbogus\nx.y = 1\n",
+        );
+        assert_eq!(problems, ["bogus", "x.y = 1"]);
+        for (locale, text, expected) in [
+            ("qq-ZZ", Text::HotkeyNone, "Exact"),
+            ("qq-XX", Text::HotkeyNone, "Language"),
+            ("qq_XX", Text::HotkeyNone, "Language"),
+            ("rr", Text::HotkeyNone, "Any"),
+            ("qq-YY", Text::HotkeyPrompt, "Drücke"),
+            ("rr", Text::HotkeyPrompt, "Press a shortcut"),
+        ] {
+            gpui_kit::component::set_locale(locale);
+            assert_eq!(&*text.get(), expected, "{locale} {}", text.key());
+        }
+        gpui_kit::component::set_locale("qq-ZZ");
+        set(Some("qq-ZZ"), Text::StepOf, "{count}/{step}");
+        assert_eq!(&*Text::StepOf.fill(&[("step", &2), ("count", &5)]), "5/2");
+        gpui_kit::component::set_locale("en");
+        let range = crate::NumberRange::new(0., 5., 1.);
+        assert_eq!(
+            range.error("9").as_deref(),
+            Some("Enter a number from 0 to 5.")
+        );
+        set(Some("en"), Text::NumberBetween, "{min}..{max} please");
+        assert_eq!(range.error("9").as_deref(), Some("0..5 please"));
+        reset();
+        assert_eq!(range.error("x").as_deref(), Some("Enter a number."));
+        assert_eq!(&*Text::HotkeyNone.get(), "None");
+    }
+}
