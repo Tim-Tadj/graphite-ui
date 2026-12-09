@@ -54,8 +54,7 @@ cargo test --locked --workspace --all-targets --all-features
 - `docs/guides` are how-to guides for library users: what an area is for, which
   component to pick, how to wire it, with snippets of 15 lines or fewer; never
   paste or explain internals. Other docs show no code.
-- Limits, enforced by `check-docs.ps1`: `README.md` and `AGENTS.md` 60 lines,
-  all others 120.
+- Limits (`check-docs.ps1`): `README.md`, `AGENTS.md` 60 lines; others 120.
 - No history, status logs, plans, designs or reports in the repository; open
   work and designs live in GitHub issues. Keep tests few
   and table-driven; never loosen one to make it pass.
