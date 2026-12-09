@@ -43,7 +43,7 @@ The scripts need Windows and PowerShell; they drive real windows.
 
 | Script | Does |
 | --- | --- |
-| `scripts/check-docs.ps1` | Fails on a document over its line limit, a broken link or image, a gallery page or overlay without screenshots, and a component or 3D export that the catalogue or `llms.txt` does not name |
+| `scripts/check-docs.ps1` | Fails on a document over its line limit, a broken link or image, a gallery page or overlay without screenshots, and a component or 3D export that no catalogue page names |
 | `scripts/check-a11y.ps1` | Opens every gallery page and overlay in a debug build with a UI Automation client attached and fails if any panics, such as on a duplicate accessibility node id (roles and names are the cargo test above); `-SettleSeconds` waits longer per window |
 | `scripts/capture-gallery.ps1` | Renders every gallery page, overlay and the 3D example in the light and dark theme into `docs/images`; `-Only tables, overlay-menu, viewport` limits it, `-Size` sets the window size. The window is parked off screen and read with `PrintWindow`, so the mouse and keyboard stay free |
 | `scripts/phosphor.ps1` | Vendors one Phosphor weight from a checkout of upstream and regenerates its icon enum |

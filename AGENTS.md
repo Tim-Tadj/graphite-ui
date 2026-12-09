@@ -35,9 +35,9 @@ maps every component to its module and gallery example.
    `gallery/mod.rs`. A popup that is closed by default gets an entry in
    `OVERLAYS` and a `trigger` mark so that it can be captured.
 3. Run `./scripts/capture-gallery.ps1 -Only <page>` and look at both images.
-4. Add one row to the page's table in `docs/components/`, one line to
-   `llms.txt` and, if it changes which component to pick, a line in its guide.
-   `./scripts/check-docs.ps1` fails until the first two exist.
+4. Add one row to the page's table in `docs/components/` (`check-docs.ps1`
+   fails until it exists) and, if it changes which component to pick, a line
+   in its guide and in `llms.txt` "Which component do I need".
 
 ## Verification
 
