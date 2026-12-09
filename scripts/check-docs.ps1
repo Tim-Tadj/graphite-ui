@@ -51,8 +51,6 @@ foreach ($doc in $docs) {
     $path = Join-Path $root $doc
     $lines = [System.IO.File]::ReadAllLines($path).Count
     $allowed = if ((Split-Path -Leaf $doc) -in 'README.md', 'AGENTS.md') { $shortLimit }
-        elseif ($doc -match '(^|[\\/])docs[\\/]adr[\\/]') { 80 }
-        elseif ($doc -match '(^|[\\/])docs[\\/]specs[\\/]') { 250 }
         else { $limit }
     if ($lines -gt $allowed) { $problems.Add("$doc has $lines lines; the limit is $allowed") }
 

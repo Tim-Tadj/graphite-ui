@@ -55,6 +55,7 @@ cargo test --locked --workspace --all-targets --all-features
   component to pick, how to wire it, with snippets of 15 lines or fewer; never
   paste or explain internals. Other docs show no code.
 - Limits, enforced by `check-docs.ps1`: `README.md` and `AGENTS.md` 60 lines,
-  `docs/adr` 80, `docs/specs` 250 (one-line requirements), all others 120.
-- No history, status logs, plans or reports in the repository. Keep tests few
+  all others 120.
+- No history, status logs, plans, designs or reports in the repository; open
+  work and designs live in GitHub issues. Keep tests few
   and table-driven; never loosen one to make it pass.
