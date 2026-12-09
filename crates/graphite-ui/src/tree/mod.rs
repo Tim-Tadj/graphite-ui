@@ -11,7 +11,7 @@ pub use state::{TreeEvent, TreeState};
 
 use crate::menu::Menu;
 use crate::strings::Text;
-use crate::table::{Column, Header, Shell};
+use crate::table::{Column, CopyRows, Header, Shell};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, RenderOnce, Role,
@@ -183,6 +183,21 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
             }
             .render()
         });
+        let copy: CopyRows = {
+            let shown = columns.len() - 1;
+            let (flat, tree, render) =
+                (frame.flat.clone(), self.state.clone(), self.render.clone());
+            Rc::new(move |rows, window, cx| {
+                let row = |at: &usize, window: &mut Window, cx: &mut App| {
+                    let label = tree.read(cx).model.label(flat.rows[*at].node);
+                    let built = render.as_ref().map(|f| f(&flat.keys[*at], window, cx));
+                    let cells = built.iter().flat_map(TreeRow::copy_cells).take(shown);
+                    std::iter::once(label).chain(cells).collect()
+                };
+                rows.iter().map(|at| row(at, window, cx)).collect()
+            })
+        };
+        grid.update(cx, |grid, _| grid.copy = Some(copy));
         let count = frame.flat.rows.len();
         let width = if plain { 0. } else { frame.widths.iter().sum() };
         let rows = Rows {

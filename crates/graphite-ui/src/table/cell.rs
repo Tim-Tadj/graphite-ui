@@ -177,6 +177,16 @@ impl Cell {
             _ => None,
         }
     }
+
+    /// What a copied row holds for this cell: its text, `true` or `false`
+    /// for a toggle, and nothing for an element, which has no text.
+    pub(crate) fn copy_text(&self) -> String {
+        match &self.content {
+            Content::Text(text) => text.to_string(),
+            Content::Bool(on) => on.to_string(),
+            Content::Element(_) | Content::Action(_) => String::new(),
+        }
+    }
 }
 
 /// What the table knows about one row this frame; its cells are drawn from it.
@@ -565,7 +575,9 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
         );
         let table = self.table.clone();
         let input = Styled::h(
-            Input::new(self.input).appearance(false),
+            Input::new(self.input)
+                .aria_label(self.column.label.clone())
+                .appearance(false),
             px(theme::metrics().row - 2.),
         )
         .px(px(theme::metrics().s8))

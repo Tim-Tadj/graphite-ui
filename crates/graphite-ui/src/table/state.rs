@@ -1,6 +1,8 @@
 //! What a table keeps between renders: selection, sort, column widths, scroll
 //! positions, and the one cell being edited through a shared input.
 use super::column::{CellValue, Column, Sort, Step, column_widths, resized_width, step_cell};
+use crate::clipboard::{self, COPY};
+use crate::commands::{CommandState, Commands};
 use crate::menu::Menu;
 use crate::selection::Selection;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -96,8 +98,13 @@ pub struct TableState<K> {
     requested: Option<(K, SharedString)>,
     drafts: Vec<Draft<K>>,
     resize: Option<(Pixels, f32)>,
+    /// The cells of the rows at the given positions, as text, for `edit.copy`.
+    pub(crate) copy: Option<CopyRows>,
     _input: Subscription,
+    _copy: Subscription,
 }
+
+pub(crate) type CopyRows = Rc<dyn Fn(&[usize], &mut Window, &mut App) -> Vec<Vec<String>>>;
 
 impl<K: 'static> EventEmitter<TableEvent<K>> for TableState<K> {}
 
@@ -111,8 +118,17 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
         let _input = cx.subscribe_in(&input, window, Self::input_event);
+        let focus = cx.focus_handle();
+        let this = cx.weak_entity();
+        let _copy = Commands::provide(&focus, cx, move |id, _, cx| {
+            let ready = |table: &Self, _: &App| table.copy.is_some() && !table.selection.is_empty();
+            (id == COPY).then(|| CommandState {
+                enabled: this.read_with(cx, ready).unwrap_or(false),
+                checked: None,
+            })
+        });
         Self {
-            focus: cx.focus_handle(),
+            focus,
             input,
             selection: Selection::default(),
             sort: None,
@@ -131,12 +147,36 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             requested: None,
             drafts: Vec::new(),
             resize: None,
+            copy: None,
             _input,
+            _copy,
         }
     }
 
     pub fn selection(&self) -> &Selection<K> {
         &self.selection
+    }
+
+    /// Writes the selected rows to the clipboard as tab-separated values;
+    /// `false` when nothing was selected or the editor or a menu is open.
+    pub(crate) fn copy_selection(state: &Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
+        let this = state.read(cx);
+        let Some(copy) = this
+            .copy
+            .clone()
+            .filter(|_| this.editing.is_none() && this.menu.is_none())
+        else {
+            return false;
+        };
+        let rows: Vec<usize> = (0..this.keys.len())
+            .filter(|row| this.selection.contains(&this.keys[*row]))
+            .collect();
+        if rows.is_empty() {
+            return false;
+        }
+        let text = clipboard::tsv(copy(&rows, window, cx));
+        clipboard::write(text, cx);
+        true
     }
 
     /// Changes the selection from the application, e.g. a preset or Clear.

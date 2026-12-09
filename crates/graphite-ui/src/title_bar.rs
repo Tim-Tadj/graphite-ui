@@ -98,6 +98,10 @@ impl MenuBar {
         self.open.is_some()
     }
 
+    pub(crate) fn builders(&self) -> Vec<(SharedString, Build)> {
+        self.menus.clone()
+    }
+
     /// Opens menu `index`, closing any other.
     pub fn open_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.open_with(index, false, window, cx);
@@ -287,12 +291,14 @@ impl Render for MenuBar {
                 }
             });
         }
-        let items: Vec<AnyElement> = self
-            .menus
-            .iter()
-            .enumerate()
-            .map(|(index, (label, _))| self.item(index, label, cx))
-            .collect();
+        let items: Vec<AnyElement> = if crate::desktop::native_menus_installed(cx) {
+            Vec::new()
+        } else {
+            let menus = self.menus.iter().enumerate();
+            menus
+                .map(|(i, (label, _))| self.item(i, label, cx))
+                .collect()
+        };
         text::row()
             .id("menu-bar")
             .role(Role::MenuBar)

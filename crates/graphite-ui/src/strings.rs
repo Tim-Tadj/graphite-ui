@@ -50,12 +50,17 @@ texts! {
     NotSelected, "field.not_selected", "Not selected";
     Choose, "field.choose", "Choose…";
     Browse, "field.browse", "Browse…";
+    DropFiles, "drop.files", "Drop files here";
+    DropTypes, "drop.types", "Accepts {types}";
     DateFormat, "field.date_format", "%d %b %Y";
     RemoveTag, "tags.remove", "Remove {tag}";
     NoActivity, "log.empty", "No activity yet";
     MoreOptions, "menu.more_options", "More {label} options";
     PinRibbon, "ribbon.pin", "Pin the ribbon";
     CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
+    Increase, "field.increase", "Increase";
+    Decrease, "field.decrease", "Decrease";
+    CodeEditor, "field.code_editor", "Code editor";
     Property, "tree.property", "Property";
     Value, "tree.value", "Value";
     EnterNumber, "number.enter", "Enter a number";

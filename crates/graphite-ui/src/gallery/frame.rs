@@ -10,6 +10,7 @@ use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, Wea
 
 const PALETTE: &str = "gallery.palette";
 const DARK: &str = "gallery.dark";
+pub(super) const SIDEBAR: &str = "gallery.sidebar";
 const EDIT: [&str; 3] = ["gallery.cut", "gallery.copy", "gallery.paste"];
 
 pub(super) struct Frame {
@@ -67,6 +68,25 @@ fn register(page: WeakEntity<GalleryPage>, window: &Window, cx: &mut App) -> Sub
                 let dark = !theme::is_dark();
                 theme::set_appearance(theme::Appearance::from_dark(dark), cx);
                 window.refresh();
+            }),
+        Command::new(SIDEBAR, "Toggle sidebar")
+            .icon(Glyph::Sidebar)
+            .checked_when({
+                let page = page.clone();
+                move |_, cx| {
+                    page.upgrade()
+                        .is_some_and(|p| p.read(cx).panes.sidebar_collapsed)
+                }
+            })
+            .on_run({
+                let page = page.clone();
+                move |_, cx| {
+                    page.update(cx, |page, cx| {
+                        page.panes.sidebar_collapsed = !page.panes.sidebar_collapsed;
+                        cx.notify();
+                    })
+                    .ok();
+                }
             }),
         Command::new(PALETTE, "Command palette…")
             .icon(Glyph::Search)

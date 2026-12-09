@@ -3,6 +3,7 @@
 use super::button::{Button, Click, tooltip};
 use super::text::{self, TextExt};
 use crate::icons::{Glyph, icon, icon_at};
+use crate::paths::{PickKind, PickOptions, pick_path};
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::component::calendar::Date;
@@ -20,6 +21,8 @@ use gpui_kit::{
     App, AppContext, ClickEvent, Div, ElementId, Entity, Focusable, Hsla, InteractiveElement,
     IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px,
 };
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 pub type Choices = SearchableVec<SharedString>;
 pub type SelectModel = SelectState<Choices>;
@@ -332,7 +335,16 @@ pub struct PathField {
     glyph: SharedString,
     disabled: bool,
     on_choose: Option<Click>,
+    browse: Option<Browse>,
 }
+
+struct Browse {
+    kind: PickKind,
+    options: PickOptions,
+    on_pick: Picked,
+}
+
+type Picked = Rc<dyn Fn(PathBuf, &mut App)>;
 
 impl PathField {
     pub fn new(id: impl Into<ElementId>, path: Option<SharedString>) -> Self {
@@ -344,6 +356,7 @@ impl PathField {
             glyph: Glyph::Folder.path(),
             disabled: false,
             on_choose: None,
+            browse: None,
         }
     }
     pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
@@ -365,6 +378,39 @@ impl PathField {
     pub fn on_choose(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_choose = Some(Box::new(f));
         self
+    }
+    /// The button opens the platform's dialog for `kind` and calls `on_pick`
+    /// with the path chosen, the first of several. The dialog starts beside
+    /// the current path unless `options` say where, and offers its name when saving.
+    pub fn browse(
+        mut self,
+        kind: PickKind,
+        options: PickOptions,
+        on_pick: impl Fn(PathBuf, &mut App) + 'static,
+    ) -> Self {
+        let options = self.start(kind, options);
+        self.browse = Some(Browse {
+            kind,
+            options,
+            on_pick: Rc::new(on_pick),
+        });
+        self
+    }
+
+    fn start(&self, kind: PickKind, mut options: PickOptions) -> PickOptions {
+        let current = self.path.as_deref().map(Path::new);
+        if options.directory.is_none() {
+            let start = match kind {
+                PickKind::Folder => current,
+                _ => current.and_then(Path::parent),
+            };
+            options.directory = start.map(Path::to_path_buf);
+        }
+        if options.name.is_none() && kind == PickKind::Save {
+            let name = current.and_then(Path::file_name);
+            options.name = name.map(|name| name.to_string_lossy().into_owned());
+        }
+        options
     }
 }
 
@@ -391,10 +437,31 @@ impl RenderOnce for PathField {
                     .flex_1()
                     .when(empty, |this| this.faint()),
             );
+        let (on_choose, browse) = (self.on_choose, self.browse);
+        let click = (on_choose.is_some() || browse.is_some()).then_some(
+            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(on_choose) = &on_choose {
+                    on_choose(event, window, cx);
+                }
+                if let Some(Browse {
+                    kind,
+                    options,
+                    on_pick,
+                }) = &browse
+                {
+                    let on_pick = on_pick.clone();
+                    pick_path(*kind, options.clone(), cx, move |paths, cx| {
+                        if let Some(path) = paths.into_iter().next() {
+                            on_pick(path, cx);
+                        }
+                    });
+                }
+            },
+        );
         text::row().flex_1().child(tooltip(readout, full)).child(
             Button::new(self.id, self.action)
                 .disabled(self.disabled)
-                .when_some(self.on_choose, |this, f| this.on_click(f)),
+                .when_some(click, |this, f| this.on_click(f)),
         )
     }
 }

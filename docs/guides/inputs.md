@@ -72,7 +72,7 @@ FormRow::new("Name").hint("Letters and digits").child(text_field(&self.name))
   `color_field(&state, "Colour", swatches, width)` with `ColorPickerEvent`.
 - `TagInput::new(&tag_input_state("Add tag", ["a"], window, cx))`: Enter or a comma adds a
   tag, Backspace in the empty field removes the last; `TagsChanged` reports it.
-- `PathField::new(id, path).on_choose(..)` shows a path and a button; you open the file dialog.
+- `PathField::new(id, path)` shows a path and a button; `browse(kind, options, on_pick)` opens the dialog, see [platform](platform.md); `on_choose` runs your own.
 
 ## Toggles and validation
 

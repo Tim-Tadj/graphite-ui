@@ -14,6 +14,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
 - [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders
 - [Feedback and layout](docs/guides/feedback-layout.md): badges, banners, progress, log view, page bands, panels, split, forms, typography
+- [Platform](docs/guides/platform.md): file dialogs, drop zones, copy as text and TSV, macOS menu bar, recent documents; [catalogue](docs/components/platform.md)
 - [Icons](docs/guides/icons.md): `Glyph`, `GeoGlyph`, `Phosphor` and its weight features, `icon_set!`
 - [Theming](docs/guides/theming.md): runtime theme, seeds, density and scale, follow-system, code highlighter, log spans, 3D renderer
 - [3D viewport](docs/guides/viewport-3d.md): scene, camera, events, GPU and CPU fallback, `GRAPHITE_3D_RENDERER`, custom renderers
@@ -49,7 +50,8 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [`Segmented`, `Tabs`, `RadioGroup`, `Stepper`](crates/graphite-ui/src/choice.rs): controlled single-choice controls and wizard steps; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs), [gallery/steps.rs](crates/graphite-ui/src/gallery/steps.rs)
 - [`text_field`, `search_field`, `input_state`, `text_area`, `text_area_state`](crates/graphite-ui/src/field.rs): text inputs on Kit's `InputState`, `InputEvent` and `TextareaState`; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
 - [`select`, `select_state`, `SelectModel`, `SelectChange`, `combobox`, `combobox_state`, `ComboboxModel`, `ComboboxChange`](crates/graphite-ui/src/field.rs): dropdown and filtering dropdown; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
-- [`checkbox`, `switch`, `PathField`](crates/graphite-ui/src/field.rs): labelled toggles and a path readout with a choose button; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs)
+- [`checkbox`, `switch`, `PathField`](crates/graphite-ui/src/field.rs): labelled toggles and a path readout whose button opens a file dialog; example: [gallery/controls.rs](crates/graphite-ui/src/gallery/controls.rs)
+- [`pick_path`, `PickKind`, `PickOptions`, `FileTypes`, `DropZone`, `DropState`, `FileDrop`, `COPY`, `tsv`, `set_native_menus`, `has_native_menus`, `add_recent_document`](crates/graphite-ui/src/paths.rs): file dialogs, filtered file drops, copy of selected rows as text and TSV, macOS menu bar, recent documents; example: [gallery/platform.rs](crates/graphite-ui/src/gallery/platform.rs)
 - [`color_field`, `color_state`, `date_field`, `DateField`, `date_state`](crates/graphite-ui/src/field.rs): colour and date fields on Kit's `ColorPickerState`, `ColorPickerEvent`, `DatePickerState`, `DatePickerEvent`; example: [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs), [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
 - [`NumberField`, `NumberRange`, `number_state`, `Slider`, `slider_state`](crates/graphite-ui/src/number.rs): stepped number field and slider (`SliderState`, `SliderEvent`, `SliderValue`); example: [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
 - [`TagInput`, `TagInputState`, `TagsChanged`, `tag_input_state`](crates/graphite-ui/src/tags.rs): a field of removable tags; example: [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
@@ -100,9 +102,10 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 
 - [`page`, `workspace`, `PageBar`, `ActionBar`, `StatusBar`, `panel`, `PanelHeader`, `panel_toolbar`, `panel_body`, `is_compact`](crates/graphite-ui/src/panel.rs): page bands and bordered panels; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
 - [`FormSection`, `FormRow`, `validated`](crates/graphite-ui/src/form.rs): settings forms with one error presentation; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
-- [`split`, `SplitSizes`](crates/graphite-ui/src/split.rs): two resizable panes on Kit's `ResizableState`; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
+- [`split`, `SplitSizes`, `Pane`, `PaneGroup`](crates/graphite-ui/src/split.rs), [`Sidebar`, `SidebarGroup`, `SidebarItem`](crates/graphite-ui/src/sidebar.rs), [`VirtualListState`, `VirtualRow`](crates/graphite-ui/src/virtual_list.rs), [`Breakpoint`](crates/graphite-ui/src/breakpoint.rs): N resizable panes on Kit's `ResizableState` with bounds and collapse, a collapsible icon-rail sidebar, a variable-height list with pinned headers, window width classes; guide: [feedback and layout](docs/guides/feedback-layout.md); example: [gallery/panes.rs](crates/graphite-ui/src/gallery/panes.rs)
 - [`text`, `TextExt`, `divider`, `v_divider`, `spacer`, `dot`](crates/graphite-ui/src/text.rs): typography helpers, hairlines and small layout parts; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
 - [`theme`, `Tone`](crates/graphite-ui/src/theme.rs): the runtime theme: `ThemeSpec` (palettes, `Metrics`, `Typography`, `Density`, `ui_scale`), `Seeds`, `theme::set`, `update`, `set_appearance`, `follow_system`, and the `palette()`, `metrics()`, `typography()` accessors; guide: [theming](docs/guides/theming.md)
+- [`motion`](crates/graphite-ui/src/motion.rs): `Motion` tokens on `ThemeSpec`, `ReduceMotion` (system, always, never), `present` and `dismiss` for enter and exit; guide: [theming](docs/guides/theming.md)
 
 ## Components: 3D viewport
 

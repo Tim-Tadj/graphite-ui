@@ -15,7 +15,7 @@ use gpui_kit::component::dock::DockSkin;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Axis, Context, Div, Empty, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, px,
 };
 use std::cell::Cell;
@@ -331,7 +331,10 @@ impl Tabs {
 
 impl TabGroupRenderer for Tabs {
     fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div().id("graphite-tab-group").bg(palette().surface)
+        div()
+            .id("graphite-tab-group")
+            .role(Role::Group)
+            .bg(palette().surface)
     }
 
     fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {

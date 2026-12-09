@@ -38,8 +38,8 @@ cargo run --locked --release -p graphite-ui-3d --example viewport
 
 ## Documentation
 
-- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [app shell](docs/guides/app-shell.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [media](docs/guides/media.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [3D viewport](docs/guides/viewport-3d.md)
-- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
+- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [app shell](docs/guides/app-shell.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [media](docs/guides/media.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [3D viewport](docs/guides/viewport-3d.md), [platform](docs/guides/platform.md)
+- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [platform](docs/components/platform.md), [3D viewport](docs/components/viewport-3d.md)
 - [Contributing](docs/contributing.md): scripts and the example environment variables
 - [`llms.txt`](llms.txt) for AI models choosing a component, [`AGENTS.md`](AGENTS.md) for coding agents
 

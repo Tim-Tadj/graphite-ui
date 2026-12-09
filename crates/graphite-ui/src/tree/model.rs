@@ -272,6 +272,10 @@ impl<K: Ord + Clone> Model<K> {
             .collect()
     }
 
+    pub fn label(&self, node: usize) -> String {
+        self.nodes[node].label.to_string()
+    }
+
     pub fn get(&self, key: &K) -> Option<usize> {
         self.index.get(key).copied()
     }

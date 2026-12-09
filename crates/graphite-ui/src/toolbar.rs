@@ -5,7 +5,8 @@ use super::text;
 use crate::theme;
 use gpui_kit::base::Toolbar as BaseToolbar;
 use gpui_kit::{
-    AnyElement, App, ElementId, IntoElement, ParentElement, RenderOnce, Styled, Window, px,
+    AnyElement, App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, Window, px,
 };
 
 /// Buttons in source order, split into groups by [`Toolbar::separator`], with
@@ -14,14 +15,17 @@ use gpui_kit::{
 #[derive(IntoElement)]
 pub struct Toolbar {
     id: ElementId,
+    label: SharedString,
     items: Vec<AnyElement>,
     trailing: Vec<AnyElement>,
 }
 
 impl Toolbar {
-    pub fn new(id: impl Into<ElementId>) -> Self {
+    /// `label` is what a screen reader announces for the toolbar.
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
+            label: label.into(),
             items: Vec::new(),
             trailing: Vec::new(),
         }
@@ -57,6 +61,7 @@ impl RenderOnce for Toolbar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let spacer = (!self.trailing.is_empty()).then(text::spacer);
         BaseToolbar::new(self.id)
+            .aria_label(self.label)
             .flex()
             .flex_1()
             .items_center()

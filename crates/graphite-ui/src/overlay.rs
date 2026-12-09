@@ -449,6 +449,7 @@ pub fn code_editor_state(
 pub fn code_editor(state: &Entity<EditorState>) -> Editor {
     let p = palette();
     Editor::new(state)
+        .aria_label(Text::CodeEditor.get())
         .size_full()
         .bg(p.sunken)
         .border_color(p.border)

@@ -11,8 +11,10 @@ pub use state::{TableEvent, TableState};
 
 pub(crate) use cell::{RowCells, Slot};
 pub(crate) use header::Header;
-pub(crate) use state::Target;
+pub(crate) use state::{CopyRows, Target};
 
+use crate::RunCommand;
+use crate::clipboard::{is_copy_command, is_copy_key};
 use crate::row::{RowFrame, RowState};
 use gpui_kit::base::ElementExt;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -168,6 +170,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         .render();
         let total = widths.iter().sum::<f32>();
         let count = self.keys.len();
+        let shown = self.columns.len();
         let rows = Rows {
             table: self.state.clone(),
             columns: self.columns,
@@ -178,6 +181,19 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             separators: self.separators,
         };
         let render = self.render;
+        let copy = render.clone().map(|render| -> CopyRows {
+            Rc::new(move |rows, window, cx| {
+                rows.iter()
+                    .map(|row| {
+                        let built = render(*row..*row + 1, window, cx).pop();
+                        built.map_or_else(Vec::new, |row| {
+                            row.cells.iter().take(shown).map(Cell::copy_text).collect()
+                        })
+                    })
+                    .collect()
+            })
+        });
+        self.state.update(cx, |state, _| state.copy = copy);
         let mut body = uniform_list("rows", count, move |range, window, cx| {
             let built = match &render {
                 Some(render) => render(range.clone(), window, cx),
@@ -237,7 +253,8 @@ impl<K: Ord + Clone + 'static> Shell<K> {
         } else {
             0.
         };
-        let (measured, dragged) = (self.state.clone(), self.state);
+        let (measured, dragged) = (self.state.clone(), self.state.clone());
+        let (copied_by_key, copied_by_command) = (self.state.clone(), self.state);
         div()
             .id(self.id)
             .role(self.role)
@@ -247,6 +264,19 @@ impl<K: Ord + Clone + 'static> Shell<K> {
             .min_w_0()
             .min_h_0()
             .on_key_down(self.on_key)
+            .on_key_down(move |event, window, cx| {
+                if is_copy_key(event, cx) && TableState::copy_selection(&copied_by_key, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(move |action: &RunCommand, window, cx| {
+                let copied = is_copy_command(action)
+                    && TableState::copy_selection(&copied_by_command, window, cx);
+                if !copied {
+                    cx.propagate();
+                }
+            })
             .on_drag_move::<ResizeColumn>(move |event, _, cx| {
                 let column = event.drag(cx).0;
                 let x = event.event.position.x;
@@ -300,10 +330,11 @@ impl<K: Ord + Clone + 'static> Shell<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::COPY;
     use crate::selection::walk;
     use gpui_kit::{
-        AppContext, Context, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-        Render, SharedString, TestAppContext, VisualTestContext, point,
+        AppContext, ClipboardItem, Context, Focusable, Modifiers, MouseButton, MouseDownEvent,
+        MouseUpEvent, Render, SharedString, TestAppContext, VisualTestContext, point,
     };
     use std::cell::{Cell as Counter, RefCell};
 
@@ -396,6 +427,34 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn the_key_and_the_command_copy_the_selected_rows_as_tsv(cx: &mut TestAppContext) {
+        let (view, cx) = layers(3, true, cx);
+        let table = view.read_with(cx, |view, _| view.table.clone());
+        table.update(cx, |table, cx| {
+            let keys = [0, 1, 2];
+            table.select(
+                |selection| {
+                    selection.select(0, false, false, &keys);
+                    selection.select(2, false, true, &keys);
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| table.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        let expected = "A-WALL-0\tThawed\t0.25\tRed\tfalse\nA-WALL-2\tThawed\t0.25\tRed\tfalse";
+        for copy in [
+            |cx: &mut VisualTestContext| cx.simulate_keystrokes("ctrl-c"),
+            |cx: &mut VisualTestContext| cx.dispatch_action(RunCommand { id: COPY.into() }),
+        ] {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            copy(cx);
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(expected));
+        }
     }
 
     #[gpui_kit::test]

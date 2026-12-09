@@ -97,7 +97,7 @@ arrow keys move along it, and it has no surface, so place it in a
 search; build its entries with `PaletteCommand::command(id, window, cx)`.
 
 ```rust
-Toolbar::new("tools").command("file.save", window, cx).separator().command("view.grid", window, cx)
+Toolbar::new("tools", "Drawing tools").command("file.save", window, cx).separator().command("view.grid", window, cx)
 
 CommandPalette::new("Run a command")
     .group("File", [PaletteCommand::command("file.save", window, cx)])

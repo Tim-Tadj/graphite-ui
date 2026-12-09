@@ -6,6 +6,7 @@
 //! paints on one thread, so the resolved theme lives in a thread-local slot:
 //! the accessors stay free functions, and a scope can later swap that slot
 //! around a subtree, or a window around its own draw.
+use crate::motion::{self, Motion};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, SharedString, Subscription, Window, px, rgb};
 use std::cell::RefCell;
@@ -411,8 +412,12 @@ metrics! {
         keep_visible: 48.,
         fill_min_height: 240.,
         sheet_width: 380.,
-        /// The width below which a panel switches to its compact layout.
+        /// The width below which a window is [`Breakpoint::Compact`](crate::Breakpoint).
         compact_width: 720.,
+        /// The width from which a window is [`Breakpoint::Wide`](crate::Breakpoint).
+        wide_width: 1200.,
+        /// The expanded width of a [`Sidebar`](crate::Sidebar).
+        sidebar: 208.,
         row_bar: 2.,
         check_box: 20.,
         check_mark: 12.,
@@ -550,6 +555,8 @@ pub struct ThemeSpec {
     pub dark: Palette,
     pub metrics: Metrics,
     pub typography: Typography,
+    /// Durations, curves and who decides on reduced motion.
+    pub motion: Motion,
     pub density: Density,
     /// Multiplies every size, font and line.
     pub ui_scale: f32,
@@ -564,6 +571,7 @@ impl ThemeSpec {
             dark: Palette::new(&PaletteSource::from_seeds(&seeds, true)),
             metrics: Metrics::DEFAULT,
             typography: Typography::DEFAULT,
+            motion: Motion::default(),
             density: Density::Regular,
             ui_scale: 1.,
             appearance: Appearance::System,
@@ -621,6 +629,10 @@ pub fn typography() -> Typography {
     read(|a| a.typography)
 }
 
+pub fn motion() -> Motion {
+    read(|a| a.spec.motion)
+}
+
 pub fn is_dark() -> bool {
     read(|a| a.dark)
 }
@@ -668,6 +680,7 @@ fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
         Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
+    motion::apply(spec.motion.reduce, cx);
     let fonts = cx.text_system().all_font_names();
     let mono = spec
         .typography
@@ -676,6 +689,7 @@ fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
         .find(|name| fonts.iter().any(|font| font == *name))
         .map(|name| SharedString::from(*name));
     let active = Active::new(spec, Theme::global(cx).is_dark(), mono);
+    let m_motion = spec.motion;
     let (p, m, t, mono) = (
         active.palette,
         active.metrics,
@@ -691,6 +705,7 @@ fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
         theme.radius = px(m.radius);
         theme.radius_lg = px(m.panel_radius);
         theme.focus_ring = true;
+        m_motion.project(&mut theme.motion);
         theme.sheet.margin_top = px(0.);
         let c = &mut theme.colors;
         c.background = p.surface;
@@ -742,6 +757,8 @@ fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
         c.sidebar = p.surface;
         c.sidebar_foreground = p.text;
         c.sidebar_border = p.border;
+        c.sidebar_accent = p.hover;
+        c.sidebar_accent_foreground = p.text;
         c.status_bar = p.surface;
         c.status_bar_border = p.border;
         c.title_bar = p.surface;

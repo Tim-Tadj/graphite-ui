@@ -24,6 +24,8 @@ param(
         'forms-and-layout'         = '1280x1000'
         'numbers-choices-and-text' = '1280x1000'
         'trees'                    = '1600x960'
+        'panes-and-sidebars'       = '1280x1400'
+        'files-and-clipboard'      = '1280x1040'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,

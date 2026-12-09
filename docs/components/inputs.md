@@ -21,7 +21,7 @@ Example: [`gallery/controls.rs`](../../crates/graphite-ui/src/gallery/controls.r
 | `text_field`, `input_state` | A single-line text input on Kit's `InputState`; changes arrive as `InputEvent`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `search_field` | A text field with the search icon and a clear button, for filtering a list. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `select`, `select_state` | A dropdown of fixed options; state is a `SelectModel`, changes are `SelectChange`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
-| `PathField` | A read-only path with the button that chooses another; the application opens the file dialog. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
+| `PathField` | A read-only path with the button that chooses another; `browse` opens a file, folder or save dialog and reports the path. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `checkbox`, `switch` | A labelled on/off; `on_click` receives the new value. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `icon`, `Glyph` | An icon at a token size; every icon parameter takes any `IconNamed`. Sets are served by `Assets` as `EmbeddedAsset`s, see the [icons guide](../guides/icons.md). | [`icons.rs`](../../crates/graphite-ui/src/icons.rs) |
 | `GeoGlyph` | About 150 icons for 3D views, display modes, solids, 2D drawing, snapping, measurement, diagrams, maps and selection: Phosphor where it has them, drawn in its style otherwise. | [`geo.rs`](../../crates/graphite-ui/src/geo.rs) |

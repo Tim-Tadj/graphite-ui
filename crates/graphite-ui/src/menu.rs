@@ -3,7 +3,7 @@
 use super::button::{Button, IconButton, Join, Variant};
 use super::display::key_label;
 use super::text::{self, TextExt};
-use crate::commands::Commands;
+use crate::commands::{Commands, RunCommand};
 use crate::icons::{Glyph, icon_at};
 use crate::strings::Text;
 use crate::theme::{self, palette};
@@ -15,7 +15,8 @@ use gpui_kit::component::menu::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Anchor, App, ClickEvent, Context, ElementId, InteractiveElement, Interactivity, IntoElement,
-    ParentElement, RenderOnce, SharedString, StyleRefinement, Styled, Window, px,
+    Menu as OsMenu, MenuItem as OsItem, ParentElement, RenderOnce, SharedString, StyleRefinement,
+    Styled, Window, px,
 };
 use std::rc::Rc;
 
@@ -31,6 +32,8 @@ pub struct MenuItem {
     danger: bool,
     disabled: bool,
     on_click: Option<Handler>,
+    /// The command a click runs, which a system menu can run too.
+    command: Option<SharedString>,
 }
 
 impl MenuItem {
@@ -43,6 +46,7 @@ impl MenuItem {
             danger: false,
             disabled: false,
             on_click: None,
+            command: None,
         }
     }
     pub fn icon(mut self, glyph: impl IconNamed) -> Self {
@@ -91,6 +95,7 @@ impl MenuItem {
             });
         // A toggle keeps the icon column for its check mark.
         item.glyph = command.glyph().filter(|_| state.checked.is_none());
+        item.command = Some(command.id().clone());
         item.shortcut = command.shortcut_keys().map(key_label);
         item
     }
@@ -178,6 +183,44 @@ impl Menu {
                         .on_click(move |_, window, cx| on_change(&index, window, cx)),
                 )
             })
+    }
+
+    /// The entries as a system menu holds them: [`RunCommand`] items from
+    /// [`MenuItem::command`], separators and submenus. An item that only has a
+    /// click handler, and a quiet label, have no system form and are left out.
+    pub(crate) fn native(&self) -> Vec<OsItem> {
+        let mut items: Vec<OsItem> = Vec::new();
+        for entry in &self.0 {
+            match entry {
+                Entry::Item(item) => {
+                    if let Some(id) = &item.command {
+                        let action = RunCommand { id: id.clone() };
+                        items.push(
+                            OsItem::action(item.label.clone(), action)
+                                .checked(item.checked)
+                                .disabled(item.disabled),
+                        );
+                    }
+                }
+                Entry::Separator => {
+                    if !matches!(items.last(), None | Some(OsItem::Separator)) {
+                        items.push(OsItem::separator());
+                    }
+                }
+                Entry::Label(_) => {}
+                Entry::Submenu(head, menu) => {
+                    let inner = menu.native();
+                    if !inner.is_empty() {
+                        let submenu = OsMenu::new(head.label.clone()).items(inner);
+                        items.push(OsItem::submenu(submenu.disabled(head.disabled)));
+                    }
+                }
+            }
+        }
+        if matches!(items.last(), Some(OsItem::Separator)) {
+            items.pop();
+        }
+        items
     }
 
     /// Adds the entries to a Kit menu, for a Kit hook that hands one over.
@@ -487,5 +530,49 @@ impl RenderOnce for SplitButton {
             .gap(px(0.))
             .child(action)
             .child(dropdown(more, chevron, true, self.build))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(label: &str, id: &str) -> MenuItem {
+        MenuItem {
+            command: Some(id.to_owned().into()),
+            ..MenuItem::new(SharedString::from(label.to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_system_menu_keeps_commands_separators_and_submenus_only() {
+        let menu = Menu::new()
+            .label("Heading")
+            .separator()
+            .item(command("Copy", "edit.copy").checked(true))
+            .item(MenuItem::new("Clicked only"))
+            .separator()
+            .separator()
+            .submenu(
+                MenuItem::new("Recent"),
+                Menu::new().item(command("Open", "file.open")),
+            )
+            .submenu(MenuItem::new("Empty"), Menu::new().label("Nothing"))
+            .separator();
+        let shape: Vec<String> = menu
+            .native()
+            .iter()
+            .map(|item| match item {
+                OsItem::Action {
+                    name,
+                    action,
+                    checked,
+                    ..
+                } => format!("{name} {} {checked}", action.as_any().is::<RunCommand>()),
+                OsItem::Submenu(menu) => format!("submenu {} {}", menu.name, menu.items.len()),
+                _ => "separator".into(),
+            })
+            .collect();
+        assert_eq!(shape, ["Copy true true", "separator", "submenu Recent 1"]);
     }
 }

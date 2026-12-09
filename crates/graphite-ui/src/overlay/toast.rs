@@ -3,6 +3,7 @@
 use super::{Sheet, open_sheet};
 use crate::button::{Button, IconButton};
 use crate::icons::{Glyph, icon};
+use crate::motion;
 use crate::status::{count_badge, progress_bar, spinner, tone_glyph};
 use crate::strings::Text;
 use crate::text;
@@ -10,8 +11,8 @@ use crate::theme::{self, Tone, palette};
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, FontWeight, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, Global, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, Window, deferred, div, px, relative,
 };
 use std::collections::HashMap;
@@ -19,9 +20,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(33);
-const ENTER: Duration = Duration::from_millis(180);
-/// Long enough for the fade, short enough that a dismissed toast feels gone.
-pub(crate) const EXIT: Duration = Duration::from_millis(160);
 const MAX_ACTIONS: usize = 2;
 const HISTORY: usize = 50;
 /// Above Kit's deferred dialog and popover surfaces, so a toast raised by a
@@ -416,7 +414,7 @@ impl Queue {
     }
 
     /// Count down unless `paused`; returns the toasts that finished leaving.
-    fn tick(&mut self, dt: Duration, paused: bool) -> Vec<Entry> {
+    fn tick(&mut self, dt: Duration, paused: bool, exit: Duration) -> Vec<Entry> {
         for entry in &mut self.entries {
             match &mut entry.leaving {
                 Some(gone) => *gone += dt,
@@ -431,7 +429,7 @@ impl Queue {
         }
         let (done, kept) = std::mem::take(&mut self.entries)
             .into_iter()
-            .partition(|e| e.leaving.is_some_and(|gone| gone >= EXIT));
+            .partition(|e| e.leaving.is_some_and(|gone| gone >= exit));
         self.entries = kept;
         done
     }
@@ -555,7 +553,8 @@ impl ToastLayer {
 
     fn advance(&mut self, dt: Duration, at: Instant, window: &mut Window, cx: &mut Context<Self>) {
         let paused = self.paused(window);
-        for entry in self.queue.tick(dt, paused) {
+        let exit = motion::exit_step(cx).duration;
+        for entry in self.queue.tick(dt, paused, exit) {
             self.focus.remove(&entry.id);
             if entry.toast.progress.is_none() {
                 self.history.insert(
@@ -707,6 +706,7 @@ impl ToastLayer {
                                     this.child(div().pt(px(theme::metrics().s4)).child(
                                         progress_bar(
                                             ("toast-progress", id as usize),
+                                            toast.title.clone(),
                                             fraction,
                                             Tone::Neutral,
                                         ),
@@ -744,23 +744,11 @@ impl ToastLayer {
         } else {
             theme::metrics().toast_travel
         };
-        if cx.reduce_motion() {
-            return card.into_any_element();
-        }
+        let id = id as usize;
         if leaving {
-            card.with_animation(
-                ("toast-out", id as usize),
-                Animation::new(EXIT),
-                move |this, t| this.opacity(1. - t).mt(px(travel * t)),
-            )
-            .into_any_element()
+            motion::dismiss(card, ("toast-out", id), travel, cx)
         } else {
-            card.with_animation(
-                ("toast-in", id as usize),
-                Animation::new(ENTER).with_easing(gpui_kit::ease_out_quint()),
-                move |this, t| this.opacity(t).mt(px(travel * (1. - t))),
-            )
-            .into_any_element()
+            motion::present(card, ("toast-in", id), travel, cx)
         }
     }
 }
@@ -833,6 +821,8 @@ impl Render for ToastLayer {
 mod tests {
     use super::*;
 
+    const EXIT: Duration = Duration::from_millis(120);
+
     fn toast(tone: Tone) -> Toast {
         Toast::new(tone, "Title", "")
     }
@@ -857,7 +847,7 @@ mod tests {
         for (at, (toast, after, gone)) in cases.into_iter().enumerate() {
             let mut queue = Queue::default();
             queue.push(toast, &s);
-            queue.tick(after, false);
+            queue.tick(after, false, EXIT);
             assert_eq!(shown(&queue) == 0, gone, "case {at}");
         }
     }
@@ -867,10 +857,10 @@ mod tests {
         let s = ToastSettings::default();
         let mut queue = Queue::default();
         queue.push(toast(Tone::Info), &s);
-        queue.tick(s.short * 3, true);
+        queue.tick(s.short * 3, true, EXIT);
         assert_eq!(shown(&queue), 1);
-        assert!(queue.tick(s.short, false).is_empty(), "still fading");
-        assert_eq!(queue.tick(EXIT, false).len(), 1);
+        assert!(queue.tick(s.short, false, EXIT).is_empty(), "still fading");
+        assert_eq!(queue.tick(EXIT, false, EXIT).len(), 1);
         assert!(queue.entries.is_empty());
     }
 

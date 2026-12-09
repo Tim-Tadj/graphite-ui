@@ -51,7 +51,7 @@ pub struct Playback {
 
 impl Playback {
     pub fn playing(&self, cx: &App) -> bool {
-        self.chosen.unwrap_or(!cx.reduce_motion())
+        self.chosen.unwrap_or(!crate::motion::reduced(cx))
     }
 
     pub fn toggle(&mut self, cx: &App) {

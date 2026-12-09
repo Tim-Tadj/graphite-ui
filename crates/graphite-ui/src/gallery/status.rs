@@ -34,6 +34,7 @@ impl GalleryPage {
                     .child(text::small(*label).w(px(60.)))
                     .child(ui::progress_bar(
                         ("progress", index),
+                        *label,
                         0.2 * (index + 1) as f32,
                         *tone,
                     ))

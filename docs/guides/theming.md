@@ -54,6 +54,30 @@ One colour by hand: `theme::update(cx, |spec| spec.dark.accent = my_accent)`.
 `typography.mono_families` are in preference order: the first one installed is
 used. Source: [`theme.rs`](../../crates/graphite-ui/src/theme.rs).
 
+## Motion and reduced motion
+
+- **For:** one set of durations and curves for dialogs, sheets, popovers,
+  sections, toasts and the ribbon peek, and one switch that stills them all.
+- **Tokens:** `ThemeSpec::motion` holds `fast`, `normal` and `slow` durations
+  and the `enter`, `exit` and `shift` curves. They start from the Kit's own and
+  are written back onto it, so Kit parts move the same way.
+- **Reduced motion:** `ReduceMotion::System` (default) follows the operating
+  system; `Always` and `Never` override it. Reduced motion shows the final
+  state at once; nothing slides.
+- **Your own parts:** `motion::present` fades an element in and
+  `motion::dismiss` out, using the tokens; change the element id for each
+  appearance.
+
+```rust
+use graphite_ui::motion::ReduceMotion;
+use graphite_ui::theme;
+
+theme::update(cx, |spec| {
+    spec.motion.normal = std::time::Duration::from_millis(120);
+    spec.motion.reduce = ReduceMotion::Never;
+});
+```
+
 ## Icon sets
 
 Application icons, domain icons and whole Phosphor weights: see [icons](icons.md).

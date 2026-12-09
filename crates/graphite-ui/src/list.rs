@@ -4,6 +4,8 @@ use super::row::{self, RowFrame, RowState};
 use super::section::Section;
 use super::status::tag;
 use super::text::{self, TextExt};
+use crate::RunCommand;
+use crate::clipboard::{self, is_copy_command, is_copy_key};
 use crate::icons::{icon, icon_at};
 use crate::theme::{self, palette};
 use gpui_kit::component::IconNamed;
@@ -15,6 +17,7 @@ use gpui_kit::{
     Window, div, px, uniform_list,
 };
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Fill the remaining height with a scrolling column of `content`.
 pub fn scroll_area(id: impl Into<ElementId>, content: Div) -> impl IntoElement {
@@ -45,9 +48,12 @@ pub struct List {
     focus: Option<FocusHandle>,
     on_delete: Option<KeyAction>,
     on_copy: Option<KeyAction>,
+    copy_text: Option<CopyText>,
     on_key: Option<KeyAction>,
     on_click_empty: Option<Click>,
 }
+
+type CopyText = Rc<dyn Fn(&mut Window, &mut App) -> Option<String>>;
 
 impl List {
     pub fn new(id: impl Into<ElementId>) -> Self {
@@ -59,6 +65,7 @@ impl List {
             focus: None,
             on_delete: None,
             on_copy: None,
+            copy_text: None,
             on_key: None,
             on_click_empty: None,
         }
@@ -106,6 +113,17 @@ impl List {
         self
     }
 
+    /// The text of the selected rows, which the list writes to the clipboard
+    /// on Ctrl+C and on the `edit.copy` command while it has focus; `None`
+    /// copies nothing. A list cannot read its rows, so the application says.
+    pub fn copy_text(
+        mut self,
+        f: impl Fn(&mut Window, &mut App) -> Option<String> + 'static,
+    ) -> Self {
+        self.copy_text = Some(Rc::new(f));
+        self
+    }
+
     /// Any other key while the list has focus; call `stop_propagation` when handled.
     pub fn on_key(mut self, f: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_key = Some(Box::new(f));
@@ -123,6 +141,11 @@ impl List {
     }
 }
 
+fn copy_rows(f: &CopyText, window: &mut Window, cx: &mut App) -> bool {
+    let text = f(window, cx).filter(|text| !text.is_empty());
+    text.map(|text| clipboard::write(text, cx)).is_some()
+}
+
 impl ParentElement for List {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         self.rows.extend(elements);
@@ -132,7 +155,14 @@ impl ParentElement for List {
 impl RenderOnce for List {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let (on_delete, on_copy, on_key) = (self.on_delete, self.on_copy, self.on_key);
+        let (copy_keys, copy_command) = (self.copy_text.clone(), self.copy_text);
         let keys = move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
+            if is_copy_key(event, cx)
+                && copy_keys.as_ref().is_some_and(|f| copy_rows(f, window, cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
             let keystroke = &event.keystroke;
             let action = match keystroke.key.as_str() {
                 "delete" => on_delete.as_ref(),
@@ -153,7 +183,18 @@ impl RenderOnce for List {
         };
         let (focus, on_click_empty) = (self.focus, self.on_click_empty);
         let attach = move |element: Div| {
-            let mut element = element.on_key_down(keys);
+            let mut element =
+                element
+                    .on_key_down(keys)
+                    .on_action(move |action: &RunCommand, window, cx| {
+                        let copied = is_copy_command(action)
+                            && copy_command
+                                .as_ref()
+                                .is_some_and(|f| copy_rows(f, window, cx));
+                        if !copied {
+                            cx.propagate();
+                        }
+                    });
             if let Some(on_click_empty) = on_click_empty {
                 element.interactivity().on_click(on_click_empty);
             }

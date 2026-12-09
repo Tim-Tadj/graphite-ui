@@ -15,6 +15,7 @@ set of ticks. Examples: [`gallery/lists.rs`](../../crates/graphite-ui/src/galler
 | Rows compared across columns; sorting, resizing, cell editing | `Table` |
 | Nested rows; nested with columns | `Tree`; `Tree` with `columns` |
 | Pick rows with Ctrl or Shift click | `Selection`; `Tree::multi_select` |
+| Copy the selected rows | Ctrl+C or `edit.copy`; `List::copy_text`, see [platform](platform.md) |
 | Tick a subset of a hierarchy | `Tree::checkable` |
 | Edit properties as name and value | `Tree::inspector` |
 | A few groups that open and close | `Accordion`, or one `Section` |

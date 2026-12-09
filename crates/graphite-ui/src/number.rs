@@ -157,9 +157,10 @@ impl RenderOnce for NumberField {
         } else {
             theme::metrics().control
         };
-        let stepper = |glyph: Glyph| {
+        let stepper = |glyph: Glyph, name: Text| {
             move |button: gpui_kit::base::Button| {
                 button
+                    .accessibility_label(name.get())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -195,13 +196,14 @@ impl RenderOnce for NumberField {
             .child(
                 NumberInput::new(&self.state)
                     .disabled(disabled)
-                    .accessibility_label(self.name)
+                    .accessibility_label(self.name.clone())
                     .size_full()
                     .controls_right()
-                    .increment_button(stepper(Glyph::ChevronUp))
-                    .decrement_button(stepper(Glyph::ChevronDown))
+                    .increment_button(stepper(Glyph::ChevronUp, Text::Increase))
+                    .decrement_button(stepper(Glyph::ChevronDown, Text::Decrease))
                     .input(
                         Input::new(&self.state)
+                            .aria_label(self.name.clone())
                             .appearance(false)
                             .disabled(disabled)
                             .h_full()

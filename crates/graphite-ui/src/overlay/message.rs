@@ -365,7 +365,7 @@ impl DialogView for MessageView {
             text::column()
                 .gap(px(theme::metrics().s4))
                 .when(!label.is_empty(), |this| this.child(text::small(label)))
-                .child(text_field(input))
+                .child(text_field(input).aria_label(spec.title.clone()))
         });
         let dont_ask = spec.dont_ask.clone().map(|label| {
             checkbox("message-dont-ask", label, self.dont_ask).on_click(cx.listener(

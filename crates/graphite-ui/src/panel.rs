@@ -256,7 +256,7 @@ impl RenderOnce for StatusBar {
 
 /// Narrow windows stack side-by-side panes and form rows.
 pub fn is_compact(window: &Window) -> bool {
-    window.viewport_size().width < px(theme::metrics().compact_width)
+    crate::Breakpoint::of(window) == crate::Breakpoint::Compact
 }
 
 /// The root of every page: a column filling the space under the top bar.

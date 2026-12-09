@@ -13,12 +13,17 @@ mod lists;
 mod media;
 mod menus;
 mod overlays;
+mod panes;
 mod picks;
+mod platform;
 mod status;
 mod steps;
 mod surfaces;
 mod tables;
 mod trees;
+
+#[cfg(test)]
+mod a11y;
 
 pub use overlays::show_sample_toast;
 
@@ -58,6 +63,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (0, "Controls"),
             (INPUTS, "Numbers, choices and text"),
             (PICKS, "Dates and tags"),
+            (PLATFORM, "Files and clipboard"),
         ],
     ),
     (
@@ -86,7 +92,10 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (MEDIA, "Media"),
         ],
     ),
-    ("Layout", &[(2, "Forms and layout")]),
+    (
+        "Layout",
+        &[(2, "Forms and layout"), (PANES, "Panes and sidebars")],
+    ),
     ("Theming", &[(ICONS, "Icons")]),
 ];
 const LISTS: usize = 4;
@@ -104,7 +113,9 @@ const CHROME: usize = 15;
 const ICONS: usize = 16;
 const DOCKS: usize = 17;
 const MEDIA: usize = 18;
-const PAGES: usize = 19;
+const PANES: usize = 19;
+const PLATFORM: usize = 20;
+const PAGES: usize = 21;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 22] = [
     ("select", 0),
@@ -172,6 +183,8 @@ pub struct GalleryPage {
     chrome: chrome::Chrome,
     media: media::Media,
     docks: docks::Docks,
+    panes: panes::Panes,
+    platform: platform::Platform,
 }
 
 fn navigation(
@@ -266,6 +279,8 @@ impl GalleryPage {
             chrome: chrome::Chrome::new(window, cx),
             media: media::Media::new(cx),
             docks: docks::Docks::new(window, cx),
+            panes: panes::Panes::new(cx),
+            platform: platform::Platform::new(window, cx),
         }
     }
 
@@ -447,7 +462,9 @@ impl Render for GalleryPage {
             CHARTS => columns(self.charts(), window),
             CHROME => self.chrome(window, cx),
             MEDIA => columns(self.media(cx), window),
+            PLATFORM => columns(self.platform(window, cx), window),
             DOCKS => self.docks(window, cx),
+            PANES => self.panes(window, cx),
             ICONS => div().child(self.icons(cx)),
             _ => columns(self.finders(cx), window),
         };

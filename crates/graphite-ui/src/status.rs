@@ -156,14 +156,21 @@ impl RenderOnce for Banner {
     }
 }
 
-/// A 4px determinate bar; `fraction` is clamped to 0..=1.
-pub fn progress_bar(id: impl Into<ElementId>, fraction: f32, tone: Tone) -> impl IntoElement {
+/// A 4px determinate bar; `fraction` is clamped to 0..=1 and `name` is what a
+/// screen reader announces.
+pub fn progress_bar(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    fraction: f32,
+    tone: Tone,
+) -> impl IntoElement {
     let color = match tone {
         Tone::Neutral => palette().accent,
         tone => palette().tone(tone).solid,
     };
     div().w_full().h(px(theme::metrics().progress_bar)).child(
         Progress::new(id)
+            .accessibility_label(name)
             .value(fraction.clamp(0., 1.) * 100.)
             .color(color)
             .with_size(Size::XSmall),

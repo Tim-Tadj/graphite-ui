@@ -8,6 +8,7 @@ use super::menu::{Build, Menu, dropdown};
 use super::text::{self, TextExt};
 use crate::IconButton;
 use crate::icons::Glyph;
+use crate::motion;
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
@@ -174,6 +175,9 @@ pub struct Ribbon {
     before_contextual: Option<SharedString>,
     collapsed: bool,
     peeking: bool,
+    /// Counts peeks, so each one plays its entrance.
+    peek_count: usize,
+    peek_shown: bool,
     shown: Vec<SharedString>,
     tabs_focus: FocusHandle,
     pressed: Option<Press>,
@@ -203,6 +207,8 @@ impl Ribbon {
             before_contextual: None,
             collapsed: false,
             peeking: false,
+            peek_count: 0,
+            peek_shown: false,
             shown: Vec::new(),
             tabs_focus: cx.focus_handle(),
             pressed: None,
@@ -431,6 +437,11 @@ impl Render for Ribbon {
             );
         let body = (!self.collapsed || self.peeking).then(|| self.body(window, cx));
         let peeking = self.collapsed && self.peeking;
+        if peeking && !self.peek_shown {
+            self.peek_count += 1;
+        }
+        self.peek_shown = peeking;
+        let peek_count = self.peek_count;
         let viewport = window.viewport_size();
         // Under the overlay and over everything else, without occluding: a
         // press anywhere but the overlay or a menu it opened closes it, and
@@ -468,18 +479,24 @@ impl Render for Ribbon {
                 if !peeking {
                     return this.child(body.border_t_1().border_color(p.border));
                 }
-                this.child(deferred(backdrop)).child(deferred(
-                    body.id("ribbon-peek")
-                        .absolute()
-                        .top(px(theme::metrics().control))
-                        .left_0()
-                        .right_0()
-                        .occlude()
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .rounded_b(px(theme::metrics().panel_radius))
-                        .shadow_md(),
-                ))
+                let peek = body
+                    .id("ribbon-peek")
+                    .absolute()
+                    .top(px(theme::metrics().control))
+                    .left_0()
+                    .right_0()
+                    .occlude()
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .rounded_b(px(theme::metrics().panel_radius))
+                    .shadow_md();
+                this.child(deferred(backdrop))
+                    .child(deferred(motion::present(
+                        peek,
+                        ("ribbon-peek-in", peek_count),
+                        -theme::metrics().s4,
+                        cx,
+                    )))
             })
     }
 }

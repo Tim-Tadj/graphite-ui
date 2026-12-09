@@ -2,6 +2,7 @@
 //! sections that share one [`Expansion`].
 use crate::button::focus_ring;
 use crate::expansion::Expansion;
+use crate::motion;
 use crate::row::chevron;
 use crate::status::count_badge;
 use crate::text;
@@ -220,12 +221,32 @@ impl RenderOnce for Section {
                         .children(self.actions),
                 )
             });
+        // Counts openings after the first render, so each plays its entrance
+        // and a section that starts open does not.
+        let opened = window.use_keyed_state((self.id.clone(), "opened"), cx, |_, _| (open, 0usize));
+        let (was_open, count) = *opened.read(cx);
+        let count = if open && !was_open { count + 1 } else { count };
+        if open != was_open {
+            opened.update(cx, |state, _| *state = (open, count));
+        }
+        let body = (open && !self.body.is_empty()).then(|| {
+            let body = text::column().w_full().children(self.body);
+            match count {
+                0 => body.into_any_element(),
+                n => motion::present(
+                    body,
+                    (self.id.clone(), SharedString::from(n.to_string())),
+                    motion::SECTION_RISE,
+                    cx,
+                ),
+            }
+        });
         text::column()
             .id(self.id)
             .flex_none()
             .w_full()
             .child(header)
-            .when(open, |this| this.children(self.body))
+            .children(body)
     }
 }
 

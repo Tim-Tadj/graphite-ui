@@ -51,6 +51,9 @@ impl TreeRow {
         self.cells.push(cell.into());
         self
     }
+    pub(super) fn copy_cells(&self) -> impl Iterator<Item = String> + '_ {
+        self.cells.iter().map(Cell::copy_text)
+    }
 }
 
 pub(super) type RenderRow<K> = Rc<dyn Fn(&K, &mut Window, &mut App) -> TreeRow>;

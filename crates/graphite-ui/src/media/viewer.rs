@@ -273,6 +273,7 @@ impl RenderOnce for ImageViewer {
             .bg(p.sunken)
             .role(Role::Image)
             .track_focus(&focus)
+            .focus_visible(crate::button::focus_ring)
             .cursor(if dragging {
                 CursorStyle::ClosedHand
             } else {

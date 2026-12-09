@@ -240,7 +240,7 @@ impl GalleryPage {
             )
             .child(
                 ui::panel_toolbar().child(
-                    Toolbar::new("layer-tools")
+                    Toolbar::new("layer-tools", "Layer tools")
                         .child(IconButton::new("tool-add", Glyph::Add, "New layer").small())
                         .child(IconButton::new("tool-copy", Glyph::Copy, "Duplicate").small())
                         .child(
@@ -295,7 +295,7 @@ impl GalleryPage {
                             .border_color(p.border)
                             .bg(p.surface)
                             .child(
-                                Toolbar::new("viewport-tools")
+                                Toolbar::new("viewport-tools", "Viewport tools")
                                     .children(TOOLS.iter().enumerate().map(
                                         |(index, (glyph, label))| {
                                             let pick = pick.clone();

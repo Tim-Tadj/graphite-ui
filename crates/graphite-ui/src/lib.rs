@@ -1,11 +1,15 @@
 //! A component library on GPUI Kit. Pages compose these and never set raw
 //! colours, font sizes, radii or control heights themselves.
+mod breakpoint;
 mod button;
 mod choice;
+mod clipboard;
 mod command;
 mod command_button;
 mod commands;
+mod desktop;
 mod display;
+mod drop;
 mod expansion;
 mod field;
 mod form;
@@ -18,9 +22,11 @@ mod list;
 mod log;
 mod media;
 mod menu;
+pub mod motion;
 mod number;
 mod overlay;
 mod panel;
+mod paths;
 #[cfg(feature = "phosphor")]
 mod phosphor;
 #[cfg(feature = "phosphor-bold")]
@@ -39,6 +45,7 @@ mod section;
 mod selection;
 mod shell;
 mod shortcuts;
+mod sidebar;
 mod split;
 mod status;
 pub mod strings;
@@ -49,15 +56,20 @@ pub mod theme;
 mod title_bar;
 mod toolbar;
 mod tree;
+mod virtual_list;
 
+pub use breakpoint::Breakpoint;
 pub use button::{Button, IconButton, Variant};
 pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
+pub use clipboard::{COPY, tsv};
 pub use command::{CommandPalette, PaletteCommand};
 pub use commands::{
     COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, RunCommand, ToggleRibbon,
     command_scope,
 };
+pub use desktop::{add_recent_document, has_native_menus, set_native_menus};
 pub use display::{KeyValue, Stat, kbd, skeleton, skeleton_line};
+pub use drop::{DropState, DropZone, FileDrop};
 pub use expansion::Expansion;
 pub use field::{
     ComboboxChange, ComboboxModel, DateField, PathField, SelectChange, SelectModel, checkbox,
@@ -88,6 +100,7 @@ pub use panel::{
     ActionBar, PageBar, PanelHeader, StatusBar, is_compact, page, panel, panel_body, panel_toolbar,
     workspace,
 };
+pub use paths::{FileTypes, PickKind, PickOptions, pick_path};
 #[cfg(feature = "phosphor")]
 pub use phosphor::Phosphor;
 #[cfg(feature = "phosphor-bold")]
@@ -106,7 +119,8 @@ pub use section::{Accordion, Section};
 pub use selection::{RowSelection, Selection};
 pub use shell::{AppState, DockPlacement, Region, Shell, ShellEvent, ShellPanel, WindowState};
 pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
-pub use split::{SplitSizes, split};
+pub use sidebar::{Sidebar, SidebarGroup, SidebarItem};
+pub use split::{Pane, PaneGroup, SplitSizes, split};
 pub use status::{Badge, Banner, count_badge, progress_bar, spinner, tag, tone_glyph, tone_icon};
 pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRow, TableState};
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
@@ -115,6 +129,7 @@ pub use theme::Tone;
 pub use title_bar::{MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
+pub use virtual_list::{VirtualListState, VirtualRow};
 
 pub use gpui_kit;
 pub use gpui_kit::base::CheckboxState;

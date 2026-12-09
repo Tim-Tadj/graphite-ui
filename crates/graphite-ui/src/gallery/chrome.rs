@@ -385,7 +385,7 @@ impl GalleryPage {
             .map(|(_, name)| name)
             .collect::<Vec<_>>()
             .join(" · ");
-        let toolbar = Toolbar::new("chrome-tools")
+        let toolbar = Toolbar::new("chrome-tools", "Drawing tools")
             .command("file.save", window, cx)
             .command("edit.copy", window, cx)
             .separator()

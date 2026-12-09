@@ -13,6 +13,26 @@ cargo test --locked --workspace --all-targets --all-features
 ./scripts/check-docs.ps1
 ```
 
+## Accessibility check
+
+`cargo test -p graphite-ui --lib --features gallery a11y` draws every gallery
+page and overlay in a headless window and reads Kit's `ElementSnapshot` of each
+observed element. It fails for an operable role (button, input, tab, menu item,
+progress, toolbar and so on) with an empty accessible name, and for a focusable
+element with no role. The failure lists the page or overlay and the element path.
+
+Fix a failure where the control is built: pass a name (`Toolbar::new`,
+`progress_bar`, `NumberField::new`, `.aria_label` on a Kit input), or set the
+role on the frame. Parts of Kit that offer no hook are listed with a reason in
+`KIT_GAPS` in `gallery/a11y.rs`; never add an entry for a control of this crate,
+and delete an entry when Kit gains the hook. The snapshot sees only elements
+that register for observation, so a bare `div` with a click handler is not
+checked: build controls from Kit or `button`, `row` and `choice`, which are.
+
+The test needs `gpui-base` and `gpui-component` with `test-support` as
+dev-dependencies: Kit's own `test-support` feature does not resolve with the
+locked `taffy`.
+
 The GPU parity test, which compares the wgpu renderer with the CPU one, needs a
 hardware adapter and is `#[ignore]`d: run it with
 `cargo test --locked -p graphite-ui-3d --lib -- --ignored the_gpu_draws_what_the_cpu_draws`.
@@ -24,7 +44,7 @@ The scripts need Windows and PowerShell; they drive real windows.
 | Script | Does |
 | --- | --- |
 | `scripts/check-docs.ps1` | Fails on a document over its line limit, a broken link or image, a gallery page or overlay without screenshots, and a component or 3D export that the catalogue or `llms.txt` does not name |
-| `scripts/check-a11y.ps1` | Opens every gallery page and overlay in a debug build with a UI Automation client attached and fails if any panics, such as on a duplicate accessibility node id; `-SettleSeconds` waits longer per window |
+| `scripts/check-a11y.ps1` | Opens every gallery page and overlay in a debug build with a UI Automation client attached and fails if any panics, such as on a duplicate accessibility node id (roles and names are the cargo test above); `-SettleSeconds` waits longer per window |
 | `scripts/capture-gallery.ps1` | Renders every gallery page, overlay and the 3D example in the light and dark theme into `docs/images`; `-Only tables, overlay-menu, viewport` limits it, `-Size` sets the window size. The window is parked off screen and read with `PrintWindow`, so the mouse and keyboard stay free |
 | `scripts/phosphor.ps1` | Vendors one Phosphor weight from a checkout of upstream and regenerates its icon enum |
 
