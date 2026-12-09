@@ -32,43 +32,57 @@ impl fmt::Display for KeymapIssue {
     }
 }
 
-/// Shortcut overrides by command id; a command not listed keeps the shortcut
-/// it was defined with, and one listed with no keys is unbound.
+/// Shortcut overrides by command id: each lists one or more bindings, the
+/// first the primary. A command not listed keeps the shortcuts it was defined
+/// with, and one listed with none is unbound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Keymap(BTreeMap<SharedString, SharedString>);
+pub struct Keymap(BTreeMap<SharedString, Vec<SharedString>>);
 
 impl Keymap {
     pub fn new() -> Self {
         Self::default()
     }
     /// Binds `id` to `keys` in keystroke syntax, such as `ctrl-shift-s`;
-    /// separate the strokes of a chord with spaces.
-    pub fn bind(mut self, id: impl Into<SharedString>, keys: impl Into<SharedString>) -> Self {
-        self.0.insert(id.into(), keys.into());
+    /// separate the strokes of a chord with spaces and several bindings with
+    /// commas (`ctrl-y, ctrl-shift-z`), the first being the primary.
+    pub fn bind(self, id: impl Into<SharedString>, keys: impl AsRef<str>) -> Self {
+        self.bind_all(id, split_bindings(keys.as_ref()))
+    }
+    /// Binds `id` to each of `keys`, the first being the primary; none leaves
+    /// it unbound.
+    pub fn bind_all<S: Into<SharedString>>(
+        mut self,
+        id: impl Into<SharedString>,
+        keys: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let keys = keys.into_iter().map(Into::into);
+        self.0
+            .insert(id.into(), keys.filter(|keys| !keys.is_empty()).collect());
         self
     }
     /// Leaves `id` with no shortcut.
     pub fn unbind(self, id: impl Into<SharedString>) -> Self {
-        self.bind(id, "")
+        self.bind_all(id, Vec::<SharedString>::new())
     }
     /// Drops the override of `id`, so it keeps its default.
     pub fn reset(mut self, id: &str) -> Self {
         self.0.remove(id);
         self
     }
-    /// `None` when `id` is not overridden, `Some("")` when it is unbound.
-    pub fn get(&self, id: &str) -> Option<&str> {
-        self.0.get(id).map(|keys| &**keys)
+    /// `None` when `id` is not overridden, an empty slice when it is unbound.
+    pub fn get(&self, id: &str) -> Option<&[SharedString]> {
+        self.0.get(id).map(Vec::as_slice)
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(id, keys)| (&**id, &**keys))
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[SharedString])> {
+        self.0.iter().map(|(id, keys)| (&**id, keys.as_slice()))
     }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Reads `id = keys` lines; blank lines and `#` comments are skipped.
-    /// Lines it cannot read come back as issues.
+    /// Reads `id = keys` lines, where `keys` is one binding or several
+    /// separated by commas; blank lines and `#` comments are skipped. Lines it
+    /// cannot read come back as issues.
     pub fn parse(text: &str) -> (Self, Vec<KeymapIssue>) {
         let (mut map, mut issues) = (Self::new(), Vec::new());
         for line in text.lines().map(str::trim) {
@@ -76,7 +90,7 @@ impl Keymap {
                 continue;
             }
             match line.split_once('=').filter(|(id, _)| !id.trim().is_empty()) {
-                Some((id, keys)) => map = map.bind(id.trim().to_owned(), keys.trim().to_owned()),
+                Some((id, keys)) => map = map.bind(id.trim().to_owned(), keys),
                 None => issues.push(KeymapIssue::Line(line.to_owned().into())),
             }
         }
@@ -86,9 +100,37 @@ impl Keymap {
     pub fn to_text(&self) -> String {
         self.0
             .iter()
-            .map(|(id, keys)| format!("{id} = {keys}\n"))
+            .map(|(id, keys)| {
+                format!(
+                    "{id} = {}
+",
+                    keys.join(", ")
+                )
+            })
             .collect()
     }
+}
+
+/// The bindings in `keys`, split at the commas that follow a stroke; a comma
+/// that is itself the key (`ctrl-,`) stays.
+pub(crate) fn split_bindings(keys: &str) -> Vec<SharedString> {
+    let (mut bindings, mut chord) = (Vec::new(), Vec::new());
+    for token in keys.split_whitespace() {
+        let ends = token.len() > 1 && token.ends_with(',') && !token.ends_with("-,");
+        chord.push(if ends {
+            &token[..token.len() - 1]
+        } else {
+            token
+        });
+        if ends {
+            bindings.push(chord.join(" ").into());
+            chord.clear();
+        }
+    }
+    if !chord.is_empty() {
+        bindings.push(chord.join(" ").into());
+    }
+    bindings
 }
 
 fn host() -> OperatingSystem {
@@ -128,13 +170,44 @@ mod tests {
 
     #[test]
     fn a_keymap_survives_its_text_and_reports_bad_lines() {
-        let source = "# mine\nfile.save = ctrl-shift-s\nview.grid =\nnonsense\n= f1\n";
+        let source = "# mine
+file.save = ctrl-shift-s
+view.grid =
+nonsense
+= f1
+                      edit.redo = ctrl-y, ctrl-shift-z
+view.pan = ctrl-k ctrl-s, f5, ctrl-,
+";
         let (map, issues) = Keymap::parse(source);
-        assert_eq!(map.get("file.save"), Some("ctrl-shift-s"));
-        assert_eq!(map.get("view.grid"), Some(""));
-        assert_eq!(map.get("edit.copy"), None);
+        for (id, expected) in [
+            ("file.save", Some(vec!["ctrl-shift-s"])),
+            ("view.grid", Some(vec![])),
+            ("edit.copy", None),
+            ("edit.redo", Some(vec!["ctrl-y", "ctrl-shift-z"])),
+            ("view.pan", Some(vec!["ctrl-k ctrl-s", "f5", "ctrl-,"])),
+        ] {
+            let found = map
+                .get(id)
+                .map(|k| k.iter().map(|k| &**k).collect::<Vec<_>>());
+            assert_eq!(found, expected, "{id}");
+        }
         assert_eq!(issues.len(), 2);
         assert_eq!(Keymap::parse(&map.to_text()), (map, vec![]));
+    }
+
+    #[test]
+    fn bindings_split_at_commas_that_follow_a_stroke() {
+        for (text, expected) in [
+            ("", vec![]),
+            ("ctrl-s", vec!["ctrl-s"]),
+            ("ctrl-y, ctrl-shift-z", vec!["ctrl-y", "ctrl-shift-z"]),
+            ("ctrl-k ctrl-s, f5,", vec!["ctrl-k ctrl-s", "f5"]),
+            ("ctrl-,", vec!["ctrl-,"]),
+            ("ctrl-,, f5", vec!["ctrl-,", "f5"]),
+            (",", vec![","]),
+        ] {
+            assert_eq!(split_bindings(text), expected, "{text}");
+        }
     }
 
     #[test]
