@@ -1,15 +1,20 @@
-use crate::drawing::Drawing;
+use crate::drawing::{Drawing, Painter};
+use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
 use crate::geom::WorldRect;
-use crate::item::{ItemId, Part};
-use crate::layer::{LayerId, LayerProps};
+use crate::grid::{GridLayer, GridStyle};
+use crate::item::{HandleCursor, Item, ItemId, ItemState, PaintCx, Part, box_handles};
+use crate::layer::{LayerId, LayerProps, Placement};
 use crate::plan::LayerEntry;
-use glam::DVec2;
+use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui_view::{
-    Containment, ModifierPolicy, NearestPick, PickCandidate, PickPolicy, SelectOp, SelectionOps,
-    SelectionPolicy, View2d, ViewQueries, ViewSpace,
+    Action, ActionParams, Binding, Containment, InputBindings, ModifierPolicy, Modifiers,
+    NearestPick, Nudge, Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy,
+    SnapKind, SnapQuery, Snapped, Snapping, TriggerKind, View2d, ViewQueries, ViewSpace, nice_step,
 };
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The canvas's [`ViewSpace`]: tools, controllers and pick policies written
 /// for it work on any canvas.
@@ -53,6 +58,15 @@ pub enum CanvasEvent {
     },
     SelectionChanged,
     ViewChanged(View2d),
+    /// Enter, or a binding, asked to act on an item.
+    Activated(Pick),
+    /// The canvas applied an edit to its layers (and history).
+    Edited(EditRequest),
+    /// An edit for the application to make: duplicates, deletes, and every
+    /// edit while `CanvasOptions::apply_edits` is off.
+    EditRequested(EditRequest),
+    /// The point tool picked a world point, snapped.
+    PointPicked(DVec2),
     /// An action the bindings produced that the canvas does not handle, such
     /// as an application's own.
     Action(Cow<'static, str>),
@@ -121,8 +135,17 @@ impl ViewConstraint for ViewLimits {
     }
 }
 
-/// What tools act on: the layers, the view, the selection and the overlay.
-/// It is the context of [`Space2d`].
+/// An item drawn natively above the tiles while a gesture edits it.
+pub(crate) struct Lifted {
+    pub key: ItemKey,
+    pub drawing: Arc<Drawing>,
+    /// World bounds where it was lifted from.
+    pub bounds: WorldRect,
+    pub transform: DAffine2,
+}
+
+/// What tools act on: the layers, the view, the selection, the overlay,
+/// snapping and the items a gesture lifts. It is the context of [`Space2d`].
 pub struct CanvasState {
     pub(crate) layers: Vec<LayerEntry>,
     pub(crate) view: View2d,
@@ -135,12 +158,40 @@ pub struct CanvasState {
     pub pick_policy: Box<dyn PickPolicy<Space2d>>,
     pub selection_policy: Box<dyn SelectionPolicy>,
     pub containment: Containment,
+    pub decorations: Box<dyn Decorations>,
     /// Something tools changed needs a repaint.
     pub(crate) dirty: bool,
+    pub(crate) bindings: InputBindings,
+    pub(crate) nudge: (Nudge, f64),
+    /// Actions tools asked the view to run.
+    pub(crate) actions: Vec<Action>,
+    pub(crate) requests: Vec<EditRequest>,
+    pub(crate) fit_request: Option<WorldRect>,
+    pub(crate) lifted: Vec<Lifted>,
+    /// Selected or hovered items that paint their own state, drawn above the tiles.
+    pub(crate) stateful: Vec<(Lifted, ItemState)>,
+    /// Lifted items, sorted per layer, left out of tiles.
+    pub(crate) hidden: HashMap<LayerId, Vec<ItemId>>,
+    /// World areas whose tiles must be drawn again.
+    pub(crate) stale: Vec<WorldRect>,
+    pub(crate) snapping: Snapping<Space2d>,
+    /// Snapping is on (`view.toggle_snap`).
+    pub snap_enabled: bool,
+    /// A key bound to `view.snap_off` is held.
+    pub(crate) snap_held: bool,
+    pub(crate) snap_anchor: Option<DVec2>,
+    /// Pixels within which a snap holds.
+    pub snap_radius: f64,
+    pub(crate) hover: Option<Pick>,
+    pub(crate) cursor: Option<HandleCursor>,
 }
 
 impl Default for CanvasState {
     fn default() -> Self {
+        let snapping = Snapping {
+            providers: crate::snapping::default_providers(),
+            ..Snapping::default()
+        };
         Self {
             layers: Vec::new(),
             view: View2d::default(),
@@ -152,7 +203,24 @@ impl Default for CanvasState {
             pick_policy: Box::new(NearestPick::default()),
             selection_policy: Box::new(ModifierPolicy::default()),
             containment: Containment::Directional,
+            decorations: Box::new(Outlines),
             dirty: false,
+            bindings: InputBindings::default(),
+            nudge: (Nudge::default(), 10.),
+            actions: Vec::new(),
+            requests: Vec::new(),
+            fit_request: None,
+            lifted: Vec::new(),
+            stateful: Vec::new(),
+            hidden: HashMap::new(),
+            stale: Vec::new(),
+            snapping,
+            snap_enabled: true,
+            snap_held: false,
+            snap_anchor: None,
+            snap_radius: 8.,
+            hover: None,
+            cursor: None,
         }
     }
 }
@@ -263,8 +331,372 @@ impl CanvasState {
             .map(|e| e.layer.bounds())
             .fold(WorldRect::EMPTY, WorldRect::union)
     }
-    pub(crate) fn item_bounds(&self, key: ItemKey) -> Option<WorldRect> {
+    pub fn item_bounds(&self, key: ItemKey) -> Option<WorldRect> {
         self.layer(key.0)?.layer.item_bounds(key.1)
+    }
+    /// An item and its placement, when its layer gives them.
+    pub fn item(&self, key: ItemKey) -> Option<(Arc<dyn Item>, Placement)> {
+        self.layer(key.0)?.layer.item(key.1)
+    }
+    /// Whether an item can be edited: its layer is visible, pickable and unlocked.
+    pub fn is_editable(&self, key: ItemKey) -> bool {
+        self.layer(key.0).is_some_and(|e| selectable(&e.props))
+    }
+    pub fn hover(&self) -> Option<Pick> {
+        self.hover
+    }
+    /// The world area the canvas shows.
+    pub fn visible(&self) -> WorldRect {
+        let s = self.size;
+        let corners = [DVec2::ZERO, DVec2::new(s.x, 0.), s, DVec2::new(0., s.y)];
+        WorldRect::from_points(corners.map(|c| self.to_world(c)))
+    }
+    pub fn units_per_pixel(&self) -> f64 {
+        1. / self.view.scale.max(f64::MIN_POSITIVE)
+    }
+
+    /// The binding a drag with `button` and `modifiers` would start, by the
+    /// preset's bindings and the keys held.
+    pub fn binding(&self, kind: TriggerKind, modifiers: Modifiers) -> Option<&Binding> {
+        self.bindings.find(&kind, modifiers, &self.held)
+    }
+    /// Asks the view to run an action after the tool returns, as a binding would.
+    pub fn run_action(
+        &mut self,
+        id: impl Into<Cow<'static, str>>,
+        phase: Phase,
+        position: DVec2,
+        delta: DVec2,
+        amount: f64,
+    ) {
+        self.actions.push(Action {
+            id: id.into(),
+            phase,
+            delta,
+            amount,
+            position,
+            modifiers: Modifiers::NONE,
+            device: None,
+            params: ActionParams::default(),
+        });
+        self.dirty = true;
+    }
+    /// Asks the view to ease to show a world rectangle whole.
+    pub fn request_fit(&mut self, rect: WorldRect) {
+        self.fit_request = Some(rect);
+        self.dirty = true;
+    }
+    /// Hands an edit to the view, which applies it or reports it.
+    pub fn request_edit(&mut self, request: EditRequest) {
+        self.requests.push(request);
+        self.dirty = true;
+    }
+    pub fn set_cursor(&mut self, cursor: Option<HandleCursor>) {
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            self.dirty = true;
+        }
+    }
+
+    /// Lifts items out of their tiles into the native overlay, where they
+    /// follow `set_lift_transform`; their tiles are drawn again without them.
+    pub fn lift(&mut self, keys: &[ItemKey]) {
+        self.drop_lift();
+        for &key in keys {
+            let Some(entry) = self.layer(key.0) else {
+                continue;
+            };
+            let cx = PaintCx {
+                lod: 0,
+                state: self.state_of(key),
+            };
+            let (Some(drawing), Some(bounds)) = (
+                entry.layer.item_drawing(key.1, &cx),
+                entry.layer.item_bounds(key.1),
+            ) else {
+                continue;
+            };
+            self.lifted.push(Lifted {
+                key,
+                drawing,
+                bounds,
+                transform: DAffine2::IDENTITY,
+            });
+        }
+        self.sync_hidden();
+    }
+    /// The world transform the lifted items are drawn with.
+    pub fn set_lift_transform(&mut self, transform: DAffine2) {
+        for lifted in &mut self.lifted {
+            lifted.transform = transform;
+        }
+        self.dirty = true;
+    }
+    /// Draws a lifted item as `item` placed by `placement` instead, as a
+    /// handle drag previews its result.
+    pub fn set_lifted_item(&mut self, key: ItemKey, item: &dyn Item, placement: Placement) {
+        let Some(lifted) = self.lifted.iter_mut().find(|l| l.key == key) else {
+            return;
+        };
+        let mut painter = Painter::new();
+        painter.push_transform(placement.transform);
+        item.paint(&mut painter, &PaintCx::default());
+        lifted.drawing = Arc::new(painter.finish());
+        lifted.transform = DAffine2::IDENTITY;
+        self.dirty = true;
+    }
+    pub fn lifted(&self) -> Vec<ItemKey> {
+        self.lifted.iter().map(|l| l.key).collect()
+    }
+    /// Returns lifted items to their tiles.
+    pub fn drop_lift(&mut self) {
+        if self.lifted.is_empty() {
+            return;
+        }
+        self.lifted.clear();
+        self.sync_hidden();
+    }
+    /// Lifts the selected and hovered items that paint their own state,
+    /// drawn in that state; others return to their tiles.
+    pub(crate) fn sync_stateful(&mut self) {
+        let mut keys: Vec<ItemKey> = self.selection.rows().iter().copied().collect();
+        keys.extend(self.hover.map(|h| h.key()));
+        keys.retain(|k| self.item(*k).is_some_and(|(item, _)| item.paints_state()));
+        keys.sort_unstable();
+        keys.dedup();
+        let wanted: Vec<(ItemKey, ItemState)> =
+            keys.iter().map(|k| (*k, self.state_of(*k))).collect();
+        let current: Vec<(ItemKey, ItemState)> =
+            self.stateful.iter().map(|(l, s)| (l.key, *s)).collect();
+        if wanted == current {
+            return;
+        }
+        self.stateful = wanted
+            .into_iter()
+            .filter_map(|(key, state)| {
+                let entry = self.layer(key.0)?;
+                let cx = PaintCx { lod: 0, state };
+                let lifted = Lifted {
+                    key,
+                    drawing: entry.layer.item_drawing(key.1, &cx)?,
+                    bounds: entry.layer.item_bounds(key.1)?,
+                    transform: DAffine2::IDENTITY,
+                };
+                Some((lifted, state))
+            })
+            .collect();
+        self.sync_hidden();
+    }
+    fn sync_hidden(&mut self) {
+        let mut hidden: HashMap<LayerId, Vec<ItemId>> = HashMap::new();
+        for lifted in self
+            .lifted
+            .iter()
+            .chain(self.stateful.iter().map(|(l, _)| l))
+        {
+            hidden.entry(lifted.key.0).or_default().push(lifted.key.1);
+        }
+        hidden.values_mut().for_each(|ids| {
+            ids.sort_unstable();
+            ids.dedup();
+        });
+        let changed = self
+            .hidden
+            .iter()
+            .chain(&hidden)
+            .flat_map(|(layer, ids)| ids.iter().map(move |id| (*layer, *id)))
+            .filter(|key| {
+                self.contains_hidden(&hidden, *key) != self.contains_hidden(&self.hidden, *key)
+            })
+            .filter_map(|key| self.item_bounds(key))
+            .fold(WorldRect::EMPTY, WorldRect::union);
+        if !changed.is_empty() {
+            self.stale.push(changed);
+        }
+        self.hidden = hidden;
+        self.dirty = true;
+    }
+    fn contains_hidden(&self, map: &HashMap<LayerId, Vec<ItemId>>, key: ItemKey) -> bool {
+        map.get(&key.0)
+            .is_some_and(|ids| ids.binary_search(&key.1).is_ok())
+    }
+    pub(crate) fn state_of(&self, key: ItemKey) -> ItemState {
+        ItemState::new(
+            self.selection.contains(key),
+            self.hover.is_some_and(|h| h.key() == key),
+        )
+    }
+
+    /// Handles of the selection: the one item's own, else a box around it.
+    pub fn handles(&self) -> Vec<HandleSpot> {
+        let rows = self.selection.rows();
+        let editable: Vec<ItemKey> = rows
+            .iter()
+            .copied()
+            .filter(|k| self.is_editable(*k))
+            .collect();
+        if editable.len() != rows.len() || editable.is_empty() {
+            return Vec::new();
+        }
+        if let [key] = editable[..]
+            && let Some((item, placement)) = self.item(key)
+        {
+            let own = item.handles();
+            if !own.is_empty() {
+                return own
+                    .into_iter()
+                    .map(|mut handle| {
+                        handle.at = placement.transform.transform_point2(handle.at);
+                        handle.anchor = handle
+                            .anchor
+                            .map(|a| placement.transform.transform_point2(a));
+                        HandleSpot {
+                            item: Some(key),
+                            handle,
+                        }
+                    })
+                    .collect();
+            }
+        }
+        match self.selection_box() {
+            Some(rect) if rect.size().min_element() > 0. => box_handles(&rect)
+                .into_iter()
+                .map(|handle| HandleSpot { item: None, handle })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    /// The box shown around a selection of several items, or of one without handles.
+    pub fn selection_box(&self) -> Option<WorldRect> {
+        let rows = self.selection.rows();
+        if let [key] = rows.iter().copied().collect::<Vec<_>>()[..]
+            && self
+                .item(key)
+                .is_some_and(|(item, _)| !item.handles().is_empty())
+        {
+            return None;
+        }
+        let rect = rows
+            .iter()
+            .filter_map(|key| self.item_bounds(*key))
+            .fold(WorldRect::EMPTY, WorldRect::union);
+        (!rect.is_empty()).then_some(rect)
+    }
+    /// The handle under a point of the canvas; handles hit before items.
+    pub fn handle_at(&self, screen: DVec2) -> Option<HandleSpot> {
+        let reach = self.decorations.handle_size() / 2. + 2.;
+        self.handles()
+            .into_iter()
+            .map(|spot| (self.to_screen(spot.handle.at).distance(screen), spot))
+            .filter(|(d, _)| *d <= reach * std::f64::consts::SQRT_2)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, spot)| spot)
+    }
+    pub(crate) fn decoration_cx(&self) -> DecorationCx {
+        let plain = |key: &ItemKey| {
+            !self.item(*key).is_some_and(|(item, _)| item.paints_state())
+                && !self.lifted.iter().any(|l| l.key == *key)
+        };
+        let idle = self.lifted.is_empty();
+        DecorationCx {
+            selected: self
+                .selection
+                .rows()
+                .iter()
+                .filter(|k| plain(k))
+                .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
+                .collect(),
+            hovered: self
+                .hover
+                .map(|h| h.key())
+                .filter(|k| !self.selection.contains(*k) && plain(k))
+                .and_then(|k| Some((k, self.item_bounds(k)?))),
+            selection_box: self
+                .selection_box()
+                .filter(|_| idle && self.selection.len() > 1),
+            handles: if idle { self.handles() } else { Vec::new() },
+        }
+    }
+
+    /// Whether snapping applies now: on, and not suspended by a held key.
+    pub fn snapping_active(&self) -> bool {
+        self.snap_enabled && !self.snap_held
+    }
+    /// Lets the snap providers gather targets for a gesture, with an anchor
+    /// for angle snapping; call after lifting what moves.
+    pub fn prepare_snapping(&mut self, anchor: Option<DVec2>) {
+        self.snap_anchor = anchor;
+        let mut snapping = std::mem::take(&mut self.snapping);
+        snapping.prepare(self);
+        self.snapping = snapping;
+    }
+    pub fn snap_anchor(&self) -> Option<DVec2> {
+        self.snap_anchor
+    }
+    /// Snaps world points that move together; nothing moves while snapping is off.
+    pub fn snap(&self, points: Vec<DVec2>, kinds: Vec<SnapKind>) -> Snapped<DVec2> {
+        let query = SnapQuery {
+            points,
+            radius: self.snap_radius,
+            units_per_pixel: self.units_per_pixel(),
+            kinds,
+        };
+        if !self.snapping_active() || query.points.is_empty() {
+            return Snapped {
+                offset: DVec2::ZERO,
+                used: vec![None; 2],
+            };
+        }
+        self.snapping.snap(&query)
+    }
+    /// Editable items near the view and not lifted, with world bounds, nearest the centre first.
+    pub fn snap_targets(&self, max: usize) -> Vec<(ItemKey, WorldRect)> {
+        let visible = self.visible();
+        let mut found = Vec::new();
+        for entry in self.layers.iter().filter(|e| e.props.visible) {
+            let mut ids = Vec::new();
+            entry.layer.region(visible, Containment::Touching, &mut ids);
+            for id in ids {
+                let key = (entry.id, id);
+                if self.contains_hidden(&self.hidden, key) {
+                    continue;
+                }
+                if let Some(bounds) = entry.layer.item_bounds(id) {
+                    found.push((key, bounds));
+                }
+            }
+        }
+        let centre = self.view.center;
+        found.sort_by(|a, b| a.1.distance(centre).total_cmp(&b.1.distance(centre)));
+        found.truncate(max);
+        found
+    }
+    /// The step of the first visible `GridLayer`, in world units at this zoom.
+    pub fn grid_step(&self) -> Option<f64> {
+        let style: &GridStyle = self
+            .layers
+            .iter()
+            .filter(|e| e.props.visible)
+            .find_map(|e| {
+                (e.layer.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<GridLayer>()
+                    .map(|g| &g.style)
+            })?;
+        Some(nice_step(
+            style.spacing / self.view.scale.max(f64::MIN_POSITIVE),
+        ))
+    }
+    /// A world offset for one nudge towards screen direction `dir`.
+    pub fn nudge_offset(&self, dir: DVec2, far: bool) -> DVec2 {
+        let (nudge, times) = self.nudge;
+        let grid = match nudge {
+            Nudge::Grid => self.grid_step(),
+            Nudge::GridWhenSnapping if self.snapping_active() => self.grid_step(),
+            _ => None,
+        };
+        let step = grid.unwrap_or_else(|| self.units_per_pixel());
+        let flip = if self.view.y_up { -1. } else { 1. };
+        DVec2::new(dir.x, dir.y * flip) * step * if far { times } else { 1. }
     }
 }
 

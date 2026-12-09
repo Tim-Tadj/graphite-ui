@@ -2,7 +2,9 @@
 //! from cached raster tiles off the UI thread, with GPUI-native layers,
 //! labels and an interactive layer on top. Navigation, tools, selection and
 //! picking come from `graphite-ui-view`; every behaviour is replaceable.
+mod commands;
 mod drawing;
+mod edit;
 mod geom;
 mod grid;
 mod item;
@@ -11,18 +13,24 @@ mod native;
 mod paint;
 mod plan;
 mod raster;
+mod snapping;
 mod state;
 mod text;
 mod tiles;
 mod tools;
 mod view;
 
+pub use commands::{commands, ids, presets};
 pub use drawing::{Drawing, Painter};
+pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
 pub use geom::WorldRect;
 pub use grid::{GridKind, GridLayer, GridStyle};
-pub use item::{Ellipse, Hit, Item, ItemId, Label, PaintCx, Part, PathShape, Polyline, Rect};
+pub use item::{
+    Ellipse, Handle, HandleCursor, HandleKind, Hit, Item, ItemId, ItemState, Label, PaintCx, Part,
+    PathShape, Polyline, Proposal, Rect, VERTEX_PART,
+};
 pub use layer::{
-    CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, LayerCache,
+    CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
     LayerHit, LayerId, LayerProps, Placement,
 };
 pub use paint::{
@@ -30,10 +38,14 @@ pub use paint::{
 };
 pub use plan::{CanvasStats, LayerEntry};
 pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
+pub use snapping::{
+    ANGLE, AngleSnap, EDGE, EdgeSnap, GridSnap2d, PointSnap, SPACING, SpacingSnap,
+    default_providers,
+};
 pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 pub use text::{FontBytes, ShapedText, SystemText, TextEngine};
 pub use tiles::TileKey;
-pub use tools::SelectTool;
+pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};
 pub use view::{CanvasOptions, CanvasPane, CanvasView};
 
 pub use glam;

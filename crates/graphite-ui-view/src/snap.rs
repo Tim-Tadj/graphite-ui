@@ -94,6 +94,8 @@ impl<P> SnapQuery<P> {
 
 /// Offers snaps for a query: grid, geometry, guides, the application's own.
 pub trait SnapProvider<S: ViewSpace> {
+    /// Called as a gesture starts, to gather what it snaps to from the view.
+    fn prepare(&mut self, _cx: &S::Cx) {}
     fn snaps(&self, query: &SnapQuery<S::Point>, out: &mut Vec<Snap<S::Point>>);
 }
 
@@ -215,6 +217,10 @@ impl<S: ViewSpace> Snapping<S>
 where
     S::Point: SnapPoint,
 {
+    /// Lets every provider gather what the coming gesture snaps to.
+    pub fn prepare(&mut self, cx: &S::Cx) {
+        self.providers.iter_mut().for_each(|p| p.prepare(cx));
+    }
     /// The move for `query`; nothing moves while suspended. Panics on a query
     /// with no points.
     pub fn snap(&self, query: &SnapQuery<S::Point>) -> Snapped<S::Point> {

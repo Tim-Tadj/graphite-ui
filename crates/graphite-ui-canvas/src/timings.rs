@@ -102,6 +102,7 @@ fn run(pixel_labels: bool) {
             lod: &lod,
             label_min_scale: 0.,
             pointer: None,
+            hidden: &Default::default(),
         });
         (ms(start), made)
     };
@@ -146,6 +147,7 @@ fn run(pixel_labels: bool) {
                 lod: &lod,
                 texts_only: false,
                 max_texts: usize::MAX,
+                hidden: &[],
             };
             state.layers[0].layer.draw(&query, &mut sink);
             RasterJob {
@@ -299,6 +301,7 @@ fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
                 lod: &lod,
                 texts_only: false,
                 max_texts: usize::MAX,
+                hidden: &[],
             },
             &mut sink,
         );

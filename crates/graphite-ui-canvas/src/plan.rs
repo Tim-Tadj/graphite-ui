@@ -1,5 +1,6 @@
 use crate::drawing::{Drawing, is_level};
 use crate::geom::WorldRect;
+use crate::item::ItemId;
 use crate::layer::{CanvasLayer, DrawQuery, DrawSink, LayerCache, LayerId, LayerProps};
 use crate::paint::{Align, Baseline, Paint};
 use crate::tiles::{Revisions, TileGrid, TileKey};
@@ -35,6 +36,8 @@ pub struct CanvasStats {
     /// item across two tiles counts twice), and items left out as too small.
     pub items_drawn: usize,
     pub items_dropped: usize,
+    /// Pixel-sized text left out of the last tiles started, where it would crowd.
+    pub tile_labels_thinned: usize,
     pub labels_drawn: usize,
     /// Left out by collision or the label cap.
     pub labels_culled: usize,
@@ -171,6 +174,14 @@ pub(crate) struct PlanInput<'a> {
     /// Below this view scale, labels are hidden.
     pub label_min_scale: f64,
     pub pointer: Option<DVec2>,
+    /// Items lifted out of their layers, sorted per layer.
+    pub hidden: &'a HashMap<LayerId, Vec<ItemId>>,
+}
+
+impl PlanInput<'_> {
+    fn hidden(&self, layer: LayerId) -> &[ItemId] {
+        self.hidden.get(&layer).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Plans a frame: tiles wanted per tile set, native drawings and labels. Pure.
@@ -219,6 +230,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                 lod: input.lod,
                 texts_only: false,
                 max_texts: usize::MAX,
+                hidden: input.hidden(entry.id),
             };
             entry.layer.draw(&query, &mut sink);
             bands.push(Band::Native {
@@ -246,6 +258,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                 lod: input.lod,
                 texts_only: true,
                 max_texts: input.lod.max_labels.saturating_mul(4),
+                hidden: input.hidden(input.layers[layer].id),
             };
             input.layers[layer].layer.draw(&query, &mut sink);
             stats.labels_culled += sink.over_limit;

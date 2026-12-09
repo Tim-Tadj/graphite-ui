@@ -1,36 +1,42 @@
 //! The canvas entity: layers, view and input; it plans frames, keeps tiles
 //! rasterising off the UI thread and paints tiles, native layers, labels
 //! and the interactive layer.
-use crate::drawing::Drawing;
+use crate::commands::{ids, presets};
+use crate::drawing::{Drawing, Painter};
+use crate::edit::{Decorations, EditKind, EditRequest};
 use crate::geom::WorldRect;
-use crate::layer::{CanvasLayer, DrawQuery, DrawSink, LayerCache, LayerId, LayerProps};
+use crate::item::HandleCursor;
+use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps};
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Paint, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 use crate::tiles::{Revisions, TileGrid, TileKey};
-use crate::tools::SelectTool;
+use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool, box_overlay};
 use glam::{DAffine2, DVec2, IVec2};
-use graphite_ui::RunCommand;
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, ContentMask, Context, Corners, DispatchPhase, Entity,
-    EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, RenderOnce, ScrollEvent,
-    SharedString, Styled, Task, ViewElement, Window, canvas, div, point, px, size,
+    AnyElement, App, AppContext, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
+    Entity, EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior, InteractiveElement,
+    IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, RenderOnce,
+    ScrollEvent, SharedString, Styled, Subscription, Task, ViewElement, Window, canvas, div, point,
+    px, size,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, Palette, palette};
+use graphite_ui::{CommandState, Commands, Edit, RunCommand, UndoStack};
 use graphite_ui_view::{
-    Action, CachePolicy, CameraController, Cancel, DefaultClassifier, DeviceClassifier, Flow,
-    Inertia, InputPreset, InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality, SelectOp,
-    SourceCache, ToolEvent, ToolStack, Transition, View2d, ViewInfo, ViewInput, actions, easing,
+    Action, CachePolicy, CameraController, Cancel, CancelStep, DefaultClassifier, DeviceClassifier,
+    Flow, Inertia, InputPreset, InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality,
+    SelectGesture, SelectOp, SnapProvider, SourceCache, Tool, ToolEvent, ToolStack, Transition,
+    View2d, ViewInfo, ViewInput, actions, easing,
 };
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +63,9 @@ pub struct CanvasOptions {
     pub rest_ms: f64,
     pub background: Paint,
     pub stats: bool,
+    /// Moves, handle drags and resizes change layers that take
+    /// transactions; off, they are only reported for the application to make.
+    pub apply_edits: bool,
 }
 
 impl Default for CanvasOptions {
@@ -76,6 +85,7 @@ impl Default for CanvasOptions {
             rest_ms: 150.,
             background: Paint::Token(Token::Background),
             stats: false,
+            apply_edits: true,
         }
     }
 }
@@ -97,7 +107,14 @@ impl CanvasOptions {
         self.background = paint.into();
         self
     }
+    pub fn apply_edits(mut self, apply: bool) -> Self {
+        self.apply_edits = apply;
+        self
+    }
 }
+
+/// One applied change to a layer and its inverse, as history keeps it.
+type Steps = Rc<Vec<(LayerId, Vec<ItemOp>)>>;
 
 /// A loaded tile: its image, or nothing when the tile is empty.
 type TileImage = Option<Arc<RenderImage>>;
@@ -154,8 +171,13 @@ pub struct CanvasView {
     fit_pending: bool,
     started: Instant,
     transition: Option<Transition<View2d>>,
-    hover: Option<Pick>,
     stats: CanvasStats,
+    history: Option<Entity<UndoStack>>,
+    _provide: Subscription,
+    /// The view when a bound drag began, restored if it is cancelled.
+    gesture_view: Option<View2d>,
+    /// Where a bound zoom-rectangle or marquee drag began, in pixels.
+    box_start: Option<DVec2>,
     quality: Quality,
     raster_times: (f64, usize),
     pointer: Option<DVec2>,
@@ -186,13 +208,20 @@ impl CanvasView {
         })
         .detach();
         let options = CanvasOptions::default();
-        let preset = InputPreset::default();
+        let preset = presets::default();
         let mut state = CanvasState {
             containment: preset.containment,
+            bindings: preset.bindings.clone(),
+            nudge: (preset.nudge, preset.nudge_far),
             ..CanvasState::default()
         };
         let tools = ToolStack::new(Box::new(SelectTool::new()));
         state.dirty = false;
+        let focus = cx.focus_handle();
+        let weak = cx.weak_entity();
+        let provide = Commands::provide(&focus, cx, move |id, _, cx| {
+            weak.upgrade()?.read(cx).command_state(id, cx)
+        });
         Self {
             state,
             tools,
@@ -204,7 +233,7 @@ impl CanvasView {
             rasterizer: Arc::new(VelloCpu::default()),
             tiles: SourceCache::new(options.cache),
             options,
-            focus: cx.focus_handle(),
+            focus,
             next_layer: 0,
             latest: HashMap::new(),
             painted: HashMap::new(),
@@ -223,8 +252,11 @@ impl CanvasView {
             fit_pending: true,
             started: Instant::now(),
             transition: None,
-            hover: None,
             stats: CanvasStats::default(),
+            history: None,
+            _provide: provide,
+            gesture_view: None,
+            box_start: None,
             quality: Quality::default(),
             raster_times: (0., 0),
             pointer: None,
@@ -256,6 +288,17 @@ impl CanvasView {
         self.rasterizer = rasterizer;
         self.reset_tiles();
         self
+    }
+    /// Records applied edits in `history` as undoable steps, one per gesture.
+    pub fn with_history(mut self, history: Entity<UndoStack>) -> Self {
+        self.history = Some(history);
+        self
+    }
+    pub fn set_history(&mut self, history: Option<Entity<UndoStack>>) {
+        self.history = history;
+    }
+    pub fn history(&self) -> Option<&Entity<UndoStack>> {
+        self.history.as_ref()
     }
 
     pub fn add_layer(
@@ -316,9 +359,15 @@ impl CanvasView {
         self.fit_pending = false;
         self.apply_view(view, cx);
     }
-    /// Eases to `view` over the preset's transition time.
+    /// Eases to `view` over the preset's transition time, or jumps there
+    /// while motion is reduced.
     pub fn zoom_to(&mut self, view: View2d, cx: &mut Context<Self>) {
         self.fit_pending = false;
+        if graphite_ui::motion::reduced(cx) {
+            self.transition = None;
+            self.apply_view(view, cx);
+            return;
+        }
         let now = self.now();
         let ms = self.preset.nav.transition_ms;
         self.transition = Some(Transition::new(
@@ -381,7 +430,21 @@ impl CanvasView {
     pub fn set_preset(&mut self, preset: InputPreset) {
         self.controller = Box::new(PanZoom2d::new(preset.nav));
         self.state.containment = preset.containment;
+        self.state.bindings = preset.bindings.clone();
+        self.state.nudge = (preset.nudge, preset.nudge_far);
         self.preset = preset;
+    }
+    /// Snapping: its providers, resolver and switch.
+    pub fn snapping_mut(&mut self) -> &mut graphite_ui_view::Snapping<Space2d> {
+        &mut self.state.snapping
+    }
+    pub fn add_snap_provider(&mut self, provider: impl SnapProvider<Space2d> + 'static) {
+        self.state.snapping.providers.push(Box::new(provider));
+    }
+    /// Replaces the overlay of selection, hover and handles.
+    pub fn set_decorations(&mut self, decorations: Box<dyn Decorations>, cx: &mut Context<Self>) {
+        self.state.decorations = decorations;
+        cx.notify();
     }
     pub fn set_controller(&mut self, controller: Box<dyn CameraController<Space2d>>) {
         self.controller = controller;
@@ -416,31 +479,341 @@ impl CanvasView {
     pub fn stats(&self) -> CanvasStats {
         self.stats
     }
-    /// Runs a view command: fit, zoom in and out, actual size, cancel.
+    /// Runs a command of [`commands`](crate::commands) by id; `false` for
+    /// one it does not know. Undo and redo need a window and run through
+    /// [`RunCommand`].
     pub fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let size = self.state.size;
-        let action = Action {
-            id: id.to_owned().into(),
-            phase: Phase::Once,
-            delta: DVec2::ZERO,
-            amount: 0.,
-            position: size / 2.,
-            modifiers: Default::default(),
-            device: None,
-            params: Default::default(),
+        let keys: Vec<ItemKey> = self.state.selection.rows().iter().copied().collect();
+        let nudge = |x: f64, y: f64, far: bool| Some((DVec2::new(x, y), far));
+        let step = match id {
+            ids::NUDGE_LEFT => nudge(-1., 0., false),
+            ids::NUDGE_RIGHT => nudge(1., 0., false),
+            ids::NUDGE_UP => nudge(0., -1., false),
+            ids::NUDGE_DOWN => nudge(0., 1., false),
+            ids::NUDGE_LEFT_FAR => nudge(-1., 0., true),
+            ids::NUDGE_RIGHT_FAR => nudge(1., 0., true),
+            ids::NUDGE_UP_FAR => nudge(0., -1., true),
+            ids::NUDGE_DOWN_FAR => nudge(0., 1., true),
+            _ => None,
         };
+        if let Some((dir, far)) = step {
+            let editable = keys.iter().all(|k| self.state.is_editable(*k));
+            if keys.is_empty() || !editable {
+                return true;
+            }
+            let by = self.state.nudge_offset(dir, far);
+            let request = EditRequest::new(keys, EditKind::Move(by), Text::CanvasNudge.get())
+                .merge("canvas.nudge");
+            self.state.request_edit(request);
+            self.flush(cx);
+            return true;
+        }
         match id {
             actions::FIT => self.fit(cx),
-            actions::CANCEL => {
-                if self.tools.cancel(&mut self.state) == graphite_ui_view::CancelStep::Selection {
-                    self.state.clear_selection();
-                }
+            ids::TOOL_SELECT => {
+                while self.tools.pop(&mut self.state).is_some() {}
                 self.flush(cx);
             }
-            actions::ZOOM_IN | actions::ZOOM_OUT | actions::ACTUAL => self.navigate(&action, cx),
+            actions::CANCEL => {
+                self.cancel(cx);
+            }
+            actions::FIT_SELECTION => self.fit_items(&keys, cx),
+            actions::TOGGLE_SNAP => {
+                self.state.snap_enabled = !self.state.snap_enabled;
+                cx.notify();
+            }
+            ids::SELECT_ALL => {
+                let all = self.state.region(
+                    WorldRect::new(DVec2::splat(-f64::MAX), DVec2::splat(f64::MAX)),
+                    graphite_ui_view::Containment::Touching,
+                );
+                self.state.select(SelectOp::Replace, &all);
+                self.flush(cx);
+            }
+            ids::DELETE | ids::DUPLICATE if !keys.is_empty() => {
+                let kind = if id == ids::DELETE {
+                    EditKind::Delete
+                } else {
+                    EditKind::Duplicate(self.state.nudge_offset(DVec2::ONE, true))
+                };
+                let label = if id == ids::DELETE {
+                    Text::CanvasDelete
+                } else {
+                    Text::CanvasDuplicate
+                };
+                self.state
+                    .request_edit(EditRequest::new(keys, kind, label.get()));
+                self.flush(cx);
+            }
+            ids::DELETE | ids::DUPLICATE => {}
+            ids::NEXT | ids::PREVIOUS => self.traverse(id == ids::NEXT, cx),
+            ids::ACTIVATE => {
+                if let [key] = keys[..]
+                    && let Some(bounds) = self.state.item_bounds(key)
+                {
+                    let pick = Pick {
+                        layer: key.0,
+                        item: key.1,
+                        part: crate::item::Part::BODY,
+                        world: bounds.center(),
+                    };
+                    self.state.emit(CanvasEvent::Activated(pick));
+                    self.flush(cx);
+                }
+            }
+            ids::TOOL_PAN => self.set_tool(Box::new(PanTool::default()), cx),
+            ids::TOOL_ZOOM => self.set_tool(Box::new(ZoomTool::default()), cx),
+            ids::TOOL_POINT => {
+                self.tools
+                    .push(Box::new(PointTool::default()), &mut self.state);
+                self.flush(cx);
+            }
+            actions::ZOOM_IN
+            | actions::ZOOM_OUT
+            | actions::ACTUAL
+            | actions::ROTATE_LEFT
+            | actions::ROTATE_RIGHT
+            | actions::ROTATE_RESET
+            | actions::PAN_LEFT
+            | actions::PAN_RIGHT
+            | actions::PAN_UP
+            | actions::PAN_DOWN => {
+                let action = Action {
+                    id: id.to_owned().into(),
+                    phase: Phase::Once,
+                    delta: DVec2::ZERO,
+                    amount: 0.,
+                    position: size / 2.,
+                    modifiers: Default::default(),
+                    device: None,
+                    params: Default::default(),
+                };
+                let before = self.state.view;
+                self.navigate(&action, cx);
+                let after = self.state.view;
+                if after != before
+                    && !graphite_ui::motion::reduced(cx)
+                    && self.preset.nav.transition_ms > 0.
+                {
+                    // Steps ease like fit does.
+                    self.state.view = before;
+                    self.zoom_to(after, cx);
+                }
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Whether the canvas answers `id` now, and whether it is checked.
+    pub fn command_state(&self, id: &str, cx: &App) -> Option<CommandState> {
+        let selected = !self.state.selection.is_empty();
+        let history = self.history.as_ref().map(|h| h.read(cx));
+        let state = |enabled| {
+            Some(CommandState {
+                enabled,
+                checked: None,
+            })
+        };
+        match id {
+            ids::DELETE | ids::DUPLICATE | actions::FIT_SELECTION | ids::ACTIVATE => {
+                state(selected)
+            }
+            ids::NUDGE_LEFT
+            | ids::NUDGE_RIGHT
+            | ids::NUDGE_UP
+            | ids::NUDGE_DOWN
+            | ids::NUDGE_LEFT_FAR
+            | ids::NUDGE_RIGHT_FAR
+            | ids::NUDGE_UP_FAR
+            | ids::NUDGE_DOWN_FAR => state(selected),
+            ids::UNDO => state(history.is_some_and(|h| h.can_undo())),
+            ids::REDO => state(history.is_some_and(|h| h.can_redo())),
+            actions::TOGGLE_SNAP => Some(CommandState {
+                enabled: true,
+                checked: Some(self.state.snap_enabled),
+            }),
+            ids::TOOL_SELECT | ids::TOOL_PAN | ids::TOOL_ZOOM | ids::TOOL_POINT => {
+                let active = self.tools.active().id();
+                let tool = match id {
+                    ids::TOOL_SELECT => "canvas.select",
+                    ids::TOOL_PAN => "canvas.pan",
+                    ids::TOOL_ZOOM => "canvas.zoom",
+                    _ => "canvas.point",
+                };
+                Some(CommandState {
+                    enabled: true,
+                    checked: Some(active == tool),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Makes `tool` the active one over the default.
+    pub fn set_tool(&mut self, tool: Box<dyn Tool<Space2d>>, cx: &mut Context<Self>) {
+        self.tools.set_tool(tool, &mut self.state);
+        self.flush(cx);
+    }
+
+    /// One step of `view.cancel`: a drag of the bindings, a glide or the
+    /// tool's gesture; then the tool; then the selection.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) -> CancelStep {
+        let mut bound = false;
+        for action in self.router.cancel() {
+            bound = true;
+            self.navigate(&action, cx);
+        }
+        if bound || self.glide.is_some() {
+            self.glide = None;
+            self.inertia.stop();
+            self.box_start = None;
+            self.state.set_overlay(None);
+            if let Some(view) = self.gesture_view.take() {
+                self.apply_view(view, cx);
+            }
+            self.flush(cx);
+            return CancelStep::Gesture;
+        }
+        let step = self.tools.cancel(&mut self.state);
+        if step == CancelStep::Selection {
+            self.state.clear_selection();
+        }
+        self.flush(cx);
+        step
+    }
+
+    /// Selects the item after or before the selected one in draw order,
+    /// across layers, and brings it into view.
+    fn traverse(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let current = self.state.selection.rows().iter().next_back().copied();
+        let order: Vec<LayerId> = self
+            .state
+            .layers
+            .iter()
+            .filter(|e| e.props.visible && e.props.pickable && !e.props.locked)
+            .map(|e| e.id)
+            .collect();
+        let order: Vec<LayerId> = if forward {
+            order
+        } else {
+            order.into_iter().rev().collect()
+        };
+        let start = current.and_then(|c| order.iter().position(|l| *l == c.0));
+        let mut found = None;
+        for (i, layer) in order.iter().enumerate() {
+            let from = match start {
+                Some(s) if i < s => continue,
+                Some(s) if i == s => current.map(|c| c.1),
+                _ => None,
+            };
+            if let Some(entry) = self.state.layer(*layer)
+                && let Some(id) = entry.layer.next_item(from, forward)
+            {
+                found = Some((*layer, id));
+                break;
+            }
+        }
+        let Some(key) = found else {
+            return;
+        };
+        self.state.select(SelectOp::Replace, &[key]);
+        if let Some(bounds) = self.state.item_bounds(key)
+            && !self.state.visible().contains_rect(&bounds)
+        {
+            let mut view = self.state.view;
+            view.center = bounds.center();
+            self.zoom_to(view, cx);
+        }
+        self.flush(cx);
+    }
+
+    /// Applies an edit to the layers that take transactions, records it in
+    /// the history and reports it; `false` when nothing changed.
+    pub fn apply_edit(&mut self, request: &EditRequest, cx: &mut Context<Self>) -> bool {
+        let mut per_layer: Vec<(LayerId, Vec<ItemOp>)> = Vec::new();
+        for key in &request.items {
+            let Some((item, placement)) = self.state.item(*key) else {
+                continue;
+            };
+            let op = match &request.kind {
+                EditKind::Handle { part, to } => {
+                    let local = placement.transform.inverse().transform_point2(*to);
+                    let Some(reshaped) = item.with_handle(*part, local) else {
+                        continue;
+                    };
+                    ItemOp::set(key.1, reshaped, placement)
+                }
+                EditKind::Move(_) | EditKind::Scale { .. } => {
+                    let Some(transform) = request.transform() else {
+                        continue;
+                    };
+                    let mut placed = placement;
+                    placed.transform = transform * placement.transform;
+                    ItemOp::set(key.1, item, placed)
+                }
+                _ => continue,
+            };
+            match per_layer.iter_mut().find(|(l, _)| *l == key.0) {
+                Some((_, ops)) => ops.push(op),
+                None => per_layer.push((key.0, vec![op])),
+            }
+        }
+        let mut forward = Vec::new();
+        let mut inverse = Vec::new();
+        for (layer, ops) in per_layer {
+            if let Some(undo) = self.apply_transaction(layer, &ops, cx) {
+                forward.push((layer, ops));
+                inverse.push((layer, undo));
+            }
+        }
+        if forward.is_empty() {
+            return false;
+        }
+        inverse.reverse();
+        if let Some(history) = &self.history {
+            let (redo, undo): (Steps, Steps) = (Rc::new(forward), Rc::new(inverse));
+            let (on_undo, on_redo) = (cx.weak_entity(), cx.weak_entity());
+            let mut edit = Edit::new(
+                request.label.clone(),
+                move |_, cx| {
+                    on_undo.update(cx, |this, cx| this.replay(&undo, cx)).ok();
+                },
+                move |_, cx| {
+                    on_redo.update(cx, |this, cx| this.replay(&redo, cx)).ok();
+                },
+            );
+            if let Some(key) = &request.merge {
+                edit = edit.merge_key(key.clone());
+            }
+            history.update(cx, |stack, cx| stack.push(edit, cx));
+        }
+        self.state.emit(CanvasEvent::Edited(request.clone()));
+        true
+    }
+
+    fn replay(&mut self, steps: &[(LayerId, Vec<ItemOp>)], cx: &mut Context<Self>) {
+        for (layer, ops) in steps {
+            self.apply_transaction(*layer, ops, cx);
+        }
+        self.flush(cx);
+    }
+
+    /// Applies one transaction to a layer and returns its inverse; `None`
+    /// when the layer takes no edits.
+    pub fn apply_transaction(
+        &mut self,
+        layer: LayerId,
+        ops: &[ItemOp],
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<ItemOp>> {
+        let entry = self.state.layers.iter_mut().find(|l| l.id == layer)?;
+        let inverse = entry.layer.apply(ops)?;
+        self.collect_changes();
+        self.plan = None;
+        cx.notify();
+        Some(inverse)
     }
 
     fn push_layer(&mut self, props: LayerProps, layer: Box<dyn CanvasLayer>) -> LayerId {
@@ -532,8 +905,28 @@ impl CanvasView {
         }));
     }
 
-    /// Emits what tools and the state queued and repaints when needed.
+    /// Runs and emits what tools and the state queued, and repaints when needed.
     fn flush(&mut self, cx: &mut Context<Self>) {
+        for action in std::mem::take(&mut self.state.actions) {
+            self.run_action(action, cx);
+        }
+        if let Some(rect) = self.state.fit_request.take() {
+            self.fit_rect(rect, cx);
+        }
+        for request in std::mem::take(&mut self.state.requests) {
+            let applies = matches!(
+                request.kind,
+                EditKind::Move(_) | EditKind::Handle { .. } | EditKind::Scale { .. }
+            );
+            if !(applies && self.options.apply_edits && self.apply_edit(&request, cx)) {
+                self.state.emit(CanvasEvent::EditRequested(request));
+            }
+        }
+        self.state.sync_stateful();
+        for rect in std::mem::take(&mut self.state.stale) {
+            self.revisions.region(rect);
+            self.plan = None;
+        }
         for event in std::mem::take(&mut self.state.events) {
             cx.emit(event);
         }
@@ -574,7 +967,14 @@ impl CanvasView {
             input: input.clone(),
             time: self.now(),
         };
-        if self.tools.dispatch(&event, &mut self.state) == Flow::Pass {
+        let keyed = matches!(
+            input,
+            ViewInput::KeyDown { .. } | ViewInput::KeyUp { .. } | ViewInput::Modifiers(_)
+        );
+        let passed = self.tools.dispatch(&event, &mut self.state) == Flow::Pass;
+        // Held keys reach the bindings even when a tool took them, so that
+        // holding a key suspends snapping during a drag.
+        if passed || keyed {
             let actions = self.router.handle(
                 &input,
                 &self.preset.bindings,
@@ -582,72 +982,122 @@ impl CanvasView {
                 &self.preset.input,
             );
             for action in actions {
-                match &*action.id {
-                    actions::CONTEXT => {
-                        let pick = self.state.pick(action.position);
-                        self.state.emit(CanvasEvent::ContextMenu {
-                            pick,
-                            position: action.position,
-                        });
-                    }
-                    actions::SELECT => {
-                        let op = self
-                            .state
-                            .selection_policy
-                            .op(action.modifiers, &graphite_ui_view::SelectGesture::Click);
-                        match self.state.pick(action.position) {
-                            Some(pick) => _ = self.state.select(op, &[pick.key()]),
-                            None if op == SelectOp::Replace => _ = self.state.clear_selection(),
-                            None => {}
-                        }
-                    }
-                    actions::SNAP_OFF | actions::TOGGLE_SNAP => {}
-                    actions::PAN if action.params.glide => {
-                        let now = self.now();
-                        match action.phase {
-                            Phase::Begin => self.inertia.stop(),
-                            Phase::Update => self.inertia.track(now, action.delta),
-                            Phase::End
-                                if !graphite_ui::motion::reduced(cx)
-                                    && self.inertia.release(now, &self.preset.nav) =>
-                            {
-                                self.glide = Some(now);
-                                cx.notify();
-                            }
-                            _ => {}
-                        }
-                        self.navigate(&action, cx);
-                    }
-                    id if self.controller.actions().contains(&id) => self.navigate(&action, cx),
-                    _ => self
-                        .state
-                        .emit(CanvasEvent::Action(action.id.to_string().into())),
+                if passed || action.id == actions::SNAP_OFF {
+                    self.run_action(action, cx);
                 }
-            }
-        } else {
-            // A tool took it; the router still tracks presses and held keys.
-            if matches!(
-                input,
-                ViewInput::KeyDown { .. } | ViewInput::KeyUp { .. } | ViewInput::Modifiers(_)
-            ) {
-                self.router.handle(
-                    &input,
-                    &self.preset.bindings,
-                    self.classifier.as_ref(),
-                    &self.preset.input,
-                );
             }
         }
         if let ViewInput::Move { position, .. } = input
             && self.pressed == 0
         {
             let hover = self.state.pick(position);
-            if hover != self.hover {
-                self.hover = hover;
+            if hover != self.state.hover {
+                self.state.hover = hover;
                 self.state.emit(CanvasEvent::Hovered(hover));
             }
         }
         self.flush(cx);
+    }
+
+    /// Does what a binding or a tool asked.
+    fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        match action.phase {
+            Phase::Begin => self.gesture_view = Some(self.state.view),
+            Phase::End | Phase::Cancel | Phase::Once => {}
+            Phase::Update => {}
+        }
+        match &*action.id {
+            actions::CONTEXT => {
+                let pick = self.state.pick(action.position);
+                self.state.emit(CanvasEvent::ContextMenu {
+                    pick,
+                    position: action.position,
+                });
+            }
+            actions::SELECT => {
+                let op = self
+                    .state
+                    .selection_policy
+                    .op(action.modifiers, &SelectGesture::Click);
+                match self.state.pick(action.position) {
+                    Some(pick) => {
+                        self.state.select(op, &[pick.key()]);
+                        self.state.emit(CanvasEvent::Clicked(pick));
+                    }
+                    None if op == SelectOp::Replace => _ = self.state.clear_selection(),
+                    None => {}
+                }
+            }
+            ids::ACTIVATE => {
+                if let Some(pick) = self.state.pick(action.position) {
+                    self.state.emit(CanvasEvent::Activated(pick));
+                }
+            }
+            actions::SNAP_OFF => {
+                self.state.snap_held = action.phase == Phase::Begin;
+            }
+            actions::TOGGLE_SNAP => {}
+            actions::ZOOM_RECT | actions::MARQUEE => self.box_drag(&action),
+            actions::PAN if action.params.glide => {
+                let now = self.now();
+                match action.phase {
+                    Phase::Begin => self.inertia.stop(),
+                    Phase::Update => self.inertia.track(now, action.delta),
+                    Phase::End
+                        if !graphite_ui::motion::reduced(cx)
+                            && self.inertia.release(now, &self.preset.nav) =>
+                    {
+                        self.glide = Some(now);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+                self.navigate(&action, cx);
+            }
+            id if self.controller.actions().contains(&id) => self.navigate(&action, cx),
+            _ => self
+                .state
+                .emit(CanvasEvent::Action(action.id.to_string().into())),
+        }
+        if matches!(action.phase, Phase::End | Phase::Cancel) {
+            self.gesture_view = None;
+        }
+    }
+
+    /// A zoom-rectangle or marquee drag of the bindings: a box while it
+    /// moves, then a fit or a selection.
+    fn box_drag(&mut self, action: &Action) {
+        match action.phase {
+            Phase::Begin => self.box_start = Some(action.position - action.delta),
+            Phase::Update => {}
+            Phase::Cancel => {
+                self.box_start = None;
+                self.state.set_overlay(None);
+                return;
+            }
+            Phase::End | Phase::Once => {
+                let Some(from) = self.box_start.take() else {
+                    return;
+                };
+                self.state.set_overlay(None);
+                let to = self.pointer.unwrap_or(action.position);
+                let corners = [from, to, DVec2::new(from.x, to.y), DVec2::new(to.x, from.y)];
+                let rect = WorldRect::from_points(corners.map(|c| self.state.to_world(c)));
+                if action.id == actions::ZOOM_RECT {
+                    self.state.request_fit(rect);
+                } else {
+                    let gesture = SelectGesture::Box { from, to };
+                    let containment = self.state.containment.resolve(&gesture);
+                    let hits = self.state.region(rect, containment);
+                    self.state.select(SelectOp::Replace, &hits);
+                }
+                return;
+            }
+        }
+        if let Some(from) = self.box_start {
+            let overlay = box_overlay(from, action.position, false, &self.state);
+            self.state.set_overlay(Some(overlay));
+        }
     }
 
     fn prepaint(&mut self, bounds: Bounds<Pixels>, pixel: f32, cx: &mut Context<Self>) {
@@ -685,12 +1135,14 @@ impl CanvasView {
                 lod: &self.options.lod,
                 label_min_scale: self.options.label_min_scale,
                 pointer: self.pointer,
+                hidden: &self.state.hidden,
             });
             let mut stats = made.stats;
             stats.plan_ms = start.elapsed().as_secs_f64() * 1e3;
             stats.tiles_uploaded = self.stats.tiles_uploaded;
             stats.items_drawn = self.stats.items_drawn;
             stats.items_dropped = self.stats.items_dropped;
+            stats.tile_labels_thinned = self.stats.tile_labels_thinned;
             stats.raster_ms = self.stats.raster_ms;
             self.stats = stats;
             self.quality = made.quality.clone();
@@ -710,6 +1162,7 @@ impl CanvasView {
         let loads = self.tiles.plan(&wanted, now);
         if !loads.is_empty() {
             (self.stats.items_drawn, self.stats.items_dropped) = (0, 0);
+            self.stats.tile_labels_thinned = 0;
         }
         for load in loads {
             self.start_tile(load, cx);
@@ -792,10 +1245,12 @@ impl CanvasView {
                 lod: &self.options.lod,
                 texts_only: false,
                 max_texts: usize::MAX,
+                hidden: self.state.hidden.get(&entry.id).map_or(&[], Vec::as_slice),
             };
             entry.layer.draw(&query, &mut sink);
             self.stats.items_drawn += sink.len();
             self.stats.items_dropped += sink.dropped;
+            self.stats.tile_labels_thinned += sink.over_limit;
             if !sink.is_empty() {
                 raster_layers.push(RasterLayer {
                     opacity: entry.props.opacity,
@@ -1140,31 +1595,30 @@ impl CanvasView {
         self.stats.paint_ms = start.elapsed().as_secs_f64() * 1e3;
     }
 
-    /// Hover and selection outlines, then the active tool's overlay.
+    /// Lifted items, the selection overlay and handles, then the active tool's overlay.
     fn paint_interactive(&self, painting: &Painting, window: &mut Window, cx: &mut App) {
-        let p = painting.palette;
-        let outline = |key: ItemKey, color, width, window: &mut Window| {
-            if let Some(rect) = self.state.item_bounds(key) {
-                let corners = rect
-                    .corners()
-                    .map(|c| painting.to_screen.transform_point2(c));
-                native::outline(&corners, color, width, painting, window);
-            }
-        };
-        for key in self.state.selection.rows() {
-            outline(*key, p.accent, 2., window);
-        }
-        if let Some(hover) = self
-            .hover
-            .filter(|h| !self.state.selection.contains(h.key()))
+        let mut batch = Batch::new();
+        let gesture: Vec<ItemKey> = self.state.lifted();
+        let stateful = self.state.stateful.iter().map(|(l, _)| l);
+        for lifted in stateful
+            .filter(|l| !gesture.contains(&l.key))
+            .chain(&self.state.lifted)
         {
-            outline(hover.key(), p.border_strong, 1., window);
+            let moved = Painting {
+                to_screen: painting.to_screen * lifted.transform,
+                ..*painting
+            };
+            native::paint_drawing(&lifted.drawing, &moved, &mut batch, window, cx);
         }
+        let mut painter = Painter::new();
+        self.state
+            .decorations
+            .paint(&self.state.decoration_cx(), &mut painter);
+        native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
         if let Some(overlay) = &self.state.overlay {
-            let mut batch = Batch::new();
             native::paint_drawing(overlay, painting, &mut batch, window, cx);
-            batch.finish(window);
         }
+        batch.finish(window);
     }
 
     fn stats_line(&self) -> SharedString {
@@ -1205,6 +1659,17 @@ impl ViewInfo for CanvasView {
     }
     fn stats(&self) -> Vec<(SharedString, SharedString)> {
         vec![(SharedString::default(), self.stats_line())]
+    }
+}
+
+fn cursor_style(cursor: HandleCursor) -> CursorStyle {
+    match cursor {
+        HandleCursor::Move => CursorStyle::ClosedHand,
+        HandleCursor::ResizeRow => CursorStyle::ResizeUpDown,
+        HandleCursor::ResizeColumn => CursorStyle::ResizeLeftRight,
+        HandleCursor::ResizeDown => CursorStyle::ResizeUpLeftDownRight,
+        HandleCursor::ResizeUp => CursorStyle::ResizeUpRightDownLeft,
+        _ => CursorStyle::Crosshair,
     }
 }
 
@@ -1344,6 +1809,9 @@ impl Render for CanvasView {
             },
             move |bounds, hitbox, window, cx| {
                 painted.update(cx, |this, cx| this.paint(bounds, window, cx));
+                if let Some(cursor) = painted.read(cx).state.cursor {
+                    window.set_cursor_style(cursor_style(cursor), &hitbox);
+                }
                 listen(&painted, &hitbox, window);
             },
         )
@@ -1373,8 +1841,22 @@ impl Render for CanvasView {
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.handle(event.into(), cx)
             }))
-            .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
-                if !this.run_command(&action.id, cx) {
+            .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
+                let undo = action.id == ids::UNDO;
+                if let Some(history) = this
+                    .history
+                    .clone()
+                    .filter(|_| undo || action.id == ids::REDO)
+                {
+                    // The step updates this canvas, so it runs once this update is done.
+                    window.defer(cx, move |window, cx| {
+                        if undo {
+                            UndoStack::undo(&history, window, cx);
+                        } else {
+                            UndoStack::redo(&history, window, cx);
+                        }
+                    });
+                } else if !this.run_command(&action.id, cx) {
                     cx.propagate();
                 }
             }))
@@ -1457,6 +1939,7 @@ mod tests {
     use crate::item::{ItemId, Rect};
     use crate::layer::ItemLayer;
     use crate::paint::ShapeStyle;
+    use graphite_ui::UndoStack;
     use graphite_ui::gpui_kit::{
         Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
     };
@@ -1551,5 +2034,283 @@ mod tests {
         );
         let stats = canvas.read_with(cx, |c, _| c.stats());
         assert!(stats.tiles_wanted > 0 && stats.bands == 1, "{stats:?}");
+    }
+
+    /// Two 40 unit squares at x 0 and 100 in an editable layer, at scale 1.
+    fn scene(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext) {
+        cx.update(graphite_ui::init);
+        let mut layer = ItemLayer::new();
+        for (id, x) in [(1, 0.), (2, 100.)] {
+            let rect = WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 40., 40.));
+            layer.insert(
+                ItemId(id),
+                Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+            );
+        }
+        let view = View2d {
+            center: DVec2::new(70., 20.),
+            ..View2d::default()
+        };
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            CanvasView::new(cx)
+                .with_view(view)
+                .with_layer(LayerProps::new("items"), layer)
+        });
+        settle(cx);
+        (canvas, cx)
+    }
+
+    fn at(canvas: &Entity<CanvasView>, world: DVec2, cx: &mut VisualTestContext) -> Point<Pixels> {
+        let p = canvas.read_with(cx, |c, _| c.world_to_screen(world));
+        point(px(p.x as f32), px(p.y as f32))
+    }
+
+    fn bounds(canvas: &Entity<CanvasView>, id: u64, cx: &mut VisualTestContext) -> WorldRect {
+        canvas.read_with(cx, |c, _| {
+            c.state.item_bounds((LayerId(0), ItemId(id))).unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+                if matches!(
+                    event,
+                    CanvasEvent::Edited(_) | CanvasEvent::EditRequested(_)
+                ) {
+                    seen.borrow_mut().push(event.clone());
+                }
+            })
+            .detach()
+        });
+        canvas.update(cx, |c, _| {
+            c.set_history(Some(history.clone()));
+            c.state.snap_enabled = false;
+        });
+        let none = Modifiers::default();
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let square =
+            |x: f64, y: f64, side: DVec2| WorldRect::new(DVec2::new(x, y), DVec2::new(x, y) + side);
+        let side = DVec2::splat(40.);
+        // (name, select first, press, release, modifiers, item, its bounds after, event)
+        type Case = (
+            &'static str,
+            Vec<u64>,
+            DVec2,
+            DVec2,
+            Modifiers,
+            u64,
+            WorldRect,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "drag an item moves it",
+                vec![],
+                DVec2::new(20., 20.),
+                DVec2::new(50., 27.),
+                none,
+                1,
+                square(30., 7., side),
+                "edited",
+            ),
+            (
+                "a corner handle reshapes it",
+                vec![1],
+                DVec2::new(70., 47.),
+                DVec2::new(90., 60.),
+                none,
+                1,
+                WorldRect::new(DVec2::new(30., 7.), DVec2::new(90., 60.)),
+                "edited",
+            ),
+            (
+                "the box of two resizes both",
+                vec![1, 2],
+                DVec2::new(140., 60.),
+                DVec2::new(250., 60.),
+                none,
+                2,
+                square(170., 0., DVec2::new(80., 40.)),
+                "edited",
+            ),
+            (
+                "alt drag asks for copies",
+                vec![],
+                DVec2::new(240., 20.),
+                DVec2::new(240., 120.),
+                alt,
+                2,
+                square(170., 0., DVec2::new(80., 40.)),
+                "requested",
+            ),
+        ];
+        for (name, select, from, to, modifiers, id, expected, event) in cases {
+            canvas.update(cx, |c, cx| {
+                let keys: Vec<ItemKey> = select.iter().map(|i| (LayerId(0), ItemId(*i))).collect();
+                c.select(SelectOp::Replace, &keys, cx);
+            });
+            settle(cx);
+            let (a, b) = (at(&canvas, from, cx), at(&canvas, to, cx));
+            cx.simulate_mouse_down(a, MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(b, MouseButton::Left, modifiers);
+            let lifted = canvas.read_with(cx, |c, _| {
+                c.state.hidden.values().map(Vec::len).sum::<usize>()
+            });
+            assert!(lifted > 0, "{name}: lifted out of the tiles while dragged");
+            cx.simulate_mouse_up(b, MouseButton::Left, modifiers);
+            settle(cx);
+            assert!(
+                canvas.read_with(cx, |c, _| c.state.hidden.is_empty()),
+                "{name}: back in the tiles"
+            );
+            let found = bounds(&canvas, id, cx);
+            assert!(
+                (found.min - expected.min).length() < 1e-6
+                    && (found.max - expected.max).length() < 1e-6,
+                "{name}: {found:?}"
+            );
+            let last = events.borrow().last().cloned();
+            let kind = match last {
+                Some(CanvasEvent::Edited(_)) => "edited",
+                Some(CanvasEvent::EditRequested(_)) => "requested",
+                _ => "none",
+            };
+            assert_eq!(kind, event, "{name}");
+        }
+        // Two nudges are one step; undo walks back gesture by gesture.
+        canvas.update(cx, |c, cx| {
+            c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+            c.run_command(ids::NUDGE_RIGHT, cx);
+            c.run_command(ids::NUDGE_RIGHT_FAR, cx);
+        });
+        assert_eq!(bounds(&canvas, 1, cx).min, DVec2::new(41., 7.));
+        let steps = history.read_with(cx, |h, _| h.position());
+        assert_eq!(steps, 4, "move, reshape, resize and one nudge step");
+        for (undone, x) in [(1, 30.), (2, 30.), (3, 30.), (4, 0.)] {
+            cx.update(|window, cx| UndoStack::undo(&history, window, cx));
+            assert_eq!(bounds(&canvas, 1, cx).min.x, x, "after {undone} undos");
+        }
+        cx.update(|window, cx| UndoStack::redo(&history, window, cx));
+        assert_eq!(bounds(&canvas, 1, cx).min.x, 30., "redo moves again");
+    }
+
+    #[gpui::test]
+    fn moves_snap_and_cancel_walks_back(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        canvas.update(cx, |c, cx| {
+            c.add_layer(
+                LayerProps::new("grid"),
+                crate::grid::GridLayer::default(),
+                cx,
+            );
+        });
+        settle(cx);
+        let step = canvas
+            .read_with(cx, |c, _| c.state.grid_step())
+            .expect("a grid");
+        let none = Modifiers::default();
+        let (a, b) = (
+            at(&canvas, DVec2::splat(20.), cx),
+            at(&canvas, DVec2::new(20. + step + 2., 20.), cx),
+        );
+        cx.simulate_mouse_down(a, MouseButton::Left, none);
+        cx.simulate_mouse_move(b, MouseButton::Left, none);
+        cx.simulate_mouse_up(b, MouseButton::Left, none);
+        settle(cx);
+        assert_eq!(
+            bounds(&canvas, 1, cx).min,
+            DVec2::new(step, 0.),
+            "snapped to the grid"
+        );
+
+        // (setup, expected step, then selected, then tools pushed)
+        let middle = at(&canvas, DVec2::new(300., 300.), cx);
+        let start = canvas.read_with(cx, |c, _| c.state.view);
+        cx.simulate_mouse_down(middle, MouseButton::Middle, none);
+        cx.simulate_mouse_move(
+            point(middle.x + px(40.), middle.y),
+            MouseButton::Middle,
+            none,
+        );
+        assert_ne!(
+            canvas.read_with(cx, |c, _| c.state.view),
+            start,
+            "a middle drag pans"
+        );
+        canvas.update(cx, |c, cx| {
+            c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+            c.run_command(ids::TOOL_ZOOM, cx);
+        });
+        for (step, view_back, tool, selected) in [
+            (CancelStep::Gesture, true, "canvas.zoom", true),
+            (CancelStep::Tool, true, "canvas.select", true),
+            (CancelStep::Selection, true, "canvas.select", false),
+        ] {
+            let done = canvas.update(cx, |c, cx| c.cancel(cx));
+            let (view, active, any) = canvas.read_with(cx, |c, _| {
+                (
+                    c.state.view,
+                    c.tools.active().id().to_owned(),
+                    !c.state.selection.is_empty(),
+                )
+            });
+            assert_eq!(done, step);
+            assert_eq!(view == start, view_back, "{step:?}");
+            assert_eq!((active.as_str(), any), (tool, selected), "{step:?}");
+        }
+        cx.simulate_mouse_up(middle, MouseButton::Middle, none);
+    }
+
+    #[gpui::test]
+    fn traversal_and_glide_under_reduced_motion(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        for (command, expected) in [(ids::NEXT, 1), (ids::NEXT, 2), (ids::PREVIOUS, 1)] {
+            canvas.update(cx, |c, cx| c.run_command(command, cx));
+            let rows = canvas.read_with(cx, |c, _| c.selection().rows().clone());
+            assert_eq!(
+                rows.into_iter().collect::<Vec<_>>(),
+                vec![(LayerId(0), ItemId(expected))],
+                "{command}"
+            );
+        }
+        canvas.update(cx, |c, _| c.set_preset(presets::map()));
+        let none = Modifiers::default();
+        for reduced in [false, true] {
+            cx.update(|_, cx| cx.set_reduce_motion(reduced));
+            let from = point(px(300.), px(300.));
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            for i in 1..=5 {
+                cx.simulate_mouse_move(
+                    point(px(300. + 30. * i as f32), px(300.)),
+                    MouseButton::Left,
+                    none,
+                );
+            }
+            cx.simulate_mouse_up(point(px(450.), px(300.)), MouseButton::Left, none);
+            let gliding = canvas.read_with(cx, |c, _| c.glide.is_some());
+            assert_eq!(
+                gliding, !reduced,
+                "a map pan glides unless motion is reduced"
+            );
+            canvas.update(cx, |c, cx| {
+                c.cancel(cx);
+                let target = View2d {
+                    center: DVec2::new(500., 0.),
+                    ..c.state.view
+                };
+                c.zoom_to(target, cx);
+                assert_eq!(c.transition.is_some(), !reduced, "eases unless reduced");
+                assert_eq!(c.state.view == target, reduced, "jumps when reduced");
+            });
+        }
     }
 }

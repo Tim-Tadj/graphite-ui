@@ -32,17 +32,110 @@ impl Hit {
     }
 }
 
-/// What an item is painted for. A drawing is cached per item and level, so
-/// it may not depend on anything else of the view.
+/// Whether an item is selected or under the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ItemState {
+    pub selected: bool,
+    pub hovered: bool,
+}
+
+impl ItemState {
+    pub fn new(selected: bool, hovered: bool) -> Self {
+        Self { selected, hovered }
+    }
+    pub fn is_plain(&self) -> bool {
+        !self.selected && !self.hovered
+    }
+}
+
+/// What an item is painted for. A drawing is cached per item, level and
+/// state, so it may not depend on anything else of the view.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PaintCx {
     /// The level of detail: 0 below the first of the `LodPolicy` zoom thresholds.
     pub lod: usize,
+    /// Plain unless the item [`paints_state`](Item::paints_state).
+    pub state: ItemState,
+}
+
+/// The pointer shown over a handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HandleCursor {
+    #[default]
+    Move,
+    /// Up and down, along a handle's vertical edge.
+    ResizeRow,
+    /// Left and right.
+    ResizeColumn,
+    /// Top left to bottom right.
+    ResizeDown,
+    /// Bottom left to top right.
+    ResizeUp,
+    Crosshair,
+}
+
+/// What a handle looks like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HandleKind {
+    #[default]
+    Square,
+    /// A vertex of a line or shape.
+    Round,
+}
+
+/// A point of an item a drag reshapes: a corner, a vertex, a control point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Handle {
+    pub part: Part,
+    /// In item coordinates.
+    pub at: DVec2,
+    pub kind: HandleKind,
+    pub cursor: HandleCursor,
+    /// A point the handle turns about, for angle snapping: the previous vertex.
+    pub anchor: Option<DVec2>,
+}
+
+impl Handle {
+    pub fn new(part: Part, at: DVec2) -> Self {
+        Self {
+            part,
+            at,
+            kind: HandleKind::Square,
+            cursor: HandleCursor::Move,
+            anchor: None,
+        }
+    }
+    pub fn kind(mut self, kind: HandleKind) -> Self {
+        self.kind = kind;
+        self
+    }
+    pub fn cursor(mut self, cursor: HandleCursor) -> Self {
+        self.cursor = cursor;
+        self
+    }
+    pub fn anchor(mut self, anchor: DVec2) -> Self {
+        self.anchor = Some(anchor);
+        self
+    }
+}
+
+/// What a gesture proposes to an item, in item coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Proposal {
+    /// Move the whole item by an offset.
+    Move(DVec2),
+    /// Drag a handle to a point.
+    Handle { part: Part, to: DVec2 },
 }
 
 /// Anything a canvas can show: it reports its bounds, records itself into a
 /// [`Painter`] and answers whether a point hits it, all in item coordinates.
+/// The rest are optional: handles, constraints and snap points.
 pub trait Item: 'static {
     fn bounds(&self) -> WorldRect;
     fn paint(&self, painter: &mut Painter, cx: &PaintCx);
@@ -51,6 +144,77 @@ pub trait Item: 'static {
         let distance = self.bounds().distance(at);
         (distance <= tolerance).then(|| Hit::body(distance))
     }
+    /// Shown while it is the only item selected; a multi-selection shows one box.
+    fn handles(&self) -> Vec<Handle> {
+        Vec::new()
+    }
+    /// The item with handle `part` dragged to `to`; `None` when it cannot reshape.
+    fn with_handle(&self, _part: Part, _to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+        None
+    }
+    /// Restricts a proposed move or handle drag: a minimum size, a fixed
+    /// aspect, a port kept on its edge. By default anything goes.
+    fn constrain(&self, proposal: Proposal) -> Proposal {
+        proposal
+    }
+    /// Points other items snap to; by default the corners and centre of its bounds.
+    fn snap_points(&self) -> Vec<DVec2> {
+        let bounds = self.bounds();
+        let mut points = bounds.corners().to_vec();
+        points.push(bounds.center());
+        points
+    }
+    /// Whether `paint` draws selection or hover itself; the canvas then
+    /// lifts the item out of its tiles while either holds, and does not
+    /// outline it.
+    fn paints_state(&self) -> bool {
+        false
+    }
+}
+
+/// The first part of a shape's vertex handles; below it, its own parts.
+pub const VERTEX_PART: u32 = 0x1_0000;
+
+/// Corners then edges of a rectangle, as handle parts 1 to 8, with the
+/// point each drags and the opposite point it keeps.
+fn rect_handles(rect: &WorldRect) -> [(Part, DVec2, HandleCursor); 8] {
+    let (a, b, c) = (rect.min, rect.max, rect.center());
+    use HandleCursor::*;
+    [
+        (Part(1), a, ResizeDown),
+        (Part(2), DVec2::new(b.x, a.y), ResizeUp),
+        (Part(3), b, ResizeDown),
+        (Part(4), DVec2::new(a.x, b.y), ResizeUp),
+        (Part(5), DVec2::new(c.x, a.y), ResizeRow),
+        (Part(6), DVec2::new(b.x, c.y), ResizeColumn),
+        (Part(7), DVec2::new(c.x, b.y), ResizeRow),
+        (Part(8), DVec2::new(a.x, c.y), ResizeColumn),
+    ]
+}
+
+/// The handles of a rectangle's bounding box.
+pub(crate) fn box_handles(rect: &WorldRect) -> Vec<Handle> {
+    rect_handles(rect)
+        .into_iter()
+        .map(|(part, at, cursor)| Handle::new(part, at).cursor(cursor))
+        .collect()
+}
+
+/// `rect` with box handle `part` dragged to `to`.
+pub(crate) fn drag_box(rect: &WorldRect, part: Part, to: DVec2) -> Option<WorldRect> {
+    let (mut min, mut max) = (rect.min, rect.max);
+    match part.0 {
+        1 => min = to,
+        2 => (max.x, min.y) = (to.x, to.y),
+        3 => max = to,
+        4 => (min.x, max.y) = (to.x, to.y),
+        5 => min.y = to.y,
+        6 => max.x = to.x,
+        7 => max.y = to.y,
+        8 => min.x = to.x,
+        _ => return None,
+    }
+    Some(WorldRect::new(min, max))
 }
 
 fn shape_hit(
@@ -110,6 +274,16 @@ impl Item for Rect {
         let edge = self.rect.distance(at).max(-inner_distance(&self.rect, at));
         (edge.abs() <= tolerance).then(|| Hit::body(edge.abs()))
     }
+    fn handles(&self) -> Vec<Handle> {
+        box_handles(&self.rect)
+    }
+    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+        let rect = drag_box(&self.rect, part, to)?;
+        Some(std::sync::Arc::new(Self {
+            rect,
+            ..self.clone()
+        }))
+    }
 }
 
 /// Minus the distance from a point inside a rectangle to its nearest edge.
@@ -153,6 +327,17 @@ impl Item for Ellipse {
             return Some(Hit::body(0.));
         }
         (edge <= tolerance).then(|| Hit::body(edge))
+    }
+    fn handles(&self) -> Vec<Handle> {
+        box_handles(&self.bounds())
+    }
+    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+        let rect = drag_box(&self.bounds(), part, to)?;
+        Some(std::sync::Arc::new(Self {
+            center: rect.center(),
+            radii: rect.size() / 2.,
+            ..self.clone()
+        }))
     }
 }
 
@@ -203,6 +388,39 @@ impl Item for Polyline {
             part: Part(segment.map_or(0, |i| i as u32 + 1)),
             ..hit
         })
+    }
+    fn handles(&self) -> Vec<Handle> {
+        let count = self.points.len();
+        self.points
+            .iter()
+            .enumerate()
+            .map(|(i, at)| {
+                let handle = Handle::new(Part(VERTEX_PART + i as u32), *at)
+                    .kind(HandleKind::Round)
+                    .cursor(HandleCursor::Crosshair);
+                let previous = match i {
+                    0 if self.closed && count > 2 => Some(count - 1),
+                    0 => (count > 1).then_some(1),
+                    _ => Some(i - 1),
+                };
+                match previous {
+                    Some(p) => handle.anchor(self.points[p]),
+                    None => handle,
+                }
+            })
+            .collect()
+    }
+    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+        let index = part.0.checked_sub(VERTEX_PART)? as usize;
+        let mut points = self.points.clone();
+        *points.get_mut(index)? = to;
+        Some(std::sync::Arc::new(Self {
+            points,
+            ..self.clone()
+        }))
+    }
+    fn snap_points(&self) -> Vec<DVec2> {
+        self.points.clone()
     }
 }
 
@@ -257,12 +475,73 @@ impl Item for Label {
     fn paint(&self, painter: &mut Painter, _: &PaintCx) {
         painter.text(self.text.clone(), self.at, &self.style);
     }
+    fn snap_points(&self) -> Vec<DVec2> {
+        vec![self.at]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::paint::{Length, Token};
+
+    #[test]
+    fn handles_reshape_the_built_in_shapes() {
+        let style = ShapeStyle::filled(Token::Accent);
+        let unit = WorldRect::new(DVec2::ZERO, DVec2::splat(10.));
+        let line = Polyline::new(
+            vec![DVec2::ZERO, DVec2::new(10., 0.), DVec2::splat(10.)],
+            Stroke::hairline(Token::Text),
+        );
+        let disc = Ellipse::new(DVec2::splat(5.), DVec2::splat(5.), style);
+        let to = DVec2::new(20., -4.);
+        // (item, handles, part dragged, bounds after)
+        let cases: [(&str, &dyn Item, usize, Part, WorldRect); 4] = [
+            (
+                "rect corner",
+                &Rect::new(unit, style),
+                8,
+                Part(2),
+                WorldRect::new(DVec2::new(0., -4.), DVec2::new(20., 10.)),
+            ),
+            (
+                "rect edge",
+                &Rect::new(unit, style),
+                8,
+                Part(6),
+                WorldRect::new(DVec2::ZERO, DVec2::new(20., 10.)),
+            ),
+            (
+                "ellipse",
+                &disc,
+                8,
+                Part(3),
+                WorldRect::new(DVec2::ZERO, to),
+            ),
+            (
+                "polyline vertex",
+                &line,
+                3,
+                Part(VERTEX_PART + 1),
+                WorldRect::new(DVec2::new(0., -4.), DVec2::new(20., 10.)),
+            ),
+        ];
+        for (name, item, count, part, bounds) in cases {
+            let handles = item.handles();
+            assert_eq!(handles.len(), count, "{name}");
+            let moved = item.with_handle(part, to).expect(name);
+            assert_eq!(moved.bounds(), bounds, "{name}");
+        }
+        assert_eq!(
+            line.handles()[2].anchor,
+            Some(DVec2::new(10., 0.)),
+            "the previous vertex"
+        );
+        assert!(
+            line.with_handle(Part(1), to).is_none(),
+            "a segment is no handle"
+        );
+    }
 
     #[test]
     fn shapes_answer_hits_by_fill_and_outline() {

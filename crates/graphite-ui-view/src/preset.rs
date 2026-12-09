@@ -26,6 +26,20 @@ pub mod actions {
     pub const ACTUAL: &str = "view.actual";
     pub const CANCEL: &str = "view.cancel";
     pub const TOGGLE_SNAP: &str = "view.toggle_snap";
+    /// Turns a 2D view by `NavOptions::rotate_step`, or back to level.
+    pub const ROTATE_LEFT: &str = "view.rotate_left";
+    pub const ROTATE_RIGHT: &str = "view.rotate_right";
+    pub const ROTATE_RESET: &str = "view.rotate_reset";
+    pub const FIT_SELECTION: &str = "view.fit_selection";
+    /// A drag that zooms to the rectangle it spans.
+    pub const ZOOM_RECT: &str = "view.zoom_rect";
+    /// A drag that selects what its box holds, over items or not.
+    pub const MARQUEE: &str = "view.marquee";
+    /// Pans by `NavOptions::pan_step`, as arrow keys do on maps and plots.
+    pub const PAN_LEFT: &str = "view.pan_left";
+    pub const PAN_RIGHT: &str = "view.pan_right";
+    pub const PAN_UP: &str = "view.pan_up";
+    pub const PAN_DOWN: &str = "view.pan_down";
 }
 
 /// Where a zoom is centred.
@@ -60,6 +74,10 @@ pub struct NavOptions {
     pub glide_min_speed: f64,
     /// Pixels kept clear around a fit.
     pub fit_margin: f64,
+    /// Radians a rotate command turns a 2D view.
+    pub rotate_step: f64,
+    /// Pixels a pan command moves.
+    pub pan_step: f64,
 }
 
 impl Default for NavOptions {
@@ -74,8 +92,24 @@ impl Default for NavOptions {
             glide_decay: 0.02,
             glide_min_speed: 20.,
             fit_margin: 16.,
+            rotate_step: std::f64::consts::PI / 12.,
+            pan_step: 80.,
         }
     }
+}
+
+/// How far one nudge moves a selection; Shift moves `InputPreset::nudge_far` times as far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Nudge {
+    /// One logical pixel.
+    Pixel,
+    /// One grid step.
+    Grid,
+    /// A grid step while snapping is on, else a pixel.
+    #[default]
+    GridWhenSnapping,
 }
 
 /// A named set of input behaviour: bindings for continuous input, shortcuts
@@ -90,6 +124,8 @@ pub struct InputPreset {
     pub nav: NavOptions,
     pub input: InputOptions,
     pub containment: Containment,
+    pub nudge: Nudge,
+    pub nudge_far: f64,
 }
 
 impl Default for InputPreset {
@@ -107,6 +143,8 @@ impl InputPreset {
             nav: NavOptions::default(),
             input: InputOptions::default(),
             containment: Containment::Directional,
+            nudge: Nudge::default(),
+            nudge_far: 10.,
         }
     }
     pub fn keymap(mut self, keymap: Keymap) -> Self {
@@ -123,6 +161,10 @@ impl InputPreset {
     }
     pub fn containment(mut self, containment: Containment) -> Self {
         self.containment = containment;
+        self
+    }
+    pub fn nudge(mut self, nudge: Nudge) -> Self {
+        self.nudge = nudge;
         self
     }
 }

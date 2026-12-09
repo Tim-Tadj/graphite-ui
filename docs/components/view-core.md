@@ -16,7 +16,7 @@ gallery page: nothing in it draws.
 | `InputBindings`, `Binding`, `ActionParams`, `ActionId`, `Conflict` | A view's ordered trigger-to-action list with speed, step, axis, inversion and glide; the most specific match wins; conflicts for a settings page. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `DeviceClassifier`, `DefaultClassifier`, `DeviceClass`, `ScrollSample`, `ScrollDelta`, `TouchPhase` | Decides wheel or touch surface for each scroll event, never as a sticky mode. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `InputRouter`, `ViewInput`, `Action`, `Phase`, `InputOptions` | Turns GPUI events (via `From`) into actions: drags against clicks, held keys and modifiers, scroll and pinch steps. | [`router.rs`](../../crates/graphite-ui-view/src/router.rs) |
-| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers and containment: `standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
+| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot`, `Nudge` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers, containment and nudge step: `standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
 
 ## Navigation
 

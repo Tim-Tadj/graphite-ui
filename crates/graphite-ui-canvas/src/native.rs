@@ -19,6 +19,7 @@ use lyon_tessellation::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
 pub(crate) struct Painting<'a> {
     pub to_screen: DAffine2,
     /// The view's rotation on screen.
@@ -370,25 +371,4 @@ pub(crate) fn paint_label(
         cx,
     )
     .ok();
-}
-
-/// A closed outline through screen points, painted at once.
-pub(crate) fn outline(
-    points: &[DVec2],
-    color: Hsla,
-    width: f64,
-    painting: &Painting,
-    window: &mut Window,
-) {
-    let offset = painting_offset(painting);
-    let screen: Vec<DVec2> = points.iter().map(|p| *p + offset).collect();
-    let mut batch = Batch::new();
-    batch.stroke(
-        &[(screen, true)],
-        &Stroke::hairline(Paint::Color(color)),
-        width,
-        color,
-        None,
-    );
-    batch.finish(window);
 }

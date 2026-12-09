@@ -38,7 +38,7 @@ pub use input::{
 pub use nav::{
     CameraController, Easing, Inertia, Interpolate, PanZoom2d, Transition, View2d, easing,
 };
-pub use preset::{InputPreset, NavOptions, Pivot, actions, presets, view_commands};
+pub use preset::{InputPreset, NavOptions, Nudge, Pivot, actions, presets, view_commands};
 pub use quality::{
     BudgetPolicy, Budgets, Capabilities, Cause, Degradation, Degraded, FixedBudget, LodPolicy,
     PacedBudget, Pacer, PacerOptions, PlanMode, Quality, RestDelay, SnapshotOptions, Support,

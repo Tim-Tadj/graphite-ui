@@ -267,7 +267,10 @@ impl InputRouter {
             ViewInput::Scroll(sample) => {
                 let device = classifier.classify(sample);
                 let (delta, notches) = match sample.delta {
-                    ScrollDelta::Lines(d) => (d * options.line_pixels, d.y),
+                    // Some platforms turn Shift+wheel into a sideways scroll.
+                    ScrollDelta::Lines(d) => {
+                        (d * options.line_pixels, if d.y != 0. { d.y } else { d.x })
+                    }
                     ScrollDelta::Pixels(d) => (d, d.y / options.notch_pixels),
                 };
                 find(TriggerKind::Scroll(Some(device)), sample.modifiers)
@@ -451,6 +454,11 @@ fn cancelled(id: ActionId, params: ActionParams, position: DVec2) -> Action {
 }
 
 fn shape(delta: DVec2, params: &ActionParams) -> DVec2 {
+    let delta = match params.onto {
+        Some(0) => DVec2::new(delta.x + delta.y, 0.),
+        Some(_) => DVec2::new(0., delta.x + delta.y),
+        None => delta,
+    };
     let delta = match params.axis {
         Some(0) => DVec2::new(delta.x, 0.),
         Some(_) => DVec2::new(0., delta.y),

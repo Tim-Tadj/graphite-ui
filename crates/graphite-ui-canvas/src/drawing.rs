@@ -131,6 +131,13 @@ impl Drawing {
     pub fn text_scale(&self) -> f64 {
         self.text_scale
     }
+    /// The same drawing with its text left out.
+    pub(crate) fn without_text(&self) -> Self {
+        let mut out = self.clone();
+        out.ops.retain(|op| !matches!(op, Op::Text { .. }));
+        (out.texts, out.text_scale) = (0, 0.);
+        out
+    }
     fn space(&self, index: u32) -> Space {
         self.spaces
             .get(index as usize)

@@ -284,6 +284,13 @@ impl<S: ViewSpace<Pose = View2d, Point = DVec2>> CameraController<S> for PanZoom
             actions::ZOOM_IN,
             actions::ZOOM_OUT,
             actions::ACTUAL,
+            actions::ROTATE_LEFT,
+            actions::ROTATE_RIGHT,
+            actions::ROTATE_RESET,
+            actions::PAN_LEFT,
+            actions::PAN_RIGHT,
+            actions::PAN_UP,
+            actions::PAN_DOWN,
         ]
     }
 
@@ -323,7 +330,38 @@ impl<S: ViewSpace<Pose = View2d, Point = DVec2>> CameraController<S> for PanZoom
             actions::ZOOM_OUT => next.zoom_about(1. / options.zoom_step, size / 2., size, options),
             actions::ACTUAL => next.zoom_about(1. / pose.scale, size / 2., size, options),
             actions::ROTATE => {
-                next.rotate_about(action.delta.x * options.radians_per_pixel, size / 2., size)
+                // Away from the centre the view turns with the pointer;
+                // near it, by the horizontal distance dragged.
+                let centre = size / 2.;
+                let (from, to) = (
+                    action.position - action.delta - centre,
+                    action.position - centre,
+                );
+                let swept = if from.length().min(to.length()) > 16. {
+                    from.angle_to(to)
+                } else {
+                    action.delta.x * options.radians_per_pixel
+                };
+                next.rotate_about(if pose.y_up { -swept } else { swept }, centre, size)
+            }
+            actions::ROTATE_LEFT | actions::ROTATE_RIGHT => {
+                let sign = if &*action.id == actions::ROTATE_LEFT {
+                    -1.
+                } else {
+                    1.
+                };
+                let sign = if pose.y_up { -sign } else { sign };
+                next.rotate_about(sign * options.rotate_step, size / 2., size)
+            }
+            actions::ROTATE_RESET => next.rotate_about(-pose.rotation, size / 2., size),
+            actions::PAN_LEFT | actions::PAN_RIGHT | actions::PAN_UP | actions::PAN_DOWN => {
+                let step = options.pan_step;
+                next.pan(match &*action.id {
+                    actions::PAN_LEFT => DVec2::new(step, 0.),
+                    actions::PAN_RIGHT => DVec2::new(-step, 0.),
+                    actions::PAN_UP => DVec2::new(0., step),
+                    _ => DVec2::new(0., -step),
+                })
             }
             actions::FIT => next.fit(view.bounds()?, size, options),
             actions::CENTER => next.center = view.point_at(action.position)?,
@@ -427,9 +465,72 @@ mod tests {
             ),
             (actions::FIT, DVec2::ZERO, 0., Some((DVec2::ZERO, 6.8))),
             (actions::ZOOM_IN, DVec2::ZERO, 0., Some((DVec2::ZERO, 1.25))),
+            (
+                actions::PAN_RIGHT,
+                DVec2::ZERO,
+                0.,
+                Some((DVec2::new(80., 0.), 1.)),
+            ),
             ("app.other", DVec2::ZERO, 0., None),
         ] {
             assert_eq!(center(id, delta, amount), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn rotation_follows_the_pointer_and_steps() {
+        let size = Frame.size();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let step = NavOptions::default().rotate_step;
+        let mut controller = PanZoom2d::default();
+        for (y_up, id, position, delta, turned) in [
+            // A quarter turn about the centre (100, 50), clockwise on screen.
+            (
+                false,
+                actions::ROTATE,
+                DVec2::new(100., 90.),
+                DVec2::new(-40., 40.),
+                quarter,
+            ),
+            (
+                true,
+                actions::ROTATE,
+                DVec2::new(100., 90.),
+                DVec2::new(-40., 40.),
+                -quarter,
+            ),
+            (
+                false,
+                actions::ROTATE,
+                DVec2::new(102., 50.),
+                DVec2::new(4., 0.),
+                0.02,
+            ),
+            (false, actions::ROTATE_RIGHT, DVec2::ZERO, DVec2::ZERO, step),
+            (true, actions::ROTATE_RIGHT, DVec2::ZERO, DVec2::ZERO, -step),
+            (false, actions::ROTATE_RESET, DVec2::ZERO, DVec2::ZERO, -0.3),
+        ] {
+            let pose = View2d {
+                rotation: 0.3,
+                y_up,
+                center: DVec2::new(5., 5.),
+                ..View2d::default()
+            };
+            let action = act(id, delta, 0., position);
+            let next = CameraController::<Flat>::navigate(&mut controller, &pose, &action, &Frame)
+                .unwrap();
+            assert!(
+                (next.rotation - pose.rotation - turned).abs() < 1e-9,
+                "{id} {y_up}"
+            );
+            assert!(
+                (next.center - pose.center).length() < 1e-9,
+                "turns about the centre"
+            );
+            if id == actions::ROTATE && delta.x < 0. {
+                let grabbed = pose.to_world(position - delta, size);
+                assert!((next.to_screen(grabbed, size) - position).length() < 1e-9);
+            }
         }
     }
 

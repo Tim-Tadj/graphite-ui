@@ -17,15 +17,26 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
-| `SelectTool` | The default tool: click and modifier click select, a box on empty space selects by containment. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
+| `SelectTool` | The default tool: click to select, drag items, handles or the selection box, Alt-drag to duplicate, a box on empty space selects. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
+| `PanTool`, `ZoomTool`, `PointTool` | Left drag pans; a dragged box zooms; one snapped point is picked and reported. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
 | `CanvasStats`, `LayerEntry` | What the last plan and paint did; a layer with its settings as the canvas keeps it. | [`plan.rs`](../../crates/graphite-ui-canvas/src/plan.rs) |
+
+## Interaction
+
+| Component | For | Module |
+| --- | --- | --- |
+| `presets`, `commands`, `ids` | The `default`, `design`, `cad`, `map` and `plot` presets; the canvas's commands with their shortcuts and ids. | [`commands.rs`](../../crates/graphite-ui-canvas/src/commands.rs) |
+| `EditRequest`, `EditKind` | A move, handle drag, resize, duplicate or delete of the selection, applied or reported. | [`edit.rs`](../../crates/graphite-ui-canvas/src/edit.rs) |
+| `Decorations`, `Outlines`, `DecorationCx`, `HandleSpot` | The replaceable overlay of selection, hover and handles, and what it is given. | [`edit.rs`](../../crates/graphite-ui-canvas/src/edit.rs) |
+| `Handle`, `HandleKind`, `HandleCursor`, `Proposal`, `ItemState`, `VERTEX_PART` | Item handles, what a gesture proposes to `Item::constrain`, and the state `paint` receives. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
+| `GridSnap2d`, `EdgeSnap`, `SpacingSnap`, `AngleSnap`, `PointSnap`, `default_providers`, `EDGE`, `SPACING`, `ANGLE` | Snap providers for the grid, edges and centres, equal spacing, angles and `Item::snap_points`. | [`snapping.rs`](../../crates/graphite-ui-canvas/src/snapping.rs) |
 
 ## Layers and items
 
 | Component | For | Module |
 | --- | --- | --- |
 | `CanvasLayer`, `DrawQuery`, `DrawSink`, `LayerHit`, `Dirty` | A layer: bounds, drawings for a region, picks, box selection and what changed. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
-| `ItemLayer`, `Placement`, `Change` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `GridLayer`, `GridStyle`, `GridKind` | Lines or dots at nice steps, major lines distinct. | [`grid.rs`](../../crates/graphite-ui-canvas/src/grid.rs) |

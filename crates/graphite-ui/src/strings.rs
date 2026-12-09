@@ -145,6 +145,36 @@ texts! {
     Viewport3dPreview, "viewport3d.preview", "preview {share}%";
     Viewport3dMillis, "viewport3d.ms", "{ms} ms";
     CanvasStats, "canvas.stats", "{items} items · {tiles} tiles · {labels} labels · {ms} ms";
+    CanvasFitSelection, "canvas.fit_selection", "Fit selection";
+    CanvasRotateLeft, "canvas.rotate_left", "Rotate left";
+    CanvasRotateRight, "canvas.rotate_right", "Rotate right";
+    CanvasRotateReset, "canvas.rotate_reset", "Reset rotation";
+    CanvasPanLeft, "canvas.pan_left", "Pan left";
+    CanvasPanRight, "canvas.pan_right", "Pan right";
+    CanvasPanUp, "canvas.pan_up", "Pan up";
+    CanvasPanDown, "canvas.pan_down", "Pan down";
+    CanvasSelectAll, "canvas.select_all", "Select all";
+    CanvasDelete, "canvas.delete", "Delete";
+    CanvasDuplicate, "canvas.duplicate", "Duplicate";
+    CanvasMove, "canvas.move", "Move";
+    CanvasResize, "canvas.resize", "Resize";
+    CanvasReshape, "canvas.reshape", "Reshape";
+    CanvasNudge, "canvas.nudge", "Nudge";
+    CanvasNudgeLeft, "canvas.nudge_left", "Nudge left";
+    CanvasNudgeRight, "canvas.nudge_right", "Nudge right";
+    CanvasNudgeUp, "canvas.nudge_up", "Nudge up";
+    CanvasNudgeDown, "canvas.nudge_down", "Nudge down";
+    CanvasNudgeLeftFar, "canvas.nudge_left_far", "Nudge far left";
+    CanvasNudgeRightFar, "canvas.nudge_right_far", "Nudge far right";
+    CanvasNudgeUpFar, "canvas.nudge_up_far", "Nudge far up";
+    CanvasNudgeDownFar, "canvas.nudge_down_far", "Nudge far down";
+    CanvasNext, "canvas.next", "Next item";
+    CanvasPrevious, "canvas.previous", "Previous item";
+    CanvasActivate, "canvas.activate", "Open item";
+    CanvasToolSelect, "canvas.tool_select", "Select tool";
+    CanvasToolPan, "canvas.tool_pan", "Pan tool";
+    CanvasToolZoom, "canvas.tool_zoom", "Zoom to rectangle";
+    CanvasToolPoint, "canvas.tool_point", "Pick a point";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

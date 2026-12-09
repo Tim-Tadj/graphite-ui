@@ -267,6 +267,9 @@ pub struct ActionParams {
     pub invert: bool,
     /// Keep moving after a drag is released.
     pub glide: bool,
+    /// Put the whole of a delta on this screen axis (0 for x, 1 for y), so
+    /// a wheel pans across or along whichever axis the platform reported.
+    pub onto: Option<usize>,
 }
 
 impl Default for ActionParams {
@@ -277,6 +280,7 @@ impl Default for ActionParams {
             axis: None,
             invert: false,
             glide: false,
+            onto: None,
         }
     }
 }
@@ -300,6 +304,10 @@ impl ActionParams {
     }
     pub fn glide(mut self, glide: bool) -> Self {
         self.glide = glide;
+        self
+    }
+    pub fn onto(mut self, axis: Option<usize>) -> Self {
+        self.onto = axis;
         self
     }
 }

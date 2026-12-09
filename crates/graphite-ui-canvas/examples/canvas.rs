@@ -9,14 +9,15 @@ use graphite_ui::gpui_kit::{
     Styled, Window, WindowBounds, WindowOptions, application, div, open_window, px, size,
 };
 use graphite_ui::prelude::*;
-use graphite_ui::{Assets, Commands};
+use graphite_ui::{Assets, Commands, UndoStack};
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Baseline, CanvasOptions, CanvasPane, CanvasView, Ellipse, GridLayer, GridStyle,
-    ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerProps, Length, Paint, Placement, Polyline,
-    Rect, ShapeStyle, Stroke, TextStyle, Token, WorldRect,
+    Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasView, EditKind, Ellipse,
+    GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId, LayerProps,
+    Length, Paint, Placement, Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, WorldRect,
+    commands,
 };
-use graphite_ui_view::{View2d, view_commands};
+use graphite_ui_view::{SelectOp, View2d};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -99,8 +100,10 @@ impl Demo {
             painter.ellipse(DVec2::ZERO, DVec2::splat(3.), &ShapeStyle::stroked(stroke));
             painter.pop_transform();
         });
+        let history = cx.new(|_| UndoStack::new());
         let canvas = cx.new(|cx| {
             let mut canvas = CanvasView::new(cx)
+                .with_history(history)
                 .with_options(CanvasOptions::default().stats(true))
                 .with_layer(
                     LayerProps::new("Grid"),
@@ -118,15 +121,52 @@ impl Demo {
                     ..View2d::default()
                 });
             }
+            let nodes = LayerId(2);
+            canvas.select(
+                SelectOp::Replace,
+                &[(nodes, ItemId(2)), (nodes, ItemId(4))],
+                cx,
+            );
             canvas
         });
-        Commands::register(view_commands(canvas.read(cx).preset()), cx).detach();
+        Commands::register(commands(canvas.read(cx).preset()), cx).detach();
+        cx.subscribe(&canvas, |_, canvas, event: &CanvasEvent, cx| {
+            if let CanvasEvent::EditRequested(edit) = event {
+                canvas.update(cx, |canvas, cx| {
+                    copy_or_delete(canvas, &edit.kind, &edit.items, cx)
+                });
+            }
+        })
+        .detach();
         let focus = canvas.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         if std::env::var_os("GRAPHITE_CANVAS_REPORT").is_some() {
             report(canvas.clone(), cx);
         }
         Self { canvas }
+    }
+}
+
+/// The canvas leaves copies and deletes to the application, which owns ids.
+fn copy_or_delete(
+    canvas: &mut CanvasView,
+    kind: &EditKind,
+    items: &[(LayerId, ItemId)],
+    cx: &mut Context<CanvasView>,
+) {
+    for &(layer, id) in items {
+        canvas.update_layer::<ItemLayer, _>(layer, cx, |layer| match kind {
+            EditKind::Delete => _ = layer.remove(id),
+            EditKind::Duplicate(by) => {
+                let (Some(item), Some(at)) = (layer.get(id).cloned(), layer.placement(id)) else {
+                    return;
+                };
+                let fresh = ItemId(layer.ids().map(|i| i.0).max().unwrap_or(0) + 1);
+                let moved = DAffine2::from_translation(*by) * at.transform;
+                layer.insert_placed(fresh, item, Placement::transform(moved).z(at.z));
+            }
+            _ => {}
+        });
     }
 }
 
