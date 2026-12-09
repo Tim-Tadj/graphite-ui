@@ -1,0 +1,51 @@
+# 2D canvas
+
+`graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
+layers and items, drawn from cached raster tiles with a GPUI-native
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md).
+Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
+the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
+
+## The canvas
+
+| Component | For | Module |
+| --- | --- | --- |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, and unhandled actions. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `SelectTool` | The default tool: click and modifier click select, a box on empty space selects by containment. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
+| `CanvasStats`, `LayerEntry` | What the last plan and paint did; a layer with its settings as the canvas keeps it. | [`plan.rs`](../../crates/graphite-ui-canvas/src/plan.rs) |
+
+## Layers and items
+
+| Component | For | Module |
+| --- | --- | --- |
+| `CanvasLayer`, `DrawQuery`, `DrawSink`, `LayerHit`, `Dirty` | A layer: bounds, drawings for a region, picks, box selection and what changed. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `ItemLayer`, `Placement`, `Change` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `GridLayer`, `GridStyle`, `GridKind` | Lines or dots at nice steps, major lines distinct. | [`grid.rs`](../../crates/graphite-ui-canvas/src/grid.rs) |
+| `Item`, `ItemId`, `Part`, `Hit`, `PaintCx` | Anything shown: bounds, painting and hits; ids, parts and the level of detail. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
+| `Rect`, `Ellipse`, `Polyline`, `PathShape`, `Label` | Built-in items with a style each. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
+
+## Drawing
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Painter`, `Drawing` | Records shapes, paths, text, transforms and clips into an immutable, resolution-independent drawing. | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) |
+| `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `TextStyle`, `Align`, `Baseline` | Text size, paint, anchor, angle, upright and label priority. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `WorldRect` | An axis-aligned world rectangle in `f64`. | [`geom.rs`](../../crates/graphite-ui-canvas/src/geom.rs) |
+
+## Rasterising
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Rasterizer`, `RasterJob`, `RasterLayer`, `TilePixels` | Draws layers of drawings into an image off the UI thread. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
+| `VelloCpu` | The default rasteriser: vello_cpu, no GPU, the same pixels everywhere. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
+| `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |

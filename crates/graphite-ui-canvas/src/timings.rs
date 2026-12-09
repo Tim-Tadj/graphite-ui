@@ -1,0 +1,217 @@
+//! Phase 1 targets at 100 000 items; run with
+//! `cargo test -p graphite-ui-canvas --release timings -- --ignored --nocapture`.
+use crate::drawing::Painter;
+use crate::geom::WorldRect;
+use crate::item::{Item, ItemId, PaintCx};
+use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemLayer, LayerProps, Placement};
+use crate::paint::{Align, Length, Paint, ShapeStyle, Stroke, TextStyle, Token};
+use crate::plan::{Frame, LayerEntry, PlanInput, plan};
+use crate::raster::{RasterJob, RasterLayer, Rasterizer, VelloCpu};
+use crate::state::CanvasState;
+use crate::tiles::Revisions;
+use glam::{DAffine2, DVec2};
+use graphite_ui_view::{Cancel, LodPolicy, View2d};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// A node; `true` gives its label a size in pixels, legible at any zoom.
+struct Node(usize, bool);
+
+impl Item for Node {
+    fn bounds(&self) -> WorldRect {
+        WorldRect::new(DVec2::new(-40., -15.), DVec2::new(40., 15.))
+    }
+    fn paint(&self, painter: &mut Painter, _: &PaintCx) {
+        let style = ShapeStyle::filled(Paint::Faded(Token::Accent, 0.2))
+            .stroke(Stroke::new(Token::Accent, Length::Pixels(1.)));
+        painter.rect(self.bounds(), &style);
+        painter.line(
+            DVec2::new(40., 0.),
+            DVec2::new(60., 0.),
+            &Stroke::hairline(Token::Muted),
+        );
+        let text = TextStyle::default()
+            .size(if self.1 {
+                Length::Pixels(12.)
+            } else {
+                Length::World(12.)
+            })
+            .align(Align::Center)
+            .angle(if self.0.is_multiple_of(5) { 0.6 } else { 0. });
+        painter.text(format!("N{}", self.0), DVec2::ZERO, &text);
+    }
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+#[test]
+#[ignore = "a benchmark: run explicitly"]
+fn hundred_thousand_items() {
+    for pixel_labels in [false, true] {
+        run(pixel_labels);
+    }
+}
+
+fn run(pixel_labels: bool) {
+    const N: usize = 100_000;
+    let side = (N as f64).sqrt() as usize;
+    let start = Instant::now();
+    let layer = ItemLayer::from_items((0..N).map(|i| {
+        let at = DVec2::new((i % side) as f64 * 100., (i / side) as f64 * 50.);
+        (
+            ItemId(i as u64),
+            Arc::new(Node(i, pixel_labels)) as Arc<dyn Item>,
+            Placement::at(at),
+        )
+    }));
+    let build = ms(start);
+    let bounds = layer.bounds();
+    let size = DVec2::new(1920., 1080.);
+    let mut state = CanvasState {
+        layers: vec![LayerEntry {
+            id: crate::layer::LayerId(0),
+            props: LayerProps::new("nodes"),
+            layer: Box::new(layer),
+        }],
+        size,
+        ..CanvasState::default()
+    };
+    let mut overview = View2d::default();
+    overview.fit([bounds.min, bounds.max], size, &Default::default());
+    let close = View2d {
+        center: bounds.center(),
+        scale: 1.5,
+        ..overview
+    };
+    let (revisions, mut lod) = (Revisions::default(), LodPolicy::default());
+    lod.max_labels = 1000;
+    let plan_at = |state: &CanvasState, view: View2d| {
+        let start = Instant::now();
+        let made = plan(&PlanInput {
+            layers: &state.layers,
+            frame: Frame {
+                view,
+                size,
+                pixel: 1.,
+            },
+            raster_scale: view.scale,
+            tile_size: 512,
+            revisions: &revisions,
+            lod: &lod,
+            label_min_scale: 0.,
+            pointer: None,
+        });
+        (ms(start), made)
+    };
+    let (first_plan, _) = plan_at(&state, overview);
+    let (overview_plan, made) = plan_at(&state, overview);
+    let (close_plan, close_made) = plan_at(&state, close);
+    assert!(close_made.labels.len() <= lod.max_labels);
+
+    state.view = close;
+    let start = Instant::now();
+    let picks = 1000;
+    for i in 0..picks {
+        let at = DVec2::new((i * 37 % 1920) as f64, (i * 53 % 1080) as f64);
+        std::hint::black_box(state.pick(at));
+    }
+    let pick = ms(start) / picks as f64;
+
+    let grid = made.grid;
+    let jobs: Vec<RasterJob> = made
+        .bands
+        .iter()
+        .flat_map(|band| match band {
+            crate::plan::Band::Tiles { keys, .. } => keys.clone(),
+            crate::plan::Band::Native { .. } => Vec::new(),
+        })
+        .filter(|key| {
+            let bounds = grid.tile_bounds(key.at);
+            bounds.intersects(
+                &Frame {
+                    view: overview,
+                    size,
+                    pixel: 1.,
+                }
+                .visible(),
+            )
+        })
+        .map(|key| {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region: grid.tile_bounds(key.at),
+                pixels_per_unit: grid.scale,
+                lod: &lod,
+                texts_only: false,
+            };
+            state.layers[0].layer.draw(&query, &mut sink);
+            RasterJob {
+                width: 512,
+                height: 512,
+                to_pixels: grid.tile_transform(key.at),
+                pixel: 1.,
+                layers: vec![RasterLayer {
+                    opacity: 1.,
+                    drawings: sink.drawings,
+                }],
+                palette: graphite_ui::theme::palette(),
+                family: "".into(),
+                native_text: true,
+                legibility: 4.,
+            }
+        })
+        .collect();
+    let rasterizer = Arc::new(VelloCpu::default());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Warm the font database and the per-thread contexts first.
+    rasterizer.rasterize(&jobs[0], &Cancel::default());
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for chunk in jobs.chunks(jobs.len().div_ceil(threads)) {
+            let rasterizer = rasterizer.clone();
+            scope.spawn(move || {
+                for job in chunk {
+                    rasterizer.rasterize(job, &Cancel::default());
+                }
+            });
+        }
+    });
+    let raster = ms(start);
+
+    let entry = &mut state.layers[0];
+    let layer = (entry.layer.as_mut() as &mut dyn std::any::Any)
+        .downcast_mut::<ItemLayer>()
+        .expect("an item layer");
+    let start = Instant::now();
+    let change = layer.transaction(|layer| {
+        for i in 0..10_000 {
+            let placement = layer.placement(ItemId(i)).expect("placed");
+            let moved = Placement::transform(
+                DAffine2::from_translation(DVec2::new(5., 0.)) * placement.transform,
+            );
+            layer.insert_placed(ItemId(i), Arc::new(Node(i as usize, pixel_labels)), moved);
+        }
+    });
+    let replace = ms(start);
+    assert_eq!(change.replaced.len(), 10_000);
+    let (replan, _) = plan_at(&state, overview);
+    assert!(made.labels.len() <= lod.max_labels);
+
+    println!(
+        "{N} items, labels in {}: build {build:.0} ms; plan overview {first_plan:.1} ms first, {overview_plan:.2} ms cached; \
+         plan close-up {close_plan:.1} ms with {} labels ({} culled), overview {} labels; pick {pick:.3} ms; \
+         raster {} overview tiles of 512 px on {threads} threads {raster:.0} ms; \
+         replace 10 000 items {replace:.0} ms then replan {replan:.1} ms",
+        if pixel_labels {
+            "pixels"
+        } else {
+            "world units"
+        },
+        close_made.labels.len(),
+        close_made.stats.labels_culled,
+        made.labels.len(),
+        jobs.len(),
+    );
+}

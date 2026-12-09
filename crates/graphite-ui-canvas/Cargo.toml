@@ -1,0 +1,24 @@
+[package]
+name = "graphite-ui-canvas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "2D canvas for graphite-ui: layers of application items drawn from cached raster tiles, with a GPUI-native interactive layer and labels"
+
+[dependencies]
+fontdb = "0.23.0"
+glam = { workspace = true, features = ["f64", "i32"] }
+graphite-ui.workspace = true
+graphite-ui-view.workspace = true
+image.workspace = true
+log.workspace = true
+rstar = "0.12.2"
+ttf-parser = "0.25.1"
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }
