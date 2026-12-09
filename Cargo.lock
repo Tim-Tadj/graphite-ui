@@ -2126,6 +2126,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
  "bytemuck",
+ "serde_core",
 ]
 
 [[package]]
@@ -2955,6 +2956,7 @@ dependencies = [
  "glam",
  "gpui-pre",
  "graphite-ui",
+ "graphite-ui-view",
  "image",
  "log",
  "pollster 0.4.0",
@@ -2968,6 +2970,16 @@ dependencies = [
  "gpui-pre",
  "graphite-ui",
  "image",
+]
+
+[[package]]
+name = "graphite-ui-view"
+version = "0.1.1"
+dependencies = [
+ "glam",
+ "gpui-pre",
+ "graphite-ui",
+ "serde",
 ]
 
 [[package]]

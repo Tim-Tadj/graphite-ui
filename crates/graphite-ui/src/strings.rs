@@ -134,6 +134,10 @@ texts! {
     RampStop, "ramp.stop", "Stop at {position}%";
     RampRemove, "ramp.remove", "Remove stop";
     RampBar, "ramp.bar", "Colour ramp";
+    ViewFit, "view.fit", "Fit to view";
+    ViewZoomIn, "view.zoom_in", "Zoom in";
+    ViewZoomOut, "view.zoom_out", "Zoom out";
+    ViewSnap, "view.snap", "Snap";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

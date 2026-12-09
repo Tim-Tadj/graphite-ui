@@ -1,0 +1,23 @@
+[package]
+name = "graphite-ui-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Shared core of graphite-ui's 2D and 3D views: input presets and bindings, navigation, tools, selection, snapping, jobs, caches and pacing"
+
+[features]
+default = []
+# Serialize and deserialize the configuration structs.
+serde = ["dep:serde", "glam/serde"]
+
+[dependencies]
+glam = { workspace = true, features = ["f64"] }
+graphite-ui.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }

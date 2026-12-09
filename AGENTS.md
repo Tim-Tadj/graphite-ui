@@ -6,9 +6,9 @@ Project state is in `.tstack/` (git-ignored); read `.tstack/STATUS.md` first.
 
 ## What this is
 
-Crates: `graphite-ui` (components, `theme`, icons, the `gallery` feature),
-`graphite-ui-3d` (the 3D viewport), `graphite-ui-media` (video). [`llms.txt`](llms.txt)
-maps every component to its module and gallery example.
+Crates: `graphite-ui` (components, `theme`, icons, `gallery`), `graphite-ui-view`
+(renderer-free view core), `graphite-ui-3d` (3D viewport), `graphite-ui-media` (video).
+[`llms.txt`](llms.txt) maps every component to its module and gallery example.
 
 ## Conventions
 

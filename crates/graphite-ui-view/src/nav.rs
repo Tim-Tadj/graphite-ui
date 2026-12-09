@@ -1,0 +1,427 @@
+use crate::preset::{NavOptions, Pivot, actions};
+use crate::router::{Action, Phase};
+use crate::space::{ViewQueries, ViewSpace};
+use glam::{DVec2, DVec3};
+use std::collections::VecDeque;
+
+/// Turns actions into a proposed pose; the view corrects it with its own
+/// constraints and applies it. Swapping controllers keeps the current pose.
+pub trait CameraController<S: ViewSpace> {
+    /// The action ids it understands; the view ignores the rest for it.
+    fn actions(&self) -> &[&str];
+    fn navigate(
+        &mut self,
+        pose: &S::Pose,
+        action: &Action,
+        view: &dyn ViewQueries<S>,
+    ) -> Option<S::Pose>;
+}
+
+/// A pose that can be eased between.
+pub trait Interpolate: Clone {
+    fn lerp(&self, to: &Self, t: f64) -> Self;
+}
+
+impl Interpolate for f64 {
+    fn lerp(&self, to: &Self, t: f64) -> Self {
+        self + (to - self) * t
+    }
+}
+
+impl Interpolate for DVec2 {
+    fn lerp(&self, to: &Self, t: f64) -> Self {
+        DVec2::lerp(*self, *to, t)
+    }
+}
+
+impl Interpolate for DVec3 {
+    fn lerp(&self, to: &Self, t: f64) -> Self {
+        DVec3::lerp(*self, *to, t)
+    }
+}
+
+/// An easing curve over 0..=1.
+pub type Easing = fn(f64) -> f64;
+
+pub mod easing {
+    pub fn linear(t: f64) -> f64 {
+        t
+    }
+    pub fn ease_out_cubic(t: f64) -> f64 {
+        1. - (1. - t).powi(3)
+    }
+    pub fn ease_in_out_cubic(t: f64) -> f64 {
+        if t < 0.5 {
+            4. * t * t * t
+        } else {
+            1. - (-2. * t + 2.).powi(3) / 2.
+        }
+    }
+}
+
+/// Eases one pose to another; the view drops it on any input.
+#[derive(Clone, Debug)]
+pub struct Transition<P> {
+    from: P,
+    to: P,
+    start: f64,
+    seconds: f64,
+    easing: Easing,
+}
+
+impl<P: Interpolate> Transition<P> {
+    /// Starts at `now`, in seconds; zero `ms` arrives at once.
+    pub fn new(from: P, to: P, now: f64, ms: f64, easing: Easing) -> Self {
+        Self {
+            from,
+            to,
+            start: now,
+            seconds: ms.max(0.) / 1e3,
+            easing,
+        }
+    }
+    pub fn sample(&self, now: f64) -> P {
+        if self.done(now) {
+            return self.to.clone();
+        }
+        let t = ((now - self.start) / self.seconds).clamp(0., 1.);
+        self.from.lerp(&self.to, (self.easing)(t))
+    }
+    pub fn done(&self, now: f64) -> bool {
+        now - self.start >= self.seconds
+    }
+    pub fn target(&self) -> &P {
+        &self.to
+    }
+}
+
+/// Drag velocity carried past release where a binding asks for glide.
+#[derive(Clone, Debug, Default)]
+pub struct Inertia {
+    samples: VecDeque<(f64, DVec2)>,
+    velocity: DVec2,
+}
+
+impl Inertia {
+    /// Seconds of drag history that set the release velocity.
+    const WINDOW: f64 = 0.1;
+
+    pub fn track(&mut self, now: f64, delta: DVec2) {
+        self.velocity = DVec2::ZERO;
+        self.samples.push_back((now, delta));
+        while self
+            .samples
+            .front()
+            .is_some_and(|(t, _)| now - t > Self::WINDOW)
+        {
+            self.samples.pop_front();
+        }
+    }
+    /// Ends a drag at `now`; `true` when it glides.
+    pub fn release(&mut self, now: f64, options: &NavOptions) -> bool {
+        let recent = self.samples.iter().filter(|(t, _)| now - t <= Self::WINDOW);
+        let moved: DVec2 = recent.map(|(_, d)| *d).sum();
+        let span = self
+            .samples
+            .front()
+            .map_or(0., |(t, _)| (now - t).max(1. / 120.));
+        self.samples.clear();
+        self.velocity = if span > 0. { moved / span } else { DVec2::ZERO };
+        if self.velocity.length() < options.glide_min_speed {
+            self.velocity = DVec2::ZERO;
+        }
+        self.is_gliding()
+    }
+    /// The pixels to move over `dt` seconds, or `None` once stopped.
+    pub fn step(&mut self, dt: f64, options: &NavOptions) -> Option<DVec2> {
+        if !self.is_gliding() {
+            return None;
+        }
+        let delta = self.velocity * dt;
+        self.velocity *= options.glide_decay.clamp(0., 1.).powf(dt);
+        if self.velocity.length() < options.glide_min_speed {
+            self.velocity = DVec2::ZERO;
+        }
+        Some(delta)
+    }
+    pub fn stop(&mut self) {
+        self.samples.clear();
+        self.velocity = DVec2::ZERO;
+    }
+    pub fn is_gliding(&self) -> bool {
+        self.velocity != DVec2::ZERO
+    }
+}
+
+/// A 2D pose: the world point at the frame's centre, pixels per world unit
+/// and a rotation. `y_up` suits maps, plots and drawings; diagrams and
+/// pictures run down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct View2d {
+    pub center: DVec2,
+    pub scale: f64,
+    pub rotation: f64,
+    pub y_up: bool,
+}
+
+impl Default for View2d {
+    fn default() -> Self {
+        Self {
+            center: DVec2::ZERO,
+            scale: 1.,
+            rotation: 0.,
+            y_up: false,
+        }
+    }
+}
+
+impl View2d {
+    fn flip(&self, v: DVec2) -> DVec2 {
+        if self.y_up { DVec2::new(v.x, -v.y) } else { v }
+    }
+    pub fn to_screen(&self, world: DVec2, size: DVec2) -> DVec2 {
+        let turned = DVec2::from_angle(self.rotation).rotate(world - self.center);
+        size / 2. + self.flip(turned) * self.scale
+    }
+    pub fn to_world(&self, screen: DVec2, size: DVec2) -> DVec2 {
+        let turned = self.flip((screen - size / 2.) / self.scale);
+        self.center + DVec2::from_angle(-self.rotation).rotate(turned)
+    }
+    /// Moves the content by `pixels`.
+    pub fn pan(&mut self, pixels: DVec2) {
+        let turned = self.flip(pixels / self.scale);
+        self.center -= DVec2::from_angle(-self.rotation).rotate(turned);
+    }
+    /// Scales by `factor`, keeping the world point under `anchor` where it is.
+    pub fn zoom_about(&mut self, factor: f64, anchor: DVec2, size: DVec2, options: &NavOptions) {
+        let world = self.to_world(anchor, size);
+        self.scale = (self.scale * factor).clamp(options.min_scale, options.max_scale);
+        self.center += world - self.to_world(anchor, size);
+    }
+    pub fn rotate_about(&mut self, radians: f64, anchor: DVec2, size: DVec2) {
+        let world = self.to_world(anchor, size);
+        self.rotation += radians;
+        self.center += world - self.to_world(anchor, size);
+    }
+    /// Shows `bounds` whole, `margin` pixels inside the frame.
+    pub fn fit(&mut self, bounds: [DVec2; 2], size: DVec2, options: &NavOptions) {
+        let extent = (bounds[1] - bounds[0]).abs().max(DVec2::splat(1e-12));
+        let room = (size - 2. * options.fit_margin).max(DVec2::ONE);
+        self.center = (bounds[0] + bounds[1]) / 2.;
+        self.rotation = 0.;
+        self.scale = (room / extent)
+            .min_element()
+            .clamp(options.min_scale, options.max_scale);
+    }
+}
+
+impl Interpolate for View2d {
+    fn lerp(&self, to: &Self, t: f64) -> Self {
+        Self {
+            center: self.center.lerp(to.center, t),
+            scale: (self.scale.ln() + (to.scale.ln() - self.scale.ln()) * t).exp(),
+            rotation: self.rotation.lerp(&to.rotation, t),
+            y_up: to.y_up,
+        }
+    }
+}
+
+/// The default 2D controller: pan, zoom about the pivot, rotate, fit and centre.
+#[derive(Clone, Debug, Default)]
+pub struct PanZoom2d {
+    pub options: NavOptions,
+}
+
+impl PanZoom2d {
+    pub fn new(options: NavOptions) -> Self {
+        Self { options }
+    }
+}
+
+impl<S: ViewSpace<Pose = View2d, Point = DVec2>> CameraController<S> for PanZoom2d {
+    fn actions(&self) -> &[&str] {
+        &[
+            actions::PAN,
+            actions::ZOOM,
+            actions::ROTATE,
+            actions::FIT,
+            actions::CENTER,
+            actions::ZOOM_IN,
+            actions::ZOOM_OUT,
+            actions::ACTUAL,
+        ]
+    }
+
+    fn navigate(
+        &mut self,
+        pose: &View2d,
+        action: &Action,
+        view: &dyn ViewQueries<S>,
+    ) -> Option<View2d> {
+        if matches!(action.phase, Phase::End | Phase::Cancel) {
+            return None;
+        }
+        let (size, options) = (view.size(), &self.options);
+        let pivot = match options.pivot {
+            Pivot::Cursor => action.position,
+            Pivot::Center => size / 2.,
+            Pivot::Selection => view
+                .selection_center()
+                .map_or(size / 2., |c| pose.to_screen(c, size)),
+        };
+        let mut next = *pose;
+        match &*action.id {
+            actions::PAN => next.pan(action.delta),
+            actions::ZOOM => {
+                next.zoom_about(action.params.step.powf(action.amount), pivot, size, options)
+            }
+            actions::ZOOM_IN => next.zoom_about(options.zoom_step, size / 2., size, options),
+            actions::ZOOM_OUT => next.zoom_about(1. / options.zoom_step, size / 2., size, options),
+            actions::ACTUAL => next.zoom_about(1. / pose.scale, size / 2., size, options),
+            actions::ROTATE => {
+                next.rotate_about(action.delta.x * options.radians_per_pixel, size / 2., size)
+            }
+            actions::FIT => next.fit(view.bounds()?, size, options),
+            actions::CENTER => next.center = view.point_at(action.position)?,
+            _ => return None,
+        }
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{ActionParams, Modifiers};
+
+    struct Flat;
+    impl ViewSpace for Flat {
+        type Pose = View2d;
+        type Point = DVec2;
+        type Pick = usize;
+        type Cx = ();
+    }
+    struct Frame;
+    impl ViewQueries<Flat> for Frame {
+        fn size(&self) -> DVec2 {
+            DVec2::new(200., 100.)
+        }
+        fn bounds(&self) -> Option<[DVec2; 2]> {
+            Some([DVec2::new(-10., -5.), DVec2::new(10., 5.)])
+        }
+        fn point_at(&self, screen: DVec2) -> Option<DVec2> {
+            Some(screen)
+        }
+    }
+
+    fn act(id: &'static str, delta: DVec2, amount: f64, position: DVec2) -> Action {
+        Action {
+            id: id.into(),
+            phase: Phase::Once,
+            delta,
+            amount,
+            position,
+            modifiers: Modifiers::NONE,
+            device: None,
+            params: ActionParams::default().step(2.),
+        }
+    }
+
+    #[test]
+    fn the_point_under_the_cursor_stays_put() {
+        let size = Frame.size();
+        for y_up in [false, true] {
+            for rotation in [0., 0.7] {
+                let pose = View2d {
+                    center: DVec2::new(3., 4.),
+                    scale: 2.,
+                    rotation,
+                    y_up,
+                };
+                let cursor = DVec2::new(150., 20.);
+                let before = pose.to_world(cursor, size);
+                assert!((pose.to_screen(before, size) - cursor).length() < 1e-9);
+                let zoom = act(actions::ZOOM, DVec2::ZERO, 1., cursor);
+                let next = CameraController::<Flat>::navigate(
+                    &mut PanZoom2d::default(),
+                    &pose,
+                    &zoom,
+                    &Frame,
+                )
+                .unwrap();
+                assert!((next.to_world(cursor, size) - before).length() < 1e-9);
+                assert!((next.scale - 4.).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn actions_move_the_pose() {
+        let mut controller = PanZoom2d::default();
+        let pose = View2d::default();
+        let mut center = |id, delta, amount| {
+            let next = CameraController::<Flat>::navigate(
+                &mut controller,
+                &pose,
+                &act(id, delta, amount, DVec2::ZERO),
+                &Frame,
+            );
+            next.map(|p| (p.center, (p.scale * 1e6).round() / 1e6))
+        };
+        for (id, delta, amount, expected) in [
+            (
+                actions::PAN,
+                DVec2::new(10., -4.),
+                0.,
+                Some((DVec2::new(-10., 4.), 1.)),
+            ),
+            (actions::FIT, DVec2::ZERO, 0., Some((DVec2::ZERO, 6.8))),
+            (actions::ZOOM_IN, DVec2::ZERO, 0., Some((DVec2::ZERO, 1.25))),
+            ("app.other", DVec2::ZERO, 0., None),
+        ] {
+            assert_eq!(center(id, delta, amount), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn transitions_ease_and_inertia_decays() {
+        let a = View2d {
+            scale: 1.,
+            ..Default::default()
+        };
+        let b = View2d {
+            center: DVec2::new(10., 0.),
+            scale: 4.,
+            ..Default::default()
+        };
+        let t = Transition::new(a, b, 1., 250., easing::linear);
+        for (now, x, scale) in [(1., 0., 1.), (1.125, 5., 2.), (2., 10., 4.)] {
+            let p = t.sample(now);
+            assert!(
+                (p.center.x - x).abs() < 1e-9 && (p.scale - scale).abs() < 1e-9,
+                "{now}"
+            );
+        }
+        assert!(Transition::new(a, b, 0., 0., easing::ease_out_cubic).done(0.));
+
+        let options = NavOptions::default();
+        let mut inertia = Inertia::default();
+        for i in 0..10 {
+            inertia.track(i as f64 / 100., DVec2::new(10., 0.));
+        }
+        assert!(inertia.release(0.1, &options));
+        let first = inertia.step(1. / 60., &options).unwrap();
+        assert!(first.x > 0.);
+        let mut steps = 1;
+        while inertia.step(1. / 60., &options).is_some() {
+            steps += 1;
+        }
+        assert!(steps < 600, "glide stops");
+        inertia.track(0., DVec2::ONE);
+        assert!(
+            !inertia.release(5., &options),
+            "a pause before release does not glide"
+        );
+    }
+}

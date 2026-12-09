@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-media"]
+members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-media", "crates/graphite-ui-view"]
 
 [workspace.package]
 version = "0.1.1"
@@ -17,6 +17,7 @@ glam = { version = "0.34.3", default-features = false, features = ["std", "bytem
 gpui-kit = "=0.9.0"
 gpui-pre = "=0.3.11"
 graphite-ui = { path = "crates/graphite-ui" }
+graphite-ui-view = { path = "crates/graphite-ui-view" }
 image = { version = "0.25.10", default-features = false }
 log = "0.4.29"
 pollster = "0.4.0"

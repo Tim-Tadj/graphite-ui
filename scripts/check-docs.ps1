@@ -3,7 +3,7 @@
 Fails when the documentation breaks its own rules: a file over its line limit,
 a relative link or image that does not resolve, a gallery page or overlay
 without screenshots, or a component exported from the graphite_ui,
-graphite_ui_3d or graphite_ui_media crate root that no docs/components page names.
+graphite_ui_3d, graphite_ui_media or graphite_ui_view crate root that no docs/components page names.
 #>
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'gallery-index.ps1')
@@ -89,7 +89,7 @@ function Get-Exports([string]$Crate, [int]$Minimum) {
     , $names
 }
 
-$exports = @((Get-Exports 'graphite-ui' 100) + (Get-Exports 'graphite-ui-3d' 40) + (Get-Exports 'graphite-ui-media' 8) | Sort-Object -Unique)
+$exports = @((Get-Exports 'graphite-ui' 100) + (Get-Exports 'graphite-ui-3d' 40) + (Get-Exports 'graphite-ui-media' 8) + (Get-Exports 'graphite-ui-view' 60) | Sort-Object -Unique)
 $catalogue = Get-CodeWords @(Get-ChildItem (Join-Path $root 'docs/components') -Filter *.md | ForEach-Object FullName)
 foreach ($name in $exports) {
     if (-not $catalogue.Contains($name)) { $problems.Add("$name is exported but in no docs/components page") }

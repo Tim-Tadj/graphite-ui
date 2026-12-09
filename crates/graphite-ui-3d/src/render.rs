@@ -6,7 +6,7 @@ use crate::scene::{Content, Layer, Rgb, Scene};
 use glam::Vec2;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const EMPTY: u64 = u64::MAX;
@@ -54,17 +54,7 @@ pub struct RenderRequest {
 }
 
 /// Raised by the viewport when a newer request supersedes a render.
-#[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+pub use graphite_ui_view::Cancel;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameStats {
@@ -280,53 +270,27 @@ pub(crate) fn nearest(
 }
 
 /// Chooses how much of a cloud an interactive frame may draw, from the
-/// throughput of the frames before it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pacer {
-    points_per_ms: f32,
-    overhead_ms: f32,
-}
-
-impl Default for Pacer {
-    fn default() -> Self {
-        Self {
-            points_per_ms: 100_000.,
-            overhead_ms: 6.,
-        }
-    }
-}
+/// throughput of the frames before it, with points as the cost unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pacer(graphite_ui_view::Pacer);
 
 impl Pacer {
-    /// A frame that ran faster is believed sooner than one that ran slower,
-    /// which may only have been interrupted.
-    const FASTER: f32 = 0.5;
-    const SLOWER: f32 = 0.1;
-    /// The share of a budget that goes to points however slow the rest is.
-    const FLOOR: f32 = 0.25;
     /// A subsample keeps at least this many points, so a view stays legible
     /// and the fixed cost of a frame is not mistaken for a slow one.
     const MIN_POINTS: usize = 250_000;
 
     /// The stride that fits `points` into `budget_ms`.
     pub fn stride(&self, points: usize, budget_ms: f32) -> usize {
-        let spare = (budget_ms - self.overhead_ms).max(budget_ms * Self::FLOOR);
-        let affordable = (spare * self.points_per_ms) as usize;
+        let affordable = self.0.affordable(budget_ms.into()) as usize;
         points.div_ceil(affordable.max(Self::MIN_POINTS)).max(1)
     }
     pub fn record(&mut self, stats: &FrameStats) {
         let examined = stats.points.div_ceil(stats.stride.max(1));
-        if examined == 0 || stats.points_ms <= 0. {
-            return;
-        }
-        let blend = |old: f32, new: f32, faster: bool| {
-            old + (new - old) * if faster { Self::FASTER } else { Self::SLOWER }
-        };
-        let (rate, overhead) = (
-            examined as f32 / stats.points_ms,
-            stats.total_ms - stats.points_ms,
+        self.0.record(
+            examined as f64,
+            stats.points_ms.into(),
+            stats.total_ms.into(),
         );
-        self.points_per_ms = blend(self.points_per_ms, rate, rate > self.points_per_ms);
-        self.overhead_ms = blend(self.overhead_ms, overhead, overhead < self.overhead_ms);
     }
 }
 
@@ -340,9 +304,11 @@ mod tests {
 
     #[test]
     fn stride_fits_the_cloud_into_the_budget() {
-        let pacer = |points_per_ms, overhead_ms| Pacer {
-            points_per_ms,
-            overhead_ms,
+        let pacer = |points_per_ms, overhead_ms| {
+            let mut options = graphite_ui_view::PacerOptions::default();
+            options.initial_units_per_ms = points_per_ms;
+            options.initial_overhead_ms = overhead_ms;
+            Pacer(graphite_ui_view::Pacer::new(options))
         };
         for (pacer, points, budget_ms, expected) in [
             (pacer(100_000., 5.), 1_000_000, 25., 1),
@@ -372,8 +338,8 @@ mod tests {
         for _ in 0..40 {
             pacer.record(&frame(2., 5.));
         }
-        assert!((pacer.points_per_ms - 500_000.).abs() < 1_000.);
-        assert!((pacer.overhead_ms - 3.).abs() < 0.01);
+        assert!((pacer.0.units_per_ms() - 500_000.).abs() < 1_000.);
+        assert!((pacer.0.overhead_ms() - 3.).abs() < 0.01);
         assert_eq!(pacer.stride(10_000_000, 30.), 1);
 
         pacer.record(&frame(4., 10.));

@@ -13,14 +13,15 @@ lists, tables, trees, forms and a 3D point-cloud viewport. Its look is dense, fl
 flowchart LR
     app[your application] --> ui[graphite-ui<br/>components, theme, icons, gallery]
     app --> v3d[graphite-ui-3d<br/>Viewport3d, Scene, Renderer]
-    v3d --> ui
+    v3d --> view[graphite-ui-view<br/>bindings, tools, snapping, jobs, cache]
+    view --> ui
     app --> media[graphite-ui-media<br/>VideoPlayer, VideoSource]
     media --> ui
     ui --> kit[gpui-kit<br/>GPUI, base, component, assets]
 ```
 
 `graphite-ui` re-exports the Kit as `graphite_ui::gpui_kit`, so an application
-needs no other UI dependency; `graphite-ui-3d` and `graphite-ui-media` are optional.
+needs no other UI dependency; the other crates are optional.
 
 ## Use
 

@@ -13,6 +13,7 @@ description = "3D viewport for graphite-ui: point clouds and lines rendered with
 bytemuck.workspace = true
 glam.workspace = true
 graphite-ui.workspace = true
+graphite-ui-view.workspace = true
 image.workspace = true
 log.workspace = true
 pollster.workspace = true
