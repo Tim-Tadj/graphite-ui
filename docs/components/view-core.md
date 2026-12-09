@@ -16,7 +16,7 @@ gallery page: nothing in it draws.
 | `InputBindings`, `Binding`, `ActionParams`, `ActionId`, `Conflict` | A view's ordered trigger-to-action list with speed, step, axis, inversion and glide; the most specific match wins; conflicts for a settings page. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `DeviceClassifier`, `DefaultClassifier`, `DeviceClass`, `ScrollSample`, `ScrollDelta`, `TouchPhase` | Decides wheel or touch surface for each scroll event, never as a sticky mode. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `InputRouter`, `ViewInput`, `Action`, `Phase`, `InputOptions` | Turns GPUI events (via `From`) into actions: drags against clicks, held keys and modifiers, scroll and pinch steps. | [`router.rs`](../../crates/graphite-ui-view/src/router.rs) |
-| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers and containment: `standard`, `cad`, `modeller`, `map`, `image`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
+| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers and containment: `standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
 
 ## Navigation
 
@@ -53,6 +53,7 @@ gallery page: nothing in it draws.
 | `Clock`, `FrameHook`, `run_hooks` | Playback time, and hooks that change a view before each plan. | [`frame.rs`](../../crates/graphite-ui-view/src/frame.rs) |
 | `ViewInfo` | What zoom controls, scale bars and statistics overlays read from a view. | [`frame.rs`](../../crates/graphite-ui-view/src/frame.rs) |
 | `nice_steps`, `nice_step`, `NiceTicks`, `Ticks`, `scale_bar` | Ticks at 1, 2 or 5 times a power of ten, and scale-bar lengths. | [`ticks.rs`](../../crates/graphite-ui-view/src/ticks.rs) |
+| `ZoomControl`, `ScaleBar` | Zoom out, zoom in and fit buttons that hand their command id to the view, with the zoom when given; a round length in world units from `ViewInfo::units_per_pixel`. Used by the 3D viewport and usable over any view. | [`controls.rs`](../../crates/graphite-ui-view/src/controls.rs) |
 
 ## GPU
 

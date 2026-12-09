@@ -306,6 +306,20 @@ impl Projector {
     }
 }
 
+/// Eases position and turn together, and zoom evenly in scale.
+impl graphite_ui_view::Interpolate for Camera {
+    fn lerp(&self, to: &Self, t: f64) -> Self {
+        let scale = |from: f64, to: f64| (from.ln() + (to.ln() - from.ln()) * t).exp();
+        Self {
+            eye: self.eye.lerp(to.eye, t),
+            orientation: self.orientation.slerp(to.orientation, t),
+            projection: to.projection,
+            fov_y: self.fov_y + (to.fov_y - self.fov_y) * t,
+            height: scale(self.height, to.height),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,16 +1,18 @@
-//! Prints frame and readback times for large clouds on each backend; the GPU
-//! is skipped without a hardware adapter. Run it optimised:
+//! Prints planning, frame and readback times for large clouds on each
+//! backend; the GPU is skipped without a hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
 use graphite_ui_3d::glam::{DVec2, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, ColorBy, EyeDome, FrameStats, Layer, Orbit, Pacer, PointCloud, PointStyle,
-    Ramp, RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer, WgpuRenderer,
-    turntable,
+    Camera, Cancel, ColorBy, EyeDome, FrameStats, Layer, Orbit, PlanView, Planner, PointCloud,
+    PointStyle, Ramp, RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer,
+    WgpuRenderer, turntable,
 };
+use graphite_ui_view::{BudgetPolicy, Capabilities, PacedBudget, Pacer, PlanMode};
 use std::sync::Arc;
+use std::time::Instant;
 
 const SIZE: (u32, u32) = (1280, 800);
-const BUDGET_MS: f32 = 25.;
+const BUDGET_MS: f64 = 25.;
 const FRAMES: usize = 30;
 
 /// Rolling terrain sampled on a square lattice, as an aerial scan would be.
@@ -27,11 +29,11 @@ fn terrain(points: usize) -> PointCloud {
     PointCloud::new(positions)
 }
 
-/// The fastest frame is the one other work on the machine disturbed least.
-fn summary(stats: &[FrameStats], time: impl Fn(&FrameStats) -> f32) -> String {
-    let mut times: Vec<f32> = stats.iter().map(time).collect();
+/// The fastest time is the one other work on the machine disturbed least.
+fn summary(times: impl Iterator<Item = f32>) -> String {
+    let mut times: Vec<f32> = times.collect();
     times.sort_by(f32::total_cmp);
-    format!("{:.1} ms (median {:.1})", times[0], times[times.len() / 2])
+    format!("{:.2} ms (median {:.2})", times[0], times[times.len() / 2])
 }
 
 #[test]
@@ -50,6 +52,7 @@ fn frame_times() {
     .into_iter()
     .flatten()
     .collect();
+    let (planner, policy) = (Planner::default(), PacedBudget::default());
     for (name, mut renderer) in renderers {
         for points in [1_000_000, 10_000_000] {
             let color = ColorBy::Height {
@@ -57,53 +60,61 @@ fn frame_times() {
                 range: None,
             };
             let style = PointStyle { color, size: 2. };
-            let scene = Arc::new(Scene::new().with(Layer::points("scan", terrain(points), style)));
+            let scene = Scene::new().with(Layer::points("scan", terrain(points), style));
             let (bounds, size) = (scene.bounds(), DVec2::new(SIZE.0.into(), SIZE.1.into()));
             let mut camera = Camera::default();
             camera.fit(bounds.center(), bounds.radius(), size);
             let (heading, elevation) = Orbit::default().angles(&camera);
             let mut pacer = Pacer::default();
-            let mut frame = |stride: usize, heading: f64| {
+            // A frame and the time its budgets took.
+            let mut frame = |mode: PlanMode, pacer: &Pacer, heading: f64| {
                 let mut turned = camera;
                 turned.set_axes(turntable(heading, elevation));
                 turned.fit(bounds.center(), bounds.radius(), size);
-                let request = RenderRequest {
-                    scene: scene.clone(),
-                    camera: turned,
-                    width: SIZE.0,
-                    height: SIZE.1,
-                    scale: 1.,
-                    stride,
-                    settings: RenderSettings {
-                        background: [247, 248, 250],
-                        eye_dome: Some(EyeDome::default()),
-                    },
-                    pointer: None,
+                let budgeting = Instant::now();
+                let budgets = policy.budgets(pacer, mode, BUDGET_MS);
+                let budget_ms = budgeting.elapsed().as_secs_f32() * 1e3;
+                let view = PlanView::new(turned, SIZE.0, SIZE.1, 1.);
+                let planning = Instant::now();
+                let capabilities = Capabilities::default();
+                let mut list = planner.plan(&scene, view, &budgets, &capabilities, mode, &());
+                list.stats.plan_ms = planning.elapsed().as_secs_f32() * 1e3;
+                let settings = RenderSettings {
+                    upload_bytes: budgets.upload_bytes,
+                    ..RenderSettings::new([247, 248, 250], Some(EyeDome::default()))
                 };
+                let request = RenderRequest::new(Arc::new(list), settings);
                 let frame = renderer.render(&request, &Cancel::default()).unwrap();
                 renderer.recycle(frame.picks);
-                frame.stats
+                (frame.stats, budget_ms)
             };
             let turn = |step: usize| heading + step as f64 * 0.02;
             // The first frame uploads the cloud.
-            frame(1, turn(0));
-            let full: Vec<FrameStats> = (0..FRAMES).map(|step| frame(1, turn(step))).collect();
-            let mut stride = 1;
-            let moving: Vec<FrameStats> = (0..FRAMES * 2)
+            frame(PlanMode::Rested, &pacer, turn(0));
+            let full: Vec<(FrameStats, f32)> = (0..FRAMES)
+                .map(|step| frame(PlanMode::Rested, &pacer, turn(step)))
+                .collect();
+            let moving: Vec<(FrameStats, f32)> = (0..FRAMES * 2)
                 .map(|step| {
-                    stride = pacer.stride(points, BUDGET_MS);
-                    let stats = frame(stride, turn(step));
-                    pacer.record(&stats);
-                    stats
+                    let (stats, budget_ms) = frame(PlanMode::Interactive, &pacer, turn(step));
+                    let (draw, total) = (stats.draw_ms.into(), stats.total_ms.into());
+                    pacer.record(stats.plan.cost, draw, total);
+                    (stats, budget_ms)
                 })
                 .collect();
+            let settled = &moving[FRAMES..];
             println!(
-                "{name} {points:>10} points at {}x{}: full frame {}, readback {}; interactive frame {} at stride {stride}",
+                "{name} {points:>10} points at {}x{}: plan {} interactive, {} rested; budget {}; \
+                 full frame {}, readback {}; interactive frame {} drawing {:.0}%",
                 SIZE.0,
                 SIZE.1,
-                summary(&full, |stats| stats.total_ms),
-                summary(&full, |stats| stats.readback_ms),
-                summary(&moving[FRAMES..], |stats| stats.total_ms),
+                summary(settled.iter().map(|(stats, _)| stats.plan.plan_ms)),
+                summary(full.iter().map(|(stats, _)| stats.plan.plan_ms)),
+                summary(settled.iter().map(|(_, budget_ms)| *budget_ms)),
+                summary(full.iter().map(|(stats, _)| stats.total_ms)),
+                summary(full.iter().map(|(stats, _)| stats.readback_ms)),
+                summary(settled.iter().map(|(stats, _)| stats.total_ms)),
+                settled.last().map_or(1., |(stats, _)| stats.plan.share) * 100.,
             );
         }
     }

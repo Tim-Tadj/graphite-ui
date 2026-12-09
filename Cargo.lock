@@ -3025,8 +3025,9 @@ dependencies = [
  "graphite-ui-view",
  "image",
  "log",
+ "lyon_tessellation",
  "rstar",
- "ttf-parser",
+ "rustybuzz",
  "vello_cpu",
 ]
 

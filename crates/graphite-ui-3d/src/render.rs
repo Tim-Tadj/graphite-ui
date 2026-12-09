@@ -1,8 +1,10 @@
-//! The seam between a viewport and whatever draws its frames: the request, the
-//! frame that comes back, picking and the pacing of subsampled frames.
-use crate::camera::{Camera, Projection, Projector};
-use crate::scene::{Content, Layer, Rgb, Scene};
-use glam::{DAffine3, Vec2};
+//! The seam between a viewport and whatever draws its frames: the request,
+//! which carries a planned [`DrawList`], the frame that comes back, and
+//! picking.
+use crate::camera::{Projection, Projector};
+use crate::plan::{DrawItem, DrawList, PlanStats};
+use crate::scene::Rgb;
+use glam::Vec2;
 use graphite_ui_view::{Capabilities, Quality, RenderBackend};
 use std::any::Any;
 use std::sync::Arc;
@@ -34,31 +36,57 @@ impl Default for EyeDome {
 pub struct RenderSettings {
     pub background: Rgb,
     pub eye_dome: Option<EyeDome>,
+    /// Bytes a frame may upload; chunks beyond wait for a later frame.
+    pub upload_bytes: usize,
+    /// Bytes the upload cache keeps; the least recently drawn go first.
+    pub memory_bytes: usize,
+}
+
+impl RenderSettings {
+    pub fn new(background: Rgb, eye_dome: Option<EyeDome>) -> Self {
+        Self {
+            background,
+            eye_dome,
+            upload_bytes: usize::MAX,
+            memory_bytes: usize::MAX,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct RenderRequest {
-    pub scene: Arc<Scene>,
-    pub camera: Camera,
-    /// The frame size in device pixels.
+    pub list: Arc<DrawList>,
+    /// The part of the planned frame to draw, in its device pixels: the
+    /// whole of it, or one tile of a large snapshot.
+    pub offset: [u32; 2],
     pub width: u32,
     pub height: u32,
-    /// Device pixels per logical pixel, for point sizes and line widths.
-    pub scale: f32,
-    /// Draw every `stride`-th point; one draws them all.
-    pub stride: usize,
     pub settings: RenderSettings,
     /// The pointer in frame pixels: a GPU renderer copies the picks around
     /// it back with the frame, so hovering it costs no extra wait.
     pub pointer: Option<Vec2>,
 }
 
+impl RenderRequest {
+    /// The whole planned frame.
+    pub fn new(list: Arc<DrawList>, settings: RenderSettings) -> Self {
+        Self {
+            offset: [0, 0],
+            width: list.view.width,
+            height: list.view.height,
+            list,
+            settings,
+            pointer: None,
+        }
+    }
+}
+
 /// Raised by the viewport when a newer request supersedes a render.
 pub use graphite_ui_view::Cancel;
 
-/// What a frame resolves once for every layer: the eye-relative projector,
-/// with its near plane fitted to what is drawn, and the depth range an
-/// orthographic depth buffer spans.
+/// What a frame resolves once for every item: the eye-relative projector
+/// for the requested part of the plan, and the depth range an orthographic
+/// depth buffer spans.
 pub(crate) struct FrameView {
     pub(crate) projector: Projector,
     pub(crate) depth_low: f32,
@@ -66,26 +94,20 @@ pub(crate) struct FrameView {
     /// The middle of the visible depths, where an orthographic eye-dome
     /// matches the perspective one.
     pub(crate) focus: f32,
+    /// The eye's world height, which height colouring adds back.
+    pub(crate) eye_z: f64,
 }
 
 impl FrameView {
     pub(crate) fn new(request: &RenderRequest) -> Self {
-        let camera = &request.camera;
-        let bounds = request.scene.drawn_bounds();
-        let depths = bounds.corners().map(|corner| camera.depth(corner));
-        let (nearest, farthest) = depths.iter().fold((f64::MAX, f64::MIN), |(low, high), d| {
-            (low.min(*d), high.max(*d))
-        });
-        let (nearest, farthest) = if bounds.is_empty() {
-            (1., 1.)
-        } else {
-            (nearest, farthest)
-        };
-        let near = Camera::fitted_near(nearest, farthest);
-        let size = Vec2::new(request.width as f32, request.height as f32);
-        let projector = camera.projector(size, near);
-        let low = if camera.projection == Projection::Perspective {
-            nearest.max(near)
+        let view = &request.list.view;
+        let [nearest, farthest] = view.depth;
+        let planned = Vec2::new(view.width as f32, view.height as f32);
+        let mut projector = view.camera.projector(planned, view.near);
+        projector.center -= Vec2::new(request.offset[0] as f32, request.offset[1] as f32);
+        projector.size = Vec2::new(request.width as f32, request.height as f32);
+        let low = if view.camera.projection == Projection::Perspective {
+            nearest.max(view.near)
         } else {
             nearest
         };
@@ -95,31 +117,42 @@ impl FrameView {
             depth_low: (low - span * 0.01) as f32,
             depth_span: (span * 1.02) as f32,
             focus: ((low + farthest) * 0.5).max(1e-6) as f32,
+            eye_z: view.camera.eye.z,
         }
     }
 
-    /// The projector for a layer's own offsets.
-    pub(crate) fn placed(&self, camera: &Camera, layer: &Layer) -> Projector {
-        let placement = DAffine3::from_translation(-camera.eye) * layer.placement();
-        self.projector.placed(placement)
+    /// The projector for an item's own offsets.
+    pub(crate) fn placed(&self, item: &DrawItem) -> Projector {
+        self.projector.placed(item.eye_relative)
     }
 }
 
-/// What a frame drew. Statistics only: a subsampled moving view is not a
-/// loss of quality.
+/// Whether a pixel of a layer drawn at `opacity` is kept: a 4 by 4 ordered
+/// dither that both renderers apply alike.
+#[inline(always)]
+pub(crate) fn dithered(x: i32, y: i32, opacity: f32) -> bool {
+    const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    opacity >= 1. || (f32::from(BAYER[((y & 3) * 4 + (x & 3)) as usize]) + 0.5) / 16. < opacity
+}
+
+/// What a frame drew and what it cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameStats {
-    /// Points in visible layers, and how many of them landed in the frame.
-    pub points: usize,
+    /// The plan: elements and chunks per kind, cost and what was deferred.
+    pub plan: PlanStats,
+    /// Points that landed in the frame.
     pub drawn: usize,
-    /// Triangles in visible layers.
-    pub triangles: usize,
-    pub stride: usize,
-    /// The time spent on points, which grows with how many are examined.
-    pub points_ms: f32,
-    pub total_ms: f32,
-    /// The part of the total spent copying pixels back from the GPU.
+    /// Drawing, which grows with the cost planned.
+    pub draw_ms: f32,
+    pub upload_ms: f32,
+    /// Copying pixels back from the GPU.
     pub readback_ms: f32,
+    pub total_ms: f32,
+    /// What the upload cache holds.
+    pub cache_bytes: usize,
+    /// Chunks left out because the frame's upload budget was spent; they
+    /// arrive in the frames after.
+    pub waiting: usize,
 }
 
 /// What a frame shows at a pixel, read on demand around that pixel only.
@@ -157,9 +190,9 @@ impl Pending {
     }
 }
 
-/// Draws frames off the UI thread. A GPU backend renders offscreen, reads
-/// the colour target back into a [`Frame`] and keeps the pick target on the
-/// GPU for [`Picks`] to read from.
+/// Draws planned frames off the UI thread. A GPU backend renders
+/// offscreen, reads the colour target back into a [`Frame`] and keeps the
+/// pick target on the GPU for [`Picks`] to read from.
 pub trait Renderer: Send + 'static {
     /// `None` when `cancel` was raised before the frame was complete.
     fn render(&mut self, request: &RenderRequest, cancel: &Cancel) -> Option<Frame>;
@@ -186,62 +219,21 @@ pub trait Renderer: Send + 'static {
     }
 }
 
-/// The capability name of a kind of content.
-pub fn kind(content: &Content) -> &'static str {
-    match content {
-        Content::Points { .. } => "points",
-        Content::Lines { .. } => "lines",
-        Content::Mesh { .. } => "meshes",
-    }
-}
-
-/// The ids one layer owns in a pick buffer: `base..base + len`.
+/// The ids one draw item owns in a pick buffer: `base..base + len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
-    pub layer: usize,
+    /// The item's index in its draw list.
+    pub item: usize,
     pub base: u32,
     pub len: u32,
     pub pickable: bool,
 }
 
-/// The layers a frame draws, points first, then meshes, then lines, each
-/// with the ids it owns, and the first id that is not a point: only points
-/// take and cast eye-dome shade.
-pub(crate) fn spans(scene: &Scene) -> (Vec<(Span, &Layer)>, u32) {
-    let mut layers: Vec<_> = scene.layers().iter().enumerate().collect();
-    layers.sort_by_key(|(_, layer)| match layer.content {
-        Content::Points { .. } => 0,
-        Content::Mesh { .. } => 1,
-        _ => 2,
-    });
-    let (mut base, mut lit_below, mut spans) = (0_u32, 0_u32, Vec::new());
-    for (index, layer) in layers {
-        let Some(end) = u32::try_from(layer.len())
-            .ok()
-            .and_then(|len| base.checked_add(len))
-            .filter(|end| layer.visible && *end > base)
-        else {
-            continue;
-        };
-        let span = Span {
-            layer: index,
-            base,
-            len: end - base,
-            pickable: layer.pickable,
-        };
-        base = end;
-        if matches!(layer.content, Content::Points { .. }) {
-            lit_below = end;
-        }
-        spans.push((span, layer));
-    }
-    (spans, lit_below)
-}
-
-/// What a pixel shows: an element of a layer and its depth from the eye.
+/// What a pixel shows: an element of a draw item, by its place in the
+/// item's chunk, and its depth from the eye.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
-    pub layer: usize,
+    pub item: usize,
     pub index: usize,
     pub depth: f32,
 }
@@ -312,6 +304,14 @@ impl Picks for PickBuffer {
     }
 }
 
+/// The span an id falls in; spans are in order of their bases.
+pub(crate) fn span_of(spans: &[Span], id: u32) -> Option<&Span> {
+    let after = spans.partition_point(|span| span.base <= id);
+    spans[..after]
+        .last()
+        .filter(|span| id.wrapping_sub(span.base) < span.len)
+}
+
 /// The pick rule shared by every backend, over cells of a `size` frame that
 /// `cell` reads as depth and id.
 pub(crate) fn nearest(
@@ -328,12 +328,9 @@ pub(crate) fn nearest(
         .filter_map(|(column, row)| {
             let away = (column - x).pow(2) + (row - y).pow(2);
             let (depth, id) = cell(column, row)?;
-            let span = spans
-                .iter()
-                .find(|span| id.wrapping_sub(span.base) < span.len)
-                .filter(|span| span.pickable)?;
+            let span = span_of(spans, id).filter(|span| span.pickable)?;
             let hit = Hit {
-                layer: span.layer,
+                item: span.item,
                 index: (id - span.base) as usize,
                 depth,
             };
@@ -341,31 +338,6 @@ pub(crate) fn nearest(
         })
         .min_by(|(a, near), (b, far)| a.cmp(b).then(near.depth.total_cmp(&far.depth)))
         .map(|(_, hit)| hit)
-}
-
-/// Chooses how much of a cloud an interactive frame may draw, from the
-/// throughput of the frames before it, with points as the cost unit.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Pacer(graphite_ui_view::Pacer);
-
-impl Pacer {
-    /// A subsample keeps at least this many points, so a view stays legible
-    /// and the fixed cost of a frame is not mistaken for a slow one.
-    const MIN_POINTS: usize = 250_000;
-
-    /// The stride that fits `points` into `budget_ms`.
-    pub fn stride(&self, points: usize, budget_ms: f32) -> usize {
-        let affordable = self.0.affordable(budget_ms.into()) as usize;
-        points.div_ceil(affordable.max(Self::MIN_POINTS)).max(1)
-    }
-    pub fn record(&mut self, stats: &FrameStats) {
-        let examined = stats.points.div_ceil(stats.stride.max(1));
-        self.0.record(
-            examined as f64,
-            stats.points_ms.into(),
-            stats.total_ms.into(),
-        );
-    }
 }
 
 pub(crate) fn elapsed_ms(since: Instant) -> f32 {
@@ -377,66 +349,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stride_fits_the_cloud_into_the_budget() {
-        let pacer = |points_per_ms, overhead_ms| {
-            let mut options = graphite_ui_view::PacerOptions::default();
-            options.initial_units_per_ms = points_per_ms;
-            options.initial_overhead_ms = overhead_ms;
-            Pacer(graphite_ui_view::Pacer::new(options))
-        };
-        for (pacer, points, budget_ms, expected) in [
-            (pacer(100_000., 5.), 1_000_000, 25., 1),
-            (pacer(100_000., 5.), 2_000_001, 25., 2),
-            (pacer(100_000., 5.), 10_000_000, 25., 5),
-            (pacer(100_000., 5.), 10_000_000, 15., 10),
-            (pacer(100_000., 30.), 10_000_000, 20., 20),
-            (pacer(100., 5.), 10_000_000, 25., 40),
-            (pacer(100_000., 5.), 0, 25., 1),
-        ] {
-            let stride = pacer.stride(points, budget_ms);
-            assert_eq!(stride, expected, "{points} in {budget_ms} ms");
-        }
-    }
-
-    #[test]
-    fn the_pacer_follows_throughput_and_doubts_slow_frames() {
-        let frame = |points_ms, total_ms| FrameStats {
-            points: 10_000_000,
-            drawn: 900_000,
-            stride: 10,
-            points_ms,
-            total_ms,
-            ..FrameStats::default()
-        };
-        let mut pacer = Pacer::default();
-        for _ in 0..40 {
-            pacer.record(&frame(2., 5.));
-        }
-        assert!((pacer.0.units_per_ms() - 500_000.).abs() < 1_000.);
-        assert!((pacer.0.overhead_ms() - 3.).abs() < 0.01);
-        assert_eq!(pacer.stride(10_000_000, 30.), 1);
-
-        pacer.record(&frame(4., 10.));
-        assert_eq!(
-            pacer.stride(10_000_000, 30.),
-            1,
-            "one stalled frame changes little"
-        );
-        for _ in 0..60 {
-            pacer.record(&frame(40., 100.));
-        }
-        assert_eq!(
-            pacer.stride(10_000_000, 30.),
-            40,
-            "a lasting slowdown is followed"
-        );
-    }
-
-    #[test]
     fn the_nearer_write_wins_and_picking_finds_the_closest_pixel() {
         let mut picks = PickBuffer::default();
-        let span = |layer, base, len, pickable| Span {
-            layer,
+        let span = |item, base, len, pickable| Span {
+            item,
             base,
             len,
             pickable,
@@ -459,13 +375,7 @@ mod tests {
         ] {
             picks.write(cell(x, y), PickBuffer::key(depth, id));
         }
-        let hit = |layer, index, depth| {
-            Some(Hit {
-                layer,
-                index,
-                depth,
-            })
-        };
+        let hit = |item, index, depth| Some(Hit { item, index, depth });
         for (x, y, radius, expected) in [
             (2, 2, 0, hit(7, 2, 4.)),
             (3, 2, 0, None),
@@ -483,5 +393,13 @@ mod tests {
         }
         picks.reset(2, 2, spans);
         assert!((0..4).all(|cell| picks.cell(cell).is_none()));
+    }
+
+    #[test]
+    fn the_dither_keeps_its_share_of_pixels() {
+        for (opacity, kept) in [(1., 16), (0.5, 8), (0.25, 4), (0.01, 0), (0.99, 16)] {
+            let count = (0..16).filter(|i| dithered(i % 4, i / 4, opacity)).count();
+            assert_eq!(count, kept, "{opacity}");
+        }
     }
 }

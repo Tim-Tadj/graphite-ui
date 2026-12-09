@@ -55,7 +55,7 @@ struct Draw {
     normal_up: vec3<f32>,
     height_shift: f32,
     normal_forward: vec3<f32>,
-    pad: u32,
+    opacity: f32,
     height_row: vec3<f32>,
     pad2: u32,
     ramp: array<vec4<u32>, 64>,
@@ -202,7 +202,7 @@ fn point_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) ins
 @fragment
 fn point_fragment(in: Splat) -> Targets {
     let away = in.clip.xy - in.shape.xy;
-    if dot(away, away) > in.shape.z {
+    if dot(away, away) > in.shape.z || veiled(in.clip.xy) {
         discard;
     }
     return Targets(in.color, vec2(in.id, bitcast<u32>(in.depth.x)));
@@ -342,7 +342,7 @@ fn line_fragment(in: Splat) -> LineTargets {
             nearest = min(nearest, unwarp(mix(in.depth.x, in.depth.y, along)));
         }
     }
-    if nearest == 3.4e38 {
+    if nearest == 3.4e38 || veiled(in.clip.xy) {
         discard;
     }
     return LineTargets(in.color, vec2(in.id, bitcast<u32>(nearest)), depth_z(nearest));
@@ -406,6 +406,9 @@ fn light(normal: vec3<f32>) -> f32 {
 
 @fragment
 fn mesh_fragment(in: Corner) -> Targets {
+    if veiled(in.clip.xy) {
+        discard;
+    }
     var base = channels(draw.flat);
     if draw.paint == PAINT_EACH {
         base = in.color;
@@ -475,4 +478,17 @@ fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
         color = floor(color * exp(-behind * view.gain) + 0.5);
     }
     return vec4(color / 255.0, 1.0);
+}
+
+// Whether a pixel of a draw at its opacity is dropped: the 4 by 4 ordered
+// dither the CPU applies.
+fn veiled(at: vec2<f32>) -> bool {
+    if draw.opacity >= 1.0 {
+        return false;
+    }
+    let x = u32(at.x) & 3u;
+    let y = u32(at.y) & 3u;
+    let mixed = x ^ y;
+    let rank = ((mixed & 1u) << 3u) | ((y & 1u) << 2u) | (mixed & 2u) | ((y >> 1u) & 1u);
+    return (f32(rank) + 0.5) / 16.0 >= draw.opacity;
 }

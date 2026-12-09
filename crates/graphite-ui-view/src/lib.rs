@@ -5,6 +5,7 @@
 //! discrete actions are commands.
 mod backend;
 mod cache;
+mod controls;
 mod frame;
 #[cfg(feature = "wgpu")]
 mod gpu;
@@ -25,6 +26,7 @@ pub use cache::{
     CacheKey, CachePolicy, EntryStats, Eviction, LeastRecentlyDrawn, Load, LoadStatus, RetryPolicy,
     SourceCache,
 };
+pub use controls::{ScaleBar, ZoomControl};
 pub use frame::{Clock, FrameHook, ViewInfo, run_hooks};
 #[cfg(feature = "wgpu")]
 pub use gpu::{GpuContext, GpuFault, GpuPreference, Mapping};

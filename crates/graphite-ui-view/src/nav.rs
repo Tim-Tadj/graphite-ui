@@ -154,15 +154,19 @@ impl Inertia {
 }
 
 /// A 2D pose: the world point at the frame's centre, pixels per world unit
-/// and a rotation. `y_up` suits maps, plots and drawings; diagrams and
-/// pictures run down.
+/// along x, the y axis's scale relative to it and a rotation in screen space.
+/// `y_up` suits maps, plots and drawings; diagrams and pictures run down.
+/// `aspect` stays 1 for drawings and maps; plots and timelines zoom their
+/// axes apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct View2d {
     pub center: DVec2,
     pub scale: f64,
     pub rotation: f64,
     pub y_up: bool,
+    pub aspect: f64,
 }
 
 impl Default for View2d {
@@ -172,6 +176,7 @@ impl Default for View2d {
             scale: 1.,
             rotation: 0.,
             y_up: false,
+            aspect: 1.,
         }
     }
 }
@@ -180,18 +185,30 @@ impl View2d {
     fn flip(&self, v: DVec2) -> DVec2 {
         if self.y_up { DVec2::new(v.x, -v.y) } else { v }
     }
+    /// Pixels per world unit along each axis.
+    pub fn axis_scale(&self) -> DVec2 {
+        DVec2::new(self.scale, self.scale * self.aspect)
+    }
+    /// The view's rotation as seen on screen, y down.
+    pub fn screen_turn(&self) -> f64 {
+        if self.y_up {
+            -self.rotation
+        } else {
+            self.rotation
+        }
+    }
     pub fn to_screen(&self, world: DVec2, size: DVec2) -> DVec2 {
-        let turned = DVec2::from_angle(self.rotation).rotate(world - self.center);
-        size / 2. + self.flip(turned) * self.scale
+        let scaled = (world - self.center) * self.axis_scale();
+        size / 2. + self.flip(DVec2::from_angle(self.rotation).rotate(scaled))
     }
     pub fn to_world(&self, screen: DVec2, size: DVec2) -> DVec2 {
-        let turned = self.flip((screen - size / 2.) / self.scale);
-        self.center + DVec2::from_angle(-self.rotation).rotate(turned)
+        let turned = DVec2::from_angle(-self.rotation).rotate(self.flip(screen - size / 2.));
+        self.center + turned / self.axis_scale()
     }
     /// Moves the content by `pixels`.
     pub fn pan(&mut self, pixels: DVec2) {
-        let turned = self.flip(pixels / self.scale);
-        self.center -= DVec2::from_angle(-self.rotation).rotate(turned);
+        let turned = DVec2::from_angle(-self.rotation).rotate(self.flip(pixels));
+        self.center -= turned / self.axis_scale();
     }
     /// Scales by `factor`, keeping the world point under `anchor` where it is.
     pub fn zoom_about(&mut self, factor: f64, anchor: DVec2, size: DVec2, options: &NavOptions) {
@@ -199,18 +216,32 @@ impl View2d {
         self.scale = (self.scale * factor).clamp(options.min_scale, options.max_scale);
         self.center += world - self.to_world(anchor, size);
     }
+    /// Scales each axis by its own factor about `anchor`, as plots zoom.
+    pub fn zoom_axes_about(
+        &mut self,
+        factor: DVec2,
+        anchor: DVec2,
+        size: DVec2,
+        options: &NavOptions,
+    ) {
+        let world = self.to_world(anchor, size);
+        let y = self.scale * self.aspect * factor.y;
+        self.scale = (self.scale * factor.x).clamp(options.min_scale, options.max_scale);
+        self.aspect = y.clamp(options.min_scale, options.max_scale) / self.scale;
+        self.center += world - self.to_world(anchor, size);
+    }
     pub fn rotate_about(&mut self, radians: f64, anchor: DVec2, size: DVec2) {
         let world = self.to_world(anchor, size);
         self.rotation += radians;
         self.center += world - self.to_world(anchor, size);
     }
-    /// Shows `bounds` whole, `margin` pixels inside the frame.
+    /// Shows `bounds` whole, `margin` pixels inside the frame, keeping the aspect.
     pub fn fit(&mut self, bounds: [DVec2; 2], size: DVec2, options: &NavOptions) {
         let extent = (bounds[1] - bounds[0]).abs().max(DVec2::splat(1e-12));
         let room = (size - 2. * options.fit_margin).max(DVec2::ONE);
         self.center = (bounds[0] + bounds[1]) / 2.;
         self.rotation = 0.;
-        self.scale = (room / extent)
+        self.scale = (room / (extent * DVec2::new(1., self.aspect)))
             .min_element()
             .clamp(options.min_scale, options.max_scale);
     }
@@ -223,6 +254,7 @@ impl Interpolate for View2d {
             scale: (self.scale.ln() + (to.scale.ln() - self.scale.ln()) * t).exp(),
             rotation: self.rotation.lerp(&to.rotation, t),
             y_up: to.y_up,
+            aspect: (self.aspect.ln() + (to.aspect.ln() - self.aspect.ln()) * t).exp(),
         }
     }
 }
@@ -244,6 +276,8 @@ impl<S: ViewSpace<Pose = View2d, Point = DVec2>> CameraController<S> for PanZoom
         &[
             actions::PAN,
             actions::ZOOM,
+            actions::ZOOM_X,
+            actions::ZOOM_Y,
             actions::ROTATE,
             actions::FIT,
             actions::CENTER,
@@ -275,6 +309,15 @@ impl<S: ViewSpace<Pose = View2d, Point = DVec2>> CameraController<S> for PanZoom
             actions::PAN => next.pan(action.delta),
             actions::ZOOM => {
                 next.zoom_about(action.params.step.powf(action.amount), pivot, size, options)
+            }
+            actions::ZOOM_X | actions::ZOOM_Y => {
+                let factor = action.params.step.powf(action.amount);
+                let factor = if &*action.id == actions::ZOOM_X {
+                    DVec2::new(factor, 1.)
+                } else {
+                    DVec2::new(1., factor)
+                };
+                next.zoom_axes_about(factor, pivot, size, options)
             }
             actions::ZOOM_IN => next.zoom_about(options.zoom_step, size / 2., size, options),
             actions::ZOOM_OUT => next.zoom_about(1. / options.zoom_step, size / 2., size, options),
@@ -331,28 +374,34 @@ mod tests {
     #[test]
     fn the_point_under_the_cursor_stays_put() {
         let size = Frame.size();
-        for y_up in [false, true] {
-            for rotation in [0., 0.7] {
-                let pose = View2d {
-                    center: DVec2::new(3., 4.),
-                    scale: 2.,
-                    rotation,
-                    y_up,
-                };
-                let cursor = DVec2::new(150., 20.);
-                let before = pose.to_world(cursor, size);
-                assert!((pose.to_screen(before, size) - cursor).length() < 1e-9);
-                let zoom = act(actions::ZOOM, DVec2::ZERO, 1., cursor);
-                let next = CameraController::<Flat>::navigate(
-                    &mut PanZoom2d::default(),
-                    &pose,
-                    &zoom,
-                    &Frame,
-                )
-                .unwrap();
-                assert!((next.to_world(cursor, size) - before).length() < 1e-9);
-                assert!((next.scale - 4.).abs() < 1e-12);
-            }
+        for (y_up, rotation, aspect) in [
+            (false, 0., 1.),
+            (false, 0.7, 1.),
+            (true, 0., 1.),
+            (true, 0.7, 1.),
+            (false, 0.7, 0.25),
+            (true, -1.2, 3.),
+        ] {
+            let pose = View2d {
+                center: DVec2::new(3., 4.),
+                scale: 2.,
+                rotation,
+                y_up,
+                aspect,
+            };
+            let cursor = DVec2::new(150., 20.);
+            let before = pose.to_world(cursor, size);
+            assert!((pose.to_screen(before, size) - cursor).length() < 1e-9);
+            let zoom = act(actions::ZOOM, DVec2::ZERO, 1., cursor);
+            let next =
+                CameraController::<Flat>::navigate(&mut PanZoom2d::default(), &pose, &zoom, &Frame)
+                    .unwrap();
+            assert!((next.to_world(cursor, size) - before).length() < 1e-9);
+            assert!((next.scale - 4.).abs() < 1e-12);
+            let mut plot = pose;
+            plot.zoom_axes_about(DVec2::new(1., 3.), cursor, size, &NavOptions::default());
+            assert!((plot.to_world(cursor, size) - before).length() < 1e-9);
+            assert!((plot.aspect - 3. * aspect).abs() < 1e-12);
         }
     }
 

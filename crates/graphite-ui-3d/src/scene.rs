@@ -2,7 +2,10 @@
 //! geometry stores `f32` offsets from its own `f64` origin and sits behind
 //! `Arc`s, so a scene clones cheaply for the render thread and precision does
 //! not depend on where in the world the data is.
+use crate::cloud::PointCloud;
+use crate::source::{Geometry, GeometrySource};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub type Rgb = [u8; 3];
@@ -77,7 +80,7 @@ fn local_bounds(points: impl IntoIterator<Item = Vec3>, origin: DVec3) -> Aabb {
 }
 
 /// Offsets from a chosen origin: the centre of the points' bounds.
-fn offsets(points: &[DVec3]) -> (DVec3, Vec<Vec3>) {
+pub(crate) fn offsets(points: &[DVec3]) -> (DVec3, Vec<Vec3>) {
     let origin = Aabb::from_points(points.iter().copied()).center();
     let origin = if origin.is_finite() {
         origin
@@ -93,52 +96,102 @@ fn offsets(points: &[DVec3]) -> (DVec3, Vec<Vec3>) {
 /// Entries in a ramp's table, as renderers receive it.
 pub const RAMP_STEPS: usize = 256;
 
-/// A colour ramp a value is mapped through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A colour ramp a value is mapped through: a built-in one, or stops of
+/// your own, such as a `graphite_ui::ColorRamp` converted with `into`.
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Ramp {
     Viridis,
     Turbo,
     Terrain,
     Gray,
+    /// Colours at positions in `0..=1`, in order; see [`Ramp::custom`].
+    Custom(Arc<[(f32, Rgb)]>),
 }
 
 impl Ramp {
-    fn stops(self) -> &'static [u32] {
+    /// A ramp through `stops`, given in any order; positions are clamped to
+    /// `0..=1`. One stop gives a flat ramp and none a black to white one.
+    pub fn custom(stops: impl IntoIterator<Item = (f32, Rgb)>) -> Self {
+        let mut stops: Vec<(f32, Rgb)> = stops
+            .into_iter()
+            .map(|(at, color)| (at.clamp(0., 1.), color))
+            .collect();
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        match stops.as_slice() {
+            [] => stops = vec![(0., [0; 3]), (1., [255; 3])],
+            [(_, color)] => stops = vec![(0., *color), (1., *color)],
+            _ => {}
+        }
+        Self::Custom(stops.into())
+    }
+
+    fn stops(&self) -> Cow<'_, [(f32, Rgb)]> {
+        let even = |colors: &[u32]| -> Cow<'_, [(f32, Rgb)]> {
+            let last = (colors.len() - 1) as f32;
+            let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+            let at = |(index, color): (usize, &u32)| (index as f32 / last, rgb(*color));
+            colors.iter().enumerate().map(at).collect()
+        };
         match self {
-            Self::Viridis => &[
+            Self::Viridis => even(&[
                 0x440154, 0x472d7b, 0x3b528b, 0x2c728e, 0x21918c, 0x28ae80, 0x5ec962, 0xaddc30,
                 0xfde725,
-            ],
-            Self::Turbo => &[
+            ]),
+            Self::Turbo => even(&[
                 0x30123b, 0x4662d7, 0x36aaf9, 0x1ae4b6, 0x72fe5e, 0xc7ef34, 0xfaba39, 0xf66b19,
                 0xca2a04, 0x7a0403,
-            ],
-            Self::Terrain => &[
+            ]),
+            Self::Terrain => even(&[
                 0x2f6b4f, 0x5c9a56, 0xa9c66a, 0xe6d9a2, 0xc09a6b, 0x8d6748, 0xf4f1ec,
-            ],
-            Self::Gray => &[0x1e1e1e, 0xf2f2f2],
+            ]),
+            Self::Gray => even(&[0x1e1e1e, 0xf2f2f2]),
+            Self::Custom(stops) => Cow::Borrowed(stops),
         }
     }
 
     /// The colour at `t`, clamped to `0..=1`.
-    pub fn color(self, t: f32) -> Rgb {
+    pub fn color(&self, t: f32) -> Rgb {
         let stops = self.stops();
-        let at = t.clamp(0., 1.) * (stops.len() - 1) as f32;
-        let low = (at as usize).min(stops.len() - 2);
-        let (a, b, mix) = (stops[low], stops[low + 1], at - low as f32);
+        let t = t.clamp(0., 1.);
+        let next = stops.iter().position(|(at, _)| *at > t);
+        let (low, high) = match next {
+            Some(0) => (stops[0], stops[0]),
+            Some(index) => (stops[index - 1], stops[index]),
+            None => (stops[stops.len() - 1], stops[stops.len() - 1]),
+        };
+        let mix = if high.0 > low.0 {
+            (t - low.0) / (high.0 - low.0)
+        } else {
+            0.
+        };
         std::array::from_fn(|channel| {
-            let shift = 16 - 8 * channel as u32;
-            let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+            let (a, b) = (f32::from(low.1[channel]), f32::from(high.1[channel]));
             (a + (b - a) * mix).round() as u8
         })
     }
 
     /// The ramp sampled at [`RAMP_STEPS`] even steps.
-    pub fn table(self) -> Vec<Rgb> {
+    pub fn table(&self) -> Vec<Rgb> {
         (0..RAMP_STEPS)
             .map(|step| self.color(step as f32 / (RAMP_STEPS - 1) as f32))
             .collect()
+    }
+}
+
+impl From<&graphite_ui::ColorRamp> for Ramp {
+    fn from(ramp: &graphite_ui::ColorRamp) -> Self {
+        let byte = |channel: f32| (channel.clamp(0., 1.) * 255.).round() as u8;
+        Self::custom(ramp.stops().iter().map(|stop| {
+            let color = graphite_ui::gpui_kit::Rgba::from(stop.color);
+            (stop.position, [color.r, color.g, color.b].map(byte))
+        }))
+    }
+}
+
+impl From<graphite_ui::ColorRamp> for Ramp {
+    fn from(ramp: graphite_ui::ColorRamp) -> Self {
+        Self::from(&ramp)
     }
 }
 
@@ -197,92 +250,6 @@ struct Paint {
 impl Paint {
     fn attribute(&self, name: &str) -> Option<&Attribute> {
         self.attributes.iter().find(|field| &*field.name == name)
-    }
-}
-
-/// Positions with optional per-point colours and attributes.
-#[derive(Clone, Debug)]
-pub struct PointCloud {
-    origin: DVec3,
-    positions: Arc<[Vec3]>,
-    paint: Paint,
-    bounds: Aabb,
-}
-
-impl PointCloud {
-    /// Points at these offsets from the world origin; move them with
-    /// [`Self::with_origin`].
-    pub fn new(positions: impl Into<Arc<[Vec3]>>) -> Self {
-        let positions = positions.into();
-        Self {
-            origin: DVec3::ZERO,
-            bounds: local_bounds(positions.iter().copied(), DVec3::ZERO),
-            positions,
-            paint: Paint::default(),
-        }
-    }
-    /// Points in world coordinates, stored as offsets from their centre.
-    pub fn from_world(points: &[DVec3]) -> Self {
-        let (origin, offsets) = offsets(points);
-        Self::new(offsets).with_origin(origin)
-    }
-    pub fn with_origin(mut self, origin: DVec3) -> Self {
-        self.bounds = local_bounds(self.positions.iter().copied(), origin);
-        self.origin = origin;
-        self
-    }
-    /// # Panics
-    /// When there is not one colour per point.
-    pub fn with_colors(mut self, colors: impl Into<Arc<[Rgb]>>) -> Self {
-        let colors = colors.into();
-        assert_eq!(colors.len(), self.positions.len(), "one colour per point");
-        self.paint.colors = Some(colors);
-        self
-    }
-    /// # Panics
-    /// When there is not one value per point.
-    pub fn with_scalar(mut self, name: &str, values: impl Into<Arc<[f32]>>) -> Self {
-        let attribute = Attribute::new(name, values);
-        assert_eq!(attribute.values.len(), self.len(), "one value per point");
-        self.paint.attributes.push(attribute);
-        self
-    }
-    pub fn origin(&self) -> DVec3 {
-        self.origin
-    }
-    /// Offsets from the origin.
-    pub fn positions(&self) -> &[Vec3] {
-        &self.positions
-    }
-    /// Point `index` in world coordinates.
-    pub fn position(&self, index: usize) -> Option<DVec3> {
-        let offset = self.positions.get(index)?;
-        Some(self.origin + offset.as_dvec3())
-    }
-    pub fn colors(&self) -> Option<&[Rgb]> {
-        self.paint.colors.as_deref()
-    }
-    /// The shared data, which identifies it in a GPU upload cache.
-    pub(crate) fn shared_positions(&self) -> &Arc<[Vec3]> {
-        &self.positions
-    }
-    pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
-        self.paint.colors.as_ref()
-    }
-    pub fn attributes(&self) -> &[Attribute] {
-        &self.paint.attributes
-    }
-    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
-        self.paint.attribute(name)
-    }
-    pub fn bounds(&self) -> Aabb {
-        self.bounds
-    }
-    pub fn len(&self) -> usize {
-        self.positions.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.positions.is_empty()
     }
 }
 
@@ -650,6 +617,14 @@ impl MeshStyle {
     }
 }
 
+/// The styles a streamed layer draws its nodes with, by kind.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SourceStyle {
+    pub points: PointStyle,
+    pub lines: LineStyle,
+    pub mesh: MeshStyle,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Content {
@@ -665,30 +640,29 @@ pub enum Content {
         mesh: Arc<Mesh>,
         style: MeshStyle,
     },
+    /// Geometry loaded on demand from a tree of nodes.
+    Source {
+        source: Arc<dyn GeometrySource>,
+        style: SourceStyle,
+    },
 }
 
 impl Content {
-    /// The origin the geometry's offsets are from.
-    pub fn origin(&self) -> DVec3 {
-        match self {
-            Self::Points { cloud, .. } => cloud.origin(),
-            Self::Lines { lines, .. } => lines.origin(),
-            Self::Mesh { mesh, .. } => mesh.origin(),
-        }
-    }
-    /// The colouring, for kinds that take one.
+    /// The colouring of its points or surfaces, for kinds that take one.
     pub fn color(&self) -> Option<&ColorBy> {
         match self {
             Self::Points { style, .. } => Some(&style.color),
             Self::Mesh { style, .. } => Some(&style.color),
+            Self::Source { style, .. } => Some(&style.points.color),
             Self::Lines { .. } => None,
         }
     }
-    pub(crate) fn attribute(&self, name: &str) -> Option<&Attribute> {
+    /// The range of attribute `name`'s values.
+    fn attribute_range(&self, name: &str) -> Option<[f32; 2]> {
         match self {
-            Self::Points { cloud, .. } => cloud.attribute(name),
-            Self::Mesh { mesh, .. } => mesh.attribute(name),
-            Self::Lines { .. } => None,
+            Self::Points { cloud, .. } => cloud.attribute_range(name),
+            Self::Mesh { mesh, .. } => Some(mesh.attribute(name)?.range),
+            _ => None,
         }
     }
 }
@@ -697,7 +671,7 @@ impl Content {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LayerId(pub u64);
 
-/// One geometry with its style, placement and flags.
+/// One geometry, or a source of it, with its style, placement and flags.
 #[derive(Clone, Debug)]
 pub struct Layer {
     /// Given by the scene when the layer is added.
@@ -709,6 +683,10 @@ pub struct Layer {
     /// Reference geometry, such as a grid: left out of fitting and picking.
     pub reference: bool,
     pub pickable: bool,
+    /// From 0, not drawn, to 1, opaque; between, it is drawn as a fine dither.
+    pub opacity: f32,
+    /// Whether the scene's sections cut it.
+    pub clipped: bool,
     /// Moves the geometry in the world; changing it uploads nothing.
     pub transform: DAffine3,
     pub content: Content,
@@ -723,6 +701,8 @@ impl Layer {
             visible: true,
             reference: false,
             pickable: true,
+            opacity: 1.,
+            clipped: true,
             transform: DAffine3::IDENTITY,
             content,
         }
@@ -739,6 +719,10 @@ impl Layer {
         let mesh = mesh.into();
         Self::new(name, Content::Mesh { mesh, style })
     }
+    /// A layer whose geometry `source` loads on demand.
+    pub fn source(name: &str, source: Arc<dyn GeometrySource>, style: SourceStyle) -> Self {
+        Self::new(name, Content::Source { source, style })
+    }
     /// Reference geometry: not fitted to and not picked.
     pub fn reference(mut self) -> Self {
         self.reference = true;
@@ -753,32 +737,40 @@ impl Layer {
         self.group = group.into();
         self
     }
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0., 1.);
+        self
+    }
+    pub fn clipped(mut self, clipped: bool) -> Self {
+        self.clipped = clipped;
+        self
+    }
     pub fn transform(mut self, transform: DAffine3) -> Self {
         self.transform = transform;
         self
     }
-    /// From the geometry's own offsets to the world.
-    pub fn placement(&self) -> DAffine3 {
-        self.transform * DAffine3::from_translation(self.content.origin())
+    /// The geometry it holds, or `None` for a source.
+    pub fn geometry(&self) -> Option<Geometry> {
+        match &self.content {
+            Content::Points { cloud, .. } => Some(Geometry::Points(cloud.clone())),
+            Content::Lines { lines, .. } => Some(Geometry::Lines(lines.clone())),
+            Content::Mesh { mesh, .. } => Some(Geometry::Mesh(mesh.clone())),
+            Content::Source { .. } => None,
+        }
     }
     pub fn bounds(&self) -> Aabb {
         let local = match &self.content {
-            Content::Points { cloud, .. } => cloud.bounds(),
-            Content::Lines { lines, .. } => lines.bounds(),
-            Content::Mesh { mesh, .. } => mesh.bounds(),
+            Content::Source { source, .. } => source.root().bounds,
+            _ => self.geometry().map_or(Aabb::EMPTY, |g| g.bounds()),
         };
         local.transformed(self.transform)
     }
-    /// The number of points, segments or triangles.
+    /// The number of points, segments or triangles; nought for a source.
     pub fn len(&self) -> usize {
-        match &self.content {
-            Content::Points { cloud, .. } => cloud.len(),
-            Content::Lines { lines, .. } => lines.segments().len(),
-            Content::Mesh { mesh, .. } => mesh.len(),
-        }
+        self.geometry().map_or(0, |geometry| geometry.len())
     }
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && !matches!(self.content, Content::Source { .. })
     }
     /// Where element `index` is in the world: a point, the middle of a
     /// segment or of a triangle.
@@ -793,24 +785,28 @@ impl Layer {
                 let [a, b, c] = mesh.triangle(index)?;
                 (a + b + c) / 3.
             }
+            Content::Source { .. } => return None,
         };
         Some(self.transform.transform_point3(local))
     }
     pub fn point_style_mut(&mut self) -> Option<&mut PointStyle> {
         match &mut self.content {
             Content::Points { style, .. } => Some(style),
+            Content::Source { style, .. } => Some(&mut style.points),
             _ => None,
         }
     }
     pub fn line_style_mut(&mut self) -> Option<&mut LineStyle> {
         match &mut self.content {
             Content::Lines { style, .. } => Some(style),
+            Content::Source { style, .. } => Some(&mut style.lines),
             _ => None,
         }
     }
     pub fn mesh_style_mut(&mut self) -> Option<&mut MeshStyle> {
         match &mut self.content {
             Content::Mesh { style, .. } => Some(style),
+            Content::Source { style, .. } => Some(&mut style.mesh),
             _ => None,
         }
     }
@@ -882,12 +878,6 @@ impl Scene {
         let data = union(false);
         if data.is_empty() { union(true) } else { data }
     }
-    /// The extent of everything visible, reference layers included.
-    pub fn drawn_bounds(&self) -> Aabb {
-        self.shown()
-            .filter(|layer| !layer.is_empty())
-            .fold(Aabb::EMPTY, |bounds, layer| bounds.union(layer.bounds()))
-    }
     /// The number of points in visible layers.
     pub fn point_count(&self) -> usize {
         self.count(|content| matches!(content, Content::Points { .. }))
@@ -913,14 +903,14 @@ impl Scene {
         self.shown().find_map(|layer| match layer.content.color()? {
             ColorBy::Height { ramp, range } => Some(Legend {
                 title: "Height".into(),
-                ramp: *ramp,
+                ramp: ramp.clone(),
                 range: range.unwrap_or(height),
             }),
             ColorBy::Attribute { name, ramp, range } => Some(Legend {
                 title: name.clone(),
-                ramp: *ramp,
+                ramp: ramp.clone(),
                 range: range.or_else(|| {
-                    let [low, high] = layer.content.attribute(name)?.range;
+                    let [low, high] = layer.content.attribute_range(name)?;
                     Some([low.into(), high.into()])
                 })?,
             }),
@@ -935,6 +925,11 @@ mod tests {
 
     #[test]
     fn ramps_interpolate_between_their_stops_and_clamp() {
+        let custom = Ramp::custom([(1., [200, 0, 0]), (0.25, [0, 0, 100])]);
+        let edited = graphite_ui::ColorRamp::new([
+            (0., graphite_ui::gpui_kit::hsla(0., 0., 0., 1.)),
+            (1., graphite_ui::gpui_kit::hsla(0., 0., 1., 1.)),
+        ]);
         for (ramp, t, expected) in [
             (Ramp::Gray, 0., [0x1e, 0x1e, 0x1e]),
             (Ramp::Gray, 1., [0xf2, 0xf2, 0xf2]),
@@ -945,6 +940,11 @@ mod tests {
             (Ramp::Viridis, 0.5, [0x21, 0x91, 0x8c]),
             (Ramp::Viridis, 1., [0xfd, 0xe7, 0x25]),
             (Ramp::Turbo, 1., [0x7a, 0x04, 0x03]),
+            (custom.clone(), 0., [0, 0, 100]),
+            (custom.clone(), 0.625, [100, 0, 50]),
+            (custom, 1., [200, 0, 0]),
+            (Ramp::custom([(0.5, [7, 8, 9])]), 0.9, [7, 8, 9]),
+            (Ramp::from(&edited), 0.5, [128, 128, 128]),
         ] {
             assert_eq!(ramp.color(t), expected, "{ramp:?} at {t}");
         }
@@ -1015,13 +1015,16 @@ mod tests {
         let (ramp, name) = (Ramp::Viridis, Arc::<str>::from("Intensity"));
         let attribute = |name: &Arc<str>, range| ColorBy::Attribute {
             name: name.clone(),
-            ramp,
+            ramp: ramp.clone(),
             range,
         };
         for (color, expected) in [
             (ColorBy::Own, None),
             (
-                ColorBy::Height { ramp, range: None },
+                ColorBy::Height {
+                    ramp: ramp.clone(),
+                    range: None,
+                },
                 Some(("Height", [-1., 3.])),
             ),
             (attribute(&name, None), Some(("Intensity", [0.25, 0.75]))),

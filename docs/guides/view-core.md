@@ -21,7 +21,7 @@ flowchart LR
 | --- | --- |
 | Name a view's pose, point, pick and context once | implement `ViewSpace` |
 | Mouse, wheel, touchpad, pinch, held keys, 3D mice | `InputBindings` of `Trigger` → action id |
-| A ready set of bindings and shortcuts | `presets::standard`, `cad`, `modeller`, `map`, `image` |
+| A ready set of bindings and shortcuts | `presets::standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot` |
 | Turn raw events into actions | `InputRouter` with a `DeviceClassifier` |
 | Pan and zoom a 2D view | `View2d` and `PanZoom2d` |
 | Eased moves and drag glide | `Transition`, `Inertia` |

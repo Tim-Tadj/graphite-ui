@@ -14,7 +14,7 @@ use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, palette};
 use graphite_ui::{Badge, Tone};
-use graphite_ui_view::CpuReason;
+use graphite_ui_view::{CpuReason, ScaleBar, ZoomControl};
 
 const GIZMO: f32 = 72.;
 const GIZMO_ARM: f32 = 23.;
@@ -119,7 +119,7 @@ pub(crate) fn gizmo(camera: &Camera) -> Div {
 }
 
 /// A value with about three significant digits.
-fn short(value: f64) -> String {
+pub(crate) fn short(value: f64) -> String {
     let digits = match value.abs() {
         v if v >= 100. => 0,
         v if v >= 10. => 1,
@@ -189,15 +189,18 @@ fn grouped(count: usize) -> String {
 }
 
 fn stats_line(stats: &FrameStats) -> String {
+    let plan = &stats.plan;
     let mut parts = vec![Text::Viewport3dPoints.fill(&[
         ("drawn", &grouped(stats.drawn)),
-        ("points", &grouped(stats.points)),
+        ("points", &grouped(plan.points.elements)),
     ])];
-    if stats.triangles > 0 {
-        parts.push(Text::Viewport3dTriangles.fill(&[("count", &grouped(stats.triangles))]));
+    if plan.meshes.elements > 0 {
+        let triangles = grouped(plan.meshes.elements);
+        parts.push(Text::Viewport3dTriangles.fill(&[("count", &triangles)]));
     }
-    if stats.stride > 1 {
-        parts.push(Text::Viewport3dPreview.fill(&[("stride", &stats.stride)]));
+    if plan.deferred_cost > 0. {
+        let share = format!("{:.0}", plan.share * 100.);
+        parts.push(Text::Viewport3dPreview.fill(&[("share", &share)]));
     }
     parts.push(Text::Viewport3dMillis.fill(&[("ms", &format!("{:.1}", stats.total_ms))]));
     parts.join(" · ")
@@ -208,6 +211,28 @@ pub(crate) fn stats(stats: &FrameStats) -> Div {
         .bottom(px(theme::metrics().s8))
         .right(px(theme::metrics().s8))
         .child(text::small(stats_line(stats)).tabular())
+}
+
+/// The zoom buttons in the top left corner; they take their own clicks.
+pub(crate) fn zoom_control(control: ZoomControl) -> Div {
+    div()
+        .absolute()
+        .top(px(theme::metrics().s8))
+        .left(px(theme::metrics().s8))
+        .occlude()
+        .child(control)
+}
+
+/// The scale bar on a card at the bottom, in the middle.
+pub(crate) fn scale_bar(bar: ScaleBar) -> Div {
+    div()
+        .absolute()
+        .bottom(px(theme::metrics().s8))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(card().relative().child(bar))
 }
 
 #[cfg(test)]
@@ -233,20 +258,19 @@ mod tests {
             assert_eq!(short(value), expected);
         }
         let mut frame = FrameStats {
-            points: 3_000_000,
             drawn: 412_331,
-            triangles: 0,
-            stride: 6,
-            points_ms: 4.,
             total_ms: 11.42,
-            readback_ms: 0.,
+            ..FrameStats::default()
         };
+        frame.plan.points.elements = 3_000_000;
+        frame.plan.deferred_cost = 2_500_000.;
+        frame.plan.share = 0.166;
         assert_eq!(
             stats_line(&frame),
-            "412,331 of 3,000,000 points · preview 1:6 · 11.4 ms"
+            "412,331 of 3,000,000 points · preview 17% · 11.4 ms"
         );
-        frame.stride = 1;
-        frame.triangles = 2_048;
+        frame.plan.deferred_cost = 0.;
+        frame.plan.meshes.elements = 2_048;
         assert_eq!(
             stats_line(&frame),
             "412,331 of 3,000,000 points · 2,048 triangles · 11.4 ms"

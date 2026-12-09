@@ -1,33 +1,44 @@
 //! A 3D viewport for `graphite-ui`: scenes of point clouds, lines and
-//! surfaces placed at `f64` origins, drawn with wgpu, or on the CPU when there
-//! is no usable GPU, off the UI thread and shown as GPUI images. Input goes
-//! through the shared view core's tools and bindings to an [`Orbit`]
-//! controller.
+//! surfaces placed at `f64` origins, planned into draw lists and drawn with
+//! wgpu, or on the CPU when there is no usable GPU, off the UI thread and
+//! shown as GPUI images. Input goes through the shared view core's tools and
+//! bindings to an [`Orbit`] controller.
 mod backend;
 mod camera;
+mod cloud;
 mod gpu;
 mod nav;
 mod overlay;
+mod plan;
 mod render;
 mod scene;
+mod snapshot;
 mod software;
+mod source;
 mod viewport;
 
 pub use backend::RENDERER_VAR;
 pub use camera::{Camera, Projection, Projector, Ray, StandardView, turntable};
+pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
 pub use gpu::WgpuRenderer;
 pub use graphite_ui_view::{CpuReason, RenderBackend};
 pub use nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 pub use overlay::axis_colors;
+pub use plan::{
+    Coloring, CostModel, DrawItem, DrawList, DrawStyle, KindStats, NodeKey, NodeLookup, Pass,
+    PlanStats, PlanView, Planner, kind,
+};
 pub use render::{
-    Cancel, EyeDome, Frame, FrameStats, Hit, Pacer, Pending, PickBuffer, Picks, RenderRequest,
-    RenderSettings, Renderer, Span, kind,
+    Cancel, EyeDome, Frame, FrameStats, Hit, Pending, PickBuffer, Picks, RenderRequest,
+    RenderSettings, Renderer, Span,
 };
 pub use scene::{
     Aabb, Attribute, ColorBy, Content, Layer, LayerId, Legend, LineSet, LineStyle, Mesh, MeshStyle,
-    PointCloud, PointStyle, Ramp, Rgb, Scene, Shading,
+    PointStyle, RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
 };
+pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
+pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};
 pub use viewport::{Element, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb};
 
 pub use glam;

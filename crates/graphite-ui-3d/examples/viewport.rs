@@ -401,7 +401,11 @@ impl Inspector {
             tree.set_items(items, cx);
             tree.expand_all(cx);
         });
-        let viewport = cx.new(|cx| Viewport3d::new(scene, cx));
+        let viewport = cx.new(|cx| {
+            let mut viewport = Viewport3d::new(scene, cx);
+            viewport.update_options(cx, |options| options.unit = "m");
+            viewport
+        });
         cx.subscribe(&viewport, Self::viewport_event).detach();
         let coloring = std::env::var("GRAPHITE_3D_COLOR").ok().and_then(|wanted| {
             let named = |(_, label): &&(Coloring, &str)| label.eq_ignore_ascii_case(&wanted);
@@ -454,7 +458,7 @@ impl Inspector {
     }
 
     fn restyle(&mut self, cx: &mut Context<Self>) {
-        let (coloring, ramp, size) = (self.coloring, self.ramp, self.point_size as f32);
+        let (coloring, ramp, size) = (self.coloring, self.ramp.clone(), self.point_size as f32);
         self.viewport.update(cx, |viewport, cx| {
             viewport.update_scene(cx, |scene| {
                 for style in scene
@@ -463,7 +467,10 @@ impl Inspector {
                     .filter_map(Layer::mesh_style_mut)
                 {
                     style.color = match coloring {
-                        Coloring::Height => ColorBy::Height { ramp, range: None },
+                        Coloring::Height => ColorBy::Height {
+                            ramp: ramp.clone(),
+                            range: None,
+                        },
                         _ => ColorBy::Uniform(SURFACE_COLOR),
                     };
                 }
@@ -475,10 +482,13 @@ impl Inspector {
                     style.size = size;
                     style.color = match coloring {
                         Coloring::Rgb => ColorBy::Own,
-                        Coloring::Height => ColorBy::Height { ramp, range: None },
+                        Coloring::Height => ColorBy::Height {
+                            ramp: ramp.clone(),
+                            range: None,
+                        },
                         Coloring::Intensity => ColorBy::Attribute {
                             name: "Intensity".into(),
-                            ramp,
+                            ramp: ramp.clone(),
                             range: Some([0., 1.]),
                         },
                         Coloring::Layer => ColorBy::Uniform(uniform),
@@ -574,7 +584,7 @@ impl Inspector {
                     segmented("Ramp", ramp, &labels(&RAMPS))
                         .disabled(!ramped)
                         .on_change(cx.listener(|this, index: &usize, _, cx| {
-                            this.ramp = RAMPS[*index].0;
+                            this.ramp = RAMPS[*index].0.clone();
                             this.restyle(cx);
                         })),
                 ),

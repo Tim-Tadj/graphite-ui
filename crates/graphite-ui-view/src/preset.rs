@@ -10,6 +10,9 @@ use std::borrow::Cow;
 pub mod actions {
     pub const PAN: &str = "view.pan";
     pub const ZOOM: &str = "view.zoom";
+    /// Zooms one axis of a 2D view, as plots do.
+    pub const ZOOM_X: &str = "view.zoom_x";
+    pub const ZOOM_Y: &str = "view.zoom_y";
     pub const ORBIT: &str = "view.orbit";
     pub const ROTATE: &str = "view.rotate";
     pub const SELECT: &str = "view.select";
@@ -239,6 +242,32 @@ pub mod presets {
         InputPreset::new("map", bindings).containment(Containment::Touching)
     }
 
+    /// Design tools: the wheel scrolls, Ctrl zooms about the cursor, Shift
+    /// scrolls across; a box selects what it touches.
+    pub fn design() -> InputPreset {
+        let ctrl = Modifiers::SECONDARY;
+        let bindings = common()
+            .with(Trigger::drag(Button::Middle), PAN)
+            .with(Trigger::wheel(), PAN)
+            .with(Trigger::wheel().with(ctrl), ZOOM)
+            .with(Trigger::wheel().with(Modifiers::SHIFT), PAN);
+        InputPreset::new("design", bindings).containment(Containment::Touching)
+    }
+
+    /// Plots: left drag pans, the wheel zooms both axes, Ctrl the y axis and
+    /// Shift the x axis only; a double click fits.
+    pub fn plot() -> InputPreset {
+        let ctrl = Modifiers::SECONDARY;
+        let bindings = common()
+            .with(Trigger::drag(Button::Left), PAN)
+            .with(Trigger::drag(Button::Middle), PAN)
+            .with(Trigger::wheel(), ZOOM)
+            .with(Trigger::wheel().with(ctrl), ZOOM_Y)
+            .with(Trigger::wheel().with(Modifiers::SHIFT), ZOOM_X)
+            .with(Trigger::double_click(Button::Left), FIT);
+        InputPreset::new("plot", bindings)
+    }
+
     /// Pictures: left or middle drag pans, the wheel zooms, 0 fits and 1
     /// shows actual size, as `graphite_ui::ViewerBindings::DEFAULT`.
     pub fn image() -> InputPreset {
@@ -251,7 +280,15 @@ pub mod presets {
     }
 
     pub fn all() -> Vec<InputPreset> {
-        vec![standard(), cad(), modeller(), map(), image()]
+        vec![
+            standard(),
+            cad(),
+            modeller(),
+            map(),
+            image(),
+            design(),
+            plot(),
+        ]
     }
 }
 
@@ -271,6 +308,7 @@ mod tests {
             (presets::modeller(), Some(actions::ORBIT), None),
             (presets::map(), Some(actions::PAN), Some(actions::PAN)),
             (presets::image(), Some(actions::PAN), Some(actions::PAN)),
+            (presets::plot(), Some(actions::PAN), Some(actions::PAN)),
         ] {
             let find = |kind| {
                 let b = preset.bindings.find(kind, Modifiers::NONE, &[]);
@@ -282,7 +320,15 @@ mod tests {
             assert_eq!(find(&left).as_deref(), left_drag, "{name}");
             assert!(preset.bindings.conflicts().is_empty(), "{name}");
         }
-        assert_eq!(presets::all().len(), 5);
+        let design = presets::design();
+        let wheel_action = design.bindings.find(&wheel, Modifiers::NONE, &[]);
+        assert_eq!(
+            wheel_action.map(|b| b.action.to_string()).as_deref(),
+            Some(actions::PAN),
+            "design scrolls"
+        );
+        assert!(design.bindings.conflicts().is_empty());
+        assert_eq!(presets::all().len(), 7);
     }
 
     #[test]

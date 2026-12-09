@@ -9,23 +9,26 @@ site scan in UTM coordinates with a surface around it.
 | Need | Use |
 | --- | --- |
 | Show points, surfaces or lines in 3D | `Viewport3d` over a `Scene` |
+| Data too large to hold, loaded as needed | `Layer::source` with your `GeometrySource` |
 | Overlays, or labels pinned to world points | `ViewportPane` children, `anchor` |
 | React to clicks and hover | `ViewportEvent::Picked`, `Hovered` |
-| Different mouse buttons or keys | `set_preset`, or a changed `presets3d::cad()` |
-| Different camera behaviour | `set_controller` with your `CameraController<Space3d>` |
+| Different mouse buttons, keys or camera | `set_preset`, `set_controller` |
 | Measure, draw or select with the mouse | push a `Tool<Space3d>` on `tools_mut()` |
+| An image to save or print | `snapshot` |
 
 ## Build a scene
 
-A `Scene` holds `Layer`s: `Layer::points`, `Layer::lines` and `Layer::mesh`.
-Each gets a stable `LayerId` from `Scene::push`, keeps it through reordering
-(`move_to`) and removal, and can carry a `transform`, a `group` and
-`reference()` (drawn, never picked). Geometry is shared, so scenes clone
-cheaply.
+A `Scene` holds `Layer`s: `Layer::points`, `Layer::lines`, `Layer::mesh` and
+`Layer::source`. Each gets a stable `LayerId` from `Scene::push`, keeps it
+through `move_to` and removal, and can carry a `transform`, a `group`,
+`opacity(0.5)`, `clipped(false)` and `reference()` (drawn, never picked).
+Geometry is shared, so scenes clone cheaply.
 
 Geometry stores `f32` offsets from an `f64` origin. Pass world points to
 `from_world` and the origin is chosen for you, or give offsets and call
-`with_origin`. Keep offsets within a few kilometres of their origin.
+`with_origin`. Keep offsets within a few kilometres of their origin. A
+`PointCloud` splits itself into shuffled chunks, so the viewport can cull and
+thin it cheaply; `from_chunks` takes chunks you made.
 
 ```rust
 let origin = DVec3::new(500_000., 6_400_000., 0.);
@@ -33,26 +36,28 @@ let scan = PointCloud::new(offsets).with_origin(origin).with_scalar("Intensity",
 let ground = Mesh::grid(origin, DVec2::splat(2.), [181, 181], &heights);
 let mut scene = Scene::new();
 let scan_id = scene.push(Layer::points("Scan", scan, PointStyle::default()));
+let ramp = Ramp::from(&elevation); // any graphite_ui::ColorRamp
 scene.push(Layer::mesh("Ground", ground, MeshStyle::new(
-    ColorBy::Height { ramp: Ramp::Terrain, range: None }, Shading::Smooth)));
+    ColorBy::Height { ramp, range: None }, Shading::Smooth)).opacity(0.7));
 let viewport = cx.new(|cx| Viewport3d::new(scene, cx));
 ```
 
-A `Mesh` is indexed triangles with smooth normals worked out for you, or your
-own via `with_normals`. `Mesh::grid` builds a height grid; a `NaN` height
-leaves a hole. `Shading` is `Smooth`, `Flat` (one normal per triangle) or
-`Unlit`. `ColorBy` colours points and meshes: `Uniform`, the geometry's `Own`
-colours, a `Height` ramp, or an `Attribute` ramp over values added with
-`with_scalar`. `LineSet` has `grid`, `axes`, `polyline` and `bounding_box`;
-`axis_colors()` gives the theme's X, Y and Z tones and `rgb(hsla)` turns a
-palette colour into an `Rgb`. Change the scene with `set_scene` or
-`update_scene`; `Scene::legend()` feeds the legend overlay.
+`Mesh::grid` builds a height grid; a `NaN` height leaves a hole. `Shading` is
+`Smooth`, `Flat` or `Unlit`. `ColorBy` is `Uniform`, the geometry's `Own`
+colours, a `Height` ramp or an `Attribute` ramp over `with_scalar` values. A
+`Ramp` is built in, `Ramp::custom(stops)`, or any `ColorRamp`. `LineSet` has
+`grid`, `axes`, `polyline` and `bounding_box`; `axis_colors()` and
+`rgb(hsla)` give theme colours. Change the scene with `set_scene` or
+`update_scene`.
+
+A streamed layer reads a `GeometrySource`, a tree of `SourceNode`s whose `load`
+returns a `Job<Geometry>`; `MemorySource` wraps geometry you hold. Until a node
+lands, `quality()` says the layer is pending.
 
 ## Navigate
 
-Input goes to the tools first (`tools_mut`), then through the preset's
-bindings to the controller. The default preset, `presets3d::cad()`, is the
-drafting preset with orbit added:
+Input goes to the tools first, then through the preset's bindings to the
+controller. The default, `presets3d::cad()`, is the drafting preset with orbit:
 
 | Input | Does |
 | --- | --- |
@@ -64,41 +69,44 @@ drafting preset with orbit added:
 | 1, 3, 7 (Ctrl for the opposite), 0 | Front, right, top, isometric |
 | 5 | Switch perspective and orthographic, keeping the scale |
 
-When nothing is under the cursor, orbit and zoom use the last pivot, then
-the middle of the scene, at its depth under the cursor; `NavOptions::pivot`
-can put the pivot at the frame's centre or the selection instead. `Orbit` is a turntable about `up` (+Z
-by default; `Orbit::new(nav).up(DVec3::Y)` for Y-up data) that keeps the
-horizon level. Its numbers come from the preset's `NavOptions`.
+`Orbit` is a turntable about `up` (+Z by default) that keeps the horizon
+level; `NavOptions::pivot` picks what it turns about. Fit, centre, zoom
+buttons and the standard views ease over `NavOptions::transition_ms`, and a
+binding with `ActionParams::glide` carries a drag on; both stop at once when
+the system asks for reduced motion. The commands also run from code (`fit`,
+`look`, `set_projection`, `run_command`, `set_camera`) and answer
+`RunCommand`, so they can sit in a command palette.
+
+## Events, overlays and snapshots
+
+A `Pick` has the `LayerId`, the source `node` if streamed, the `Element` (a
+point, segment or triangle by index) and the world `position`.
+`CameraChanged`, `FramePresented(FrameStats)` and `QualityChanged` report the
+view, each frame's cost and what was left out. `ViewportOptions` turns the
+`gizmo`, `legend`, `stats`, `zoom_control` and `scale_bar` overlays on or
+off; `ZoomControl` and `ScaleBar` come from the view core for other views.
 
 ```rust
-let mut preset = presets3d::cad();
-let left = Trigger::drag(Button::Left);
-preset.bindings.unbind(&left);
-preset.bindings = preset.bindings.with(left, actions::PAN);
-viewport.update(cx, |view, _| view.set_preset(preset));
+let mut options = SnapshotOptions::default();
+options.size = Some((3000, 2000));
+let job = viewport.read(cx).snapshot(&options, SnapshotContent::Composited, cx);
+cx.spawn(async move |_| job.await.map(|shot| shot.image.save("site.png"))).detach();
 ```
 
-The same commands run from code: `fit`, `look(StandardView)`,
-`set_projection`, `run_command(actions3d::VIEW_TOP)` and `set_camera`. They
-are answered for `RunCommand` too, so they can sit in a command palette.
+`SnapshotContent::Frame` is the 3D image alone; `Composited` draws in the
+legend, scale bar and axes. Either is drawn in full, tile by tile, and
+`left_out` names what it could not include.
 
-## Events and queries
+## Budgets and GPU
 
-`Picked` is a click and `Hovered` the element under the pointer. A `Pick` has
-the `LayerId`, the `Element` (a point, segment or triangle by index) and the
-world `position`. `CameraChanged`, `FramePresented(FrameStats)` and
-`QualityChanged` report the view, each frame's cost and what was left out
-(`quality()`). Unbound actions arrive as `ViewportEvent::Action`.
-`screen_position(world)` and `pick_at(point)` map between the frame and the
-world. `ViewportOptions` (`update_options`) holds `max_pixels`,
-`frame_budget_ms`, `eye_dome`, `background`, `gizmo`, `legend`, `stats` and
-`backend_badge`. A cloud too large for the budget is subsampled while the view
-moves and refined once it rests.
+While the view moves, each frame draws what its budget affords: chunks out of
+view are skipped, dense ones thinned, and uploads to the GPU spread over
+frames. Once the view rests it draws everything. `set_budget` takes any
+`BudgetPolicy`, `set_planner` a `Planner` with your `LodPolicy` and
+`CostModel`, and `ViewportOptions::gpu_memory_bytes` caps what the GPU keeps.
 
-## GPU first, CPU as a reported fallback
-
-`Viewport3d::new` draws on the GPU with wgpu. It moves to the CPU
-`SoftwareRenderer` only when it must, and always says why:
+`Viewport3d::new` draws on the GPU with wgpu and moves to the CPU
+`SoftwareRenderer` only when it must, saying why:
 
 | Situation | Backend and reason |
 | --- | --- |
@@ -107,14 +115,6 @@ moves and refined once it rests.
 | The device fails, fails again once reopened, or runs out of memory | CPU: `DeviceFailed`, `DeviceLost`, `OutOfMemory` |
 | `GRAPHITE_3D_RENDERER=cpu` (`RENDERER_VAR`) | CPU: `Forced` |
 
-The reason is in `backend()`, `BackendChanged`, the log and a "CPU rendering"
-badge on `ViewportPane`. Views share one device; to use one your application
-opened, pass `WgpuRenderer::with_context(gpu)` to `Viewport3d::with_renderer`.
-
-## Another renderer
-
-Implement `Renderer`: draw a `RenderRequest` into a `Frame` (BGRA, `Picks`,
-`Quality`) off the UI thread, stopping when the `Cancel` is raised, each layer
-eye-relative via `camera.projector(size, near).placed(layer.placement())`. The
-built-ins, [`gpu.rs`](../../crates/graphite-ui-3d/src/gpu.rs) and
-[`software.rs`](../../crates/graphite-ui-3d/src/software.rs), draw the same pixels.
+The reason is in `backend()`, `BackendChanged`, the log and a badge on
+`ViewportPane`. `Viewport3d::with_renderer` takes `WgpuRenderer::with_context`
+for a device you opened, or your own `Renderer` of a `DrawList`.

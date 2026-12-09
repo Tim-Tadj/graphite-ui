@@ -5,10 +5,13 @@ use crate::backend::AutoRenderer;
 use crate::camera::{Camera, Projection, StandardView};
 use crate::nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
+use crate::plan::{DrawList, NodeKey, PlanView, Planner};
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, Pacer, Picks, RenderRequest, RenderSettings, Renderer,
+    Cancel, EyeDome, Frame, FrameStats, Picks, RenderRequest, RenderSettings, Renderer, elapsed_ms,
 };
 use crate::scene::{Content, LayerId, Rgb, Scene};
+use crate::snapshot::{self, Overlays, Snapshot, SnapshotContent};
+use crate::source::{Geometry, NodeId};
 use glam::{DVec2, DVec3, Vec2};
 use graphite_ui::RunCommand;
 use graphite_ui::gpui_kit::{
@@ -20,17 +23,32 @@ use graphite_ui::gpui_kit::{
 };
 use graphite_ui::theme::palette;
 use graphite_ui_view::{
-    Action, CameraController, DefaultClassifier, DeviceClassifier, Flow, InputPreset, InputRouter,
-    Phase, Quality, RenderBackend, Tool, ToolEvent, ToolStack, ViewInfo, ViewInput, ViewQueries,
-    actions,
+    Action, BudgetPolicy, CameraController, Capabilities, DefaultClassifier, DeviceClassifier,
+    Flow, Inertia, InputPreset, InputRouter, Job, PacedBudget, Pacer, Phase, PlanMode, Quality,
+    RenderBackend, ScaleBar, SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition,
+    ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing,
 };
 use image::RgbaImage;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PICK_RADIUS: f32 = 4.;
-/// How long the view rests before a subsampled frame is refined.
+/// How long the view rests before a thinned frame is drawn in full.
 const REFINE_DELAY: Duration = Duration::from_millis(120);
+/// Commands that ease to their view rather than jump.
+const EASED: [&str; 11] = [
+    actions::FIT,
+    actions::CENTER,
+    actions::ZOOM_IN,
+    actions::ZOOM_OUT,
+    actions3d::VIEW_TOP,
+    actions3d::VIEW_BOTTOM,
+    actions3d::VIEW_FRONT,
+    actions3d::VIEW_BACK,
+    actions3d::VIEW_LEFT,
+    actions3d::VIEW_RIGHT,
+    actions3d::VIEW_ISOMETRIC,
+];
 /// Frames whose pixels may be on their way back at once; each holds a
 /// thread, a staging buffer and an id target.
 const IN_FLIGHT: usize = 2;
@@ -54,6 +72,8 @@ pub enum Element {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pick {
     pub layer: LayerId,
+    /// The source node it was loaded with, in a streamed layer.
+    pub node: Option<NodeId>,
     pub element: Element,
     /// The point itself, or where the pointer meets a segment or triangle.
     pub position: DVec3,
@@ -81,15 +101,22 @@ pub struct ViewportOptions {
     /// The most device pixels a frame may have; a larger viewport is drawn
     /// smaller and stretched.
     pub max_pixels: usize,
-    /// What a frame may cost while the view is changing; a cloud too large
-    /// for it is subsampled until the view rests.
+    /// What a frame may cost while the view is changing; a scene too large
+    /// for it is thinned until the view rests.
     pub frame_budget_ms: f32,
+    /// What the GPU keeps of the scene's data; the least recently drawn
+    /// goes first.
+    pub gpu_memory_bytes: usize,
     pub eye_dome: Option<EyeDome>,
     /// `None` follows the theme.
     pub background: Option<Rgb>,
     pub gizmo: bool,
     pub legend: bool,
     pub stats: bool,
+    pub zoom_control: bool,
+    pub scale_bar: bool,
+    /// The world unit, such as `m`, written on the scale bar.
+    pub unit: &'static str,
     /// A warning badge in `ViewportPane` while frames are drawn on the CPU.
     pub backend_badge: bool,
 }
@@ -99,11 +126,15 @@ impl Default for ViewportOptions {
         Self {
             max_pixels: 3_000_000,
             frame_budget_ms: 25.,
+            gpu_memory_bytes: 1 << 30,
             eye_dome: Some(EyeDome::default()),
             background: None,
             gizmo: true,
             legend: true,
             stats: true,
+            zoom_control: true,
+            scale_bar: true,
+            unit: "",
             backend_badge: true,
         }
     }
@@ -152,16 +183,30 @@ struct Shown {
     /// Frames are numbered as started, as their readbacks may finish out of
     /// order.
     sequence: u64,
-    camera: Camera,
+    list: Arc<DrawList>,
     scene: Arc<Scene>,
     stats: FrameStats,
     /// Only a painted image has a texture to release.
     painted: bool,
 }
 
+impl Shown {
+    fn camera(&self) -> Camera {
+        self.list.view.camera
+    }
+}
+
+/// A frame on its way: what it draws and how it was planned.
+#[derive(Clone)]
+struct Planned {
+    request: RenderRequest,
+    scene: Arc<Scene>,
+    mode: PlanMode,
+}
+
 /// A frame being submitted to the renderer; once submitted, its readback
 /// runs on while the next frame is submitted.
-struct Job {
+struct Pass {
     cancel: Cancel,
     full: bool,
 }
@@ -193,20 +238,29 @@ impl Queries<'_> {
         let radius = (f64::from(PICK_RADIUS) * ratio).round() as i32;
         let hit = shown.picks.pick(pixel.x as i32, pixel.y as i32, radius)?;
         let world = shown
-            .camera
+            .camera()
             .unproject(at, f64::from(hit.depth), extent.logical.as_dvec2());
         Some((shown, hit, world))
     }
     fn pick(&self, at: DVec2) -> Option<Pick> {
         let (shown, hit, world) = self.hit(at)?;
-        let layer = shown.scene.layers().get(hit.layer)?;
-        let (element, position) = match &layer.content {
-            Content::Points { .. } => (Element::Point(hit.index), layer.position(hit.index)?),
-            Content::Lines { .. } => (Element::Segment(hit.index), world),
-            Content::Mesh { .. } => (Element::Triangle(hit.index), world),
+        let item = shown.list.items.get(hit.item)?;
+        let layer = shown.scene.layers().get(item.layer)?;
+        let (element, position) = match &item.geometry {
+            Geometry::Points(cloud) => {
+                let index = cloud.chunks().get(item.chunk)?.index(hit.index);
+                let local = cloud.position(index)?;
+                (
+                    Element::Point(index),
+                    layer.transform.transform_point3(local),
+                )
+            }
+            Geometry::Lines(_) => (Element::Segment(hit.index), world),
+            Geometry::Mesh(_) => (Element::Triangle(hit.index), world),
         };
         Some(Pick {
             layer: layer.id,
+            node: item.node,
             element,
             position,
         })
@@ -240,7 +294,7 @@ pub struct Viewport3d {
     revision: u64,
     /// The revision of the latest frame started.
     requested: u64,
-    job: Option<Job>,
+    job: Option<Pass>,
     refine: Option<Task<()>>,
     shown: Option<Shown>,
     sequence: u64,
@@ -250,7 +304,16 @@ pub struct Viewport3d {
     /// Replaced images whose textures the next paint releases.
     retired: Vec<Arc<RenderImage>>,
     spare: Option<Box<dyn Picks>>,
+    planner: Planner,
+    budget: Box<dyn BudgetPolicy>,
     pacer: Pacer,
+    capabilities: Capabilities,
+    /// Loaded nodes of streamed layers.
+    nodes: SourceCache<NodeKey, Geometry>,
+    transition: Option<Transition<Camera>>,
+    inertia: Inertia,
+    /// While gliding: when it last stepped and the action it continues.
+    glide: Option<(f64, Action)>,
     quality: Quality,
     preset: InputPreset,
     router: InputRouter,
@@ -312,7 +375,14 @@ impl Viewport3d {
             backend: None,
             retired: Vec::new(),
             spare: None,
+            planner: Planner::default(),
+            budget: Box::new(PacedBudget::default()),
             pacer: Pacer::default(),
+            capabilities: Capabilities::default(),
+            nodes: SourceCache::default(),
+            transition: None,
+            inertia: Inertia::default(),
+            glide: None,
             quality: Quality::default(),
             controller: Box::new(Orbit::new(preset.nav)),
             preset,
@@ -424,6 +494,136 @@ impl Viewport3d {
     pub fn set_classifier(&mut self, classifier: Box<dyn DeviceClassifier>) {
         self.classifier = classifier;
     }
+    /// Replaces the planner, which sets what is drawn at each distance and
+    /// what each element costs.
+    pub fn set_planner(&mut self, planner: Planner, cx: &mut Context<Self>) {
+        self.planner = planner;
+        self.invalidate(cx);
+    }
+    /// Replaces how much a frame may draw, upload and load: by default what
+    /// the frame budget affords while moving, and everything at rest.
+    pub fn set_budget(&mut self, budget: Box<dyn BudgetPolicy>, cx: &mut Context<Self>) {
+        self.budget = budget;
+        self.invalidate(cx);
+    }
+    /// The loaded nodes of streamed layers, to read or change their limits.
+    pub fn nodes_mut(&mut self) -> &mut SourceCache<NodeKey, Geometry> {
+        &mut self.nodes
+    }
+    /// An image of the view drawn in full, at any size: the frame alone, or
+    /// with the legend, scale bar and orientation axes drawn in. Elements
+    /// laid over the viewport by the application are not included.
+    pub fn snapshot(
+        &self,
+        options: &SnapshotOptions,
+        content: SnapshotContent,
+        cx: &App,
+    ) -> Job<Snapshot> {
+        let logical = self
+            .extent
+            .map_or(Vec2::new(800., 600.), |extent| extent.logical);
+        let (width, height) = options
+            .size
+            .unwrap_or((logical.x.round() as u32, logical.y.round() as u32));
+        let scale = options.scale.max(0.01) as f32;
+        let device = |length: u32| ((length as f32 * scale).round() as u32).max(1);
+        let (frame_width, frame_height) = (device(width), device(height));
+        let view = PlanView::new(self.camera, frame_width, frame_height, scale);
+        let budgets = self
+            .budget
+            .budgets(&self.pacer, PlanMode::Rested, f64::INFINITY);
+        let list = self.planner.plan(
+            &self.scene,
+            view,
+            &budgets,
+            &self.capabilities,
+            PlanMode::Rested,
+            &self.nodes,
+        );
+        let area = options
+            .region
+            .map_or([0, 0, frame_width, frame_height], |region| {
+                let [left, top, right, bottom] = [
+                    region[0],
+                    region[1],
+                    region[0] + region[2],
+                    region[1] + region[3],
+                ]
+                .map(|edge| (edge * f64::from(scale)).round().max(0.) as u32);
+                let (right, bottom) = (right.min(frame_width), bottom.min(frame_height));
+                let (left, top) = (
+                    left.min(right.saturating_sub(1)),
+                    top.min(bottom.saturating_sub(1)),
+                );
+                [left, top, (right - left).max(1), (bottom - top).max(1)]
+            });
+        let mut left_out = Vec::new();
+        if options.transparent {
+            left_out.push("transparent background".to_owned());
+        }
+        let overlays = (content == SnapshotContent::Composited).then(|| {
+            self.overlays(
+                options,
+                f64::from(logical.y) / f64::from(height),
+                &mut left_out,
+            )
+        });
+        let settings = RenderSettings::new(self.background, self.options.eye_dome);
+        let renderer = self.renderer.clone();
+        Job::spawn(cx.background_executor(), move |_| {
+            let cancel = Cancel::default();
+            let (mut image, quality, backend) =
+                snapshot::render(&renderer, Arc::new(list), settings, area, &cancel)?;
+            if let Some(overlays) = overlays {
+                snapshot::composite(&mut image, &overlays, scale);
+            }
+            Some(Snapshot {
+                image,
+                backend,
+                quality,
+                left_out,
+            })
+        })
+    }
+    /// What a composited snapshot draws, for a frame `taller` times the
+    /// view's height in logical pixels.
+    fn overlays(
+        &self,
+        options: &SnapshotOptions,
+        taller: f64,
+        left_out: &mut Vec<String>,
+    ) -> Overlays {
+        let shown = [
+            ("legend", self.options.legend),
+            ("scale_bar", self.options.scale_bar),
+            ("gizmo", self.options.gizmo),
+            ("stats", self.options.stats),
+            ("zoom_control", self.options.zoom_control),
+        ];
+        let wanted = |id: &str| match &options.overlays {
+            Some(ids) => ids.iter().any(|wanted| wanted == id),
+            None => shown.iter().any(|(name, on)| *name == id && *on),
+        };
+        left_out.extend(
+            ["stats", "zoom_control"]
+                .into_iter()
+                .filter(|id| wanted(id))
+                .map(str::to_owned),
+        );
+        let bar = ScaleBar::new(self.units_per_pixel().map(|units| units * taller))
+            .unit(self.options.unit);
+        let p = palette();
+        Overlays {
+            legend: self.scene.legend().filter(|_| wanted("legend")),
+            scale_bar: bar
+                .reading()
+                .filter(|_| wanted("scale_bar"))
+                .map(|(pixels, label)| (pixels, label.to_string())),
+            axes: wanted("gizmo").then(|| (self.camera, overlay::axis_colors().map(rgb))),
+            ink: rgb(p.text),
+            card: rgb(p.surface),
+        }
+    }
     /// The tools that see input before the bindings, and what they act on.
     pub fn tools_mut(&mut self) -> (&mut ToolStack<Space3d>, &mut ToolContext) {
         (&mut self.tools, &mut self.tool_cx)
@@ -448,7 +648,7 @@ impl Viewport3d {
         let camera = self
             .shown
             .as_ref()
-            .map_or(self.camera, |shown| shown.camera);
+            .map_or(self.camera, |shown| shown.camera());
         let at = camera.project(world, size)?.truncate();
         (at.cmpge(DVec2::ZERO).all() && at.cmple(size).all())
             .then(|| point(px(at.x as f32), px(at.y as f32)))
@@ -472,16 +672,68 @@ impl Viewport3d {
             .map_or(DVec2::ONE, |extent| extent.logical.as_dvec2())
     }
 
+    fn now(&self) -> f64 {
+        self.clock.elapsed().as_secs_f64()
+    }
+
+    /// Runs `action` through the controller; a view command eases to its
+    /// view unless motion is reduced, and the next one starts from there.
     fn navigate(&mut self, action: &Action, cx: &mut Context<Self>) {
         let queries = Queries {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
         };
-        if let Some(next) = self.controller.navigate(&self.camera, action, &queries) {
-            self.fit_pending = false;
+        let from = self
+            .transition
+            .as_ref()
+            .map_or(self.camera, |transition| *transition.target());
+        let Some(next) = self.controller.navigate(&from, action, &queries) else {
+            return;
+        };
+        self.fit_pending = false;
+        let ms = self.preset.nav.transition_ms;
+        let eased = action.phase == Phase::Once && EASED.contains(&&*action.id);
+        if eased && ms > 0. && !graphite_ui::motion::reduced(cx) {
+            let now = self.now();
+            let easing = easing::ease_in_out_cubic;
+            self.transition = Some(Transition::new(self.camera, next, now, ms, easing));
+            cx.notify();
+        } else {
+            self.transition = None;
             self.move_camera(cx, |camera, _| *camera = next);
         }
+    }
+
+    /// Steps a transition or glide to `now`; `true` while one goes on.
+    fn animate(&mut self, now: f64, reduced: bool, cx: &mut Context<Self>) -> bool {
+        let mut more = false;
+        if let Some(transition) = &self.transition {
+            let done = reduced || transition.done(now);
+            let next = if reduced {
+                *transition.target()
+            } else {
+                transition.sample(now)
+            };
+            if done {
+                self.transition = None;
+            }
+            more |= !done;
+            self.move_camera(cx, |camera, _| *camera = next);
+        }
+        if let Some((last, mut action)) = self.glide.take() {
+            match self.inertia.step(now - last, &self.preset.nav) {
+                Some(delta) if !reduced => {
+                    action.delta = delta;
+                    action.position += delta;
+                    self.navigate(&action, cx);
+                    self.glide = Some((now, action));
+                    more = true;
+                }
+                _ => self.inertia.stop(),
+            }
+        }
+        more
     }
 
     fn move_camera(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Camera, DVec2)) {
@@ -536,24 +788,38 @@ impl Viewport3d {
         let Some(extent) = self.extent else {
             return;
         };
-        let stride = if full {
-            1
+        let mode = if full {
+            PlanMode::Rested
         } else {
-            let points = self.scene.point_count();
-            self.pacer.stride(points, self.options.frame_budget_ms)
+            PlanMode::Interactive
+        };
+        let target_ms = f64::from(self.options.frame_budget_ms);
+        let budgets = self.budget.budgets(&self.pacer, mode, target_ms);
+        let view = PlanView::new(self.camera, extent.width, extent.height, extent.ratio());
+        let planning = Instant::now();
+        let mut list = self.planner.plan(
+            &self.scene,
+            view,
+            &budgets,
+            &self.capabilities,
+            mode,
+            &self.nodes,
+        );
+        list.stats.plan_ms = elapsed_ms(planning);
+        self.load(&list.wanted, cx);
+        let settings = RenderSettings {
+            upload_bytes: budgets.upload_bytes,
+            memory_bytes: self.options.gpu_memory_bytes,
+            ..RenderSettings::new(self.background, self.options.eye_dome)
         };
         let request = RenderRequest {
-            scene: self.scene.clone(),
-            camera: self.camera,
-            width: extent.width,
-            height: extent.height,
-            scale: extent.ratio(),
-            stride,
-            settings: RenderSettings {
-                background: self.background,
-                eye_dome: self.options.eye_dome,
-            },
             pointer: self.pointer.map(|at| at * extent.ratio()),
+            ..RenderRequest::new(Arc::new(list), settings)
+        };
+        let planned = Planned {
+            request: request.clone(),
+            scene: self.scene.clone(),
+            mode,
         };
         let (cancel, revision) = (Cancel::default(), self.revision);
         self.requested = revision;
@@ -572,16 +838,19 @@ impl Viewport3d {
                     renderer.recycle(spare);
                 }
                 let pending = renderer.submit(&request, &cancel);
-                (pending, renderer.backend())
+                (pending, renderer.backend(), renderer.capabilities())
             }
         });
         // Detached: a superseded frame is stopped by its `Cancel`, and one
         // that outlives the viewport finds no entity to update.
         cx.spawn(async move |this, cx| {
-            let (pending, backend) = submit.await;
+            let (pending, backend, capabilities) = submit.await;
             let submitted = pending.is_some();
-            this.update(cx, |this, cx| this.submitted(backend, submitted, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.capabilities = capabilities;
+                this.submitted(backend, submitted, cx)
+            })
+            .ok();
             let Some(pending) = pending else {
                 return;
             };
@@ -590,15 +859,44 @@ impl Viewport3d {
                 .spawn(async move { pending.wait() })
                 .await;
             this.update(cx, |this, cx| {
-                this.finished(frame, request, revision, sequence, cx)
+                this.finished(frame, planned, revision, sequence, cx)
             })
             .ok();
         })
         .detach();
-        self.job = Some(Job {
-            cancel,
-            full: stride == 1,
-        });
+        self.job = Some(Pass { cancel, full });
+    }
+
+    /// Starts the loads the latest plan wants; each one that lands redraws.
+    fn load(&mut self, wanted: &[NodeKey], cx: &mut Context<Self>) {
+        let now = self.now();
+        for load in self.nodes.plan(wanted, now) {
+            let layer = self.scene.layers().iter().find(|l| l.id == load.key.layer);
+            let Some(Content::Source { source, .. }) = layer.map(|layer| &layer.content) else {
+                self.nodes
+                    .finish(&load.key, Err("no such layer".into()), now);
+                continue;
+            };
+            let job = source.load(load.key.node, cx.background_executor());
+            cx.spawn(async move |this, cx| {
+                let geometry = job.await;
+                this.update(cx, |this, cx| {
+                    if load.cancel.is_cancelled() {
+                        return;
+                    }
+                    let loaded = geometry.map(|geometry| {
+                        let bytes = geometry.bytes();
+                        (geometry, bytes)
+                    });
+                    let now = this.now();
+                    let result = loaded.ok_or_else(|| "the load failed".to_owned());
+                    this.nodes.finish(&load.key, result, now);
+                    this.invalidate(cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// The renderer is free: the next frame may be submitted while this one
@@ -617,29 +915,29 @@ impl Viewport3d {
     fn finished(
         &mut self,
         frame: Option<Frame>,
-        request: RenderRequest,
+        planned: Planned,
         revision: u64,
         sequence: u64,
         cx: &mut Context<Self>,
     ) {
         self.reading -= 1;
         let current = self.revision == revision && self.job.is_none();
+        let rested = planned.mode == PlanMode::Rested;
         match frame {
-            Some(frame) => self.present(frame, request, sequence, cx),
+            Some(frame) => self.present(frame, planned, sequence, cx),
             // Lost on the way back, not superseded: the renderer has moved
             // to the CPU if the GPU is gone, so draw it again.
-            None if current => return self.start(request.stride == 1, cx),
+            None if current => return self.start(rested, cx),
             None => {}
         }
         self.resume(cx);
-        if current
-            && self.job.is_none()
-            && self.reading == 0
-            && self
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.stats.stride > 1)
-        {
+        // A frame that thinned or left anything out is drawn in full
+        // once the view rests.
+        let partial = self.shown.as_ref().is_some_and(|shown| {
+            let (plan, points) = (&shown.stats.plan, &shown.stats.plan.points);
+            plan.deferred_cost > 0. || points.planned < points.elements || shown.stats.waiting > 0
+        });
+        if current && !rested && self.job.is_none() && self.reading == 0 && partial {
             self.refine = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REFINE_DELAY).await;
                 this.update(cx, |this, cx| {
@@ -652,13 +950,7 @@ impl Viewport3d {
         }
     }
 
-    fn present(
-        &mut self,
-        frame: Frame,
-        request: RenderRequest,
-        sequence: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn present(&mut self, frame: Frame, planned: Planned, sequence: u64, cx: &mut Context<Self>) {
         if self
             .shown
             .as_ref()
@@ -669,7 +961,12 @@ impl Viewport3d {
         let Some(pixels) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
             return;
         };
-        self.pacer.record(&frame.stats);
+        let stats = &frame.stats;
+        self.pacer.record(
+            stats.plan.cost,
+            f64::from(stats.draw_ms),
+            f64::from(stats.total_ms),
+        );
         if frame.quality != self.quality {
             self.quality = frame.quality.clone();
             cx.emit(ViewportEvent::QualityChanged(self.quality.clone()));
@@ -678,8 +975,8 @@ impl Viewport3d {
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             picks: frame.picks,
             sequence,
-            camera: request.camera,
-            scene: request.scene,
+            list: planned.request.list,
+            scene: planned.scene,
             stats: frame.stats,
             painted: false,
         });
@@ -708,6 +1005,11 @@ impl Viewport3d {
     }
 
     fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
+        if matches!(input, ViewInput::Down { .. } | ViewInput::Scroll(_)) {
+            self.transition = None;
+            self.glide = None;
+            self.inertia.stop();
+        }
         if let Some(at) = input.position() {
             self.pointer = Some(at.as_vec2());
         }
@@ -749,8 +1051,34 @@ impl Viewport3d {
                     cx.emit(ViewportEvent::Picked(pick));
                 }
             }
-            id if self.controller.actions().contains(&id) => self.navigate(&action, cx),
+            id if self.controller.actions().contains(&id) => {
+                if action.params.glide {
+                    self.track_glide(&action, cx);
+                }
+                self.navigate(&action, cx)
+            }
             _ if action.phase != Phase::Update => cx.emit(ViewportEvent::Action(action)),
+            _ => {}
+        }
+    }
+
+    /// Follows a drag whose binding glides, and carries it on past release.
+    fn track_glide(&mut self, action: &Action, cx: &mut Context<Self>) {
+        let now = self.now();
+        match action.phase {
+            Phase::Begin => self.inertia.stop(),
+            Phase::Update => self.inertia.track(now, action.delta),
+            Phase::End
+                if !graphite_ui::motion::reduced(cx)
+                    && self.inertia.release(now, &self.preset.nav) =>
+            {
+                let carried = Action {
+                    phase: Phase::Update,
+                    ..action.clone()
+                };
+                self.glide = Some((now, carried));
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -875,7 +1203,7 @@ fn listen(view: &Entity<Viewport3d>, hitbox: &Hitbox, window: &mut Window) {
 }
 
 impl Render for Viewport3d {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = self
             .options
             .background
@@ -884,6 +1212,25 @@ impl Render for Viewport3d {
             self.background = background;
             self.invalidate(cx);
         }
+        let (now, reduced) = (self.now(), graphite_ui::motion::reduced(cx));
+        if self.animate(now, reduced, cx) {
+            window.request_animation_frame();
+        }
+        let zoom = self.options.zoom_control.then(|| {
+            let view = cx.entity();
+            overlay::zoom_control(
+                ZoomControl::new("viewport-zoom").on_command(move |id, _, cx| {
+                    view.update(cx, |view, cx| view.run_command(id, cx));
+                }),
+            )
+        });
+        let scale_bar = self
+            .shown
+            .as_ref()
+            .filter(|_| self.options.scale_bar)
+            .map(|_| {
+                overlay::scale_bar(ScaleBar::new(self.units_per_pixel()).unit(self.options.unit))
+            });
         let (sized, painted) = (cx.entity(), cx.entity());
         let surface = canvas(
             move |bounds, window, cx| {
@@ -926,7 +1273,7 @@ impl Render for Viewport3d {
             .children(
                 shown
                     .filter(|_| self.options.gizmo)
-                    .map(|shown| overlay::gizmo(&shown.camera)),
+                    .map(|shown| overlay::gizmo(&shown.camera())),
             )
             .children(
                 shown
@@ -939,6 +1286,8 @@ impl Render for Viewport3d {
                     .filter(|_| self.options.stats)
                     .map(|shown| overlay::stats(&shown.stats)),
             )
+            .children(scale_bar)
+            .children(zoom)
     }
 }
 
@@ -1011,7 +1360,8 @@ impl RenderOnce for ViewportPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{Layer, Mesh, MeshStyle, PointCloud, PointStyle};
+    use crate::cloud::PointCloud;
+    use crate::scene::{Layer, Mesh, MeshStyle, PointStyle};
     use graphite_ui::gpui_kit::{
         Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
     };
@@ -1041,7 +1391,13 @@ mod tests {
 
     fn open(cx: &mut TestAppContext) -> (Entity<Viewport3d>, Events, &mut VisualTestContext) {
         cx.update(graphite_ui::init);
-        let (view, cx) = cx.add_window_view(|_, cx| Viewport3d::new(plate(), cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = Viewport3d::new(plate(), cx);
+            let mut preset = view.preset().clone();
+            preset.nav.transition_ms = 0.;
+            view.set_preset(preset);
+            view
+        });
         let events = Events::default();
         let seen = events.clone();
         cx.update(|_, cx| {
@@ -1130,10 +1486,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn view_commands_ease_unless_motion_is_reduced(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        view.update(cx, |view, cx| {
+            let mut preset = view.preset().clone();
+            preset.nav.transition_ms = 250.;
+            view.set_preset(preset);
+            for reduced in [false, true] {
+                view.move_camera(cx, |camera, _| camera.eye.x += 3.);
+                let before = *view.camera();
+                view.look(StandardView::Top, cx);
+                let target = *view.transition.as_ref().expect("eases").target();
+                assert_eq!(*view.camera(), before, "it starts where it was");
+                let now = view.now();
+                let later = if reduced { now } else { now + 0.125 };
+                assert_eq!(view.animate(later, reduced, cx), !reduced);
+                let moved = *view.camera() != before && *view.camera() != target;
+                assert_eq!(moved, !reduced, "half way, unless reduced");
+                view.animate(now + 1., reduced, cx);
+                assert_eq!(*view.camera(), target);
+                assert!(view.transition.is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn snapshots_draw_at_their_size_and_list_what_they_leave_out(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        let mut options = SnapshotOptions::default();
+        (options.size, options.scale, options.transparent) = (Some((300, 200)), 2., true);
+        for (content, left_out) in [
+            (SnapshotContent::Frame, &["transparent background"][..]),
+            (
+                SnapshotContent::Composited,
+                &["transparent background", "stats", "zoom_control"][..],
+            ),
+        ] {
+            let job = view.update(cx, |view, cx| view.snapshot(&options, content, cx));
+            let taken = Rc::new(RefCell::new(None));
+            let into = taken.clone();
+            cx.update(|_, cx| {
+                cx.spawn(async move |_| *into.borrow_mut() = job.await)
+                    .detach()
+            });
+            cx.run_until_parked();
+            let snapshot = taken.borrow_mut().take().expect("a snapshot");
+            assert_eq!(snapshot.image.dimensions(), (600, 400));
+            assert_eq!(snapshot.left_out, left_out, "{content:?}");
+        }
+    }
+
+    #[gpui::test]
     fn a_replaced_cloud_leaves_the_gpu(cx: &mut TestAppContext) {
         let (view, _, cx) = open(cx);
         let old = view.read_with(cx, |view, _| match &view.scene().layers()[0].content {
-            Content::Points { cloud, .. } => Arc::downgrade(cloud.shared_positions()),
+            Content::Points { cloud, .. } => Arc::downgrade(cloud.chunks()[0].shared_positions()),
             _ => unreachable!("the plate is points"),
         });
         // The weak handle keeps the address from being reused by new data.
@@ -1235,6 +1642,7 @@ mod tests {
         let layer = view.read_with(cx, |view, _| view.scene().layers()[0].id);
         let pick = Pick {
             layer,
+            node: None,
             element: Element::Point(14 * 21 + 13),
             position: corner,
         };

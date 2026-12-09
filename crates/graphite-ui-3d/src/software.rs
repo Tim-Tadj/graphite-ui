@@ -3,13 +3,15 @@
 //! turns each pixel's id into a colour, shading surfaces from the triangle
 //! under the pixel and applying eye-dome lighting to points.
 use crate::camera::Projector;
+use crate::plan::{Coloring, DrawItem};
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, FrameView, PickBuffer, Picks, RenderRequest, Renderer,
-    Span, elapsed_ms, spans,
+    Span, dithered, elapsed_ms,
 };
-use crate::scene::{ColorBy, Content, LineSet, Mesh, NO_COLOR, Rgb, Shading};
+use crate::scene::{LineSet, Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
+use crate::source::Geometry;
 use glam::{DAffine3, DMat3, Vec2, Vec3};
-use graphite_ui_view::{CpuReason, Quality, RenderBackend};
+use graphite_ui_view::{CpuReason, RenderBackend};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
@@ -20,8 +22,6 @@ const CHUNK: usize = 1 << 14;
 const TRIANGLES: usize = 1 << 11;
 const BAND: usize = 16;
 const MAX_SPLAT: i32 = 32;
-/// Subsampled frames grow their splats by the root of the stride, up to this.
-pub(crate) const SUBSAMPLE_GROWTH: f32 = 2.5;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -167,9 +167,10 @@ impl Splat {
         }
     }
 
-    /// Returns whether the centre is inside the frame.
+    /// Returns whether the centre is inside the frame. Pixels the dither of
+    /// `opacity` drops are left alone.
     #[inline(always)]
-    fn stamp(&self, picks: &PickBuffer, x: f32, y: f32, key: u64) -> bool {
+    fn stamp(&self, picks: &PickBuffer, x: f32, y: f32, key: u64, opacity: f32) -> bool {
         let (width, height) = (picks.width() as i32, picks.height() as i32);
         let inside = |at: f32, size: i32, margin: f32| at >= -margin && at < size as f32 + margin;
         if !(inside(x, width, self.reach) && inside(y, height, self.reach)) {
@@ -185,7 +186,9 @@ impl Splat {
                 continue;
             }
             for column in (column + first).max(0)..(column + last).min(width) {
-                picks.write(column as usize + row as usize * width as usize, key);
+                if dithered(column, row, opacity) {
+                    picks.write(column as usize + row as usize * width as usize, key);
+                }
             }
         }
         inside(x, width, 0.) && inside(y, height, 0.)
@@ -197,6 +200,7 @@ struct PointJob<'a> {
     base: u32,
     splat: Splat,
     projector: Projector,
+    opacity: f32,
 }
 
 struct LineJob<'a> {
@@ -204,12 +208,35 @@ struct LineJob<'a> {
     base: u32,
     splat: Splat,
     projector: Projector,
+    opacity: f32,
 }
 
 struct MeshJob<'a> {
     mesh: &'a Mesh,
     base: u32,
     projector: Projector,
+    opacity: f32,
+}
+
+/// An item's positions, if a ramp may read them, and its own colours.
+fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
+    match &item.geometry {
+        Geometry::Points(cloud) => {
+            let chunk = &cloud.chunks()[item.chunk];
+            (chunk.positions(), chunk.colors())
+        }
+        Geometry::Mesh(mesh) => (mesh.positions(), mesh.colors()),
+        Geometry::Lines(lines) => (&[], lines.colors()),
+    }
+}
+
+/// The values of an item's attribute `index`.
+pub(crate) fn item_values(item: &DrawItem, index: usize) -> Option<&[f32]> {
+    match &item.geometry {
+        Geometry::Points(cloud) => cloud.chunks()[item.chunk].values(index),
+        Geometry::Mesh(mesh) => mesh.attributes().get(index).map(|a| &*a.values),
+        Geometry::Lines(_) => None,
+    }
 }
 
 /// The values a ramp maps: a height from each position, or an attribute.
@@ -235,48 +262,37 @@ pub(crate) enum Paint<'a> {
 }
 
 impl<'a> Paint<'a> {
-    /// How `content`, placed by `placement`, is coloured in a scene whose
-    /// heights span `height`.
-    pub(crate) fn of(content: &'a Content, placement: DAffine3, height: [f64; 2]) -> Self {
-        let (color, positions, colors) = match content {
-            Content::Lines { lines, style } => {
-                return lines
-                    .colors()
-                    .map_or(Self::Flat(bgr(style.color)), Self::Each);
-            }
-            Content::Points { cloud, style } => (&style.color, cloud.positions(), cloud.colors()),
-            Content::Mesh { mesh, style } => (&style.color, mesh.positions(), mesh.colors()),
+    /// How an item is coloured in a frame whose eye is at height `eye_z`.
+    pub(crate) fn of(item: &'a DrawItem, eye_z: f64) -> Self {
+        let (positions, colors) = item_data(item);
+        let mapped = |values, table: &[Rgb], low: f64, [from, to]: [f64; 2]| Self::Ramp {
+            values,
+            table: table.iter().copied().map(bgr).collect(),
+            low: low as f32,
+            scale: ((RAMP_STEPS - 1) as f64 / (to - from).max(f64::MIN_POSITIVE)) as f32,
         };
-        let mapped =
-            |values, ramp: crate::scene::Ramp, low: f64, [from, to]: [f64; 2]| Self::Ramp {
-                values,
-                table: ramp.table().into_iter().map(bgr).collect(),
-                low: low as f32,
-                scale: ((crate::scene::RAMP_STEPS - 1) as f64 / (to - from).max(f64::MIN_POSITIVE))
-                    as f32,
-            };
         let missing = Self::Flat(bgr(NO_COLOR));
-        match color {
-            ColorBy::Uniform(color) => Self::Flat(bgr(*color)),
-            ColorBy::Own => colors.map_or(missing, Self::Each),
-            ColorBy::Height { ramp, range } => {
-                let range = range.unwrap_or(height);
+        match &item.style.color {
+            Coloring::Uniform(color) => Self::Flat(bgr(*color)),
+            Coloring::Own => colors.map_or(missing, Self::Each),
+            Coloring::Height { table, range } => {
+                let placement = item.eye_relative;
                 let m = placement.matrix3;
                 let row = glam::DVec3::new(m.x_axis.z, m.y_axis.z, m.z_axis.z).as_vec3();
-                let shift = (placement.translation.z - range[0]) as f32;
+                let shift = (placement.translation.z + eye_z - range[0]) as f32;
                 let values = Values::Height {
                     positions,
                     row,
                     shift,
                 };
-                mapped(values, *ramp, 0., range)
+                mapped(values, table, 0., *range)
             }
-            ColorBy::Attribute { name, ramp, range } => match content.attribute(name) {
-                Some(field) => {
-                    let [low, high] = field.range.map(f64::from);
-                    let range = range.unwrap_or([low, high]);
-                    mapped(Values::Field(&field.values), *ramp, range[0], range)
-                }
+            Coloring::Attribute {
+                index,
+                table,
+                range,
+            } => match item_values(item, *index) {
+                Some(values) => mapped(Values::Field(values), table, range[0], *range),
                 None => missing,
             },
         }
@@ -509,7 +525,6 @@ struct Pass<'a> {
     lines: Vec<LineJob<'a>>,
     meshes: Vec<MeshJob<'a>>,
     shaders: Vec<Shader<'a>>,
-    stride: usize,
     work: Vec<Work>,
     background: Bgr,
     dome: Option<Dome>,
@@ -518,55 +533,53 @@ struct Pass<'a> {
 impl<'a> Pass<'a> {
     fn new(request: &'a RenderRequest) -> Self {
         let view = FrameView::new(request);
-        let (camera, scene) = (&request.camera, &*request.scene);
-        let stride = request.stride.max(1);
-        let growth = (stride as f32).sqrt().min(SUBSAMPLE_GROWTH);
-        let height = scene.height_range();
-        let basis = camera.basis();
-
+        let list = &*request.list;
+        let basis = list.view.camera.basis();
         let (mut points, mut lines, mut meshes, mut shaders) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (layers, lit_below) = spans(scene);
-        for (span, shown) in layers {
-            let projector = view.placed(camera, shown);
-            let placement = shown.placement();
-            let paint = Paint::of(&shown.content, placement, height);
+        for (item, span) in list.items.iter().zip(&list.spans) {
+            let projector = view.placed(item);
+            let paint = Paint::of(item, view.eye_z);
+            let (base, opacity) = (span.base, item.style.opacity);
             let mut surface = None;
-            match &shown.content {
-                Content::Points { cloud, style } => points.push(PointJob {
-                    positions: cloud.positions(),
-                    base: span.base,
-                    splat: Splat::new(style.size * request.scale * growth),
+            match &item.geometry {
+                Geometry::Points(cloud) => points.push(PointJob {
+                    positions: &cloud.chunks()[item.chunk].positions()[..item.count],
+                    base,
+                    splat: Splat::new(item.style.size),
                     projector,
+                    opacity,
                 }),
-                Content::Lines { lines: set, style } => lines.push(LineJob {
+                Geometry::Lines(set) => lines.push(LineJob {
                     lines: set,
-                    base: span.base,
-                    splat: Splat::new(style.width * request.scale),
+                    base,
+                    splat: Splat::new(item.style.size),
                     projector,
+                    opacity,
                 }),
-                Content::Mesh { mesh, style } => {
+                Geometry::Mesh(mesh) => {
                     meshes.push(MeshJob {
                         mesh,
-                        base: span.base,
+                        base,
                         projector,
+                        opacity,
                     });
                     surface = Some(Surface {
                         mesh,
                         projector,
-                        axes: normal_axes(placement, basis),
-                        shading: style.shading,
+                        axes: normal_axes(item.eye_relative, basis),
+                        shading: item.style.shading,
                     });
                 }
             }
             shaders.push(Shader {
-                span,
+                span: *span,
                 paint,
                 surface,
             });
         }
         let point_work = points.iter().enumerate().flat_map(|(job, points)| {
-            let starts = (0..points.positions.len()).step_by(CHUNK * stride);
+            let starts = (0..points.positions.len()).step_by(CHUNK);
             starts.map(move |start| Work::Points(job, start))
         });
         let mesh_work = meshes.iter().enumerate().flat_map(|(job, mesh)| {
@@ -579,12 +592,11 @@ impl<'a> Pass<'a> {
             lines,
             meshes,
             shaders,
-            stride,
             background: bgr(request.settings.background),
             dome: request
                 .settings
                 .eye_dome
-                .map(|settings| Dome::new(settings, request.scale, &view, lit_below)),
+                .map(|settings| Dome::new(settings, list.view.scale, &view, list.lit_below)),
         }
     }
 }
@@ -636,12 +648,17 @@ impl Job {
                 }
                 Some(&Work::Points(job, start)) => {
                     let job = &pass.points[job];
-                    let end = (start + CHUNK * pass.stride).min(job.positions.len());
-                    for index in (start..end).step_by(pass.stride) {
+                    let end = (start + CHUNK).min(job.positions.len());
+                    for index in start..end {
                         if let Some(pixel) = job.projector.project(job.positions[index]) {
                             let key = PickBuffer::key(pixel.z, job.base + index as u32);
-                            drawn +=
-                                usize::from(job.splat.stamp(&self.picks, pixel.x, pixel.y, key));
+                            drawn += usize::from(job.splat.stamp(
+                                &self.picks,
+                                pixel.x,
+                                pixel.y,
+                                key,
+                                job.opacity,
+                            ));
                         }
                     }
                 }
@@ -729,7 +746,7 @@ fn edge(a: Vec2, b: Vec2, p: Vec2) -> f32 {
 
 /// Fills a triangle given in camera space, writing depth and `id` where
 /// its pixel centres fall, with the top-left rule GPUs use.
-fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer) {
+fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer, opacity: f32) {
     let screen = corners.map(|at| {
         let pixel = projector.screen_of(at);
         (pixel * SUBPIXEL).round() / SUBPIXEL
@@ -776,8 +793,10 @@ fn raster(corners: [Vec3; 3], projector: &Projector, id: u32, picks: &PickBuffer
             } else {
                 along
             };
-            let cell = column as usize + row as usize * width as usize;
-            picks.write(cell, PickBuffer::key(depth, id));
+            if dithered(column, row, opacity) {
+                let cell = column as usize + row as usize * width as usize;
+                picks.write(cell, PickBuffer::key(depth, id));
+            }
         }
     }
 }
@@ -790,7 +809,7 @@ fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
         let id = job.base + (start + index) as u32;
         let corners = triangle.map(|corner| to_camera(projector, positions[corner as usize]));
         if !projector.perspective {
-            raster(corners, projector, id, picks);
+            raster(corners, projector, id, picks, job.opacity);
             continue;
         }
         let (clipped, count) = clip_near(corners, projector.near);
@@ -800,6 +819,7 @@ fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
                 projector,
                 id,
                 picks,
+                job.opacity,
             );
         }
     }
@@ -894,8 +914,8 @@ fn draw_lines(job: &LineJob, picks: &PickBuffer) {
             let along = step as f32 / steps;
             let at = line.from + (line.to - line.from) * along;
             let depth = ScreenSegment::warp(projector, near + (far - near) * along);
-            job.splat
-                .stamp(picks, at.x, at.y, PickBuffer::key(depth, id));
+            let key = PickBuffer::key(depth, id);
+            job.splat.stamp(picks, at.x, at.y, key, job.opacity);
         }
     }
 }
@@ -927,8 +947,7 @@ impl Renderer for SoftwareRenderer {
         let started = Instant::now();
         let (width, height) = (request.width as usize, request.height as usize);
         let mut picks = std::mem::take(&mut self.spare);
-        let spans = Pass::new(request).shaders.into_iter();
-        picks.reset(width, height, spans.map(|shader| shader.span));
+        picks.reset(width, height, request.list.spans.iter().copied());
         let threads = self.crew.workers + 1;
         let job = Arc::new(Job {
             request: request.clone(),
@@ -959,15 +978,13 @@ impl Renderer for SoftwareRenderer {
                 .unwrap_or_else(PoisonError::into_inner),
             picks: Box::new(job.picks),
             stats: FrameStats {
-                points: request.scene.point_count(),
+                plan: request.list.stats,
                 drawn: job.drawn.into_inner(),
-                triangles: request.scene.triangle_count(),
-                stride: request.stride.max(1),
-                points_ms: job.points_ms.into_inner().unwrap_or_default(),
+                draw_ms: job.points_ms.into_inner().unwrap_or_default(),
                 total_ms: elapsed_ms(started),
-                readback_ms: 0.,
+                ..FrameStats::default()
             },
-            quality: Quality::default(),
+            quality: request.list.quality.clone(),
         })
     }
 
@@ -986,9 +1003,12 @@ impl Renderer for SoftwareRenderer {
 mod tests {
     use super::*;
     use crate::camera::{Camera, Projection, StandardView, turntable};
+    use crate::cloud::PointCloud;
+    use crate::plan::{CostModel, DrawList, PlanView, Planner, rested};
     use crate::render::RenderSettings;
-    use crate::scene::{Layer, LineStyle, MeshStyle, PointCloud, PointStyle, Ramp, Scene};
+    use crate::scene::{ColorBy, Layer, LineStyle, MeshStyle, PointStyle, Ramp, Scene};
     use glam::DVec3;
+    use graphite_ui_view::{Budgets, Capabilities, LodPolicy, PlanMode};
     use std::sync::Arc;
 
     const BACKGROUND: Rgb = [10, 20, 30];
@@ -1007,23 +1027,25 @@ mod tests {
         camera
     }
 
-    fn render(scene: Scene, camera: Camera, eye_dome: Option<EyeDome>, stride: usize) -> Frame {
-        let request = RenderRequest {
-            scene: Arc::new(scene),
-            camera,
-            width: SIZE as u32,
-            height: SIZE as u32,
-            scale: 1.,
-            stride,
-            settings: RenderSettings {
-                background: BACKGROUND,
-                eye_dome,
-            },
-            pointer: None,
-        };
+    fn draw(list: Arc<DrawList>, eye_dome: Option<EyeDome>) -> Frame {
+        let request = RenderRequest::new(list, RenderSettings::new(BACKGROUND, eye_dome));
         SoftwareRenderer::with_threads(3)
             .render(&request, &Cancel::default())
             .expect("not cancelled")
+    }
+
+    fn render(scene: Scene, camera: Camera, eye_dome: Option<EyeDome>) -> (Frame, Arc<DrawList>) {
+        let list = rested(&scene, camera, (SIZE as u32, SIZE as u32));
+        (draw(list.clone(), eye_dome), list)
+    }
+
+    /// The layer and element a pick found.
+    fn found(list: &DrawList, hit: crate::render::Hit) -> (usize, usize) {
+        let item = &list.items[hit.item];
+        match &item.geometry {
+            Geometry::Points(cloud) => (item.layer, cloud.chunks()[item.chunk].index(hit.index)),
+            _ => (item.layer, hit.index),
+        }
     }
 
     fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
@@ -1063,7 +1085,7 @@ mod tests {
                 }
                 let high_layer = usize::from(!flipped);
                 let scene = layers.into_iter().fold(Scene::new(), Scene::with);
-                let frame = render(scene, top_down(projection, DVec3::ZERO), None, 1);
+                let (frame, list) = render(scene, top_down(projection, DVec3::ZERO), None);
                 let centre = SIZE / 2;
                 assert_eq!(
                     pixel(&frame, centre, centre),
@@ -1072,9 +1094,9 @@ mod tests {
                 );
                 assert_eq!(pixel(&frame, 1, 1), [30, 20, 10, 255], "background");
                 let hit = frame.picks.pick(centre as i32, centre as i32, 0).unwrap();
-                assert_eq!((hit.layer, hit.index), (high_layer, 0));
+                assert_eq!(found(&list, hit), (high_layer, 0));
                 assert!((hit.depth - 8.).abs() < 1e-4, "depth {}", hit.depth);
-                assert_eq!(frame.stats.points, 3);
+                assert_eq!(frame.stats.plan.points.elements, 3);
                 assert_eq!(frame.stats.drawn, 3);
             }
         }
@@ -1086,34 +1108,47 @@ mod tests {
         let cloud = PointCloud::new(positions)
             .with_colors(vec![[1, 2, 3], [4, 5, 6]])
             .with_scalar("Intensity", vec![0., 10.]);
-        let ramp = Ramp::Viridis;
+        let viridis = Ramp::Viridis;
+        let ramp = || viridis.clone();
         let name: Arc<str> = "Intensity".into();
         let reversed = |rgb: Rgb| [rgb[2], rgb[1], rgb[0], 255];
         let attribute = |range| ColorBy::Attribute {
             name: name.clone(),
-            ramp,
+            ramp: ramp(),
             range,
         };
+        let custom = Ramp::custom([(0., [250, 0, 0]), (1., [0, 0, 250])]);
         for (color, left, right) in [
             (ColorBy::Own, [1, 2, 3], [4, 5, 6]),
             (
-                ColorBy::Height { ramp, range: None },
-                ramp.color(0.),
-                ramp.color(1.),
+                ColorBy::Height {
+                    ramp: ramp(),
+                    range: None,
+                },
+                viridis.color(0.),
+                viridis.color(1.),
             ),
             (
                 ColorBy::Height {
-                    ramp,
+                    ramp: ramp(),
                     range: Some([-4., 4.]),
                 },
-                ramp.color(0.5),
-                ramp.color(1.),
+                viridis.color(0.5),
+                viridis.color(1.),
             ),
-            (attribute(None), ramp.color(0.), ramp.color(1.)),
+            (attribute(None), viridis.color(0.), viridis.color(1.)),
             (
                 attribute(Some([5., 20.])),
-                ramp.color(0.),
-                ramp.color(1. / 3.),
+                viridis.color(0.),
+                viridis.color(1. / 3.),
+            ),
+            (
+                ColorBy::Height {
+                    ramp: custom.clone(),
+                    range: None,
+                },
+                custom.color(0.),
+                custom.color(1.),
             ),
         ] {
             let style = PointStyle {
@@ -1122,7 +1157,7 @@ mod tests {
             };
             let scene = Scene::new().with(Layer::points("cloud", cloud.clone(), style));
             let camera = top_down(Projection::Orthographic, DVec3::ZERO);
-            let frame = render(scene, camera, None, 1);
+            let (frame, _) = render(scene, camera, None);
             let lit: Vec<[u8; 4]> = (0..SIZE * SIZE)
                 .map(|at| pixel(&frame, at / SIZE, at % SIZE))
                 .filter(|pixel| *pixel != reversed(BACKGROUND))
@@ -1171,7 +1206,7 @@ mod tests {
             let marker = uniform("marker", vec![Vec3::new(1.5, 1.5, 1.)], [9, 9, 9], 3.)
                 .transform(glam::DAffine3::from_translation(ground));
             let scene = Scene::new().with(surface).with(marker);
-            let frame = render(scene, top_down(projection, ground), None, 1);
+            let (frame, list) = render(scene, top_down(projection, ground), None);
             let centre = SIZE / 2;
             let [b, g, r, _] = pixel(&frame, centre, centre);
             let case = format!("{projection:?} {shading:?} at {ground}");
@@ -1185,7 +1220,7 @@ mod tests {
             );
             let hit = frame.picks.pick(centre as i32 + 6, centre as i32 - 2, 0);
             let hit = hit.unwrap_or_else(|| panic!("{case}: the floor is picked"));
-            assert_eq!((hit.layer, hit.index), (0, 0), "{case}");
+            assert_eq!(found(&list, hit), (0, 0), "{case}");
             assert!(
                 (hit.depth - 10.).abs() < 1e-3,
                 "{case}: depth {}",
@@ -1211,7 +1246,7 @@ mod tests {
         let (heading, elevation) = StandardView::Front.angles();
         camera.set_axes(turntable(heading, elevation));
         camera.eye = DVec3::new(0., 0., 0.5);
-        let frame = render(Scene::new().with(floor), camera, None, 1);
+        let (frame, _) = render(Scene::new().with(floor), camera, None);
         let drawn = |rows: std::ops::Range<usize>| {
             rows.flat_map(|y| (0..SIZE).map(move |x| (x, y)))
                 .filter(|(x, y)| frame.picks.pick(*x as i32, *y as i32, 0).is_some())
@@ -1223,26 +1258,66 @@ mod tests {
             SIZE,
             "the floor under the eye is drawn"
         );
+
+        let veiled = Layer::mesh("floor", square(0.), MeshStyle::default()).opacity(0.5);
+        let camera = top_down(Projection::Orthographic, DVec3::ZERO);
+        let (frame, _) = render(Scene::new().with(veiled), camera, None);
+        let covered = (0..SIZE * SIZE)
+            .filter(|at| {
+                frame
+                    .picks
+                    .pick((at % SIZE) as i32, (at / SIZE) as i32, 0)
+                    .is_some()
+            })
+            .count();
+        let (all, _) = render(
+            Scene::new().with(Layer::mesh("floor", square(0.), MeshStyle::default())),
+            camera,
+            None,
+        );
+        let whole = (0..SIZE * SIZE)
+            .filter(|at| {
+                all.picks
+                    .pick((at % SIZE) as i32, (at / SIZE) as i32, 0)
+                    .is_some()
+            })
+            .count();
+        let share = covered as f32 / whole as f32;
+        assert!(
+            (share - 0.5).abs() < 0.05,
+            "half opacity keeps half the pixels: {share}"
+        );
     }
 
     #[test]
-    fn strides_subsample_lines_draw_and_cancelled_renders_stop() {
+    fn budgets_thin_points_lines_draw_and_cancelled_renders_stop() {
         let row = |z: f32| (0..40).map(move |x| Vec3::new(x as f32 * 0.1 - 2., 0., z));
-        let scene = || {
-            let line = LineSet::new(vec![[Vec3::new(-3., -2., 0.), Vec3::new(3., -2., 0.)]]);
-            let style = LineStyle {
-                color: [9, 9, 9],
-                width: 1.,
-            };
-            Scene::new()
-                .with(uniform("row", row(0.).collect(), [255, 255, 255], 1.))
-                .with(Layer::lines("line", line, style).reference())
+        let line = LineSet::new(vec![[Vec3::new(-3., -2., 0.), Vec3::new(3., -2., 0.)]]);
+        let style = LineStyle {
+            color: [9, 9, 9],
+            width: 1.,
         };
+        let scene = Scene::new()
+            .with(uniform("row", row(0.).collect(), [255, 255, 255], 1.))
+            .with(Layer::lines("line", line, style).reference());
         let camera = top_down(Projection::Orthographic, DVec3::ZERO);
-        let full = render(scene(), camera, None, 1);
-        let sparse = render(scene(), camera, None, 4);
+        let (full, _) = render(scene.clone(), camera, None);
+        let costs = CostModel {
+            min_points: 0,
+            ..CostModel::default()
+        };
+        let planner = Planner::new(LodPolicy::default(), costs);
+        let budgets = Budgets {
+            draw_units: 12.,
+            upload_bytes: usize::MAX,
+            loads: 0,
+        };
+        let view = PlanView::new(camera, SIZE as u32, SIZE as u32, 1.);
+        let caps = Capabilities::default();
+        let thin = planner.plan(&scene, view, &budgets, &caps, PlanMode::Interactive, &());
+        let sparse = draw(Arc::new(thin), None);
         assert_eq!((full.stats.drawn, sparse.stats.drawn), (40, 10));
-        assert_eq!(sparse.stats.stride, 4);
+        assert!(sparse.stats.plan.deferred_cost > 0.);
 
         let line_row = (0..SIZE)
             .find(|y| pixel(&full, SIZE / 2, *y) == [9, 9, 9, 255])
@@ -1255,19 +1330,8 @@ mod tests {
         assert!(drawn.count() > SIZE / 2);
         assert_eq!(full.picks.pick(SIZE as i32 / 2, line_row as i32, 0), None);
 
-        let request = RenderRequest {
-            scene: Arc::new(scene()),
-            camera,
-            width: 8,
-            height: 8,
-            scale: 1.,
-            stride: 1,
-            settings: RenderSettings {
-                background: BACKGROUND,
-                eye_dome: None,
-            },
-            pointer: None,
-        };
+        let list = rested(&scene, camera, (8, 8));
+        let request = RenderRequest::new(list, RenderSettings::new(BACKGROUND, None));
         let cancel = Cancel::default();
         cancel.cancel();
         assert!(
@@ -1298,8 +1362,8 @@ mod tests {
                     .with(uniform("step", points.clone(), white, 3.))
             };
             let camera = top_down(projection, DVec3::ZERO);
-            let flat = render(scene(), camera, None, 1);
-            let lit = render(scene(), camera, Some(EyeDome::default()), 1);
+            let (flat, _) = render(scene(), camera, None);
+            let (lit, _) = render(scene(), camera, Some(EyeDome::default()));
             let centre = SIZE / 2;
             let brightness = |frame: &Frame, x: usize| pixel(frame, x, centre)[0];
             let step = (centre - 3..centre)

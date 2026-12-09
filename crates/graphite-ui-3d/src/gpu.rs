@@ -10,14 +10,14 @@
 //! the GPU until a pick needs it.
 use crate::backend::{preference, report};
 use crate::camera::Projector;
+use crate::plan::{Coloring, DrawItem, DrawList};
 use crate::render::{
     Cancel, Frame, FrameStats, FrameView, Hit, Pending, Picks, RenderRequest, Renderer, Span,
-    elapsed_ms, nearest, spans,
+    elapsed_ms, nearest,
 };
-use crate::scene::{Content, Layer, Rgb, Shading};
-use crate::software::{
-    Bgr, Dome, Paint, SUBSAMPLE_GROWTH, SoftwareRenderer, Splat, Values, normal_axes,
-};
+use crate::scene::{Rgb, Shading};
+use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
+use crate::source::Geometry;
 use graphite_ui_view::{
     Cause, CpuReason, Degraded, GpuContext, GpuFault, GpuPreference, Quality, RenderBackend,
 };
@@ -150,16 +150,65 @@ fn copy_ids(
         },
     );
 }
-
-/// A slice on the GPU, keyed by the address of its data. The weak handle
+/// Data on the GPU, keyed by the address of its data. The weak handle
 /// keeps that address from being reused while the entry exists, and tells
 /// when the application has let the data go.
 struct Upload {
     alive: Box<dyn Fn() -> bool + Send>,
     buffers: Vec<wgpu::Buffer>,
+    bytes: usize,
+    /// The frame that last drew it.
+    used: u64,
 }
 
-type Uploads = HashMap<usize, Upload>;
+#[derive(Default)]
+struct Uploads {
+    entries: HashMap<usize, Upload>,
+    frame: u64,
+}
+
+impl Uploads {
+    fn bytes(&self) -> usize {
+        self.entries.values().map(|upload| upload.bytes).sum()
+    }
+
+    /// Drops what the application has let go, then the least recently
+    /// drawn until `limit` bytes are held; this frame's stay.
+    fn trim(&mut self, limit: usize) {
+        self.entries.retain(|_, upload| (upload.alive)());
+        let mut held = self.bytes();
+        if held <= limit {
+            return;
+        }
+        let mut order: Vec<(u64, usize)> = self
+            .entries
+            .iter()
+            .map(|(key, upload)| (upload.used, *key))
+            .collect();
+        order.sort_unstable();
+        for (used, key) in order {
+            if held <= limit || used == self.frame {
+                break;
+            }
+            held -= self.entries.remove(&key).map_or(0, |upload| upload.bytes);
+        }
+    }
+}
+
+/// Why an item is not drawn this frame.
+enum Skip {
+    /// Its upload would overspend the frame's budget.
+    Wait,
+    /// It is larger than a binding.
+    TooLarge,
+    Fail(CpuReason),
+}
+
+impl From<CpuReason> for Skip {
+    fn from(reason: CpuReason) -> Self {
+        Self::Fail(reason)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pass {
@@ -406,51 +455,92 @@ impl Kit {
         }
     }
 }
+/// One frame's access to the upload cache, with its upload budget.
+struct Uploader<'a> {
+    gpu: &'a GpuContext,
+    cache: MutexGuard<'a, Uploads>,
+    budget: usize,
+    spent: usize,
+    ms: f32,
+}
 
-/// Puts `data` on the GPU unless it is there, `items` per buffer of
-/// `width` bytes each; `bytes` is only made for an upload.
-fn upload<'a, T: Send + Sync + 'static>(
-    gpu: &GpuContext,
-    uploads: &mut Uploads,
-    data: &Arc<[T]>,
-    width: usize,
-    items: usize,
-    bytes: impl FnOnce() -> Cow<'a, [u8]>,
-) -> Result<Vec<wgpu::Buffer>, CpuReason> {
-    let key = Arc::as_ptr(data).cast::<u8>() as usize;
-    if let Some(upload) = uploads.get(&key).filter(|upload| (upload.alive)()) {
-        return Ok(upload.buffers.clone());
+impl<'a> Uploader<'a> {
+    fn new(gpu: &'a GpuContext, kit: &'a Kit, budget: usize) -> Self {
+        let mut cache = lock(&kit.uploads);
+        cache.frame += 1;
+        cache.entries.retain(|_, upload| (upload.alive)());
+        Self {
+            gpu,
+            cache,
+            budget,
+            spent: 0,
+            ms: 0.,
+        }
     }
-    let bytes = bytes();
-    let parts = || bytes.chunks(items.max(1) * width);
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let buffers: Vec<wgpu::Buffer> = parts()
-        .map(|part| {
-            gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scene data"),
-                size: part.len() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+
+    /// Puts `data` on the GPU unless it is there, `items` per buffer of
+    /// `width` bytes each; `bytes` is only made for an upload. The first
+    /// upload of a frame always goes, so every item arrives in time.
+    fn get<'d, T: Send + Sync + 'static>(
+        &mut self,
+        data: &Arc<[T]>,
+        width: usize,
+        items: usize,
+        bytes: impl FnOnce() -> Cow<'d, [u8]>,
+    ) -> Result<Vec<wgpu::Buffer>, Skip> {
+        let key = Arc::as_ptr(data).cast::<u8>() as usize;
+        let frame = self.cache.frame;
+        let cached = self.cache.entries.get_mut(&key);
+        if let Some(upload) = cached.filter(|upload| (upload.alive)()) {
+            upload.used = frame;
+            return Ok(upload.buffers.clone());
+        }
+        let size = data.len() * width;
+        if self.spent > 0 && self.spent.saturating_add(size) > self.budget {
+            return Err(Skip::Wait);
+        }
+        let started = Instant::now();
+        let (gpu, bytes) = (self.gpu, bytes());
+        let parts = || bytes.chunks(items.max(1) * width);
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let buffers: Vec<wgpu::Buffer> = parts()
+            .map(|part| {
+                gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("scene data"),
+                    size: part.len() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
             })
-        })
-        .collect();
-    if let Some(error) = pollster::block_on(scope.pop()) {
-        return Err(gpu
-            .fail(GpuFault::Error(error))
-            .unwrap_or(CpuReason::OutOfMemory));
+            .collect();
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            let reason = gpu.fail(GpuFault::Error(error));
+            return Err(Skip::Fail(reason.unwrap_or(CpuReason::OutOfMemory)));
+        }
+        for (buffer, part) in buffers.iter().zip(parts()) {
+            gpu.queue.write_buffer(buffer, 0, part);
+        }
+        let owner = Arc::downgrade(data);
+        self.cache.entries.insert(
+            key,
+            Upload {
+                alive: Box::new(move || owner.strong_count() > 0),
+                buffers: buffers.clone(),
+                bytes: size,
+                used: frame,
+            },
+        );
+        self.spent += size;
+        self.ms += elapsed_ms(started);
+        Ok(buffers)
     }
-    for (buffer, part) in buffers.iter().zip(parts()) {
-        gpu.queue.write_buffer(buffer, 0, part);
+
+    /// Trims the cache to `limit` bytes and returns the time spent
+    /// uploading and the bytes held.
+    fn finish(mut self, limit: usize) -> (f32, usize) {
+        self.cache.trim(limit);
+        (self.ms, self.cache.bytes())
     }
-    let owner = Arc::downgrade(data);
-    uploads.insert(
-        key,
-        Upload {
-            alive: Box::new(move || owner.strong_count() > 0),
-            buffers: buffers.clone(),
-        },
-    );
-    Ok(buffers)
 }
 
 fn floats<T: bytemuck::Pod>(data: &[T]) -> Cow<'_, [u8]> {
@@ -465,6 +555,7 @@ fn draw_words(
     projector: &Projector,
     axes: [glam::Vec3; 3],
     shading: u32,
+    opacity: f32,
 ) -> Vec<u32> {
     let (kind, flat, ramp, low, scale, row, shift) = match paint {
         Paint::Flat(color) => (
@@ -514,7 +605,7 @@ fn draw_words(
     words.extend(vector(p.forward, p.shift.z.to_bits()));
     words.extend(vector(axes[0], shading));
     words.extend(vector(axes[1], f32::to_bits(shift)));
-    words.extend(vector(axes[2], 0));
+    words.extend(vector(axes[2], opacity.to_bits()));
     words.extend(vector(row, 0));
     words.resize(DRAW_WORDS, 0);
     for (word, color) in words[36..].iter_mut().zip(ramp.into_iter().flatten()) {
@@ -523,218 +614,179 @@ fn draw_words(
     words
 }
 
-/// The draws of a frame, and what it had to leave out.
+fn paint_kind(paint: &Paint) -> u32 {
+    match paint {
+        Paint::Each(_) => PAINT_EACH,
+        Paint::Ramp {
+            values: Values::Field(_),
+            ..
+        } => PAINT_FIELD,
+        _ => PAINT_FLAT,
+    }
+}
+
+/// The draws of a frame, and how many items wait for their upload.
 fn draws(
-    gpu: &GpuContext,
+    uploader: &mut Uploader,
     kit: &Kit,
-    layers: &[(Span, &Layer)],
-    request: &RenderRequest,
+    list: &DrawList,
     view: &FrameView,
-) -> Result<(Vec<Draw>, Quality), CpuReason> {
-    let stride = request.stride.max(1);
-    let growth = (stride as f32).sqrt().min(SUBSAMPLE_GROWTH);
-    let (camera, height) = (&request.camera, request.scene.height_range());
-    let basis = camera.basis();
-    let mut uploads = lock(&kit.uploads);
-    uploads.retain(|_, upload| (upload.alive)());
-    let (mut draws, mut quality) = (Vec::new(), Quality::default());
-    let points = kit.binding / 12;
-    for (span, layer) in layers {
-        let projector = view.placed(camera, layer);
-        let placement = layer.placement();
-        let paint = Paint::of(&layer.content, placement, height);
-        let flat_axes = [glam::Vec3::ZERO; 3];
-        let kind = match &paint {
-            Paint::Each(_) => PAINT_EACH,
-            Paint::Ramp {
-                values: Values::Field(_),
-                ..
-            } => PAINT_FIELD,
-            _ => PAINT_FLAT,
-        };
-        match &layer.content {
-            Content::Points { cloud, style } => {
-                let positions = cloud.shared_positions();
-                let places = upload(gpu, &mut uploads, positions, 12, points, || {
-                    floats(positions)
-                })?;
-                let colors = match cloud.shared_colors().filter(|_| kind == PAINT_EACH) {
-                    Some(colors) => Some(upload(gpu, &mut uploads, colors, 4, points, || {
-                        packed(colors)
-                    })?),
-                    None => None,
-                };
-                let field = match &paint {
-                    Paint::Ramp {
-                        values: Values::Field(values),
-                        ..
-                    } => {
-                        let shared = cloud
-                            .attributes()
-                            .iter()
-                            .find(|a| std::ptr::eq(a.values.as_ptr(), values.as_ptr()));
-                        match shared {
-                            Some(attribute) => Some(upload(
-                                gpu,
-                                &mut uploads,
-                                &attribute.values,
-                                4,
-                                points,
-                                || floats(&attribute.values),
-                            )?),
-                            None => None,
-                        }
-                    }
-                    _ => None,
-                };
-                let splat = Splat::new(style.size * request.scale * growth).reach;
-                for (chunk, start) in (0..positions.len()).step_by(points).enumerate() {
-                    let end = (start + points).min(positions.len());
-                    let first = start.div_ceil(stride) * stride;
-                    if first >= end {
-                        continue;
-                    }
-                    let part = |buffers: &Option<Vec<wgpu::Buffer>>| {
-                        buffers.as_ref().and_then(|b| b.get(chunk).cloned())
-                    };
-                    draws.push(Draw {
-                        words: draw_words(
-                            [
-                                span.base + start as u32,
-                                (first - start) as u32,
-                                stride as u32,
-                            ],
-                            splat,
-                            &paint,
-                            &projector,
-                            flat_axes,
-                            0,
-                        ),
-                        reads: [
-                            places.get(chunk).cloned(),
-                            part(&colors),
-                            part(&field),
-                            None,
-                            None,
-                        ],
-                        count: ((end - 1 - first) / stride + 1) as u32,
-                        pass: Pass::Points,
-                    });
-                }
+    quality: &mut Quality,
+) -> Result<(Vec<Draw>, usize), CpuReason> {
+    let (mut draws, mut waiting) = (Vec::new(), 0);
+    for (item, span) in list.items.iter().zip(&list.spans) {
+        match item_draws(
+            uploader,
+            kit,
+            item,
+            span.base,
+            view,
+            list.view.camera.basis(),
+        ) {
+            Ok(more) => draws.extend(more),
+            Err(Skip::Wait) => waiting += 1,
+            Err(Skip::TooLarge) => {
+                quality.push(
+                    item.name.to_string(),
+                    Degraded::Unsupported,
+                    Cause::GpuLimit,
+                );
             }
-            Content::Lines { lines, style } => {
-                let segments = lines.shared_segments();
-                let items = (points / 2).max(1);
-                let places = upload(gpu, &mut uploads, segments, 24, items, || floats(segments))?;
-                let colors = match lines.shared_colors() {
-                    Some(colors) => Some(upload(gpu, &mut uploads, colors, 4, items, || {
-                        packed(colors)
-                    })?),
-                    None => None,
-                };
-                let reach = Splat::new(style.width * request.scale).reach;
-                for (chunk, start) in (0..segments.len()).step_by(items).enumerate() {
-                    let mut words = draw_words(
-                        [span.base + start as u32, 0, 1],
-                        reach,
-                        &paint,
-                        &projector,
-                        flat_axes,
-                        0,
-                    );
-                    if colors.is_none() {
-                        words[3] = PAINT_FLAT;
-                        words[5] = pack(style.color);
-                    }
-                    draws.push(Draw {
-                        words,
-                        reads: [
-                            places.get(chunk).cloned(),
-                            colors.as_ref().and_then(|c| c.get(chunk).cloned()),
-                            None,
-                            None,
-                            None,
-                        ],
-                        count: ((start + items).min(segments.len()) - start) as u32,
-                        pass: Pass::Lines,
-                    });
-                }
-            }
-            Content::Mesh { mesh, style } => {
-                let vertices = mesh.shared_positions();
-                if vertices.len() * 12 > kit.binding {
-                    quality.push(
-                        layer.name.to_string(),
-                        Degraded::Unsupported,
-                        Cause::GpuLimit,
-                    );
-                    continue;
-                }
-                let whole = vertices.len().max(1);
-                let places = upload(gpu, &mut uploads, vertices, 12, whole, || floats(vertices))?;
-                let normals = mesh.shared_normals();
-                let normals = upload(gpu, &mut uploads, normals, 12, whole, || floats(normals))?;
-                let colors = match mesh.shared_colors().filter(|_| kind == PAINT_EACH) {
-                    Some(colors) => Some(upload(gpu, &mut uploads, colors, 4, whole, || {
-                        packed(colors)
-                    })?),
-                    None => None,
-                };
-                let field = match &style.color {
-                    crate::scene::ColorBy::Attribute { name, .. } if kind == PAINT_FIELD => {
-                        match mesh.attribute(name) {
-                            Some(attribute) => Some(upload(
-                                gpu,
-                                &mut uploads,
-                                &attribute.values,
-                                4,
-                                whole,
-                                || floats(&attribute.values),
-                            )?),
-                            None => None,
-                        }
-                    }
-                    _ => None,
-                };
-                let triangles = mesh.shared_triangles();
-                let per_part = (kit.binding / 12).max(1);
-                let indices = upload(gpu, &mut uploads, triangles, 12, per_part, || {
-                    floats(triangles)
-                })?;
-                let shading = match style.shading {
-                    Shading::Flat => 0,
-                    Shading::Smooth => 1,
-                    Shading::Unlit => 2,
-                };
-                let axes = normal_axes(placement, basis);
-                let first = |buffers: &Option<Vec<wgpu::Buffer>>| {
-                    buffers.as_ref().and_then(|b| b.first().cloned())
-                };
-                for (chunk, start) in (0..triangles.len()).step_by(per_part).enumerate() {
-                    draws.push(Draw {
-                        words: draw_words(
-                            [span.base + start as u32, 0, 1],
-                            0.,
-                            &paint,
-                            &projector,
-                            axes,
-                            shading,
-                        ),
-                        reads: [
-                            places.first().cloned(),
-                            first(&colors),
-                            first(&field),
-                            indices.get(chunk).cloned(),
-                            normals.first().cloned(),
-                        ],
-                        count: ((start + per_part).min(triangles.len()) - start) as u32,
-                        pass: Pass::Meshes,
-                    });
-                }
-            }
+            Err(Skip::Fail(reason)) => return Err(reason),
         }
     }
-    Ok((draws, quality))
+    Ok((draws, waiting))
+}
+
+/// The draws of one item, in parts that fit a binding.
+fn item_draws(
+    up: &mut Uploader,
+    kit: &Kit,
+    item: &DrawItem,
+    base: u32,
+    view: &FrameView,
+    basis: [glam::DVec3; 3],
+) -> Result<Vec<Draw>, Skip> {
+    let projector = view.placed(item);
+    let paint = Paint::of(item, view.eye_z);
+    let kind = paint_kind(&paint);
+    let words = |start: usize, size: f32, axes: [glam::Vec3; 3], shading: u32| {
+        let ids = [base + start as u32, 0, 1];
+        draw_words(
+            ids,
+            size,
+            &paint,
+            &projector,
+            axes,
+            shading,
+            item.style.opacity,
+        )
+    };
+    let flat = [glam::Vec3::ZERO; 3];
+    let first = |buffers: &Option<Vec<wgpu::Buffer>>, part: usize| {
+        buffers.as_ref().and_then(|b| b.get(part).cloned())
+    };
+    let field_index = match &item.style.color {
+        Coloring::Attribute { index, .. } if kind == PAINT_FIELD => Some(*index),
+        _ => None,
+    };
+    Ok(match &item.geometry {
+        Geometry::Points(cloud) => {
+            let chunk = &cloud.chunks()[item.chunk];
+            let whole = chunk.len().max(1);
+            let positions = chunk.shared_positions();
+            let places = up.get(positions, 12, whole, || floats(positions))?;
+            let colors = chunk.shared_colors().filter(|_| kind == PAINT_EACH);
+            let colors = colors
+                .map(|c| up.get(c, 4, whole, || packed(c)))
+                .transpose()?;
+            let field = field_index.and_then(|index| chunk.shared_values(index));
+            let field = field
+                .map(|v| up.get(v, 4, whole, || floats(v)))
+                .transpose()?;
+            vec![Draw {
+                words: words(0, Splat::new(item.style.size).reach, flat, 0),
+                reads: [
+                    places.first().cloned(),
+                    first(&colors, 0),
+                    first(&field, 0),
+                    None,
+                    None,
+                ],
+                count: item.count as u32,
+                pass: Pass::Points,
+            }]
+        }
+        Geometry::Lines(lines) => {
+            let segments = lines.shared_segments();
+            let items = (kit.binding / 24).max(1);
+            let places = up.get(segments, 24, items, || floats(segments))?;
+            let colors = lines.shared_colors().filter(|_| kind == PAINT_EACH);
+            let colors = colors
+                .map(|c| up.get(c, 4, items, || packed(c)))
+                .transpose()?;
+            let reach = Splat::new(item.style.size).reach;
+            (0..segments.len())
+                .step_by(items)
+                .enumerate()
+                .map(|(part, start)| Draw {
+                    words: words(start, reach, flat, 0),
+                    reads: [
+                        places.get(part).cloned(),
+                        first(&colors, part),
+                        None,
+                        None,
+                        None,
+                    ],
+                    count: ((start + items).min(segments.len()) - start) as u32,
+                    pass: Pass::Lines,
+                })
+                .collect()
+        }
+        Geometry::Mesh(mesh) => {
+            let vertices = mesh.shared_positions();
+            if vertices.len() * 12 > kit.binding {
+                return Err(Skip::TooLarge);
+            }
+            let whole = vertices.len().max(1);
+            let places = up.get(vertices, 12, whole, || floats(vertices))?;
+            let normals = mesh.shared_normals();
+            let normals = up.get(normals, 12, whole, || floats(normals))?;
+            let colors = mesh.shared_colors().filter(|_| kind == PAINT_EACH);
+            let colors = colors
+                .map(|c| up.get(c, 4, whole, || packed(c)))
+                .transpose()?;
+            let field = field_index.and_then(|index| mesh.attributes().get(index));
+            let field = field
+                .map(|a| up.get(&a.values, 4, whole, || floats(&a.values)))
+                .transpose()?;
+            let triangles = mesh.shared_triangles();
+            let per_part = (kit.binding / 12).max(1);
+            let indices = up.get(triangles, 12, per_part, || floats(triangles))?;
+            let shading = match item.style.shading {
+                Shading::Flat => 0,
+                Shading::Smooth => 1,
+                Shading::Unlit => 2,
+            };
+            let axes = normal_axes(item.eye_relative, basis);
+            (0..triangles.len())
+                .step_by(per_part)
+                .enumerate()
+                .map(|(part, start)| Draw {
+                    words: words(start, 0., axes, shading),
+                    reads: [
+                        places.first().cloned(),
+                        first(&colors, 0),
+                        first(&field, 0),
+                        indices.get(part).cloned(),
+                        normals.first().cloned(),
+                    ],
+                    count: ((start + per_part).min(triangles.len()) - start) as u32,
+                    pass: Pass::Meshes,
+                })
+                .collect()
+        }
+    })
 }
 
 /// Drops uploads whose data the application has let go. It skips a busy
@@ -744,10 +796,9 @@ pub(crate) fn evict() {
         return;
     };
     if let Ok(mut uploads) = kit.uploads.try_lock() {
-        uploads.retain(|_, upload| (upload.alive)());
+        uploads.trim(usize::MAX);
     }
 }
-
 /// The view uniform: the projection, the depth range, eye-dome settings
 /// and the background.
 fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<u32> {
@@ -755,7 +806,7 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
     let dome = request
         .settings
         .eye_dome
-        .map(|settings| Dome::new(settings, request.scale, view, lit_below));
+        .map(|settings| Dome::new(settings, request.list.view.scale, view, lit_below));
     let [red, green, blue] = request
         .settings
         .background
@@ -1026,11 +1077,13 @@ impl Frames {
         let started = Instant::now();
         let size = (request.width, request.height);
         let view = FrameView::new(request);
-        let scene = &*request.scene;
-        let stride = request.stride.max(1);
-        let (layers, lit_below) = spans(scene);
-        let (draws, quality) = draws(&gpu, &kit, &layers, request, &view).ok()?;
-        let words = view_words(request, &view, lit_below);
+        let list = &*request.list;
+        let mut quality = list.quality.clone();
+        let mut uploader = Uploader::new(&gpu, &kit, request.settings.upload_bytes);
+        let drawing = draws(&mut uploader, &kit, list, &view, &mut quality);
+        let (upload_ms, cache_bytes) = uploader.finish(request.settings.memory_bytes);
+        let (draws, waiting) = drawing.ok()?;
+        let words = view_words(request, &view, list.lit_below);
         let (device, pipes) = (&gpu.device, &kit.pipelines);
         gpu.queue
             .write_buffer(&self.view, 0, bytemuck::cast_slice(&words));
@@ -1085,7 +1138,7 @@ impl Frames {
         let pick_view = pick_texture.create_view(&Default::default());
         let row = padded_row(bucket.0 * 4);
         let count_at = u64::from(row) * u64::from(bucket.1);
-        let tile_side = ((TILE * request.scale).ceil() as i32).max(1);
+        let tile_side = ((TILE * list.view.scale).ceil() as i32).max(1);
         let tile_row = padded_row(tile_side as u32 * PICK_BYTES);
         let tile_at = count_at + COUNT_BYTES;
         let staging = gpu.staging(tile_at + u64::from(tile_row) * tile_side as u64);
@@ -1217,9 +1270,7 @@ impl Frames {
         let mapped = gpu.request_map(&staging, Some(submitted));
 
         let encoded = submitted.duration_since(started);
-        let (cancel, points) = (cancel.clone(), scene.point_count());
-        let triangles = scene.triangle_count();
-        let spans = layers.iter().map(|(span, _)| *span).collect();
+        let (cancel, plan, spans) = (cancel.clone(), list.stats, list.spans.clone());
         Some(Pending::new(move || {
             let busy = match gpu.await_map(submission, &mapped, FRAME_WAIT) {
                 Ok(busy) => busy,
@@ -1255,7 +1306,7 @@ impl Frames {
             if cancel.is_cancelled() {
                 return None;
             }
-            let points_ms = (encoded + busy).as_secs_f32() * 1e3;
+            let draw_ms = (encoded + busy).as_secs_f32() * 1e3;
             let readback_ms = elapsed_ms(reading);
             Some(Frame {
                 width: size.0,
@@ -1263,13 +1314,14 @@ impl Frames {
                 bgra,
                 picks: Box::new(picks),
                 stats: FrameStats {
-                    points,
+                    plan,
                     drawn,
-                    triangles,
-                    stride,
-                    points_ms,
-                    total_ms: points_ms + readback_ms,
+                    draw_ms,
+                    upload_ms,
                     readback_ms,
+                    total_ms: draw_ms + readback_ms,
+                    cache_bytes,
+                    waiting,
                 },
                 quality,
             })
@@ -1410,16 +1462,17 @@ impl Renderer for WgpuRenderer {
 pub(crate) fn cached(key: usize) -> bool {
     GpuContext::current()
         .and_then(|gpu| Kit::on(&gpu).ok())
-        .is_some_and(|kit| lock(&kit.uploads).contains_key(&key))
+        .is_some_and(|kit| lock(&kit.uploads).entries.contains_key(&key))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::camera::{Camera, Projection, StandardView, turntable};
+    use crate::cloud::PointCloud;
     use crate::render::{EyeDome, RenderSettings};
     use crate::scene::{
-        Aabb, ColorBy, LineSet, LineStyle, Mesh, MeshStyle, PointCloud, PointStyle, Ramp, Scene,
+        Aabb, ColorBy, Layer, LineSet, LineStyle, Mesh, MeshStyle, PointStyle, Ramp, Scene,
     };
     use glam::{DVec2, DVec3, Vec2};
 
@@ -1454,6 +1507,16 @@ mod tests {
             [40, 40],
             &heights,
         );
+        // Over one chunk, so its draws split and its picks map back.
+        let sheet: Vec<DVec3> = (0..300 * 240)
+            .map(|at| {
+                (
+                    f64::from(at % 300) / 60. - 6.,
+                    f64::from(at / 300) / 60. + 2.,
+                )
+            })
+            .map(|(x, y)| far + DVec3::new(x, y, (x * 2.).sin() * 0.3 - 0.8))
+            .collect();
         let slab = Mesh::from_world(
             &[(-6., -6.), (6., -6.), (6., -5.), (-6., -5.)]
                 .map(|(x, y)| far + DVec3::new(x, y, 2.)),
@@ -1490,11 +1553,25 @@ mod tests {
                 surface,
                 MeshStyle::new(height, Shading::Smooth),
             ))
-            .with(Layer::mesh(
-                "slab",
-                slab,
-                MeshStyle::new(ColorBy::Uniform([180, 120, 60]), Shading::Flat),
+            .with(Layer::points(
+                "sheet",
+                PointCloud::from_world(&sheet),
+                PointStyle {
+                    color: ColorBy::Height {
+                        ramp: Ramp::custom([(0., [20, 60, 160]), (1., [240, 200, 40])]),
+                        range: None,
+                    },
+                    size: 2.,
+                },
             ))
+            .with(
+                Layer::mesh(
+                    "slab",
+                    slab,
+                    MeshStyle::new(ColorBy::Uniform([180, 120, 60]), Shading::Flat),
+                )
+                .opacity(0.6),
+            )
             .with(
                 Layer::lines(
                     "grid",
@@ -1538,18 +1615,11 @@ mod tests {
                     };
                     camera.set_axes(turntable(heading, elevation));
                     camera.fit(bounds.center(), bounds.radius() * 0.6, size);
+                    let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+                    let settings = RenderSettings::new([240, 242, 245], Some(EyeDome::default()));
                     let request = RenderRequest {
-                        scene: scene.clone(),
-                        camera,
-                        width: SIZE,
-                        height: SIZE,
-                        scale: 1.,
-                        stride: 1,
-                        settings: RenderSettings {
-                            background: [240, 242, 245],
-                            eye_dome: Some(EyeDome::default()),
-                        },
                         pointer: Some(Vec2::splat(centre)),
+                        ..RenderRequest::new(list, settings)
                     };
                     let case = format!("{projection:?} {heading} far {far}");
                     let reference = cpu.render(&request, &Cancel::default()).expect("cpu frame");
@@ -1567,14 +1637,19 @@ mod tests {
                     );
                     assert_eq!(drawn.stats.drawn, reference.stats.drawn, "{case}");
                     // The centre is in the tile that came with the frame;
-                    // the axis and the surface are read on demand.
-                    let probes = [DVec3::new(-3.5, -6., 2.5), DVec3::new(3., -3., 0.)]
-                        .into_iter()
-                        .filter_map(|offset| camera.project(far + offset, size))
-                        .map(|at| Vec2::new(at.x as f32, at.y as f32))
-                        .filter(|at| {
-                            at.cmpge(Vec2::ZERO).all() && at.cmplt(Vec2::splat(SIZE as f32)).all()
-                        });
+                    // the axis, the surface and the sheet are read on demand.
+                    let on_sheet = DVec3::new(-3.5, 4., (-7_f64).sin() * 0.3 - 0.8);
+                    let probes = [
+                        DVec3::new(-3.5, -6., 2.5),
+                        DVec3::new(3., -3., 0.),
+                        on_sheet,
+                    ]
+                    .into_iter()
+                    .filter_map(|offset| camera.project(far + offset, size))
+                    .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                    .filter(|at| {
+                        at.cmpge(Vec2::ZERO).all() && at.cmplt(Vec2::splat(SIZE as f32)).all()
+                    });
                     for at in std::iter::once(Vec2::splat(centre)).chain(probes) {
                         let (x, y) = (at.x as i32, at.y as i32);
                         let hits = [&reference, &drawn].map(|frame| frame.picks.pick(x, y, 2));
@@ -1582,8 +1657,8 @@ mod tests {
                             panic!("{case} at {at}: {hits:?}");
                         };
                         assert_eq!(
-                            (hit.layer, hit.index),
-                            (expected.layer, expected.index),
+                            (hit.item, hit.index),
+                            (expected.item, expected.index),
                             "{case} at {at}"
                         );
                         let off = (hit.depth - expected.depth).abs() / expected.depth.max(1.);
