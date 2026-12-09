@@ -1,14 +1,15 @@
 //! Opens the component gallery in a standalone window. The environment sets it
 //! up: `GRAPHITE_UI_DARK=1` the dark theme, `GRAPHITE_UI_TAB=5` that page
 //! counted from zero, `GRAPHITE_UI_OPEN=menu` one of `gallery::OVERLAYS` open
-//! on its page, `GRAPHITE_UI_SIZE=1280x800` the window size and
+//! on its page, `GRAPHITE_UI_SIZE=1280x960` the window size and
 //! `GRAPHITE_UI_BACKGROUND=1` a window that does not take the keyboard focus.
+//! The window draws its own title bar, menus and ribbon.
 use graphite_ui::gallery::{self, GalleryPage};
 use graphite_ui::gpui_kit::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
     WindowBounds, WindowOptions, application, div, open_window, px, size,
 };
-use graphite_ui::{Assets, theme};
+use graphite_ui::{Assets, TitleBar, theme};
 use std::env::{var, var_os};
 
 struct Host(Entity<GalleryPage>);
@@ -30,12 +31,12 @@ fn window_options(cx: &App) -> WindowOptions {
         let (width, height) = wanted.split_once('x')?;
         Some((width.parse().ok()?, height.parse().ok()?))
     });
-    let (width, height) = parsed.unwrap_or((1280., 800.));
+    let (width, height) = parsed.unwrap_or((1280., 960.));
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         focus: var_os("GRAPHITE_UI_BACKGROUND").is_none(),
-        ..WindowOptions::default()
+        ..TitleBar::window_options()
     }
 }
 

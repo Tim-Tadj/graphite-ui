@@ -1,6 +1,7 @@
 # Navigation
 
-Menus, toolbars, breadcrumbs, steps, the command palette and pagination.
+Menus, toolbars, breadcrumbs, steps, the command palette, pagination and the
+application chrome: command registry, title bar, menu bar and ribbon.
 Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
 `Tabs` is with the [inputs](inputs.md); a sidebar of pages is a `Tree` with
 caption nodes, see [data display](data-display.md).
@@ -17,6 +18,9 @@ caption nodes, see [data display](data-display.md).
 | Where this page sits, with links up | `Breadcrumb` |
 | Progress through an ordered task | `Stepper` |
 | Pages of a long result set | `Pagination`; a list that fits in memory scrolls instead |
+| One definition of each command for every opener | `Commands` of `Command` |
+| A window's own title bar with File, Edit, View menus | `TitleBar` with a `MenuBar` |
+| Many commands in tabs of labelled groups | `Ribbon` |
 
 ## Menus and toolbars
 
@@ -60,3 +64,23 @@ Example: [`gallery/picks.rs`](../../crates/graphite-ui/src/gallery/picks.rs).
 | `Pagination` | Kit's numbered or compact pager; the application shows the range it stands for. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
 
 The open palette: ![Command palette](../images/gallery/overlay-command-palette-light.png)
+
+## Application chrome
+
+![Application chrome](../images/gallery/application-chrome-light.png)
+
+Examples: the gallery window itself, [`gallery/frame.rs`](../../crates/graphite-ui/src/gallery/frame.rs), and
+[`gallery/chrome.rs`](../../crates/graphite-ui/src/gallery/chrome.rs). Wrap the window root in
+`command_scope` so shortcuts, F10, Alt and Ctrl+F1 reach their handlers.
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Command`, `Commands`, `CommandState`, `RunCommand`, `command_scope`, `COMMAND_SCOPE` | Each command once: label, icon, shortcut, enabled and checked tests asked at render, fallback handler. A focused view can `provide` its own state. Every opener sends `RunCommand` to the view focused before it opened. Registrations, global or per window, last as long as their `Subscription`; handlers are not tied to a window unless registered with `register_in`. | [`commands.rs`](../../crates/graphite-ui/src/commands.rs) |
+| `TitleBar` | Kit's client-drawn title bar (dragging, snapping, window controls) filled with an app icon, a `MenuBar`, a centred title and a trailing slot. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
+| `MenuBar`, `FocusMenuBar` | Top-level `Menu`s: click to open, hover to switch, arrows to move, F10 or Alt to focus, Escape to close; also works as a strip. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
+| `Ribbon`, `RibbonTab`, `RibbonGroup`, `ToggleRibbon` | Tabs of labelled groups: large, small, split, icon-toggle and menu buttons from the registry, small controls, launchers, contextual tabs; collapses with Ctrl+F1 or a double-click. | [`ribbon.rs`](../../crates/graphite-ui/src/ribbon.rs) |
+
+An open menu-bar menu and the collapsed ribbon:
+
+![Menu bar](../images/gallery/overlay-menu-bar-light.png)
+![Collapsed ribbon](../images/gallery/overlay-ribbon-collapsed-light.png)

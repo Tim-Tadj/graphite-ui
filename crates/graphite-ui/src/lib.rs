@@ -3,12 +3,15 @@
 mod button;
 mod choice;
 mod command;
+mod command_button;
+mod commands;
 mod display;
 mod expansion;
 mod field;
 mod form;
 #[cfg(feature = "gallery")]
 pub mod gallery;
+mod geo;
 mod icons;
 mod list;
 mod log;
@@ -16,6 +19,19 @@ mod menu;
 mod number;
 mod overlay;
 mod panel;
+#[cfg(feature = "phosphor")]
+mod phosphor;
+#[cfg(feature = "phosphor-bold")]
+mod phosphor_bold;
+#[cfg(feature = "phosphor-duotone")]
+mod phosphor_duotone;
+#[cfg(feature = "phosphor-fill")]
+mod phosphor_fill;
+#[cfg(feature = "phosphor-light")]
+mod phosphor_light;
+#[cfg(feature = "phosphor-thin")]
+mod phosphor_thin;
+mod ribbon;
 mod row;
 mod section;
 mod selection;
@@ -25,12 +41,17 @@ mod table;
 mod tags;
 pub mod text;
 pub mod theme;
+mod title_bar;
 mod toolbar;
 mod tree;
 
 pub use button::{Button, IconButton, Variant};
 pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
 pub use command::{CommandPalette, PaletteCommand};
+pub use commands::{
+    COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, RunCommand, ToggleRibbon,
+    command_scope,
+};
 pub use display::{KeyValue, Stat, kbd, skeleton, skeleton_line};
 pub use expansion::Expansion;
 pub use field::{
@@ -39,19 +60,37 @@ pub use field::{
     search_field, select, select_state, switch, text_area, text_area_state, text_field,
 };
 pub use form::{FormRow, FormSection, validated};
+pub use geo::GeoGlyph;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
 pub use list::{EmptyState, List, ListRow, drag_grip, list_section, scroll_area};
 pub use log::LogView;
 pub use menu::{Menu, MenuButton, MenuItem, SplitButton, context_menu};
 pub use number::{NumberField, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
-    Confirm, Dialog, DialogSize, DialogView, Sheet, Toast, close_sheet, code_editor,
-    code_editor_state, dismiss_toast, notify, open_dialog, open_sheet, popover,
+    ButtonOrder, Confirm, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox,
+    MessageResult, MessageView, Sheet, Toast, ToastLayer, ToastPlacement, ToastRecord,
+    ToastSettings, ToolWindow, ToolWindowLayer, Wizard, WizardView, alert, close_sheet,
+    close_tool_window, code_editor, code_editor_state, confirm, dismiss_toast, notification_button,
+    notify, open_dialog, open_notification_center, open_sheet, open_tool_window, open_wizard,
+    popover, prompt, toast_job, toast_layer,
 };
 pub use panel::{
     ActionBar, PageBar, PanelHeader, StatusBar, is_compact, page, panel, panel_body, panel_toolbar,
     workspace,
 };
+#[cfg(feature = "phosphor")]
+pub use phosphor::Phosphor;
+#[cfg(feature = "phosphor-bold")]
+pub use phosphor_bold::PhosphorBold;
+#[cfg(feature = "phosphor-duotone")]
+pub use phosphor_duotone::PhosphorDuotone;
+#[cfg(feature = "phosphor-fill")]
+pub use phosphor_fill::PhosphorFill;
+#[cfg(feature = "phosphor-light")]
+pub use phosphor_light::PhosphorLight;
+#[cfg(feature = "phosphor-thin")]
+pub use phosphor_thin::PhosphorThin;
+pub use ribbon::{Ribbon, RibbonGroup, RibbonTab};
 pub use row::{Check, CheckState};
 pub use section::{Accordion, Section};
 pub use selection::{RowSelection, Selection};
@@ -61,6 +100,7 @@ pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRo
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;
+pub use title_bar::{MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
 
@@ -83,6 +123,10 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 /// Initialize the Kit; call it once before opening a window.
 pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
+    commands::init(cx);
+    title_bar::init(cx);
+    ribbon::init(cx);
+    overlay::init(cx);
 }
 
 /// The names a page needs to compose components.

@@ -1,23 +1,44 @@
-//! Modal dialogs, confirmations and sheets on the Kit overlay layers, popovers
-//! on its popover, toasts on its notification layer and the code editor field.
-use super::button::{Button, IconButton};
-use super::status::{tone_glyph, tone_icon};
+//! Modal dialogs, message boxes, wizards and sheets on the Kit overlay layers,
+//! popovers on its popover, toasts and tool windows on Graphite root layers,
+//! and the code editor field.
+mod message;
+mod toast;
+mod tool_window;
+
+pub use message::{
+    ButtonOrder, Confirm, MessageBox, MessageResult, MessageView, Wizard, WizardView, alert,
+    confirm, open_wizard, prompt,
+};
+pub use toast::{
+    Job, Toast, ToastLayer, ToastPlacement, ToastRecord, ToastSettings, dismiss_toast,
+    notification_button, notify, open_notification_center, toast_job, toast_layer,
+};
+pub use tool_window::{ToolWindow, ToolWindowLayer, close_tool_window, open_tool_window};
+
+use super::button::IconButton;
 use super::text;
-use crate::icons::{Glyph, icon};
-use crate::theme::{self, Tone, palette};
-use gpui_kit::base::Selectable;
+use crate::icons::Glyph;
+use crate::theme::{self, palette};
+use gpui_kit::base::{Root, Selectable};
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::dialog::Dialog as KitDialog;
+pub use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{Editor, EditorState, InputHighlighter};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::sheet::Sheet as KitSheet;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight, IntoElement,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
     ParentElement, SharedString, Styled, Window, div, px,
 };
+use std::cell::Cell;
 use std::rc::Rc;
+
+/// Mount the toast and tool-window layers in every window opened afterwards.
+pub(crate) fn init(cx: &mut App) {
+    Root::register_plugin(cx, ToolWindowLayer::new);
+    Root::register_plugin(cx, ToastLayer::new);
+}
 
 /// The Kit puts `gap_y_2` (half a rem) between a dialog's title and body.
 const KIT_TITLE_GAP_REM: f32 = 0.5;
@@ -80,6 +101,9 @@ pub struct Dialog {
     body: Vec<AnyElement>,
     leading: Vec<AnyElement>,
     actions: Vec<AnyElement>,
+    entrance: DialogEntrance,
+    initial_focus: Option<FocusHandle>,
+    on_enter: Option<Close>,
 }
 
 impl Dialog {
@@ -94,6 +118,9 @@ impl Dialog {
             body: Vec::new(),
             leading: Vec::new(),
             actions: Vec::new(),
+            entrance: DialogEntrance::FadeSlide,
+            initial_focus: None,
+            on_enter: None,
         }
     }
     pub fn subtitle(mut self, text: impl Into<SharedString>) -> Self {
@@ -126,14 +153,34 @@ impl Dialog {
         self.leading.push(element.into_any_element());
         self
     }
-    /// Footer actions, right-aligned in order; put the primary last.
+    /// Footer actions, right-aligned in order; [`ButtonOrder`] says where
+    /// ready-made dialogs put the primary.
     pub fn action(mut self, element: impl IntoElement) -> Self {
         self.actions.push(element.into_any_element());
+        self
+    }
+    /// How it enters and leaves; Kit shows the final state at once under
+    /// reduced motion. Defaults to a fade with a short settle.
+    pub fn entrance(mut self, entrance: DialogEntrance) -> Self {
+        self.entrance = entrance;
+        self
+    }
+    /// Focused once when the dialog opens, e.g. its first field; otherwise
+    /// the dialog itself holds focus and Enter runs [`Self::on_enter`].
+    pub fn initial_focus(mut self, focus: FocusHandle) -> Self {
+        self.initial_focus = Some(focus);
+        self
+    }
+    /// Enter anywhere in the dialog except a multi-line field, which keeps
+    /// Enter for new lines. Without it, Enter does nothing.
+    pub fn on_enter(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_enter = Some(Rc::new(f));
         self
     }
 
     fn into_kit(self, kit: KitDialog, close: Close, veto: Veto, window: &Window) -> KitDialog {
         let p = palette();
+        let on_enter = self.on_enter;
         let (header_close, header_veto) = (close.clone(), veto.clone());
         let header = text::column()
             .w_full()
@@ -223,7 +270,13 @@ impl Dialog {
             .text_color(p.text)
             .text_size(px(theme::BODY))
             .close_button(false)
-            .on_ok(|_, _, _| false)
+            .entrance(self.entrance)
+            .on_ok(move |_, window, cx| {
+                if let Some(f) = &on_enter {
+                    f(window, cx);
+                }
+                false
+            })
             .on_cancel(move |_, window, cx| veto(window, cx))
             .on_close(move |_, window, cx| close(window, cx))
             .title(header)
@@ -231,6 +284,9 @@ impl Dialog {
             .when(has_footer, |kit| kit.footer(footer))
     }
 }
+
+impl FluentBuilder for Dialog {}
+impl FluentBuilder for Sheet {}
 
 impl ParentElement for Dialog {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
@@ -240,7 +296,8 @@ impl ParentElement for Dialog {
 
 /// Show `view` in a modal; `on_close` runs when the Kit dismisses it (Escape,
 /// backdrop) and when its header close button is pressed, each only after
-/// `DialogView::should_close` agreed.
+/// `DialogView::should_close` agreed. Kit traps focus inside it, gives Escape
+/// to the newest of stacked dialogs and returns focus to the opener.
 pub fn open_dialog<V: DialogView>(
     view: Entity<V>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
@@ -252,91 +309,16 @@ pub fn open_dialog<V: DialogView>(
         let view = view.clone();
         Rc::new(move |window, cx| view.update(cx, |view, cx| view.should_close(window, cx)))
     };
+    let focused = Rc::new(Cell::new(false));
     window.open_dialog(cx, move |kit, window, cx| {
-        let spec = view.update(cx, |view, cx| view.dialog(window, cx));
+        let mut spec = view.update(cx, |view, cx| view.dialog(window, cx));
+        if let Some(focus) = spec.initial_focus.take()
+            && !focused.replace(true)
+        {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
         spec.into_kit(kit, close.clone(), veto.clone(), window)
     });
-}
-
-type Run = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// A small modal that asks before an action runs: a tone icon beside the
-/// message, then Cancel and the confirming button.
-pub struct Confirm {
-    title: SharedString,
-    message: SharedString,
-    tone: Tone,
-    confirm: SharedString,
-    cancel: SharedString,
-    on_confirm: Option<Run>,
-}
-
-impl Confirm {
-    pub fn new(title: impl Into<SharedString>, message: impl Into<SharedString>) -> Self {
-        Self {
-            title: title.into(),
-            message: message.into(),
-            tone: Tone::Neutral,
-            confirm: "Confirm".into(),
-            cancel: "Cancel".into(),
-            on_confirm: None,
-        }
-    }
-    /// `Tone::Danger` makes the confirming button a danger button.
-    pub fn tone(mut self, tone: Tone) -> Self {
-        self.tone = tone;
-        self
-    }
-    pub fn confirm_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.confirm = label.into();
-        self
-    }
-    pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.cancel = label.into();
-        self
-    }
-    /// Runs after the dialog has closed.
-    pub fn on_confirm(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_confirm = Some(Rc::new(f));
-        self
-    }
-    pub fn open(self, window: &mut Window, cx: &mut App) {
-        open_dialog(cx.new(|_| self), |_, _| {}, window, cx);
-    }
-}
-
-impl DialogView for Confirm {
-    fn dialog(&mut self, _: &mut Window, _: &mut Context<Self>) -> Dialog {
-        let on_confirm = self.on_confirm.clone();
-        let confirm =
-            Button::new("confirm-ok", self.confirm.clone()).on_click(move |_, window, cx| {
-                window.close_dialog(cx);
-                if let Some(run) = &on_confirm {
-                    run(window, cx);
-                }
-            });
-        Dialog::new(self.title.clone())
-            .size(DialogSize::Sm)
-            .closable(false)
-            .child(
-                text::row()
-                    .items_start()
-                    .gap(px(theme::S8))
-                    .when(self.tone != Tone::Neutral, |this| {
-                        this.child(div().flex_none().pt(px(1.)).child(tone_icon(self.tone)))
-                    })
-                    .child(text::paragraph(self.message.clone()).flex_1()),
-            )
-            .action(
-                Button::new("confirm-cancel", self.cancel.clone())
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            )
-            .action(if self.tone == Tone::Danger {
-                confirm.danger()
-            } else {
-                confirm.primary()
-            })
-    }
 }
 
 /// A floating surface under `trigger`, which stays selected while it is open.
@@ -442,111 +424,6 @@ pub fn close_sheet(window: &mut Window, cx: &mut App) {
     window.close_sheet(cx);
 }
 
-/// A transient toast in the window corner.
-pub fn notify(tone: Tone, message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
-    let glyph = icon(tone_glyph(tone), theme::ICON).text_color(match tone {
-        Tone::Neutral => palette().muted,
-        tone => palette().tone(tone).solid,
-    });
-    window.push_notification(
-        Notification::new()
-            .message(message)
-            .icon(glyph)
-            .text_color(palette().text),
-        cx,
-    );
-}
-
-struct ToastSlot;
-type ToastAction = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// The one application notice toast: a newer one replaces it. Transient
-/// toasts hide after a few seconds (paused while hovered); persistent ones stay
-/// until dismissed or their action runs.
-pub struct Toast {
-    tone: Tone,
-    title: SharedString,
-    message: SharedString,
-    persistent: bool,
-    action: Option<(SharedString, ToastAction)>,
-    on_close: Option<ToastAction>,
-}
-
-impl Toast {
-    pub fn new(
-        tone: Tone,
-        title: impl Into<SharedString>,
-        message: impl Into<SharedString>,
-    ) -> Self {
-        Self {
-            tone,
-            title: title.into(),
-            message: message.into(),
-            persistent: false,
-            action: None,
-            on_close: None,
-        }
-    }
-    pub fn persistent(mut self, persistent: bool) -> Self {
-        self.persistent = persistent;
-        self
-    }
-    /// A button under the message; pressing it dismisses the toast first.
-    pub fn action(
-        mut self,
-        label: impl Into<SharedString>,
-        f: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.action = Some((label.into(), Rc::new(f)));
-        self
-    }
-    /// Runs however the toast closes: timeout, dismiss, action or replacement.
-    pub fn on_close(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_close = Some(Rc::new(f));
-        self
-    }
-
-    pub fn show(self, window: &mut Window, cx: &mut App) {
-        let glyph = icon(tone_glyph(self.tone), theme::ICON).text_color(match self.tone {
-            Tone::Neutral => palette().muted,
-            tone => palette().tone(tone).solid,
-        });
-        let action = self.action;
-        let on_close = self.on_close;
-        window.push_notification(
-            Notification::new()
-                .id::<ToastSlot>()
-                .icon(glyph)
-                .title(self.title)
-                .message(self.message)
-                .text_color(palette().text)
-                .autohide(!self.persistent)
-                .when_some(action, |note, (label, run)| {
-                    note.content(move |_, _, cx| {
-                        let run = run.clone();
-                        div()
-                            .pt(px(theme::S8))
-                            .child(Button::new("toast-action", label.clone()).small().on_click(
-                                cx.listener(move |note, _, window, cx| {
-                                    note.dismiss(window, cx);
-                                    run(window, cx);
-                                }),
-                            ))
-                            .into_any_element()
-                    })
-                })
-                .when_some(on_close, |note, f| {
-                    note.on_close(move |window, cx| f(window, cx))
-                }),
-            cx,
-        );
-    }
-}
-
-pub fn dismiss_toast(window: &mut Window, cx: &mut App) {
-    window.remove_notification::<ToastSlot>(cx);
-}
-
 /// State for [`code_editor`]. `highlighter` builds the syntax highlighter, or
 /// returns `None` for plain text.
 pub fn code_editor_state(
@@ -574,4 +451,60 @@ pub fn code_editor(state: &Entity<EditorState>) -> Editor {
         .bg(p.sunken)
         .border_color(p.border)
         .rounded(px(theme::RADIUS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Tone;
+    use gpui_kit::{FocusHandle, InteractiveElement, Render, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    struct Opener(FocusHandle);
+
+    impl Render for Opener {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.0)
+        }
+    }
+
+    /// Enter takes a box's default way out, Escape cancels, and either way
+    /// focus goes back to what opened it.
+    #[gpui_kit::test]
+    fn keys_close_a_message_box_and_return_focus(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let opener = cx.update(|cx| cx.focus_handle());
+        let focus = opener.clone();
+        let window = cx.add_window(move |window, cx| {
+            let view = cx.new(|_| Opener(focus));
+            Root::new(view, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let cases = [
+            (Tone::Neutral, "enter", true),
+            (Tone::Neutral, "escape", false),
+            (Tone::Danger, "enter", false),
+        ];
+        for (tone, key, confirmed) in cases {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let log = seen.clone();
+            cx.update(|window, cx| {
+                opener.focus(window, cx);
+                message::confirm("Title", "Message")
+                    .tone(tone)
+                    .on_result(move |result, _, _| log.borrow_mut().push(result.confirmed))
+                    .open(window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(*seen.borrow(), [confirmed], "{key} on {tone:?}");
+            cx.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx), "{key} on {tone:?} closes");
+                assert!(opener.is_focused(window), "{key} on {tone:?} refocuses");
+            });
+        }
+    }
 }

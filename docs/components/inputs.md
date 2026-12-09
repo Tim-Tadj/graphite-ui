@@ -37,6 +37,8 @@ Example: [`gallery/controls.rs`](../../crates/graphite-ui/src/gallery/controls.r
 | `PathField` | A read-only path with the button that chooses another; the application opens the file dialog. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `checkbox`, `switch` | A labelled on/off; `on_click` receives the new value. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `icon`, `Glyph` | An icon at a token size; every icon parameter takes any `IconNamed`. Sets are served by `Assets` as `EmbeddedAsset`s, see [theming](../THEMING.md). | [`icons.rs`](../../crates/graphite-ui/src/icons.rs) |
+| `GeoGlyph` | About 150 icons for 3D views, display modes, solids, 2D drawing, snapping, measurement, diagrams, maps and selection: Phosphor where it has them, drawn in its style otherwise. | [`geo.rs`](../../crates/graphite-ui/src/geo.rs) |
+| `Phosphor`, `PhosphorBold`, `PhosphorFill`, `PhosphorDuotone`, `PhosphorLight`, `PhosphorThin` (features `phosphor`, `phosphor-<weight>`) | Every Phosphor icon in one weight, for anything the curated sets lack; the gallery's Icons page searches them all. ![Icons](../images/gallery/icons-light.png) | [`phosphor.rs`](../../crates/graphite-ui/src/phosphor.rs) |
 
 The open `select`: ![Select](../images/gallery/overlay-select-light.png)
 

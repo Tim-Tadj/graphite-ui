@@ -1,5 +1,6 @@
 //! A row of commands for a panel or viewport on Kit's unstyled toolbar, which
 //! moves focus along it with the arrow keys.
+use super::command_button::{ButtonSize, CommandButton};
 use super::text;
 use crate::theme;
 use gpui_kit::base::Toolbar as BaseToolbar;
@@ -28,6 +29,15 @@ impl Toolbar {
     /// A hairline between the group before it and the group after it.
     pub fn separator(mut self) -> Self {
         self.items.push(text::v_divider().into_any_element());
+        self
+    }
+    /// A small icon button for the registered command `id`, with its state as
+    /// of now; an unknown id shows disabled. It is a tab stop, and a click
+    /// sends the command to the element focused before the press.
+    pub fn command(mut self, id: &str, window: &Window, cx: &App) -> Self {
+        let element = ElementId::Name(format!("command-{id}").into());
+        let button = CommandButton::command(element, id, ButtonSize::Icon, None, window, cx);
+        self.items.push(button.into_any_element());
         self
     }
     /// Pushed to the far end, such as a search field or a view switch.

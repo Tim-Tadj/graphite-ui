@@ -1,8 +1,11 @@
 //! Component gallery: every component in every variant and state, for visual
 //! review in both themes.
 mod charts;
+mod chrome;
 mod controls;
 mod facts;
+mod frame;
+mod icons;
 mod inputs;
 mod layout;
 mod lists;
@@ -20,7 +23,7 @@ pub use overlays::show_sample_toast;
 use crate::theme;
 use crate::{
     self as ui, Breadcrumb, EditorState, InputState, PageBar, PanelHeader, ResizableState,
-    SelectModel, Tone, Tree, TreeEvent, TreeItem, TreeState, Variant, text,
+    SelectModel, TitleBar, Tone, Tree, TreeEvent, TreeItem, TreeState, Variant, text,
 };
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
@@ -45,7 +48,7 @@ const VARIANTS: [(Variant, &str); 4] = [
 ];
 /// The navigation: categories of pages. A page keeps its number for good, so
 /// `GalleryPage::new` and `GRAPHITE_UI_TAB` keep opening the same page.
-const CATEGORIES: [(&str, &[(usize, &str)]); 6] = [
+const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
     (
         "Inputs",
         &[
@@ -60,6 +63,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 6] = [
             (MENUS, "Menus and toolbars"),
             (STEPS, "Breadcrumbs and steps"),
             (FINDERS, "Palette and pagination"),
+            (CHROME, "Application chrome"),
         ],
     ),
     (
@@ -78,6 +82,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 6] = [
         ],
     ),
     ("Layout", &[(2, "Forms and layout")]),
+    ("Theming", &[(ICONS, "Icons")]),
 ];
 const LISTS: usize = 4;
 const TABLES: usize = 5;
@@ -90,13 +95,22 @@ const FACTS: usize = 11;
 const PICKS: usize = 12;
 const CHARTS: usize = 13;
 const FINDERS: usize = 14;
-const PAGES: usize = 15;
+const CHROME: usize = 15;
+const ICONS: usize = 16;
+const PAGES: usize = 17;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 13] = [
+pub const OVERLAYS: [(&str, usize); 22] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
     ("notice", 3),
+    ("toast-stack", 3),
+    ("message-prompt", 3),
+    ("message-danger", 3),
+    ("wizard", 3),
+    ("tool-window", 3),
+    ("notification-center", 3),
+    ("dialog-nested", 3),
     ("menu", MENUS),
     ("context-menu", MENUS),
     ("combobox", INPUTS),
@@ -106,6 +120,8 @@ pub const OVERLAYS: [(&str, usize); 13] = [
     ("confirm", SURFACES),
     ("sheet", SURFACES),
     ("command-palette", FINDERS),
+    ("menu-bar", CHROME),
+    ("ribbon-collapsed", CHROME),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -124,6 +140,7 @@ pub const SAMPLE_CODE: &str = "(defun c:LAYERREPORT (/ layers)
 
 pub struct GalleryPage {
     tab: usize,
+    frame: frame::Frame,
     opening: Rc<Cell<Option<&'static str>>>,
     nav: Entity<TreeState<usize>>,
     choice: usize,
@@ -133,6 +150,7 @@ pub struct GalleryPage {
     filled_text: Entity<InputState>,
     disabled_text: Entity<InputState>,
     search: Entity<InputState>,
+    icon_search: Entity<InputState>,
     filled_search: Entity<InputState>,
     select: Entity<SelectModel>,
     split: Entity<ResizableState>,
@@ -144,6 +162,7 @@ pub struct GalleryPage {
     inputs: inputs::Inputs,
     steps: steps::Steps,
     picks: picks::Picks,
+    chrome: chrome::Chrome,
 }
 
 fn navigation(
@@ -205,8 +224,11 @@ impl GalleryPage {
         } else if tab == TREES {
             trees.focus(window, cx);
         }
+        // First, so the window's F10, Alt and Ctrl+F1 reach the frame.
+        let frame = frame::Frame::new(window, cx);
         Self {
             tab,
+            frame,
             opening: Rc::default(),
             nav: navigation(tab, window, cx),
             choice: 0,
@@ -216,6 +238,11 @@ impl GalleryPage {
             filled_text: filled("-PURGE  _ALL  *  _NO", window, cx),
             disabled_text: filled("Disabled value", window, cx),
             search: ui::input_state("Find drawings in this batch", window, cx),
+            icon_search: {
+                let state = ui::input_state("Find an icon", window, cx);
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                state
+            },
             filled_search: filled("floor plan", window, cx),
             select: ui::select_state(&["Headless console", "Desktop application"], 0, window, cx),
             split: cx.new(|_| ResizableState::default()),
@@ -227,7 +254,18 @@ impl GalleryPage {
             inputs: inputs::Inputs::new(window, cx),
             steps: steps::Steps::default(),
             picks: picks::Picks::new(window, cx),
+            chrome: chrome::Chrome::new(window, cx),
         }
+    }
+
+    /// Shows page `tab` and selects it in the navigation.
+    fn go(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.tab = tab.min(PAGES - 1);
+        let tab = self.tab;
+        self.nav.update(cx, |tree, cx| {
+            tree.select(|selection| selection.select_only(tab), cx)
+        });
+        cx.notify();
     }
 
     /// Show `editor` in the code editor sample, e.g. one with a highlighter.
@@ -243,9 +281,29 @@ impl GalleryPage {
             "dialog" => overlays::sample_dialog,
             "toast" => overlays::sample_toast,
             "notice" => overlays::sample_notice,
+            "toast-stack" => overlays::sample_stack,
+            "message-prompt" => overlays::sample_prompt,
+            "message-danger" => overlays::sample_danger,
+            "wizard" => overlays::sample_wizard,
+            "tool-window" => overlays::sample_tool_window,
+            "notification-center" => overlays::sample_notification_center,
+            "dialog-nested" => |window, cx| {
+                overlays::sample_dialog(window, cx);
+                overlays::sample_danger(window, cx);
+            },
             "confirm" => |window, cx| surfaces::delete_layer().open(window, cx),
             "sheet" => |window, cx| ui::open_sheet(surfaces::properties, window, cx),
             "command-palette" => picks::palette,
+            "menu-bar" => {
+                let bar = self.frame.menu_bar.clone();
+                return window.defer(cx, move |window, cx| {
+                    bar.update(cx, |bar, cx| bar.open_menu(2, window, cx))
+                });
+            }
+            "ribbon-collapsed" => {
+                let ribbon = self.chrome.ribbon();
+                return ribbon.update(cx, |ribbon, cx| ribbon.set_collapsed(true, cx));
+            }
             _ => {
                 let known = OVERLAYS.iter().find(|(known, _)| *known == name);
                 return self.opening.set(known.map(|(name, _)| *name));
@@ -343,7 +401,7 @@ impl Render for GalleryPage {
             0 => columns(self.controls(cx), window),
             1 => columns(self.status(), window),
             2 => columns(self.layout(window), window),
-            3 => columns(self.overlays(), window),
+            3 => columns(self.overlays(window, cx), window),
             LISTS => columns(self.lists(window, cx), window),
             TABLES => self.tables(window, cx),
             TREES => self.trees(window, cx),
@@ -354,6 +412,8 @@ impl Render for GalleryPage {
             FACTS => columns(self.facts(), window),
             PICKS => columns(self.picks(window, cx), window),
             CHARTS => columns(self.charts(), window),
+            CHROME => self.chrome(window, cx),
+            ICONS => div().child(self.icons(cx)),
             _ => columns(self.finders(cx), window),
         };
         let p = theme::palette();
@@ -365,7 +425,16 @@ impl Render for GalleryPage {
             .border_color(p.border)
             .bg(p.surface)
             .child(Tree::new("gallery-nav", &self.nav).guides(false));
-        ui::page()
+        let title = frame::title(self.tab);
+        window.set_window_title(&title);
+        crate::command_scope(ui::page())
+            .child(
+                TitleBar::new()
+                    .icon(ui::Glyph::Layers)
+                    .menu_bar(&self.frame.menu_bar)
+                    .title(title),
+            )
+            .child(self.frame.ribbon.clone())
             .child(PageBar::new("Component gallery").leading(page_path(self.tab)))
             .child(
                 div()

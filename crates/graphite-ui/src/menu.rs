@@ -3,6 +3,7 @@
 use super::button::{Button, IconButton, Join, Variant};
 use super::display::key_label;
 use super::text::{self, TextExt};
+use crate::commands::Commands;
 use crate::icons::{Glyph, icon_at};
 use crate::theme::{self, palette};
 use gpui_kit::base::Selectable;
@@ -18,7 +19,7 @@ use gpui_kit::{
 use std::rc::Rc;
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
+pub(super) type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
 
 #[derive(Clone)]
 pub struct MenuItem {
@@ -69,6 +70,28 @@ impl MenuItem {
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(f));
         self
+    }
+    /// The registered command `id`, with its state as of now for the element
+    /// focused now; a click sends [`RunCommand`](crate::RunCommand) there.
+    pub fn command(id: &str, window: &Window, cx: &App) -> Self {
+        let target = window.focused(cx);
+        let (Some(command), Some(state)) = (
+            Commands::get(id, window, cx),
+            Commands::state(id, target.as_ref(), window, cx),
+        ) else {
+            return Self::new(SharedString::from(id.to_string())).disabled(true);
+        };
+        let run_id = command.id().clone();
+        let mut item = Self::new(command.label().clone())
+            .checked(state.checked.unwrap_or(false))
+            .disabled(!state.enabled)
+            .on_click(move |_, window, cx| {
+                Commands::dispatch_to(run_id.clone(), target.clone(), window, cx)
+            });
+        // A toggle keeps the icon column for its check mark.
+        item.glyph = command.glyph().filter(|_| state.checked.is_none());
+        item.shortcut = command.shortcut_keys().map(key_label);
+        item
     }
 
     fn into_kit(self) -> PopupMenuItem {
@@ -242,7 +265,7 @@ impl<T: IntoElement> IntoElement for Trigger<T> {
 
 impl<T: Selectable + IntoElement + 'static> DropdownMenu for Trigger<T> {}
 
-fn dropdown<T: Selectable + IntoElement + 'static>(
+pub(super) fn dropdown<T: Selectable + IntoElement + 'static>(
     id: ElementId,
     button: T,
     end: bool,
@@ -372,7 +395,7 @@ impl RenderOnce for MenuButton {
 }
 
 /// An already resolved icon path, passed back through an `IconNamed` parameter.
-struct Path(SharedString);
+pub(super) struct Path(pub(super) SharedString);
 
 impl IconNamed for Path {
     fn path(self) -> SharedString {

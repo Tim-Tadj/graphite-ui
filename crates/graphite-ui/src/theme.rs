@@ -18,7 +18,9 @@ pub const PAGE_BAR: f32 = 44.;
 pub const PANEL_HEADER: f32 = 36.;
 pub const STATUS_BAR: f32 = 24.;
 pub const ICON: f32 = 16.;
+pub const ICON_MD: f32 = 20.;
 pub const ICON_SM: f32 = 14.;
+pub const ICON_LG: f32 = 32.;
 pub const FORM_LABEL: f32 = 200.;
 
 pub const S2: f32 = 2.;

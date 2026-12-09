@@ -17,13 +17,13 @@ again.
 param(
     # Image names without the theme, such as `tables`, `overlay-menu` or `viewport`.
     [string[]]$Only = @(),
-    [string]$Size = '1280x800',
+    [string]$Size = '1280x960',
     # Pages whose samples need more room than that, by image name.
     [hashtable]$PageSizes = @{
-        'controls'                 = '1280x860'
-        'forms-and-layout'         = '1280x840'
-        'numbers-choices-and-text' = '1280x840'
-        'trees'                    = '1600x800'
+        'controls'                 = '1280x1020'
+        'forms-and-layout'         = '1280x1000'
+        'numbers-choices-and-text' = '1280x1000'
+        'trees'                    = '1600x960'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,

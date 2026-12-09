@@ -100,7 +100,7 @@ fn skin(variant: Variant, quiet: bool) -> Skin {
 }
 
 /// The shared control box: colours, border, radius and every interaction state.
-fn control(
+pub(super) fn control(
     id: ElementId,
     variant: Variant,
     quiet: bool,

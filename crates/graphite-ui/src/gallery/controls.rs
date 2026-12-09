@@ -30,11 +30,17 @@ impl GalleryPage {
                 })))
                 .child(
                     wrap()
-                        .child(sized(Button::new("selected", "Selected")).selected(true))
                         .child(
-                            sized(Button::new("ghost-selected", "Ghost selected"))
-                                .ghost()
+                            sized(Button::new(("selected", usize::from(small)), "Selected"))
                                 .selected(true),
+                        )
+                        .child(
+                            sized(Button::new(
+                                ("ghost-selected", usize::from(small)),
+                                "Ghost selected",
+                            ))
+                            .ghost()
+                            .selected(true),
                         )
                         .children(VARIANTS.map(|(variant, label)| {
                             sized(Button::new(
