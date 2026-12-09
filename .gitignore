@@ -13,3 +13,6 @@ Desktop.ini
 .env
 .env.*
 *.log
+
+# Local tstack project state (plans and status stay out of the repo)
+.tstack/

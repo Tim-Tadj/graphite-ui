@@ -1,6 +1,9 @@
 # Graphite UI: instructions for coding agents
 
-These instructions apply to the whole repository.
+The session the user starts is the tstack lead: follow the `lead` skill. An
+agent started by another agent is a worker: follow your role card and hand-off.
+Project state is in `.tstack/` (git-ignored); read `.tstack/STATUS.md` if it
+exists before starting.
 
 ## What this is
 
@@ -11,15 +14,12 @@ its gallery example.
 
 ## Conventions
 
-- **Builder style.** A component is a struct with `new(id, ...)` and chained
-  `mut self` setters, or a function returning a Kit element; follow the
-  nearest module.
+- **Builder style.** `new(id, ...)` plus chained `mut self` setters, or a
+  function returning a Kit element; follow the nearest module.
 - **Tokens only from `theme`.** No raw colours, font sizes, radii, spacing or
-  control heights in components or pages; use `theme::palette()`, the
-  constants in `theme.rs` and the `text` helpers.
-- **Wrap Kit and base before building.** Look in `gpui_kit::component` and
-  `gpui_kit::base` first and wrap what exists, so focus, keyboard handling and
-  accessibility stay the Kit's; write a part from `div` only when neither has it.
+  control heights; use `theme::palette()`, `theme.rs` constants, `text` helpers.
+- **Wrap Kit and base before building** (`gpui_kit::component`, `::base`), so
+  focus, keys and accessibility stay the Kit's; use `div` only when neither has it.
 - **Selection is Ctrl and Shift click** through `Selection`, shown as a row
   fill and an accent bar. Never add a checkbox column for selection.
 - **Prefer less chrome.** Hairlines over boxes, one primary button per
@@ -54,7 +54,7 @@ cargo test --locked --workspace --all-targets --all-features
 
 - Docs give a brief overview: what a thing is for, when to choose it, where it
   lives. Never explain or paste code; link to the source.
-- Limits, enforced by `check-docs.ps1`: `README.md` and `AGENTS.md` files 60
-  lines, every other Markdown file 120.
+- Limits, enforced by `check-docs.ps1`: `README.md` and `AGENTS.md` 60 lines,
+  `docs/adr` 80, `docs/specs` 250 (one-line requirements), all others 120.
 - No history, status logs, plans or reports in the repository. Keep tests few
   and table-driven; never loosen one to make it pass.
