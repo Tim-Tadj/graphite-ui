@@ -1,0 +1,58 @@
+# Contributing
+
+How to build, check and show the library. Conventions, where a new component
+goes and the documentation rules are in [AGENTS.md](../AGENTS.md); the guides in
+[`docs/guides`](guides/getting-started.md) are for people using the library.
+
+## Check
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-targets --all-features
+./scripts/check-docs.ps1
+```
+
+The GPU parity test, which compares the wgpu renderer with the CPU one, needs a
+hardware adapter and is `#[ignore]`d: run it with
+`cargo test --locked -p graphite-ui-3d --lib -- --ignored the_gpu_draws_what_the_cpu_draws`.
+
+## Scripts
+
+The scripts need Windows and PowerShell; they drive real windows.
+
+| Script | Does |
+| --- | --- |
+| `scripts/check-docs.ps1` | Fails on a document over its line limit, a broken link or image, a gallery page or overlay without screenshots, and a component or 3D export that the catalogue or `llms.txt` does not name |
+| `scripts/check-a11y.ps1` | Opens every gallery page and overlay in a debug build with a UI Automation client attached and fails if any panics, such as on a duplicate accessibility node id; `-SettleSeconds` waits longer per window |
+| `scripts/capture-gallery.ps1` | Renders every gallery page, overlay and the 3D example in the light and dark theme into `docs/images`; `-Only tables, overlay-menu, viewport` limits it, `-Size` sets the window size. The window is parked off screen and read with `PrintWindow`, so the mouse and keyboard stay free |
+| `scripts/phosphor.ps1` | Vendors one Phosphor weight from a checkout of upstream and regenerates its icon enum |
+
+After adding or changing a component, run `capture-gallery.ps1 -Only <page>`
+and look at both images, then `check-docs.ps1`.
+
+## Example environment variables
+
+The gallery (`cargo run -p graphite-ui --example gallery --features gallery`)
+and the 3D example (`cargo run --release -p graphite-ui-3d --example viewport`)
+read these; the scripts set them to take their screenshots.
+
+| Variable | Example | Used by | Effect |
+| --- | --- | --- | --- |
+| `GRAPHITE_UI_DARK` | `1` | both | Start in the dark theme |
+| `GRAPHITE_UI_TAB` | `5` | gallery | Open the page with this index, counted from zero |
+| `GRAPHITE_UI_OPEN` | `menu` | gallery | Open one of the gallery's overlays on its page |
+| `GRAPHITE_UI_SIZE` | `1280x960` | both | Window size in logical pixels |
+| `GRAPHITE_UI_BACKGROUND` | `1` | both | Open without taking keyboard focus |
+| `GRAPHITE_3D_POINTS` | `10000000` | 3D | Number of points in the sample cloud |
+| `GRAPHITE_3D_COLOR` | `height` | 3D | Start in a colour mode: `rgb`, `height`, `intensity` or `layer` |
+| `GRAPHITE_3D_ORBIT` | `300` | 3D | Turn the camera that many steps, one per frame, then print the last frame's timings |
+| `GRAPHITE_3D_RENDERER` | `cpu` | 3D | Force `gpu` or `cpu` rendering, see [viewport-3d](guides/viewport-3d.md) |
+
+```powershell
+$env:GRAPHITE_UI_DARK = '1'; $env:GRAPHITE_UI_TAB = '5'
+cargo run -p graphite-ui --example gallery --features gallery
+```
+
+`GRAPHITE_3D_RENDERER` is read by `graphite-ui-3d` itself, so it also steers an
+application that embeds the viewport.

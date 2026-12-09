@@ -1,6 +1,7 @@
 # Layout
 
-Forms, typography, panels, the page bands and the split. Modules are under
+Forms, typography, panels, the page bands and the split; how they compose:
+[feedback and layout guide](../guides/feedback-layout.md). Modules are under
 [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
 
 ```mermaid
@@ -16,20 +17,6 @@ flowchart TD
     panel --> tools["panel_toolbar()"]
     panel --> body["panel_body(), List, Table or Tree"]
 ```
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| The root of a page | `page`, with `workspace` for its padded middle |
-| A page title with context and trailing actions | `PageBar` |
-| The page's summary and primary actions at the bottom | `ActionBar` |
-| One quiet line of application status | `StatusBar` |
-| A bordered group of related content | `panel` with a `PanelHeader` |
-| Two panes the user resizes | `split` |
-| Labelled settings | `FormSection` of `FormRow`s |
-| Content taller than its space | `scroll_area`, see [data display](data-display.md) |
-| Text at a token size | the `text` helpers, never a raw font size |
 
 ## Forms and layout
 

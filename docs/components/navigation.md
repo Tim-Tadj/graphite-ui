@@ -1,26 +1,11 @@
 # Navigation
 
 Menus, toolbars, breadcrumbs, steps, the command palette, pagination and the
-application chrome: command registry, title bar, menu bar and ribbon.
-Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
-`Tabs` is with the [inputs](inputs.md); a sidebar of pages is a `Tree` with
-caption nodes, see [data display](data-display.md).
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| Several actions behind one button | `MenuButton` |
-| A default action plus alternatives | `SplitButton` |
-| Actions on the thing under the pointer | `context_menu` |
-| A row of icon commands for a panel or viewport | `Toolbar` |
-| Every command, found by typing | `CommandPalette` |
-| Where this page sits, with links up | `Breadcrumb` |
-| Progress through an ordered task | `Stepper` |
-| Pages of a long result set | `Pagination`; a list that fits in memory scrolls instead |
-| One definition of each command for every opener | `Commands` of `Command` |
-| A window's own title bar with File, Edit, View menus | `TitleBar` with a `MenuBar` |
-| Many commands in tabs of labelled groups | `Ribbon` |
+application chrome: command registry, title bar, menu bar and ribbon. Wiring:
+[app chrome guide](../guides/app-chrome.md). Modules are under
+[`crates/graphite-ui/src`](../../crates/graphite-ui/src). `Tabs` is with the
+[inputs](inputs.md); a sidebar of pages is a `Tree` with caption nodes, see
+[data display](data-display.md).
 
 ## Menus and toolbars
 

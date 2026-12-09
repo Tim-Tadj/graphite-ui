@@ -2,15 +2,13 @@
 
 The session the user starts is the tstack lead: follow the `lead` skill. An
 agent started by another agent is a worker: follow your role card and hand-off.
-Project state is in `.tstack/` (git-ignored); read `.tstack/STATUS.md` if it
-exists before starting.
+Project state is in `.tstack/` (git-ignored); read `.tstack/STATUS.md` first.
 
 ## What this is
 
 Two crates: `crates/graphite-ui` (components, `theme`, icons, the `gallery`
-feature) and `crates/graphite-ui-3d` (the 3D viewport). The code is the
-documentation; [`llms.txt`](llms.txt) maps every component to its module and
-its gallery example.
+feature) and `crates/graphite-ui-3d` (the 3D viewport). [`llms.txt`](llms.txt)
+maps every component to its module and gallery example.
 
 ## Conventions
 
@@ -18,8 +16,8 @@ its gallery example.
   function returning a Kit element; follow the nearest module.
 - **Tokens only from `theme`.** No raw colours, font sizes, radii, spacing or
   control heights; use `theme::palette()`, `theme.rs` constants, `text` helpers.
-- **Wrap Kit and base before building** (`gpui_kit::component`, `::base`), so
-  focus, keys and accessibility stay the Kit's; use `div` only when neither has it.
+- **Wrap Kit and base first** (`gpui_kit::component`, `::base`), so focus, keys
+  and accessibility stay the Kit's; use `div` only when neither has it.
 - **Selection is Ctrl and Shift click** through `Selection`, shown as a row
   fill and an accent bar. Never add a checkbox column for selection.
 - **Prefer less chrome.** Hairlines over boxes, one primary button per
@@ -31,19 +29,20 @@ its gallery example.
 
 ## Adding a component
 
-1. Put it in the module it belongs to under `crates/graphite-ui/src`, or a new
-   one, and export it from `lib.rs`.
+1. Put it in its module under `crates/graphite-ui/src` and export it from `lib.rs`.
 2. Show every variant and state on a gallery page under
    `crates/graphite-ui/src/gallery`; a new page also goes in `CATEGORIES` in
    `gallery/mod.rs`. A popup that is closed by default gets an entry in
    `OVERLAYS` and a `trigger` mark so that it can be captured.
 3. Run `./scripts/capture-gallery.ps1 -Only <page>` and look at both images.
-4. Add one row to the page's table in `docs/components/` and one line to
-   `llms.txt`. `./scripts/check-docs.ps1` fails until both exist.
+4. Add one row to the page's table in `docs/components/`, one line to
+   `llms.txt` and, if it changes which component to pick, a line in its guide.
+   `./scripts/check-docs.ps1` fails until the first two exist.
 
 ## Verification
 
 ```powershell
+# The scripts/*.ps1 are Windows-only: docs/contributing.md
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
@@ -52,8 +51,9 @@ cargo test --locked --workspace --all-targets --all-features
 
 ## Documentation rules
 
-- Docs give a brief overview: what a thing is for, when to choose it, where it
-  lives. Never explain or paste code; link to the source.
+- `docs/guides` are how-to guides for library users: what an area is for, which
+  component to pick, how to wire it, with snippets of 15 lines or fewer; never
+  paste or explain internals. Other docs show no code.
 - Limits, enforced by `check-docs.ps1`: `README.md` and `AGENTS.md` 60 lines,
   `docs/adr` 80, `docs/specs` 250 (one-line requirements), all others 120.
 - No history, status logs, plans or reports in the repository. Keep tests few

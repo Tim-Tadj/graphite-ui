@@ -1,24 +1,12 @@
 # Feedback
 
 Status carriers: badges, tags, progress, banners, the empty state and the log
-view. Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
+view; which to pick: [feedback and layout guide](../guides/feedback-layout.md).
+Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
 Toasts and confirmations are under [overlays](overlays.md); loading
 placeholders are under [data display](data-display.md).
 
 Every status colour is a `Tone`: neutral, info, success, warning or danger.
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| The state of one row or object | `Badge` |
-| A count beside a title | `count_badge` |
-| A neutral label such as a source or a kind | `tag` |
-| A status with no room for words | `dot` or `tone_icon` |
-| Known progress | `progress_bar`; unknown: `spinner` |
-| A message tied to a place on the page, optionally with an action | `Banner` |
-| A list, table or tree with nothing in it | `EmptyState` |
-| Output of a run, line by line | `LogView` |
 
 ## Status
 

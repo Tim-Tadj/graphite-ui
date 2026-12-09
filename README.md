@@ -22,26 +22,13 @@ needs no other UI dependency; `graphite-ui-3d` is optional.
 
 ## Use
 
-```toml
-[dependencies]
-graphite-ui = { git = "https://github.com/Tim-Tadj/graphite-ui" }
-graphite-ui-3d = { git = "https://github.com/Tim-Tadj/graphite-ui" } # optional
-```
-
-```rust
-use graphite_ui::{Assets, gpui_kit, theme};
-
-gpui_kit::application().with_assets(Assets::default()).run(|cx| {
-    graphite_ui::init(cx);
-    theme::apply(false, cx);
-    // open a window with gpui_kit::open_window and compose components
-});
-```
+Add the crates, start the application and open a themed window:
+[getting started](docs/guides/getting-started.md).
 
 ## Build, test, run
 
 ```powershell
-# Rust 1.95; developed and tested on Windows. GRAPHITE_UI_DARK=1 starts an example dark.
+# Rust 1.95; developed and tested on Windows, where the scripts also run.
 cargo test --locked --workspace --all-targets --all-features
 cargo run --locked -p graphite-ui --example gallery --features gallery
 cargo run --locked --release -p graphite-ui-3d --example viewport
@@ -51,8 +38,9 @@ cargo run --locked --release -p graphite-ui-3d --example viewport
 
 ## Documentation
 
-- Component catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
-- [Theming and extension points](docs/THEMING.md)
+- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [3D viewport](docs/guides/viewport-3d.md)
+- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
+- [Contributing](docs/contributing.md): scripts and the example environment variables
 - [`llms.txt`](llms.txt) for AI models choosing a component, [`AGENTS.md`](AGENTS.md) for coding agents
 
 ## Licence

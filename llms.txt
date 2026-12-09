@@ -2,19 +2,24 @@
 
 > Graphite UI is a Rust component library for desktop applications on GPUI through GPUI Kit (`gpui-kit =0.9.0`): crate `graphite-ui` holds themed buttons, fields, menus, overlays, lists, tables, trees, forms, layout bands and icons; crate `graphite-ui-3d` holds a GPU-rendered (wgpu, with a CPU fallback) 3D viewport for point clouds. Components are builders that take every colour and size from `graphite_ui::theme`; the application owns the data and receives changes as events. The code is the documentation: each entry below links the module that defines a component and names the gallery source file that is its runnable usage example. Licence `MIT OR Apache-2.0`.
 
-Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Bootstrap: `gpui_kit::application().with_assets(Assets::default()).run(|cx| { graphite_ui::init(cx); theme::apply(dark, cx); ... })`. Run the gallery with `cargo run -p graphite-ui --example gallery --features gallery`.
+Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Starting an application (dependency, `graphite_ui::init`, `theme::apply`, first window) and running the gallery: [getting started](docs/guides/getting-started.md).
 
 ## Docs
 
-- [README](README.md): what the library is, the two crates, the dependency snippet, bootstrap, build and run commands
-- [Inputs](docs/components/inputs.md): buttons, toggles, choices, text, number, date, colour and tag fields, with screenshots
-- [Navigation](docs/components/navigation.md): menus, toolbars, breadcrumbs, steps, command palette, pagination, command registry, title bar, menu bar, ribbon
-- [Overlays](docs/components/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, code editor
-- [Feedback](docs/components/feedback.md): badges, tags, progress, banners, empty state, log view
-- [Data display](docs/components/data-display.md): lists, tables, trees, sections, facts, skeletons, stats, charts
-- [Layout](docs/components/layout.md): forms, page bands, panels, split, typography
-- [3D viewport](docs/components/viewport-3d.md): the point-cloud viewport and its scene, camera and renderer
-- [Theming and extension points](docs/THEMING.md): palette and fonts, icon sets, code highlighter, log spans, 3D renderer
+Guides say what an area is for, which component to pick and how to wire it; the catalogue has one row per component.
+
+- [Getting started](docs/guides/getting-started.md): add the crates, features, init, theme, first window, the gallery
+- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end
+- [Overlays](docs/guides/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, notification centre
+- [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
+- [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders
+- [Feedback and layout](docs/guides/feedback-layout.md): badges, banners, progress, log view, page bands, panels, split, forms, typography
+- [Icons](docs/guides/icons.md): `Glyph`, `GeoGlyph`, `Phosphor` and its weight features, `icon_set!`
+- [Theming](docs/guides/theming.md): palette and fonts, code highlighter, log spans, 3D renderer
+- [3D viewport](docs/guides/viewport-3d.md): scene, camera, events, GPU and CPU fallback, `GRAPHITE_3D_RENDERER`, custom renderers
+- Catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
+- [README](README.md): what the library is, the two crates, build and run commands
+- [Contributing](docs/contributing.md): scripts and the example environment variables
 - [AGENTS](AGENTS.md): conventions, where a new component goes, verification commands, documentation rules
 - [graphite-ui crate](crates/graphite-ui/README.md): how the parts of the component crate fit
 - [graphite-ui-3d crate](crates/graphite-ui-3d/README.md): how the viewport, scene and renderer fit, and why frames are images
@@ -22,21 +27,21 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 
 ## Which component do I need
 
-- [Run an action](docs/components/inputs.md): `Button`; no room for a label → `IconButton`; several actions behind one button → `MenuButton`; a default plus alternatives → `SplitButton`
-- [Choose one of a few](docs/components/inputs.md): 2 to 4 visible modes → `Segmented`; settings with long labels → `RadioGroup`; short fixed list in little space → `select`; long list found by typing → `combobox`; switch views → `Tabs`
-- [Turn something on or off](docs/components/inputs.md): applied at once → `switch`; staged until confirmed → `checkbox`
-- [Enter a value](docs/components/inputs.md): text → `text_field`; filter text → `search_field`; lines of text → `text_area`; exact number → `NumberField`; approximate number → `Slider`; date → `date_field`; colour → `color_field`; several short values → `TagInput`; file or folder → `PathField`; code → `code_editor`
-- [Show rows](docs/components/data-display.md): one main text per row → `List` of `ListRow`; columns, sorting, cell editing → `Table`; nesting → `Tree`; nesting with columns → `Tree` with `columns`; name and value editing → `Tree::inspector`
-- [Pick rows with Ctrl or Shift click](docs/components/data-display.md): `List` or `Table` with `Selection`, or `Tree::multi_select`; never a checkbox column
-- [Tick a subset of a hierarchy](docs/components/data-display.md): `Tree::checkable`
-- [Show facts and numbers](docs/components/data-display.md): label and value → `KeyValue`; headline number → `Stat`; series → `chart`; shortcut → `kbd`
-- [Show state](docs/components/feedback.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`
-- [Tell the user something](docs/components/overlays.md): it happened → `notify`; with a title, action or progress → `Toast`, `toast_job`; tied to a place on the page → `Banner`
-- [Ask the user something](docs/components/overlays.md): yes or no → `confirm`; a note or a typed value → `alert`, `prompt`; ordered steps → `open_wizard`; a task to finish or cancel → `Dialog`; details beside the page → `Sheet`; a few controls on one button → `popover`
-- [Open commands](docs/components/navigation.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`; one definition for all of these → `Commands`; window menus → `TitleBar` with a `MenuBar`; many commands in tabs → `Ribbon`
+- [Run an action](docs/guides/inputs.md): `Button`; no room for a label → `IconButton`; several actions behind one button → `MenuButton`; a default plus alternatives → `SplitButton`
+- [Choose one of a few](docs/guides/inputs.md): 2 to 4 visible modes → `Segmented`; settings with long labels → `RadioGroup`; short fixed list in little space → `select`; long list found by typing → `combobox`; switch views → `Tabs`
+- [Turn something on or off](docs/guides/inputs.md): applied at once → `switch`; staged until confirmed → `checkbox`
+- [Enter a value](docs/guides/inputs.md): text → `text_field`; filter text → `search_field`; lines of text → `text_area`; exact number → `NumberField`; approximate number → `Slider`; date → `date_field`; colour → `color_field`; several short values → `TagInput`; file or folder → `PathField`; code → `code_editor`
+- [Show rows](docs/guides/data-display.md): one main text per row → `List` of `ListRow`; columns, sorting, cell editing → `Table`; nesting → `Tree`; nesting with columns → `Tree` with `columns`; name and value editing → `Tree::inspector`
+- [Pick rows with Ctrl or Shift click](docs/guides/data-display.md): `List` or `Table` with `Selection`, or `Tree::multi_select`; never a checkbox column
+- [Tick a subset of a hierarchy](docs/guides/data-display.md): `Tree::checkable`
+- [Show facts and numbers](docs/guides/data-display.md): label and value → `KeyValue`; headline number → `Stat`; series → `chart`; shortcut → `kbd`
+- [Show state](docs/guides/feedback-layout.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`
+- [Tell the user something](docs/guides/overlays.md): it happened → `notify`; with a title, action or progress → `Toast`, `toast_job`; tied to a place on the page → `Banner`
+- [Ask the user something](docs/guides/overlays.md): yes or no → `confirm`; a note or a typed value → `alert`, `prompt`; ordered steps → `open_wizard`; a task to finish or cancel → `Dialog`; details beside the page → `Sheet`; a few controls on one button → `popover`
+- [Open commands](docs/guides/app-chrome.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`; one definition for all of these → `Commands`; window menus → `TitleBar` with a `MenuBar`; many commands in tabs → `Ribbon`
 - [Show position or progress](docs/components/navigation.md): place in a hierarchy → `Breadcrumb`; steps of a task → `Stepper`; pages of results → `Pagination`
-- [Lay out a page](docs/components/layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`; collapsible groups → `Section` or `Accordion`
-- [Show 3D points or lines](docs/components/viewport-3d.md): `Viewport3d` over a `Scene`, inside a `ViewportPane` for overlays
+- [Lay out a page](docs/guides/feedback-layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`; collapsible groups → `Section` or `Accordion`
+- [Show 3D points or lines](docs/guides/viewport-3d.md): `Viewport3d` over a `Scene`, inside a `ViewportPane` for overlays
 
 ## Components: inputs
 
@@ -66,7 +71,7 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 ## Components: overlays
 
 - [`Dialog`, `DialogView`, `DialogSize`, `DialogEntrance`, `open_dialog`](crates/graphite-ui/src/overlay.rs): modal dialogs; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs)
-- [`MessageBox`, `MessageResult`, `MessageView`, `Confirm`, `ButtonOrder`, `alert`, `confirm`, `prompt`, `Wizard`, `WizardView`, `open_wizard`](crates/graphite-ui/src/overlay/message.rs): message boxes with results, async confirm, and wizards; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs), [gallery/surfaces.rs](crates/graphite-ui/src/gallery/surfaces.rs)
+- [`MessageBox`, `MessageResult`, `MessageView`, `ButtonOrder`, `alert`, `confirm`, `prompt`, `Wizard`, `WizardView`, `open_wizard`](crates/graphite-ui/src/overlay/message.rs): message boxes with results, async confirm, and wizards; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs), [gallery/surfaces.rs](crates/graphite-ui/src/gallery/surfaces.rs)
 - [`ToolWindow`, `ToolWindowLayer`, `open_tool_window`, `close_tool_window`](crates/graphite-ui/src/overlay/tool_window.rs): non-modal floating panels; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs)
 - [`Sheet`, `open_sheet`, `close_sheet`, `popover`](crates/graphite-ui/src/overlay.rs): side drawer and anchored floating surface; example: [gallery/surfaces.rs](crates/graphite-ui/src/gallery/surfaces.rs)
 - [`notify`, `Toast`, `dismiss_toast`, `toast_job`, `Job`, `ToastSettings`, `ToastPlacement`, `ToastLayer`, `ToastRecord`, `toast_layer`, `notification_button`, `open_notification_center`](crates/graphite-ui/src/overlay/toast.rs): timed, keyed and progress toasts and their history; example: [gallery/overlays.rs](crates/graphite-ui/src/gallery/overlays.rs)
@@ -99,7 +104,11 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 
 ## Components: 3D viewport
 
-- [`Viewport3d`, `ViewportPane`, `ViewportOptions`, `ViewportEvent`, `Pick`](crates/graphite-ui-3d/src/viewport.rs): the viewport entity, its overlay pane, options and events, including `BackendChanged`; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
-- [`Scene`, `Layer`, `PointCloud`, `PointStyle`, `PointColor`, `Ramp`, `LineSet`, `LineStyle`](crates/graphite-ui-3d/src/scene.rs): layers of point clouds and line sets; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
-- [`Camera`, `Projection`, `StandardView`](crates/graphite-ui-3d/src/camera.rs): Z-up orbit camera; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
-- [`Renderer`, `Picks`, `Pending`, `WgpuRenderer`, `SoftwareRenderer`, `RenderBackend`, `CpuReason`, `EyeDome`](crates/graphite-ui-3d/src/render.rs): the drawing seam, the default wgpu renderer and the CPU fallback with its reason; `GRAPHITE_3D_RENDERER=gpu|cpu` forces one; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Viewport3d`, `ViewportPane`, `ViewportOptions`, `ViewportEvent`, `Pick`, `rgb`](crates/graphite-ui-3d/src/viewport.rs): the viewport entity, its overlay pane, options and events, including `BackendChanged`; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Scene`, `Layer`, `Content`, `PointCloud`, `ScalarField`, `PointStyle`, `PointColor`, `Ramp`, `Legend`, `LineSet`, `LineStyle`, `Aabb`, `Rgb`](crates/graphite-ui-3d/src/scene.rs): layers of point clouds and line sets, their colouring, legend and bounds; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Camera`, `Projection`, `StandardView`, `Projector`, `Ray`](crates/graphite-ui-3d/src/camera.rs): Z-up orbit camera, its projection of world to pixels and the ray through a pixel; example: [examples/viewport.rs](crates/graphite-ui-3d/examples/viewport.rs)
+- [`Renderer`, `RenderRequest`, `RenderSettings`, `Frame`, `FrameStats`, `Pending`, `Cancel`, `Pacer`, `EyeDome`](crates/graphite-ui-3d/src/render.rs): the drawing seam: a request in, a frame of BGRA pixels out, cancelled when superseded and paced to a frame budget
+- [`Picks`, `PickBuffer`, `Span`, `Hit`](crates/graphite-ui-3d/src/render.rs): what a pixel shows, read on demand: nearest element per pixel, the ids a layer owns
+- [`WgpuRenderer`, `SoftwareRenderer`](crates/graphite-ui-3d/src/gpu.rs): the default wgpu renderer ([`software.rs`](crates/graphite-ui-3d/src/software.rs) is the CPU fallback and the reference the GPU is tested against)
+- [`RenderBackend`, `CpuReason`, `RENDERER_VAR`](crates/graphite-ui-3d/src/backend.rs): which renderer draws and why a CPU one does; `GRAPHITE_3D_RENDERER=gpu|cpu` forces one
+- [`axis_colors`](crates/graphite-ui-3d/src/overlay.rs): the theme's X, Y and Z tones for axes and the gizmo

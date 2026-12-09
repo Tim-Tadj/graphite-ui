@@ -5,8 +5,9 @@ compose its components instead of setting raw colours, font sizes, radii or
 control heights. It re-exports the Kit as `graphite_ui::gpui_kit`, so an
 application needs this one dependency.
 
-Each component, with a screenshot and when to choose it: [catalogue](../../docs/components/inputs.md).
-Palettes, icon sets and highlighters: [theming](../../docs/THEMING.md). Licensed `MIT OR Apache-2.0`;
+How to use each area: [guides](../../docs/guides/getting-started.md). Each component, with a
+screenshot: [catalogue](../../docs/components/inputs.md). Palettes, icon sets and highlighters:
+[theming](../../docs/guides/theming.md). Licensed `MIT OR Apache-2.0`;
 the vendored Phosphor icons are MIT, see [third-party notices](../../THIRD_PARTY_NOTICES.md).
 
 ## Parts
@@ -41,20 +42,13 @@ flowchart TD
 
 ## Use
 
-```rust
-use graphite_ui::{Assets, gpui_kit, theme};
-
-gpui_kit::application().with_assets(Assets::default()).run(|cx| {
-    graphite_ui::init(cx);
-    theme::apply(false, cx);
-    // open a window with gpui_kit::open_window and compose components
-});
-```
+[Getting started](../../docs/guides/getting-started.md) shows the dependency,
+`graphite_ui::init`, the theme and a first window.
 
 ## Build, test, run
 
 ```powershell
 cargo test --locked -p graphite-ui
 cargo run --locked -p graphite-ui --example gallery --features gallery
-$env:GRAPHITE_UI_DARK = '1'; $env:GRAPHITE_UI_OPEN = 'menu'   # dark, with one overlay open
+# GRAPHITE_UI_DARK, GRAPHITE_UI_TAB, GRAPHITE_UI_OPEN: see docs/contributing.md
 ```

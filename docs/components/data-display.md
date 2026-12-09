@@ -1,27 +1,13 @@
 # Data display
 
-Lists, tables, trees, facts, placeholders, stat tiles and charts. Modules are
-under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
+Lists, tables, trees, facts, placeholders, stat tiles and charts; which to
+pick and how to wire them: [data display guide](../guides/data-display.md).
+Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
 
 Lists, tables and trees share one row language and one `Selection`: a click
 selects a row, Ctrl toggles, Shift extends, the keyboard moves a cursor; the
 selected row takes a fill and an accent bar. There are no checkbox columns for
 selection. A `Check` is for data that is itself a set of ticks.
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| Rows with one main text, optional meta and actions | `List` of `ListRow` |
-| Rows compared across columns; sorting, resizing, cell editing | `Table` |
-| Nested rows that expand and collapse | `Tree`; with columns it is a tree table |
-| Pick rows with Ctrl or Shift click | `List` or `Table` with `Selection`; `Tree::multi_select` |
-| Tick a subset of a hierarchy | `Tree::checkable` |
-| Edit properties as name and value rows | `Tree::inspector` |
-| A few groups that open and close | `Accordion`, or a single `Section` |
-| Read-only label and value facts | `KeyValue` |
-| A headline number | `Stat`; a series: `chart` |
-| Content that is still loading | `skeleton`; nothing to show: `EmptyState` |
 
 ## Lists
 

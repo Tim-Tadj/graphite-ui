@@ -3,7 +3,7 @@
 A 3D viewport for [`graphite-ui`](../graphite-ui): point clouds of millions of
 points, with lines for grids, axes and boxes, in the library's theme tokens,
 drawn with wgpu and on the CPU when no GPU can.
-Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md). Licensed `MIT OR Apache-2.0`.
+Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md); usage: [guide](../../docs/guides/viewport-3d.md). Licensed `MIT OR Apache-2.0`.
 
 ## Parts
 
@@ -43,13 +43,8 @@ at most two are in flight. One device and upload cache serve all viewports.
 
 ## Use
 
-```rust
-let scene = Scene::new().with(Layer::points("Scan", cloud, PointStyle::default()));
-let viewport = cx.new(|cx| Viewport3d::new(scene, cx));
-cx.subscribe(&viewport, |this, _, event: &ViewportEvent, cx| { /* picks, hover */ }).detach();
-// in render:
-ViewportPane::new(&viewport).anchor(world_position, graphite_ui::tag("Ridge"))
-```
+Building a scene, events, the GPU and CPU fallback and custom renderers:
+[3D viewport guide](../../docs/guides/viewport-3d.md).
 
 ## Build, test, run
 

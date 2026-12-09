@@ -2,22 +2,23 @@
 .SYNOPSIS
 Fails when the documentation breaks its own rules: a file over its line limit,
 a relative link or image that does not resolve, a gallery page or overlay
-without screenshots, or a component exported from the graphite_ui crate root
-that the catalogue or llms.txt does not name.
+without screenshots, or a component exported from the graphite_ui or
+graphite_ui_3d crate root that the catalogue or llms.txt does not name.
 #>
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'gallery-index.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $problems = New-Object System.Collections.Generic.List[string]
 
-# Re-exports that are not components: the Kit itself and its input action.
-$ignoredExports = @('gpui_kit', 'Escape')
+# Re-exports that are not components: the Kit, its input action and the vector maths.
+$ignoredExports = @('gpui_kit', 'Escape', 'glam')
 $shortLimit = 60
 $limit = 120
 
 Push-Location $root
 try {
-    $docs = @(git ls-files --cached --others --exclude-standard -- '*.md' 'llms.txt') | Sort-Object -Unique
+    $docs = @(git ls-files --cached --others --exclude-standard -- '*.md' 'llms.txt') |
+        Where-Object { Test-Path $_ } | Sort-Object -Unique
 }
 finally { Pop-Location }
 if (-not $docs) { throw 'Found no documentation; is git available?' }
@@ -78,13 +79,19 @@ foreach ($shot in $shots) {
     }
 }
 
-$library = Get-Content -Raw (Join-Path $root 'crates/graphite-ui/src/lib.rs')
-$exports = foreach ($use in [regex]::Matches($library, '(?ms)^pub use ([^;]+);')) {
-    $names = $use.Groups[1].Value -replace '(?s)^.*\{(.*)\}.*$', '$1'
-    foreach ($name in $names -split ',') { ($name.Trim() -split '::')[-1] }
+function Get-Exports([string]$Crate, [int]$Minimum) {
+    # The names a crate root re-exports with `pub use`, which are its components.
+    $library = Get-Content -Raw (Join-Path $root "crates/$Crate/src/lib.rs")
+    $names = foreach ($use in [regex]::Matches($library, '(?ms)^pub use ([^;]+);')) {
+        $list = $use.Groups[1].Value -replace '(?s)^.*\{(.*)\}.*$', '$1'
+        foreach ($name in $list -split ',') { ($name.Trim() -split '::')[-1] }
+    }
+    $names = @($names | Where-Object { $_ -and $_ -ne 'self' -and $ignoredExports -notcontains $_ } | Sort-Object -Unique)
+    if ($names.Count -lt $Minimum) { throw "Read only $($names.Count) exports from $Crate" }
+    , $names
 }
-$exports = @($exports | Where-Object { $_ -and $_ -ne 'self' -and $ignoredExports -notcontains $_ } | Sort-Object -Unique)
-if ($exports.Count -lt 100) { throw "Read only $($exports.Count) exports from lib.rs" }
+
+$exports = @((Get-Exports 'graphite-ui' 100) + (Get-Exports 'graphite-ui-3d' 40) | Sort-Object -Unique)
 $catalogue = Get-CodeWords @(Get-ChildItem (Join-Path $root 'docs/components') -Filter *.md | ForEach-Object FullName)
 $index = Get-CodeWords @(Join-Path $root 'llms.txt')
 foreach ($name in $exports) {
