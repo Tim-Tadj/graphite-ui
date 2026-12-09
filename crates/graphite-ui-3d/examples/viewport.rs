@@ -438,7 +438,7 @@ impl Inspector {
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        theme::apply(!theme::is_dark(), cx);
+        theme::set_appearance(theme::Appearance::from_dark(!theme::is_dark()), cx);
         self.viewport.update(cx, |viewport, cx| {
             viewport.update_scene(cx, |scene| {
                 let colors = reference_colors();
@@ -675,7 +675,7 @@ impl Render for Inspector {
             .child(
                 workspace()
                     .flex()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(self.layer_panel(cx))
                     .child(panel().flex_1().child(pane))
                     .child(self.display_panel(cx)),
@@ -707,7 +707,10 @@ fn main() {
         .with_assets(Assets::default())
         .run(|cx: &mut App| {
             graphite_ui::init(cx);
-            theme::apply(std::env::var_os("GRAPHITE_UI_DARK").is_some(), cx);
+            theme::set_appearance(
+                theme::Appearance::from_dark(std::env::var_os("GRAPHITE_UI_DARK").is_some()),
+                cx,
+            );
             open_window(window_options(cx), cx, |window, cx| {
                 window.set_window_title("3D viewport");
                 cx.new(|cx| Inspector::new(window, cx))

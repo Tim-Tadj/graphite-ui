@@ -61,7 +61,7 @@ impl RenderOnce for Toolbar {
             .flex_1()
             .items_center()
             .min_w_0()
-            .gap(px(theme::S2))
+            .gap(px(theme::metrics().s2))
             .children(self.items)
             .children(spacer)
             .children(self.trailing)

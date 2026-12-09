@@ -20,6 +20,8 @@ graphite-ui = { path = "crates/graphite-ui" }
 image = { version = "0.25.10", default-features = false }
 log = "0.4.29"
 pollster = "0.4.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
 # GPUI on Linux already builds wgpu 30; matching it keeps one copy.
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "gles", "wgsl"] }
 

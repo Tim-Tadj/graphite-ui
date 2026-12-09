@@ -22,8 +22,8 @@ flowchart LR
 
 ## 1. Register the commands
 
-A `Command` has an id, a label, and optionally an icon, a shortcut, an enabled
-test, a checked test (which makes it a toggle) and a handler. The tests run at
+A `Command` has an id, a label, and optionally an icon, a shortcut (users can
+[rebind it](keymap.md)), an enabled test, a checked test (which makes it a toggle) and a handler. The tests run at
 every render, so read the application's state in them.
 
 ```rust

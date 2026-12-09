@@ -30,7 +30,7 @@ impl GalleryPage {
         let progress = sample_group("Progress")
             .children(TONES.iter().enumerate().map(|(index, (tone, label))| {
                 text::row()
-                    .gap(px(theme::S12))
+                    .gap(px(theme::metrics().s12))
                     .child(text::small(*label).w(px(60.)))
                     .child(ui::progress_bar(
                         ("progress", index),
@@ -40,12 +40,12 @@ impl GalleryPage {
             }))
             .child(
                 text::row()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(ui::spinner())
                     .child(text::body("Running · 1 of 4")),
             );
         let banners = text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(Banner::new(
                 Tone::Info,
                 "Scripts load top to bottom before the command sequence runs.",
@@ -88,7 +88,7 @@ impl GalleryPage {
                 sample(
                     "Log view",
                     text::column()
-                        .h(px(SAMPLE_HEIGHT - theme::PANEL_HEADER))
+                        .h(px(SAMPLE_HEIGHT - theme::metrics().panel_header))
                         .child(log),
                 ),
             ],

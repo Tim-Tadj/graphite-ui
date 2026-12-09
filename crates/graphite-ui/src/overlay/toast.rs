@@ -4,6 +4,7 @@ use super::{Sheet, open_sheet};
 use crate::button::{Button, IconButton};
 use crate::icons::{Glyph, icon};
 use crate::status::{count_badge, progress_bar, spinner, tone_glyph};
+use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, Tone, palette};
 use gpui_kit::base::{Root, RootPlugin};
@@ -21,9 +22,6 @@ const TICK: Duration = Duration::from_millis(33);
 const ENTER: Duration = Duration::from_millis(180);
 /// Long enough for the fade, short enough that a dismissed toast feels gone.
 pub(crate) const EXIT: Duration = Duration::from_millis(160);
-const TRAVEL: f32 = 12.;
-const ACCENT_EDGE: f32 = 3.;
-const COUNTDOWN: f32 = 2.;
 const MAX_ACTIONS: usize = 2;
 const HISTORY: usize = 50;
 /// Above Kit's deferred dialog and popover surfaces, so a toast raised by a
@@ -74,9 +72,9 @@ impl Default for ToastSettings {
             placement: ToastPlacement::default(),
             max_visible: 3,
             width: 360.,
-            top_inset: theme::TOP_BAR + theme::PAGE_BAR + theme::S12,
-            bottom_inset: theme::STATUS_BAR + theme::S12,
-            side_inset: theme::S16,
+            top_inset: theme::metrics().top_bar + theme::metrics().page_bar + theme::metrics().s12,
+            bottom_inset: theme::metrics().status_bar + theme::metrics().s12,
+            side_inset: theme::metrics().s16,
             body_lines: 3,
             short: Duration::from_secs(5),
             long: Duration::from_secs(10),
@@ -148,7 +146,7 @@ impl Toast {
         message: impl Into<SharedString>,
         f: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        Self::new(Tone::Neutral, message, "").action("Undo", f)
+        Self::new(Tone::Neutral, message, "").action(Text::Undo.get(), f)
     }
     /// A toast with the same key replaces this one in place instead of stacking.
     pub fn key(mut self, key: impl Into<SharedString>) -> Self {
@@ -277,12 +275,14 @@ pub fn open_notification_center(window: &mut Window, cx: &mut App) {
             let history = layer.read(cx).history().to_vec();
             let empty = history.is_empty();
             let clear = layer.clone();
-            Sheet::new("Notifications")
+            Sheet::new(Text::Notifications.get())
                 .subtitle(format!("{} earlier", history.len()))
                 .children(history.into_iter().map(record_row))
-                .when(empty, |sheet| sheet.child(text::hint("Nothing yet.")))
+                .when(empty, |sheet| {
+                    sheet.child(text::hint(Text::NothingYet.get()))
+                })
                 .action(
-                    Button::new("notifications-clear", "Clear")
+                    Button::new("notifications-clear", Text::Clear.get())
                         .disabled(empty)
                         .on_click(move |_, _, cx| {
                             clear.update(cx, |layer, cx| layer.clear_history(cx))
@@ -301,15 +301,19 @@ pub fn notification_button(window: &Window, cx: &App) -> impl IntoElement + use<
         .relative()
         .flex_none()
         .child(
-            IconButton::new("notification-center", Glyph::Bell, "Notifications")
-                .on_click(|_, window, cx| open_notification_center(window, cx)),
+            IconButton::new(
+                "notification-center",
+                Glyph::Bell,
+                Text::Notifications.get(),
+            )
+            .on_click(|_, window, cx| open_notification_center(window, cx)),
         )
         .when(unread > 0, |this| {
             this.child(
                 count_badge(unread.to_string())
                     .absolute()
-                    .top(px(-theme::S4))
-                    .right(px(-theme::S4))
+                    .top(px(-theme::metrics().s4))
+                    .right(px(-theme::metrics().s4))
                     .bg(palette().accent)
                     .text_color(palette().on_accent),
             )
@@ -319,10 +323,13 @@ pub fn notification_button(window: &Window, cx: &App) -> impl IntoElement + use<
 fn record_row(record: ToastRecord) -> AnyElement {
     text::row()
         .items_start()
-        .gap(px(theme::S8))
-        .child(div().flex_none().pt(px(theme::S2)).child(
-            icon(tone_glyph(record.tone), theme::ICON_SM).text_color(tone_color(record.tone)),
-        ))
+        .gap(px(theme::metrics().s8))
+        .child(
+            div().flex_none().pt(px(theme::metrics().s2)).child(
+                icon(tone_glyph(record.tone), theme::metrics().icon_sm)
+                    .text_color(tone_color(record.tone)),
+            ),
+        )
         .child(
             text::column()
                 .flex_1()
@@ -588,7 +595,7 @@ impl ToastLayer {
         };
         let lead: AnyElement = match toast.progress {
             Some(Progress::Busy) => spinner().into_any_element(),
-            _ => icon(tone_glyph(toast.tone), theme::ICON)
+            _ => icon(tone_glyph(toast.tone), theme::metrics().icon)
                 .text_color(tone_color(toast.tone))
                 .into_any_element(),
         };
@@ -618,8 +625,8 @@ impl ToastLayer {
         let actions = text::row()
             .flex_none()
             .justify_end()
-            .gap(px(theme::S4))
-            .when(!inline, |this| this.pt(px(theme::S4)))
+            .gap(px(theme::metrics().s4))
+            .when(!inline, |this| this.pt(px(theme::metrics().s4)))
             .children(actions);
         let actions = has_actions.then_some(actions);
         let (below, beside) = if inline {
@@ -628,101 +635,115 @@ impl ToastLayer {
             (actions, None)
         };
         let placement = settings.placement;
-        let card =
-            div()
-                .id(("toast", id as usize))
-                .role(if matches!(toast.tone, Tone::Warning | Tone::Danger) {
-                    Role::Alert
-                } else {
-                    Role::Status
-                })
-                .aria_label(toast.title.clone())
-                .when(!toast.message.is_empty(), |this| {
-                    this.aria_description(toast.message.clone())
-                })
-                .track_focus(&focus)
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.dismiss(id, window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .occlude()
-                .relative()
-                .flex()
-                .w_full()
-                .overflow_hidden()
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .rounded(px(theme::PANEL_RADIUS))
-                .shadow_md()
-                .focus_visible(|style| style.border_color(p.accent))
-                .child(div().flex_none().w(px(ACCENT_EDGE)).bg(accent))
-                .child(
-                    text::row()
-                        .flex_1()
-                        .min_w_0()
-                        .items_start()
-                        .gap(px(theme::S8))
-                        .pl(px(theme::S12 - ACCENT_EDGE))
-                        .pr(px(theme::S4))
-                        .py(px(theme::S8))
-                        .child(div().flex_none().pt(px(theme::S2)).child(lead))
-                        .child(
-                            text::column()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(theme::S2))
-                                .pt(px(theme::S2))
-                                .child(
-                                    text::paragraph(toast.title.clone())
-                                        .text_color(p.text)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .line_clamp(2),
+        let card = div()
+            .id(("toast", id as usize))
+            .role(if matches!(toast.tone, Tone::Warning | Tone::Danger) {
+                Role::Alert
+            } else {
+                Role::Status
+            })
+            .aria_label(toast.title.clone())
+            .when(!toast.message.is_empty(), |this| {
+                this.aria_description(toast.message.clone())
+            })
+            .track_focus(&focus)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss(id, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .occlude()
+            .relative()
+            .flex()
+            .w_full()
+            .overflow_hidden()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(theme::metrics().panel_radius))
+            .shadow_md()
+            .focus_visible(|style| style.border_color(p.accent))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(theme::metrics().toast_edge))
+                    .bg(accent),
+            )
+            .child(
+                text::row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap(px(theme::metrics().s8))
+                    .pl(px(theme::metrics().s12 - theme::metrics().toast_edge))
+                    .pr(px(theme::metrics().s4))
+                    .py(px(theme::metrics().s8))
+                    .child(div().flex_none().pt(px(theme::metrics().s2)).child(lead))
+                    .child(
+                        text::column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(theme::metrics().s2))
+                            .pt(px(theme::metrics().s2))
+                            .child(
+                                text::paragraph(toast.title.clone())
+                                    .text_color(p.text)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_clamp(2),
+                            )
+                            .when(!toast.message.is_empty(), |this| {
+                                this.child(
+                                    text::hint(toast.message.clone())
+                                        .line_clamp(settings.body_lines),
                                 )
-                                .when(!toast.message.is_empty(), |this| {
-                                    this.child(
-                                        text::hint(toast.message.clone())
-                                            .line_clamp(settings.body_lines),
-                                    )
-                                })
-                                .when_some(
-                                    match toast.progress {
-                                        Some(Progress::Done(f)) => Some(f),
-                                        _ => None,
-                                    },
-                                    |this, fraction| {
-                                        this.child(div().pt(px(theme::S4)).child(progress_bar(
+                            })
+                            .when_some(
+                                match toast.progress {
+                                    Some(Progress::Done(f)) => Some(f),
+                                    _ => None,
+                                },
+                                |this, fraction| {
+                                    this.child(div().pt(px(theme::metrics().s4)).child(
+                                        progress_bar(
                                             ("toast-progress", id as usize),
                                             fraction,
                                             Tone::Neutral,
-                                        )))
-                                    },
-                                )
-                                .children(below),
-                        )
-                        .children(beside)
-                        .child(
-                            IconButton::new(("toast-close", id as usize), Glyph::Close, "Dismiss")
-                                .small()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.dismiss(id, window, cx)
-                                })),
-                        ),
-                )
-                .when_some(countdown, |this, left| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .h(px(COUNTDOWN))
-                            .w(relative(left))
-                            .bg(accent.opacity(0.6)),
+                                        ),
+                                    ))
+                                },
+                            )
+                            .children(below),
                     )
-                });
-        let travel = if placement.is_top() { -TRAVEL } else { TRAVEL };
+                    .children(beside)
+                    .child(
+                        IconButton::new(
+                            ("toast-close", id as usize),
+                            Glyph::Close,
+                            Text::Dismiss.get(),
+                        )
+                        .small()
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.dismiss(id, window, cx)),
+                        ),
+                    ),
+            )
+            .when_some(countdown, |this, left| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .h(px(theme::metrics().toast_countdown))
+                        .w(relative(left))
+                        .bg(accent.opacity(theme::palette().alpha.countdown)),
+                )
+            });
+        let travel = if placement.is_top() {
+            -theme::metrics().toast_travel
+        } else {
+            theme::metrics().toast_travel
+        };
         if cx.reduce_motion() {
             return card.into_any_element();
         }
@@ -760,12 +781,12 @@ impl Render for ToastLayer {
                 .id("toast-more")
                 .occlude()
                 .justify_center()
-                .h(px(theme::CONTROL_SM))
+                .h(px(theme::metrics().control_sm))
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
-                .rounded(px(theme::PANEL_RADIUS))
-                .child(text::small(format!("+{hidden} more")))
+                .rounded(px(theme::metrics().panel_radius))
+                .child(text::small(Text::ToastMore.fill(&[("count", &hidden)])))
                 .into_any_element()
         });
         let placement = settings.placement;
@@ -777,7 +798,7 @@ impl Render for ToastLayer {
             .id("toast-stack")
             .absolute()
             .w(px(settings.width))
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hovered = *hovered;
                 cx.notify();

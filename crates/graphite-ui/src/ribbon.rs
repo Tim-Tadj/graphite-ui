@@ -8,6 +8,7 @@ use super::menu::{Build, Menu, dropdown};
 use super::text::{self, TextExt};
 use crate::IconButton;
 use crate::icons::Glyph;
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::base::{Tab as BaseTab, Tabs as BaseTabs};
@@ -22,9 +23,13 @@ use std::rc::Rc;
 
 /// Small items stack this many to a column.
 const STACK: usize = 3;
-const LABEL_LINE: f32 = 16.;
-const BODY: f32 = theme::CONTROL_SM * STACK as f32 + theme::S2 * (STACK - 1) as f32;
 const TABS: &str = "GraphiteRibbonTabs";
+
+/// The height of a stack of small items.
+fn body() -> f32 {
+    let m = theme::metrics();
+    m.control_sm * STACK as f32 + m.s2 * (STACK - 1) as f32
+}
 
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -306,8 +311,8 @@ impl Ribbon {
             .set_position(position.0 + 1, position.1)
             .relative()
             .h_full()
-            .px(px(theme::S8))
-            .rounded_t(px(theme::RADIUS))
+            .px(px(theme::metrics().s8))
+            .rounded_t(px(theme::metrics().radius))
             .text_color(if tab.contextual { p.accent } else { p.muted })
             .when(tab.contextual, |this| this.bg(p.selected))
             .when(focused && active, |this| this.bg(p.hover))
@@ -320,9 +325,9 @@ impl Ribbon {
                     div()
                         .absolute()
                         .bottom_0()
-                        .left(px(theme::S8))
-                        .right(px(theme::S8))
-                        .h(px(theme::S2))
+                        .left(px(theme::metrics().s8))
+                        .right(px(theme::metrics().s8))
+                        .h(px(theme::metrics().s2))
                         .bg(p.accent),
                 )
             })
@@ -354,15 +359,15 @@ impl Ribbon {
         text::row()
             .items_stretch()
             .gap(px(0.))
-            .px(px(theme::S4))
-            .py(px(theme::S4))
+            .px(px(theme::metrics().s4))
+            .py(px(theme::metrics().s4))
             .bg(p.surface)
             .children(groups.into_iter().enumerate().flat_map(|(index, group)| {
                 let divider = (index + 1 < count).then(|| {
                     div()
                         .flex_none()
                         .w(px(1.))
-                        .my(px(theme::S2))
+                        .my(px(theme::metrics().s2))
                         .bg(p.border)
                         .into_any_element()
                 });
@@ -373,6 +378,13 @@ impl Ribbon {
                 .into_iter()
                 .flatten()
             }))
+    }
+}
+
+/// The tab strip takes focus, so a focus region (F6) can reach the ribbon.
+impl gpui_kit::Focusable for Ribbon {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.tabs_focus.clone()
     }
 }
 
@@ -388,7 +400,7 @@ impl Render for Ribbon {
             .flex()
             .items_center()
             .h_full()
-            .gap(px(theme::S2))
+            .gap(px(theme::metrics().s2))
             .on_action(cx.listener(|ribbon, _: &SelectLeft, _, cx| ribbon.step(false, cx)))
             .on_action(cx.listener(|ribbon, _: &SelectRight, _, cx| ribbon.step(true, cx)))
             .children(
@@ -397,13 +409,13 @@ impl Render for Ribbon {
                     .map(|(at, tab)| self.tab_button(tab, (at, count), focused, cx)),
             );
         let (glyph, label) = if self.collapsed {
-            (Glyph::ChevronDown, "Pin the ribbon")
+            (Glyph::ChevronDown, Text::PinRibbon.get())
         } else {
-            (Glyph::ChevronUp, "Collapse the ribbon")
+            (Glyph::ChevronUp, Text::CollapseRibbon.get())
         };
         let tab_row = text::row()
-            .h(px(theme::CONTROL))
-            .px(px(theme::S4))
+            .h(px(theme::metrics().control))
+            .px(px(theme::metrics().s4))
             .child(tab_list)
             .child(text::spacer())
             .child(
@@ -459,13 +471,13 @@ impl Render for Ribbon {
                 this.child(deferred(backdrop)).child(deferred(
                     body.id("ribbon-peek")
                         .absolute()
-                        .top(px(theme::CONTROL))
+                        .top(px(theme::metrics().control))
                         .left_0()
                         .right_0()
                         .occlude()
                         .border_1()
                         .border_color(p.border_strong)
-                        .rounded_b(px(theme::PANEL_RADIUS))
+                        .rounded_b(px(theme::metrics().panel_radius))
                         .shadow_md(),
                 ))
             })
@@ -486,7 +498,7 @@ fn render_group(
             columns.push(
                 text::column()
                     .items_start()
-                    .gap(px(theme::S2))
+                    .gap(px(theme::metrics().s2))
                     .children(std::mem::take(stack))
                     .into_any_element(),
             );
@@ -521,24 +533,24 @@ fn render_group(
     });
     text::column()
         .flex_none()
-        .px(px(theme::S4))
+        .px(px(theme::metrics().s4))
         .child(
             div()
                 .flex()
                 .items_start()
-                .gap(px(theme::S2))
-                .h(px(BODY))
+                .gap(px(theme::metrics().s2))
+                .h(px(body()))
                 .children(columns),
         )
         .child(
             text::row()
                 .justify_center()
-                .h(px(LABEL_LINE))
-                .mt(px(theme::S2))
+                .h(px(theme::typography().label_line))
+                .mt(px(theme::metrics().s2))
                 .child(text::small(group.label).faint())
                 .children(launcher.map(|launcher| {
                     div()
-                        .size(px(LABEL_LINE))
+                        .size(px(theme::typography().label_line))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -569,7 +581,7 @@ fn render_item(
         Item::Small(command) => button(command, ButtonSize::Small, window, cx).into_any_element(),
         Item::Split(command, build) => {
             let action = button(command, ButtonSize::Small, window, cx);
-            let label: SharedString = format!("More {} options", action.label).into();
+            let label = Text::MoreOptions.fill(&[("label", &action.label)]);
             let chevron = CommandButton::new(
                 id("more"),
                 ButtonSize::Chevron,
@@ -594,7 +606,7 @@ fn render_item(
         Item::Control(build) => div()
             .flex()
             .items_center()
-            .min_h(px(theme::CONTROL_SM))
+            .min_h(px(theme::metrics().control_sm))
             .child(build(window, cx))
             .into_any_element(),
     }

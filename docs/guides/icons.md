@@ -19,10 +19,10 @@ use graphite_ui::{Button, Glyph, GeoGlyph, IconButton, icon, theme};
 
 Button::new("save", "Save").icon(Glyph::Save);
 IconButton::new("fit", GeoGlyph::FitAll, "Fit all");   // the label is the tooltip
-icon(Glyph::Info, theme::ICON)                           // a bare icon at a token size
+icon(Glyph::Info, theme::metrics().icon)                 // a bare icon at a token size
 ```
 
-Sizes are the `theme::ICON_SM`, `ICON`, `ICON_MD` and `ICON_LG` constants. Menus,
+Sizes are the `icon_sm`, `icon`, `icon_md` and `icon_lg` fields of `theme::metrics()`. Menus,
 commands, tree items, list rows and tone helpers (`tone_glyph`, `tone_icon`) all
 take icons the same way. Use an icon only where it carries meaning, and give an
 icon-only button a label.

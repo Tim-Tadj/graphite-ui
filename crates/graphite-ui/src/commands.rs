@@ -5,12 +5,14 @@
 //! focus when the opener was used. A view answers the ids it owns with
 //! `on_action` and propagates the rest; [`command_scope`] at the window root
 //! runs the registered handler and propagates again when nothing ran.
+use crate::keymap::{self, Keymap, KeymapIssue};
 use gpui_kit::{
-    Action, App, FocusHandle, Global, InteractiveElement, KeyBinding, SharedString, Subscription,
-    Window, WindowId, actions,
+    Action, App, FocusHandle, Global, InteractiveElement, KeyBinding, KeyBindingContextPredicate,
+    SharedString, Subscription, Window, WindowId, actions,
 };
 use std::any::TypeId;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 actions!(graphite_ui, [FocusMenuBar, ToggleRibbon]);
@@ -51,7 +53,8 @@ pub struct Command {
     id: SharedString,
     label: SharedString,
     glyph: Option<SharedString>,
-    shortcut: Option<&'static str>,
+    shortcut: Option<SharedString>,
+    rebound: Option<Option<SharedString>>,
     enabled: Option<Test>,
     checked: Option<Test>,
     run: Option<Run>,
@@ -64,6 +67,7 @@ impl Command {
             label: label.into(),
             glyph: None,
             shortcut: None,
+            rebound: None,
             enabled: None,
             checked: None,
             run: None,
@@ -73,9 +77,10 @@ impl Command {
         self.glyph = Some(glyph.path());
         self
     }
-    /// In keystroke syntax, such as `ctrl-s`; registering binds it.
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
-        self.shortcut = Some(keys);
+    /// The default shortcut in keystroke syntax, such as `ctrl-s`; registering
+    /// binds it unless the application's [`Keymap`] says otherwise.
+    pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(keys.into());
         self
     }
     /// Asked at every render, after any [`Commands::provide`]r of the focus.
@@ -103,8 +108,14 @@ impl Command {
     pub(crate) fn glyph(&self) -> Option<SharedString> {
         self.glyph.clone()
     }
-    pub fn shortcut_keys(&self) -> Option<&'static str> {
-        self.shortcut
+    /// The shortcut in effect: the keymap's, else the default.
+    pub fn shortcut_keys(&self) -> Option<&str> {
+        let keys = self.rebound.as_ref().unwrap_or(&self.shortcut);
+        keys.as_deref().filter(|keys| !keys.is_empty())
+    }
+    /// The shortcut the command was defined with.
+    pub fn default_shortcut(&self) -> Option<&str> {
+        self.shortcut.as_deref()
     }
     fn own_state(&self, window: &Window, cx: &App) -> CommandState {
         CommandState {
@@ -127,9 +138,18 @@ struct Registry {
     providers: Vec<(usize, FocusHandle, Provide)>,
     chrome: Vec<(usize, WindowId, TypeId, ChromeHandler)>,
     alt_used: Vec<WindowId>,
+    keymap: Keymap,
+    issues: Vec<KeymapIssue>,
 }
 
 impl Registry {
+    fn with_keymap(&self, mut command: Command) -> Command {
+        command.rebound = self
+            .keymap
+            .get(&command.id)
+            .map(|keys| Some(keys.to_owned().into()));
+        command
+    }
     fn token(&mut self) -> usize {
         self.next += 1;
         self.next
@@ -204,6 +224,68 @@ impl Commands {
         })
     }
 
+    /// Replaces the shortcut overrides, at startup or later, rebinds every
+    /// command and returns the problems found; it never panics and an invalid
+    /// shortcut only leaves its command unbound. The map applies to commands
+    /// registered afterwards too.
+    pub fn set_keymap(keymap: Keymap, cx: &mut App) -> Vec<KeymapIssue> {
+        let registry = shared(cx);
+        registry.borrow_mut().keymap = keymap;
+        let issues = sync_bindings(&registry, cx);
+        cx.refresh_windows();
+        issues
+    }
+
+    /// Overrides one command's shortcut, or unbinds it with `None`; see
+    /// [`Self::set_keymap`].
+    pub fn bind(id: &str, keys: Option<&str>, cx: &mut App) -> Vec<KeymapIssue> {
+        let keymap = Self::keymap(cx);
+        let keymap = keymap.bind(id.to_owned(), keys.unwrap_or("").to_owned());
+        Self::set_keymap(keymap, cx)
+    }
+
+    /// Returns `id` to the shortcut it was defined with.
+    pub fn reset_binding(id: &str, cx: &mut App) -> Vec<KeymapIssue> {
+        Self::set_keymap(Self::keymap(cx).reset(id), cx)
+    }
+
+    /// The overrides now in force; save it with [`Keymap::to_text`].
+    pub fn keymap(cx: &App) -> Keymap {
+        cx.try_global::<Commands>()
+            .map(|registry| registry.0.borrow().keymap.clone())
+            .unwrap_or_default()
+    }
+
+    /// Invalid shortcuts and shared keys as of the last change.
+    pub fn issues(cx: &App) -> Vec<KeymapIssue> {
+        cx.try_global::<Commands>()
+            .map(|registry| registry.0.borrow().issues.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every command `window` sees, in registration order, with the
+    /// shortcuts in effect.
+    pub fn all(window: &Window, cx: &App) -> Vec<Command> {
+        let here = window.window_handle().window_id();
+        let Some(registry) = cx.try_global::<Commands>().map(|r| r.0.borrow()) else {
+            return Vec::new();
+        };
+        let mut seen: Vec<Command> = Vec::new();
+        for entry in registry
+            .entries
+            .iter()
+            .filter(|e| e.window.is_none_or(|w| w == here))
+        {
+            let command = registry.with_keymap(entry.command.clone());
+            match seen.iter_mut().find(|c| c.id == command.id) {
+                Some(slot) if entry.window.is_some() => *slot = command,
+                Some(_) => {}
+                None => seen.push(command),
+            }
+        }
+        seen
+    }
+
     /// The command `id` as `window` sees it.
     pub fn get(id: &str, window: &Window, cx: &App) -> Option<Command> {
         let here = window.window_handle().window_id();
@@ -214,7 +296,7 @@ impl Commands {
             .filter(|e| e.command.id == id && e.window.is_none_or(|w| w == here));
         visible
             .max_by_key(|e| e.window.is_some())
-            .map(|e| e.command.clone())
+            .map(|e| registry.with_keymap(e.command.clone()))
     }
 
     /// Lets the view that owns `focus` decide the state of the ids it answers,
@@ -305,29 +387,78 @@ impl Commands {
     }
 }
 
+/// Chrome keys that a command shortcut would shadow.
+const RESERVED: [(&str, &str); 4] = [
+    ("f10", "FocusMenuBar"),
+    ("alt", "FocusMenuBar"),
+    ("ctrl-f1", "ToggleRibbon"),
+    ("escape", "DismissChrome"),
+];
+
 /// Rebinds every registered shortcut to the scope's context, dropping the
-/// bindings of commands that are gone.
-fn sync_bindings(registry: &Rc<RefCell<Registry>>, cx: &mut App) {
+/// bindings of commands that are gone, and records what was wrong with them.
+fn sync_bindings(registry: &Rc<RefCell<Registry>>, cx: &mut App) -> Vec<KeymapIssue> {
     let ours = |b: &&KeyBinding| b.action().as_any().is::<RunCommand>();
     let kept: Vec<KeyBinding> = {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
         keymap.bindings().filter(|b| !ours(b)).cloned().collect()
     };
-    let wanted: Vec<KeyBinding> = registry
-        .borrow()
-        .entries
+    let scope = KeyBindingContextPredicate::parse(COMMAND_SCOPE)
+        .ok()
+        .map(Rc::new);
+    let (mut wanted, mut issues) = (Vec::new(), Vec::new());
+    let mut used: Vec<(String, SharedString, SharedString)> = RESERVED
         .iter()
-        .filter_map(|e| {
-            let action = RunCommand {
-                id: e.command.id.clone(),
-            };
-            let keys = e.command.shortcut?;
-            Some(KeyBinding::new(keys, action, Some(COMMAND_SCOPE)))
-        })
+        .filter_map(|(keys, id)| Some((keymap::canonical(keys)?, (*id).into(), (*keys).into())))
         .collect();
+    let commands: Vec<Command> = {
+        let registry = registry.borrow();
+        let all = registry.entries.iter();
+        all.map(|e| registry.with_keymap(e.command.clone()))
+            .collect()
+    };
+    for command in commands {
+        let Some(keys) = command.shortcut_keys() else {
+            continue;
+        };
+        let action = RunCommand {
+            id: command.id.clone(),
+        };
+        let load = KeyBinding::load(keys, Box::new(action), scope.clone(), false, None, cx);
+        let Some((spelled, binding)) = keymap::canonical(keys).zip(load.ok()) else {
+            let invalid = KeymapIssue::Invalid {
+                id: command.id.clone(),
+                keys: keys.to_owned().into(),
+            };
+            if !issues.contains(&invalid) {
+                issues.push(invalid);
+            }
+            continue;
+        };
+        if !used.iter().any(|(_, id, _)| *id == command.id) {
+            used.push((spelled, command.id.clone(), keys.to_owned().into()));
+        }
+        wanted.push(binding);
+    }
+    issues.extend(conflicts(&used));
     cx.clear_key_bindings();
     cx.bind_keys(kept.into_iter().chain(wanted));
+    registry.borrow_mut().issues = issues.clone();
+    issues
+}
+
+fn conflicts(used: &[(String, SharedString, SharedString)]) -> impl Iterator<Item = KeymapIssue> {
+    let mut groups: BTreeMap<&str, (SharedString, Vec<SharedString>)> = BTreeMap::new();
+    for (spelled, id, keys) in used {
+        let group = groups.entry(spelled).or_insert((keys.clone(), Vec::new()));
+        group.1.push(id.clone());
+    }
+    let shared = groups.into_values().filter(|(_, ids)| ids.len() > 1);
+    shared
+        .map(|(keys, ids)| KeymapIssue::Conflict { keys, ids })
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// Lets a part of `window` answer the window-wide action `A` for as long as
@@ -617,8 +748,68 @@ mod tests {
                 ("missing", None),
             ] {
                 let found = Commands::get(id, window, cx);
-                assert_eq!(found.and_then(|c| c.shortcut_keys()), keys, "{id}");
+                assert_eq!(found.as_ref().and_then(|c| c.shortcut_keys()), keys, "{id}");
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_keymap_rebinds_shortcuts_and_reports_what_is_wrong(cx: &mut TestAppContext) {
+        let (host, window) = host(cx);
+        let _commands = window.update(|window, cx| Commands::register_in(window, commands(), cx));
+        let other = window.update(|_, cx| host.read(cx).other.clone());
+        window.update(|window, cx| other.focus(window, cx));
+        for (keymap, shown, issues) in [
+            (Keymap::new(), ["ctrl-s", "ctrl-c", "f9"], vec![]),
+            (
+                Keymap::new()
+                    .bind("file.save", "ctrl-shift-s")
+                    .unbind("view.grid"),
+                ["ctrl-shift-s", "ctrl-c", ""],
+                vec![],
+            ),
+            (
+                Keymap::new()
+                    .bind("file.save", "ctrl-shift-s")
+                    .bind("edit.copy", "shift-ctrl-s"),
+                ["ctrl-shift-s", "shift-ctrl-s", "f9"],
+                vec!["ctrl-shift-s is used by file.save, edit.copy"],
+            ),
+            (
+                Keymap::new().bind("view.grid", "f10"),
+                ["ctrl-s", "ctrl-c", "f10"],
+                vec!["f10 is used by FocusMenuBar, view.grid"],
+            ),
+            (
+                Keymap::new().bind("file.save", "hyper-s"),
+                ["hyper-s", "ctrl-c", "f9"],
+                vec!["file.save: `hyper-s` is not a shortcut"],
+            ),
+        ] {
+            let found = window.update(|window, cx| {
+                let found = Commands::set_keymap(keymap.clone(), cx);
+                assert_eq!(Commands::issues(cx), found);
+                let keys = ["file.save", "edit.copy", "view.grid"].map(|id| {
+                    let command = Commands::get(id, window, cx).unwrap();
+                    command.shortcut_keys().unwrap_or_default().to_owned()
+                });
+                assert_eq!(keys, shown, "{keymap:?}");
+                found.iter().map(ToString::to_string).collect::<Vec<_>>()
+            });
+            assert_eq!(found, issues, "{keymap:?}");
+        }
+        window.update(|_, cx| {
+            Commands::set_keymap(Keymap::new().bind("file.save", "ctrl-shift-s"), cx);
+        });
+        for (keys, expected) in [("ctrl-shift-s", Some("save")), ("ctrl-s", None)] {
+            window.update(|_, cx| cx.default_global::<Log>().0.clear());
+            window.simulate_keystrokes(keys);
+            assert_eq!(first(window), expected, "{keys}");
+        }
+        let kept = window.update(|_, cx| {
+            Commands::reset_binding("file.save", cx);
+            Commands::keymap(cx)
+        });
+        assert!(kept.is_empty());
     }
 }

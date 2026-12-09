@@ -14,8 +14,6 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-const BAND: f32 = 24.;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Row,
@@ -133,7 +131,7 @@ impl RenderOnce for Section {
             Kind::Heading => text::heading(self.title.clone()),
         };
         let caption = text::column()
-            .gap(px(theme::S2))
+            .gap(px(theme::metrics().s2))
             .child(title)
             .children(self.description.map(text::hint));
         let content = |element: Div| {
@@ -141,16 +139,16 @@ impl RenderOnce for Section {
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(theme::S2))
+                .gap(px(theme::metrics().s2))
                 .map(|this| match kind {
-                    Kind::Heading => this.items_start().py(px(theme::S8)),
+                    Kind::Heading => this.items_start().py(px(theme::metrics().s8)),
                     _ => this.items_center().h_full(),
                 })
         };
         let lead = match (kind, collapsible) {
-            (_, true) => theme::S2,
-            (Kind::Heading, false) => theme::S12,
-            (_, false) => theme::S8,
+            (_, true) => theme::metrics().s2,
+            (Kind::Heading, false) => theme::metrics().s12,
+            (_, false) => theme::metrics().s8,
         };
         let on_toggle = self.on_toggle;
         let label = if collapsible {
@@ -159,7 +157,7 @@ impl RenderOnce for Section {
                 .justify_start()
                 .min_w_0()
                 .h_full()
-                .rounded(px(theme::S4))
+                .rounded(px(theme::metrics().s4))
                 .border_1()
                 .border_color(transparent_black())
                 .accessibility_label(self.title)
@@ -185,7 +183,7 @@ impl RenderOnce for Section {
                 .into_any_element()
         } else {
             content(div())
-                .gap(px(theme::S8))
+                .gap(px(theme::metrics().s8))
                 .child(caption)
                 .children(self.count.map(count_badge))
                 .into_any_element()
@@ -201,14 +199,14 @@ impl RenderOnce for Section {
             .w_full()
             .pl(px(lead))
             .pr(px(if kind == Kind::Heading {
-                theme::S12
+                theme::metrics().s12
             } else {
-                theme::S6
+                theme::metrics().s6
             }))
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .map(|this| match kind {
-                Kind::Row => this.h(px(theme::ROW)),
-                Kind::Band => this.h(px(BAND)).bg(p.sunken),
+                Kind::Row => this.h(px(theme::metrics().row)),
+                Kind::Band => this.h(px(theme::metrics().section_band)).bg(p.sunken),
                 Kind::Heading => this,
             })
             .when(divided, |this| this.border_b_1().border_color(p.border))
@@ -218,7 +216,7 @@ impl RenderOnce for Section {
                 this.child(
                     text::row()
                         .flex_none()
-                        .gap(px(theme::S2))
+                        .gap(px(theme::metrics().s2))
                         .children(self.actions),
                 )
             });

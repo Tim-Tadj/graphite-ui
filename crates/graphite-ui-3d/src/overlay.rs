@@ -31,9 +31,9 @@ fn card() -> Div {
     let p = palette();
     div()
         .absolute()
-        .px(px(theme::S8))
-        .py(px(theme::S4))
-        .rounded(px(theme::RADIUS))
+        .px(px(theme::metrics().s8))
+        .py(px(theme::metrics().s4))
+        .rounded(px(theme::metrics().radius))
         .border_1()
         .border_color(p.border)
         .bg(p.surface.opacity(CARD_FILL))
@@ -106,8 +106,8 @@ pub(crate) fn gizmo(camera: &Camera) -> Div {
     });
     div()
         .absolute()
-        .top(px(theme::S8))
-        .right(px(theme::S8))
+        .top(px(theme::metrics().s8))
+        .right(px(theme::metrics().s8))
         .size(px(GIZMO))
         .rounded_full()
         .border_1()
@@ -132,8 +132,8 @@ pub(crate) fn cpu_badge(reason: CpuReason) -> impl IntoElement {
     div()
         .id("viewport-backend")
         .absolute()
-        .top(px(theme::S8))
-        .left(px(theme::S8))
+        .top(px(theme::metrics().s8))
+        .left(px(theme::metrics().s8))
         .child(Badge::new("CPU rendering", Tone::Warning).dot())
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
@@ -151,18 +151,18 @@ pub(crate) fn legend(legend: &Legend) -> Div {
     });
     let [low, high] = legend.range;
     card()
-        .bottom(px(theme::S8))
-        .left(px(theme::S8))
-        .pb(px(theme::S6))
+        .bottom(px(theme::metrics().s8))
+        .left(px(theme::metrics().s8))
+        .pb(px(theme::metrics().s6))
         .flex()
         .flex_col()
-        .gap(px(theme::S4))
+        .gap(px(theme::metrics().s4))
         .child(text::section_label(legend.title.to_string()))
         .child(
             div()
                 .flex()
                 .h(px(LEGEND_BAR))
-                .rounded(px(theme::S2))
+                .rounded(px(theme::metrics().s2))
                 .overflow_hidden()
                 .children(steps),
         )
@@ -203,8 +203,8 @@ fn stats_line(stats: &FrameStats) -> String {
 
 pub(crate) fn stats(stats: &FrameStats) -> Div {
     card()
-        .bottom(px(theme::S8))
-        .right(px(theme::S8))
+        .bottom(px(theme::metrics().s8))
+        .right(px(theme::metrics().s8))
         .child(text::small(stats_line(stats)).tabular())
 }
 

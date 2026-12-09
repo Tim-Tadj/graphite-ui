@@ -10,7 +10,7 @@ pub use column::{Align, CellValue, Column, Sort};
 pub use state::{TableEvent, TableState};
 
 pub(crate) use cell::{RowCells, Slot};
-pub(crate) use header::{HEADER, Header};
+pub(crate) use header::Header;
 pub(crate) use state::Target;
 
 use crate::row::{RowFrame, RowState};
@@ -131,7 +131,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .collect();
 
         let (table, clicked) = (self.table.clone(), key.clone());
-        RowFrame::new(("row", index), crate::theme::ROW, Role::Row)
+        RowFrame::new(("row", index), crate::theme::metrics().row, Role::Row)
             .state(RowState {
                 selected: state.selected,
                 cursor: state.row_cursor(),
@@ -232,7 +232,11 @@ impl<K: Ord + Clone + 'static> Shell<K> {
             state.scroll.clone(),
             state.h_scroll.clone(),
         );
-        let top = if self.header.is_some() { HEADER } else { 0. };
+        let top = if self.header.is_some() {
+            crate::theme::metrics().row
+        } else {
+            0.
+        };
         let (measured, dragged) = (self.state.clone(), self.state);
         div()
             .id(self.id)
@@ -508,7 +512,11 @@ mod tests {
             cx,
             |row| {
                 let row = row.unwrap_or(walk::ROWS + 1);
-                point(px(40.), px(HEADER + crate::theme::ROW * (row as f32 + 0.5)))
+                point(
+                    px(40.),
+                    px(crate::theme::metrics().row
+                        + crate::theme::metrics().row * (row as f32 + 0.5)),
+                )
             },
             |cx| {
                 view.read_with(cx, |view, cx| {
@@ -530,7 +538,10 @@ mod tests {
         cx.simulate_keystrokes("down enter");
         assert_eq!(*activated.borrow(), [1]);
 
-        let position = point(px(40.), px(HEADER + crate::theme::ROW * 2.5));
+        let position = point(
+            px(40.),
+            px(crate::theme::metrics().row + crate::theme::metrics().row * 2.5),
+        );
         let (button, modifiers, click_count) = (MouseButton::Left, Modifiers::default(), 2);
         cx.simulate_event(MouseDownEvent {
             position,
@@ -565,8 +576,8 @@ mod tests {
         };
         let (name, state) = (widths(cx)[0], widths(cx)[1]);
         let at = |x: f32, row: Option<usize>| {
-            let y = row.map_or(HEADER / 2., |row| {
-                HEADER + crate::theme::ROW * (row as f32 + 0.5)
+            let y = row.map_or(crate::theme::metrics().row / 2., |row| {
+                crate::theme::metrics().row + crate::theme::metrics().row * (row as f32 + 0.5)
             });
             point(px(x), px(y))
         };

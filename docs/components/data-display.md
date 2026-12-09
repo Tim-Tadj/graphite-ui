@@ -71,4 +71,4 @@ Example: [`gallery/charts.rs`](../../crates/graphite-ui/src/gallery/charts.rs).
 | Component | For | Module |
 | --- | --- | --- |
 | `Stat` | A headline number under its label, with a unit, a toned change and a note. | [`display.rs`](../../crates/graphite-ui/src/display.rs) |
-| `chart` | Kit's bar, line and other charts, coloured by `theme::apply`. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
+| `chart` | Kit's bar, line and other charts, coloured by the theme. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |

@@ -150,7 +150,7 @@ impl GalleryPage {
         let command = sample_group("Search, arrow keys and Enter; grouped, with shortcut hints")
             .child(
                 text::row()
-                    .gap(px(theme::S12))
+                    .gap(px(theme::metrics().s12))
                     .child(
                         Button::new("open-palette", "Open command palette")
                             .icon(Glyph::Search)

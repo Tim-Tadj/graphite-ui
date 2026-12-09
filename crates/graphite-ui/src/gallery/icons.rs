@@ -32,12 +32,12 @@ fn set<T: IconNamed + Copy + std::fmt::Debug>(
         text::column()
             .w(px(TILE))
             .items_center()
-            .gap(px(theme::S4))
-            .py(px(theme::S8))
-            .rounded(px(theme::RADIUS))
+            .gap(px(theme::metrics().s4))
+            .py(px(theme::metrics().s8))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border)
-            .child(ui::icon(*glyph, theme::ICON))
+            .child(ui::icon(*glyph, theme::metrics().icon))
             .child(text::small(name.clone()).muted())
     }));
     let note = match found.len() {
@@ -47,7 +47,7 @@ fn set<T: IconNamed + Copy + std::fmt::Debug>(
     Some(sample(
         title,
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(text::small(note).faint())
             .child(grid),
     ))
@@ -58,19 +58,19 @@ fn set<T: IconNamed + Copy + std::fmt::Debug>(
 fn style_check() -> AnyElement {
     let row = |glyphs: &[GeoGlyph], size: f32| {
         wrap()
-            .gap(px(theme::S12))
+            .gap(px(theme::metrics().s12))
             .children(glyphs.iter().map(move |glyph| ui::icon(*glyph, size)))
     };
     sample(
         "Style check at 16 and 20 px",
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .children(GeoGlyph::CATEGORIES.iter().map(|(title, glyphs)| {
                 text::column()
-                    .gap(px(theme::S6))
+                    .gap(px(theme::metrics().s6))
                     .child(text::section_label(*title))
-                    .child(row(glyphs, theme::ICON))
-                    .child(row(glyphs, theme::ICON_MD))
+                    .child(row(glyphs, theme::metrics().icon))
+                    .child(row(glyphs, theme::metrics().icon_md))
             })),
     )
 }
@@ -80,7 +80,7 @@ impl GalleryPage {
         let query = self.icon_search.read(cx).value().to_lowercase();
         let query = query.trim();
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(
                 div()
                     .w(px(super::FIELD_WIDTH))

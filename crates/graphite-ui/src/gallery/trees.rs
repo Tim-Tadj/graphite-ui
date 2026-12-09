@@ -15,8 +15,6 @@ use gpui_kit::{
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-const UPPER: f32 = theme::PANEL_HEADER + 11. * theme::ROW + 2.;
-const LOWER: f32 = theme::PANEL_HEADER + 11. * theme::ROW + 2.;
 const LAYER_TREE: f32 = 270.;
 const SHEET_PICKER: f32 = 300.;
 const OUTLINE: f32 = 250.;
@@ -24,6 +22,12 @@ const FOUND: f32 = 232.;
 const INSPECTOR: f32 = 296.;
 const SECTIONS: f32 = 228.;
 const SWATCH: f32 = 12.;
+
+/// Eleven rows under a panel header, for both rows of samples.
+fn panel_height() -> f32 {
+    let m = theme::metrics();
+    m.panel_header + 11. * m.row + 2.
+}
 const PLAN: usize = 4;
 const XREFS: usize = 10;
 const ARCHIVE: usize = 11;
@@ -665,7 +669,7 @@ fn swatch(colour: u32) -> Div {
     div()
         .flex_none()
         .size(px(SWATCH))
-        .rounded(px(theme::S2))
+        .rounded(px(theme::metrics().s2))
         .border_1()
         .border_color(palette().border_strong)
         .bg(rgb(colour))
@@ -680,14 +684,14 @@ impl GalleryPage {
             } else {
                 div().flex().items_start()
             }
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .children(panels.into_iter().map(|(panel, width)| match width {
                 Some(width) if !compact => panel.w(px(width)),
                 _ => panel.flex_1().min_w_0(),
             }))
         };
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(band(vec![
                 (self.explorer(cx), None),
                 (self.layer_tree(cx), Some(LAYER_TREE)),
@@ -707,7 +711,7 @@ impl GalleryPage {
         let page = cx.weak_entity();
         let (rename, remove, renamed, removed) =
             (tree.clone(), page.clone(), tree.clone(), page.clone());
-        panel(UPPER)
+        panel(panel_height())
             .child(
                 PanelHeader::new("Explorer · F2 renames, drag moves").child(
                     IconButton::new("collapse-files", Glyph::ChevronUp, "Collapse all")
@@ -767,7 +771,7 @@ impl GalleryPage {
     fn layer_tree(&self, cx: &mut Context<Self>) -> Div {
         let (hidden, locked) = (self.trees.hidden.clone(), self.trees.locked.clone());
         let page = cx.weak_entity();
-        panel(UPPER)
+        panel(panel_height())
             .child(PanelHeader::new("Layers").count("10"))
             .child(
                 Tree::new("layers", &self.trees.layers).rows(move |key, _, _| {
@@ -824,7 +828,7 @@ impl GalleryPage {
     fn sheet_picker(&self) -> Div {
         let tree = &self.trees.sheets;
         let all = tree.clone();
-        panel(UPPER)
+        panel(panel_height())
             .child(
                 PanelHeader::new("Sheets to issue · Space checks").child(
                     IconButton::new("expand-sheets", Glyph::ChevronDown, "Expand all")
@@ -836,7 +840,7 @@ impl GalleryPage {
     }
 
     fn outline(&self) -> Div {
-        panel(UPPER)
+        panel(panel_height())
             .child(PanelHeader::new("Navigation · captions and counts"))
             .child(
                 Tree::new("navigation", &self.trees.navigation)
@@ -850,7 +854,7 @@ impl GalleryPage {
 
     fn references(&self) -> Div {
         let types = self.trees.types.clone();
-        panel(LOWER)
+        panel(panel_height())
             .child(PanelHeader::new("External references · tree table").count("8"))
             .child(
                 Tree::new("xrefs", &self.trees.xrefs)
@@ -877,7 +881,7 @@ impl GalleryPage {
     }
 
     fn finder(&self) -> Div {
-        panel(LOWER)
+        panel(panel_height())
             .child(PanelHeader::new("Filter"))
             .child(ui::panel_toolbar().child(ui::search_field(&self.trees.query)))
             .child(
@@ -890,7 +894,7 @@ impl GalleryPage {
 
     fn properties(&self) -> Div {
         let properties = self.trees.properties.clone();
-        panel(LOWER)
+        panel(panel_height())
             .child(PanelHeader::new("Properties · inspector"))
             .child(
                 Tree::inspector("inspector", &self.trees.inspector).rows(move |key, _, _| {
@@ -939,7 +943,7 @@ impl GalleryPage {
         let run = |id: &'static str, name: &'static str, tone: Tone| {
             ListRow::new(id, name).leading(ui::dot(tone))
         };
-        panel(LOWER)
+        panel(panel_height())
             .child(PanelHeader::new("Sections · accordion"))
             .child(accordion)
             .child(ui::divider())

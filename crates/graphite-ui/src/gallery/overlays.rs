@@ -112,7 +112,7 @@ impl GalleryPage {
                 .child(text::section_label("History and unread count"))
                 .child(
                     text::row()
-                        .gap(px(crate::theme::S8))
+                        .gap(px(crate::theme::metrics().s8))
                         .child(ui::notification_button(window, cx))
                         .child(text::small(
                             "Dismissed toasts collect in the notification centre.",

@@ -2853,6 +2853,9 @@ version = "0.1.1"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "image",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

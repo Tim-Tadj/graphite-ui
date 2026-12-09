@@ -737,7 +737,7 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
     /// Follows a drag `y` pixels into the rows, or off them.
     pub(super) fn drag_over(&mut self, key: &K, y: Option<f32>, cx: &mut Context<Self>) {
         let flat = self.flat();
-        let over = y.and_then(|y| drop_row(y, theme::ROW, flat.rows.len()));
+        let over = y.and_then(|y| drop_row(y, theme::metrics().row, flat.rows.len()));
         let target = over.and_then(|(at, fraction)| {
             let row = flat.rows[at];
             let dragged = self.dragged(key, cx);

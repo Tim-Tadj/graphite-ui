@@ -3,6 +3,7 @@
 use super::field::frame;
 use super::text::{self, TextExt};
 use crate::icons::{Glyph, icon};
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::{NumberInput, StepAction, step_value};
 use gpui_kit::component::input::{Input, InputState};
@@ -13,11 +14,6 @@ use gpui_kit::{
     ScrollDelta, SharedString, StatefulInteractiveElement, Styled, Window, px,
 };
 use std::rc::Rc;
-
-const STEPPER: f32 = 18.;
-const CHEVRON: f32 = 10.;
-const NUMBER_WIDTH: f32 = 120.;
-const READOUT: f32 = 48.;
 
 /// The limits and step of a number field.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,13 +47,13 @@ impl NumberRange {
             .parse()
             .ok()
             .filter(|value: &f64| value.is_finite())
-            .ok_or("Enter a number.")?;
+            .ok_or_else(|| Text::NotANumber.get())?;
         match (self.min, self.max) {
             (Some(min), Some(max)) if value < min || value > max => {
-                Err(format!("Enter a number from {min} to {max}.").into())
+                Err(Text::NumberBetween.fill(&[("min", &min), ("max", &max)]))
             }
-            (Some(min), None) if value < min => Err(format!("Enter {min} or more.").into()),
-            (None, Some(max)) if value > max => Err(format!("Enter {max} or less.").into()),
+            (Some(min), None) if value < min => Err(Text::NumberAtLeast.fill(&[("min", &min)])),
+            (None, Some(max)) if value > max => Err(Text::NumberAtMost.fill(&[("max", &max)])),
             _ => Ok(value),
         }
     }
@@ -127,7 +123,7 @@ impl NumberField {
             range,
             name: name.into(),
             unit: None,
-            width: NUMBER_WIDTH,
+            width: theme::metrics().number_width,
             small: false,
             disabled: false,
         }
@@ -157,9 +153,9 @@ impl RenderOnce for NumberField {
         let disabled = self.disabled;
         let focused = !disabled && self.state.focus_handle(cx).is_focused(window);
         let height = if self.small {
-            theme::CONTROL_SM
+            theme::metrics().control_sm
         } else {
-            theme::CONTROL
+            theme::metrics().control
         };
         let stepper = |glyph: Glyph| {
             move |button: gpui_kit::base::Button| {
@@ -167,13 +163,13 @@ impl RenderOnce for NumberField {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(STEPPER))
+                    .w(px(theme::metrics().stepper))
                     .text_color(p.muted)
                     .when(!disabled, |this| {
                         this.hover(|style| style.bg(p.hover).text_color(p.text))
                             .active(|style| style.bg(p.pressed))
                     })
-                    .child(icon(glyph, CHEVRON))
+                    .child(icon(glyph, theme::metrics().stepper_chevron))
             }
         };
         let (state, range) = (self.state.clone(), self.range);
@@ -209,7 +205,7 @@ impl RenderOnce for NumberField {
                             .appearance(false)
                             .disabled(disabled)
                             .h_full()
-                            .px(px(theme::S8))
+                            .px(px(theme::metrics().s8))
                             .when_some(self.unit, |input, unit| {
                                 input.suffix(text::small(unit).faint())
                             }),
@@ -270,9 +266,11 @@ impl RenderOnce for Slider {
         let value = self.state.read(cx).value().end();
         text::row()
             .flex_1()
-            .h(px(theme::CONTROL))
-            .gap(px(theme::S12))
-            .when(self.disabled, |this| this.opacity(theme::DISABLED))
+            .h(px(theme::metrics().control))
+            .gap(px(theme::metrics().s12))
+            .when(self.disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .child(
                 KitSlider::new(&self.state)
                     .accessibility_label(self.name)
@@ -282,7 +280,7 @@ impl RenderOnce for Slider {
             .children(self.readout.map(|format| {
                 text::body(format(value))
                     .flex_none()
-                    .w(px(READOUT))
+                    .w(px(theme::metrics().readout))
                     .text_right()
                     .tabular()
                     .muted()

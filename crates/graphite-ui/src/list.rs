@@ -16,9 +16,6 @@ use gpui_kit::{
 };
 use std::ops::Range;
 
-const INDEX_COLUMN: f32 = 20.;
-const EMPTY_ICON: f32 = 24.;
-
 /// Fill the remaining height with a scrolling column of `content`.
 pub fn scroll_area(id: impl Into<ElementId>, content: Div) -> impl IntoElement {
     content
@@ -267,7 +264,7 @@ impl ListRow {
         self
     }
     pub fn icon(self, glyph: impl IconNamed) -> Self {
-        self.leading(icon(glyph, theme::ICON).faint())
+        self.leading(icon(glyph, theme::metrics().icon).faint())
     }
     /// Any leading element: a status dot, a tone icon or a drag grip.
     pub fn leading(mut self, element: impl IntoElement) -> Self {
@@ -370,14 +367,14 @@ impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         div()
-            .px(px(theme::S8))
-            .py(px(theme::S4))
-            .rounded(px(theme::RADIUS))
+            .px(px(theme::metrics().s8))
+            .py(px(theme::metrics().s4))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border_strong)
             .bg(p.surface)
             .shadow_md()
-            .text_size(px(theme::BODY))
+            .text_size(px(theme::typography().body))
             .text_color(p.text)
             .child(self.0.clone())
     }
@@ -403,13 +400,13 @@ impl RenderOnce for ListRow {
             text::body(self.primary)
         };
         let headline = text::row()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(primary)
             .children(self.tag.map(tag));
         let height = if self.two_line || self.secondary.is_some() {
-            theme::ROW_TWO
+            theme::metrics().row_two
         } else {
-            theme::ROW
+            theme::metrics().row
         };
         let role = if self.on_click.is_some() {
             Role::ListBoxOption
@@ -423,12 +420,12 @@ impl RenderOnce for ListRow {
             .label(name)
             .tooltip(self.tooltip)
             .on_click(self.on_click)
-            .px(px(theme::S8))
-            .gap(px(theme::S8))
+            .px(px(theme::metrics().s8))
+            .gap(px(theme::metrics().s8))
             .children(self.index.map(|index| {
                 text::small(index.to_string())
                     .flex_none()
-                    .w(px(INDEX_COLUMN))
+                    .w(px(theme::metrics().index_column))
                     .text_right()
                     .tabular()
                     .faint()
@@ -494,14 +491,14 @@ impl RenderOnce for EmptyState {
             .flex_1()
             .items_center()
             .justify_center()
-            .p(px(theme::S16))
-            .gap(px(theme::S4))
-            .child(icon_at(self.glyph, EMPTY_ICON).faint())
-            .child(text::label(self.title).pt(px(theme::S4)))
+            .p(px(theme::metrics().s16))
+            .gap(px(theme::metrics().s4))
+            .child(icon_at(self.glyph, theme::metrics().empty_icon).faint())
+            .child(text::label(self.title).pt(px(theme::metrics().s4)))
             .children(self.hint.map(|hint| text::hint(hint).text_center()))
             .children(
                 self.action
-                    .map(|action| div().pt(px(theme::S8)).child(action)),
+                    .map(|action| div().pt(px(theme::metrics().s8)).child(action)),
             )
     }
 }
@@ -603,7 +600,7 @@ mod tests {
             cx,
             |row| {
                 let row = row.unwrap_or(walk::ROWS + 1);
-                point(px(40.), px(theme::ROW * (row as f32 + 0.5)))
+                point(px(40.), px(theme::metrics().row * (row as f32 + 0.5)))
             },
             |cx| {
                 view.read_with(cx, |view, _| {

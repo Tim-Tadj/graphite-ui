@@ -16,8 +16,6 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-const LARGE_MIN: f32 = 52.;
-
 type Press = Rc<dyn Fn(Option<FocusHandle>, &mut Window, &mut App)>;
 pub(crate) type After = Rc<dyn Fn(&mut App)>;
 
@@ -143,28 +141,28 @@ impl RenderOnce for CommandButton {
             ButtonSize::Large => this
                 .flex_col()
                 .h_full()
-                .min_w(px(LARGE_MIN))
-                .px(px(theme::S4))
-                .gap(px(theme::S2))
-                .child(icon_at(self.glyph, theme::ICON_LG))
-                .child(text::body(label).text_size(px(theme::SMALL)))
+                .min_w(px(theme::metrics().large_button_min))
+                .px(px(theme::metrics().s4))
+                .gap(px(theme::metrics().s2))
+                .child(icon_at(self.glyph, theme::metrics().icon_lg))
+                .child(text::body(label).text_size(px(theme::typography().small)))
                 .when(self.caret, |this| {
-                    this.child(icon(Glyph::ChevronDown, theme::ICON_SM).muted())
+                    this.child(icon(Glyph::ChevronDown, theme::metrics().icon_sm).muted())
                 }),
             ButtonSize::Small => this
                 .justify_start()
-                .h(px(theme::CONTROL_SM))
-                .px(px(theme::S4))
-                .gap(px(theme::S6))
-                .child(icon_at(self.glyph, theme::ICON_SM))
+                .h(px(theme::metrics().control_sm))
+                .px(px(theme::metrics().s4))
+                .gap(px(theme::metrics().s6))
+                .child(icon_at(self.glyph, theme::metrics().icon_sm))
                 .child(text::body(label)),
             ButtonSize::Icon => this
-                .size(px(theme::CONTROL_SM))
-                .child(icon_at(self.glyph, theme::ICON_SM)),
+                .size(px(theme::metrics().control_sm))
+                .child(icon_at(self.glyph, theme::metrics().icon_sm)),
             ButtonSize::Chevron => this
-                .h(px(theme::CONTROL_SM))
-                .w(px(theme::S16))
-                .child(icon_at(self.glyph, theme::ICON_SM)),
+                .h(px(theme::metrics().control_sm))
+                .w(px(theme::metrics().s16))
+                .child(icon_at(self.glyph, theme::metrics().icon_sm)),
         })
         .when_some(self.on_press, |this, press| {
             let captured = target.clone();

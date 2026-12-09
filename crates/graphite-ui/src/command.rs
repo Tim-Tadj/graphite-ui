@@ -13,9 +13,6 @@ use std::rc::Rc;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
-const WIDTH: f32 = 520.;
-const TOP: f32 = 96.;
-
 /// One entry of a [`CommandPalette`].
 #[derive(Clone)]
 pub struct PaletteCommand {
@@ -45,7 +42,7 @@ impl PaletteCommand {
         self
     }
     /// A hint in keystroke syntax, such as `ctrl-d`; it binds no key.
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
+    pub fn shortcut(mut self, keys: &str) -> Self {
         self.shortcut = Some(key_label(keys));
         self
     }
@@ -105,20 +102,22 @@ impl PaletteCommand {
             .child(move |_, _| {
                 text::row()
                     .flex_1()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(
                         div()
                             .flex_none()
-                            .w(px(theme::ICON_SM))
+                            .w(px(theme::metrics().icon_sm))
                             .text_color(palette().muted)
-                            .children(glyph.clone().map(|path| icon_at(path, theme::ICON_SM))),
+                            .children(
+                                glyph
+                                    .clone()
+                                    .map(|path| icon_at(path, theme::metrics().icon_sm)),
+                            ),
                     )
-                    .child(
-                        text::body(label.clone())
-                            .flex_1()
-                            .when(disabled, |this| this.opacity(theme::DISABLED)),
-                    )
-                    .children(checked.then(|| icon(Glyph::Check, theme::ICON_SM).muted()))
+                    .child(text::body(label.clone()).flex_1().when(disabled, |this| {
+                        this.opacity(theme::palette().alpha.disabled)
+                    }))
+                    .children(checked.then(|| icon(Glyph::Check, theme::metrics().icon_sm).muted()))
                     .children(shortcut.clone().map(|keys| text::small(keys).faint()))
             })
     }
@@ -161,14 +160,14 @@ impl CommandPalette {
                     .items(commands.iter().map(PaletteCommand::kit))
             });
             let p = palette();
-            kit.w(px(WIDTH))
-                .margin_top(px(TOP))
+            kit.w(px(theme::metrics().palette_width))
+                .margin_top(px(theme::metrics().palette_top))
                 .p_0()
                 .bg(p.surface)
                 .border_color(p.border)
-                .rounded(px(theme::PANEL_RADIUS))
+                .rounded(px(theme::metrics().panel_radius))
                 .text_color(p.text)
-                .text_size(px(theme::BODY))
+                .text_size(px(theme::typography().body))
                 .close_button(false)
                 .child(
                     groups

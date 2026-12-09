@@ -1,6 +1,7 @@
 //! A monospaced, sunken, virtualized log readout with per-line tone colouring,
 //! path and command spans, and search-match backgrounds.
 use super::text;
+use crate::strings::Text;
 use crate::theme::{self, Tone, palette};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
@@ -11,7 +12,6 @@ use gpui_kit::{
 use std::ops::Range;
 use std::sync::Arc;
 
-const ROW_HEIGHT: f32 = 18.;
 const MAX_SPANS: usize = 256;
 const PATH_EXTENSIONS: &[&str] = &["dwg", "dxf", "lsp", "scr", "arx", "exe", "log"];
 const PROMPT_PREFIXES: &[&str] = &[
@@ -276,7 +276,7 @@ impl LogView {
             raw: false,
             internal: None,
             search: SharedString::default(),
-            placeholder: "No activity yet".into(),
+            placeholder: Text::NoActivity.get(),
         }
     }
     pub fn line(mut self, tone: Tone, text: impl Into<SharedString>) -> Self {
@@ -323,7 +323,7 @@ impl RenderOnce for LogView {
         let p = palette();
         let frame = text::column()
             .flex_1()
-            .rounded(px(theme::RADIUS))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border)
             .bg(p.sunken)
@@ -331,8 +331,8 @@ impl RenderOnce for LogView {
         if self.lines.is_empty() {
             return frame.child(
                 text::column()
-                    .px(px(theme::S8))
-                    .py(px(theme::S6))
+                    .px(px(theme::metrics().s8))
+                    .py(px(theme::metrics().s6))
                     .child(text::small(self.placeholder)),
             );
         }
@@ -359,12 +359,12 @@ impl RenderOnce for LogView {
                             styled.with_highlights(highlights(spans))
                         };
                         div()
-                            .h(px(ROW_HEIGHT))
-                            .px(px(theme::S8))
+                            .h(px(theme::metrics().log_row))
+                            .px(px(theme::metrics().s8))
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .line_height(px(ROW_HEIGHT))
-                            .text_size(px(theme::MONO))
+                            .line_height(px(theme::metrics().log_row))
+                            .text_size(px(theme::typography().mono))
                             .font_family(theme::mono_family())
                             .text_color(tone_color(*tone))
                             .child(styled)
@@ -374,7 +374,7 @@ impl RenderOnce for LogView {
         )
         .track_scroll(&handle)
         .size_full()
-        .py(px(theme::S4));
+        .py(px(theme::metrics().s4));
         frame.child(
             div()
                 .id(self.id)

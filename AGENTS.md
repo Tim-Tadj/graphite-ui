@@ -15,7 +15,7 @@ maps every component to its module and gallery example.
 - **Builder style.** `new(id, ...)` plus chained `mut self` setters, or a
   function returning a Kit element; follow the nearest module.
 - **Tokens only from `theme`.** No raw colours, font sizes, radii, spacing or
-  control heights; use `theme::palette()`, `theme.rs` constants, `text` helpers.
+  control heights; use `theme::palette()`, `metrics()`, `typography()`, `text` helpers.
 - **Wrap Kit and base first** (`gpui_kit::component`, `::base`), so focus, keys
   and accessibility stay the Kit's; use `div` only when neither has it.
 - **Selection is Ctrl and Shift click** through `Selection`, shown as a row

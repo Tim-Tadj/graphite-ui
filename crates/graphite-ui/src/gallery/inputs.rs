@@ -141,7 +141,7 @@ impl GalleryPage {
             ));
         let percent = |value: f32| format!("{value:.0}%");
         let sliders = text::column()
-            .gap(px(theme::S4))
+            .gap(px(theme::metrics().s4))
             .child(Slider::new(&inputs.scale, "Linetype scale").readout(percent))
             .child(Slider::new(&inputs.opacity, "Xref fade").readout(|value| format!("{value:.2}")))
             .child(Slider::new(&inputs.plain, "No readout"))

@@ -5,6 +5,7 @@ use super::display::key_label;
 use super::text::{self, TextExt};
 use crate::commands::Commands;
 use crate::icons::{Glyph, icon_at};
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::IconNamed;
@@ -50,7 +51,7 @@ impl MenuItem {
     }
     /// A hint in keystroke syntax, such as `ctrl-d`, shown at the trailing
     /// edge as the platform writes it; it binds no key.
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
+    pub fn shortcut(mut self, keys: &str) -> Self {
         self.shortcut = Some(key_label(keys));
         self
     }
@@ -105,7 +106,7 @@ impl MenuItem {
                 text::row()
                     .flex_1()
                     .justify_between()
-                    .gap(px(theme::S16))
+                    .gap(px(theme::metrics().s16))
                     .child(text::body(label.clone()).when_some(color, |this, c| this.text_color(c)))
                     .children(shortcut.clone().map(|keys| text::small(keys).faint()))
             })
@@ -114,7 +115,8 @@ impl MenuItem {
             .disabled(self.disabled)
             .when_some(self.glyph, |item, path| {
                 item.icon(
-                    icon_at(path, theme::ICON_SM).when_some(color, |this, c| this.text_color(c)),
+                    icon_at(path, theme::metrics().icon_sm)
+                        .when_some(color, |this, c| this.text_color(c)),
                 )
             })
             .when_some(self.on_click, |item, f| {
@@ -197,7 +199,7 @@ impl Menu {
                     PopupMenuItem::submenu(head.label, submenu)
                         .disabled(head.disabled)
                         .when_some(head.glyph, |item, path| {
-                            item.icon(icon_at(path, theme::ICON_SM))
+                            item.icon(icon_at(path, theme::metrics().icon_sm))
                         }),
                 )
             }
@@ -474,7 +476,7 @@ impl RenderOnce for SplitButton {
         let chevron = IconButton::new(
             more.clone(),
             Glyph::ChevronDown,
-            format!("More {} options", self.label),
+            Text::MoreOptions.fill(&[("label", &self.label)]),
         )
         .variant(self.variant)
         .disabled(self.disabled)

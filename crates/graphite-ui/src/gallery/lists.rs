@@ -113,9 +113,10 @@ impl Lists {
 }
 
 fn frame(rows: usize, row: f32, bands: f32) -> Div {
-    ui::panel()
-        .flex_none()
-        .h(px(theme::PANEL_HEADER + bands + rows as f32 * row + 2.))
+    ui::panel().flex_none().h(px(theme::metrics().panel_header
+        + bands
+        + rows as f32 * row
+        + 2.))
 }
 
 impl GalleryPage {
@@ -168,7 +169,7 @@ impl GalleryPage {
                 .small()
                 .disabled(selection.is_empty())
         };
-        frame(DRAWINGS.len(), theme::ROW, 0.)
+        frame(DRAWINGS.len(), theme::metrics().row, 0.)
             .child(
                 PanelHeader::new("Drawings")
                     .selected(selection.len(), DRAWINGS.len())
@@ -232,7 +233,7 @@ impl GalleryPage {
                     )
                     .into_any_element()
             });
-        frame(SCRIPTS.len(), theme::ROW, 0.)
+        frame(SCRIPTS.len(), theme::metrics().row, 0.)
             .child(PanelHeader::new("Load order · drag the grip to reorder"))
             .child(List::new("scripts").children(rows))
             .into_any_element()
@@ -253,7 +254,7 @@ impl GalleryPage {
                 }))
                 .child(Badge::new(state, tone))
         };
-        frame(RUNS.len(), theme::ROW_TWO, 48.)
+        frame(RUNS.len(), theme::metrics().row_two, 48.)
             .child(PanelHeader::new("Run history").count(RUNS.len().to_string()))
             .child(
                 List::new("runs")
@@ -289,7 +290,7 @@ fn plot_settings() -> AnyElement {
                 .separator(false)
                 .striped(row % 2 == 1)
         });
-    frame(PLOT_SETTINGS.len(), theme::ROW, 0.)
+    frame(PLOT_SETTINGS.len(), theme::metrics().row, 0.)
         .child(PanelHeader::new("Plot settings · static rows, zebra"))
         .child(List::new("plot-settings").children(rows))
         .into_any_element()

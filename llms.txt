@@ -2,22 +2,22 @@
 
 > Graphite UI is a Rust component library for desktop applications on GPUI through GPUI Kit (`gpui-kit =0.9.0`): crate `graphite-ui` holds themed buttons, fields, menus, overlays, lists, tables, trees, forms, layout bands and icons; crate `graphite-ui-3d` holds a GPU-rendered (wgpu, with a CPU fallback) 3D viewport for point clouds. Components are builders that take every colour and size from `graphite_ui::theme`; the application owns the data and receives changes as events. The code is the documentation: each entry below links the module that defines a component and names the gallery source file that is its runnable usage example. Licence `MIT OR Apache-2.0`.
 
-Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Starting an application (dependency, `graphite_ui::init`, `theme::apply`, first window) and running the gallery: [getting started](docs/guides/getting-started.md).
+Import components from the crate root (`use graphite_ui::{Button, List, ...}` or `graphite_ui::prelude::*`), GPUI and Kit types from `graphite_ui::gpui_kit`. Starting an application (dependency, `graphite_ui::init`, first window) and running the gallery: [getting started](docs/guides/getting-started.md).
 
 ## Docs
 
 Guides say what an area is for, which component to pick and how to wire it; the catalogue has one row per component.
 
 - [Getting started](docs/guides/getting-started.md): add the crates, features, init, theme, first window, the gallery
-- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end
+- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`; [translating text](docs/guides/i18n.md): `strings`, `Text`
 - [Overlays](docs/guides/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, notification centre
 - [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
 - [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders
 - [Feedback and layout](docs/guides/feedback-layout.md): badges, banners, progress, log view, page bands, panels, split, forms, typography
 - [Icons](docs/guides/icons.md): `Glyph`, `GeoGlyph`, `Phosphor` and its weight features, `icon_set!`
-- [Theming](docs/guides/theming.md): palette and fonts, code highlighter, log spans, 3D renderer
+- [Theming](docs/guides/theming.md): runtime theme, seeds, density and scale, follow-system, code highlighter, log spans, 3D renderer
 - [3D viewport](docs/guides/viewport-3d.md): scene, camera, events, GPU and CPU fallback, `GRAPHITE_3D_RENDERER`, custom renderers
-- Catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
+- Catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
 - [README](README.md): what the library is, the two crates, build and run commands
 - [Contributing](docs/contributing.md): scripts and the example environment variables
 - [AGENTS](AGENTS.md): conventions, where a new component goes, verification commands, documentation rules
@@ -63,8 +63,9 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [`Menu`, `MenuItem`, `MenuButton`, `SplitButton`, `context_menu`](crates/graphite-ui/src/menu.rs): one menu description for dropdown, split and right-click use; example: [gallery/menus.rs](crates/graphite-ui/src/gallery/menus.rs)
 - [`Toolbar`](crates/graphite-ui/src/toolbar.rs): grouped command buttons with arrow-key focus; example: [gallery/menus.rs](crates/graphite-ui/src/gallery/menus.rs)
 - [`CommandPalette`, `PaletteCommand`](crates/graphite-ui/src/command.rs): modal searchable command list; example: [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
-- [`Command`, `Commands`, `CommandState`, `RunCommand`, `command_scope`, `COMMAND_SCOPE`](crates/graphite-ui/src/commands.rs): the command registry every opener reads, routed to the focused view through one action; example: [gallery/chrome.rs](crates/graphite-ui/src/gallery/chrome.rs)
+- [`Command`, `Commands`, `CommandState`, `RunCommand`, `command_scope`, `COMMAND_SCOPE`](crates/graphite-ui/src/commands.rs): the command registry every opener reads, routed to the focused view through one action; example: [gallery/chrome.rs](crates/graphite-ui/src/gallery/chrome.rs); also [`Keymap`, `KeymapIssue`](crates/graphite-ui/src/keymap.rs) (runtime shortcut overrides, conflicts) and [`ShortcutSheet`, `HotkeyInput`, `HotkeyState`, `HotkeyChanged`](crates/graphite-ui/src/shortcuts.rs) (cheat sheet, key recorder; example: [gallery/menus.rs](crates/graphite-ui/src/gallery/menus.rs))
 - [`TitleBar`, `MenuBar`, `FocusMenuBar`](crates/graphite-ui/src/title_bar.rs): client-drawn title bar on Kit's, and a keyboard-driven bar of `Menu`s; example: [gallery/chrome.rs](crates/graphite-ui/src/gallery/chrome.rs)
+- [`Shell`, `ShellEvent`, `ShellPanel`, `DockPlacement`, `AppState`, `WindowState`, `Region`](crates/graphite-ui/src/shell/mod.rs): panels around tabbed documents, one saveable window and layout state, F6 focus regions; guide: [app shell](docs/guides/app-shell.md); example: [gallery/docks.rs](crates/graphite-ui/src/gallery/docks.rs)
 - [`Ribbon`, `RibbonTab`, `RibbonGroup`, `ToggleRibbon`](crates/graphite-ui/src/ribbon.rs): collapsible classic ribbon with contextual tabs; example: [gallery/chrome.rs](crates/graphite-ui/src/gallery/chrome.rs)
 - [`Breadcrumb`, `BreadcrumbItem`, `Pagination`](crates/graphite-ui/src/lib.rs): Kit's breadcrumb and pager, re-exported; example: [gallery/steps.rs](crates/graphite-ui/src/gallery/steps.rs), [gallery/picks.rs](crates/graphite-ui/src/gallery/picks.rs)
 
@@ -92,6 +93,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [`Check`, `CheckState`](crates/graphite-ui/src/row.rs): label-less tri-state checkbox for cells and tree rows, from a `bool` or Kit's `CheckboxState`; example: [gallery/tables.rs](crates/graphite-ui/src/gallery/tables.rs)
 - [`Section`, `Accordion`, `Expansion`](crates/graphite-ui/src/section.rs): collapsible groups and the shared set of open keys; example: [gallery/trees.rs](crates/graphite-ui/src/gallery/trees.rs)
 - [`KeyValue`, `Stat`, `kbd`, `skeleton`, `skeleton_line`](crates/graphite-ui/src/display.rs): facts, stat tiles, shortcut hints and loading placeholders; example: [gallery/facts.rs](crates/graphite-ui/src/gallery/facts.rs), [gallery/charts.rs](crates/graphite-ui/src/gallery/charts.rs)
+- [`Image`, `Fit`, `ImageSource`, `ImageViewer`, `ImageViewerState`, `ViewerBindings`, `Nav`, `ThumbnailGrid`, `ThumbnailGridState`, `ThumbnailItem`, `GridEvent`](crates/graphite-ui/src/media/mod.rs): pictures with themed states and GIF or WebP play and pause, a zooming and panning viewer, a virtualised thumbnail grid with `Selection`; guide: [media](docs/guides/media.md); example: [gallery/media.rs](crates/graphite-ui/src/gallery/media.rs)
 - [`chart`](crates/graphite-ui/src/lib.rs): Kit's charts, re-exported and coloured by the theme; example: [gallery/charts.rs](crates/graphite-ui/src/gallery/charts.rs)
 
 ## Components: layout
@@ -100,7 +102,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [`FormSection`, `FormRow`, `validated`](crates/graphite-ui/src/form.rs): settings forms with one error presentation; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs), [gallery/inputs.rs](crates/graphite-ui/src/gallery/inputs.rs)
 - [`split`, `SplitSizes`](crates/graphite-ui/src/split.rs): two resizable panes on Kit's `ResizableState`; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
 - [`text`, `TextExt`, `divider`, `v_divider`, `spacer`, `dot`](crates/graphite-ui/src/text.rs): typography helpers, hairlines and small layout parts; example: [gallery/layout.rs](crates/graphite-ui/src/gallery/layout.rs)
-- [`theme`, `Tone`](crates/graphite-ui/src/theme.rs): design tokens, light and dark palettes, `theme::install` and `theme::apply`; example: [tests/theme.rs](crates/graphite-ui/tests/theme.rs)
+- [`theme`, `Tone`](crates/graphite-ui/src/theme.rs): the runtime theme: `ThemeSpec` (palettes, `Metrics`, `Typography`, `Density`, `ui_scale`), `Seeds`, `theme::set`, `update`, `set_appearance`, `follow_system`, and the `palette()`, `metrics()`, `typography()` accessors; guide: [theming](docs/guides/theming.md)
 
 ## Components: 3D viewport
 

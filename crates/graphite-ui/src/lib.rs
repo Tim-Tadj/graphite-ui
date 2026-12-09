@@ -13,8 +13,10 @@ mod form;
 pub mod gallery;
 mod geo;
 mod icons;
+mod keymap;
 mod list;
 mod log;
+mod media;
 mod menu;
 mod number;
 mod overlay;
@@ -35,8 +37,11 @@ mod ribbon;
 mod row;
 mod section;
 mod selection;
+mod shell;
+mod shortcuts;
 mod split;
 mod status;
+pub mod strings;
 mod table;
 mod tags;
 pub mod text;
@@ -62,8 +67,13 @@ pub use field::{
 pub use form::{FormRow, FormSection, validated};
 pub use geo::GeoGlyph;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
+pub use keymap::{Keymap, KeymapIssue};
 pub use list::{EmptyState, List, ListRow, drag_grip, list_section, scroll_area};
 pub use log::LogView;
+pub use media::{
+    Fit, GridEvent, Image, ImageSource, ImageViewer, ImageViewerState, Nav, ThumbnailGrid,
+    ThumbnailGridState, ThumbnailItem, ViewerBindings,
+};
 pub use menu::{Menu, MenuButton, MenuItem, SplitButton, context_menu};
 pub use number::{NumberField, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
@@ -94,6 +104,8 @@ pub use ribbon::{Ribbon, RibbonGroup, RibbonTab};
 pub use row::{Check, CheckState};
 pub use section::{Accordion, Section};
 pub use selection::{RowSelection, Selection};
+pub use shell::{AppState, DockPlacement, Region, Shell, ShellEvent, ShellPanel, WindowState};
+pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
 pub use split::{SplitSizes, split};
 pub use status::{Badge, Banner, count_badge, progress_bar, spinner, tag, tone_glyph, tone_icon};
 pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRow, TableState};
@@ -109,7 +121,7 @@ pub use gpui_kit::base::CheckboxState;
 pub use gpui_kit::component::IconNamed;
 pub use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 pub use gpui_kit::component::calendar::{Calendar, CalendarState};
-/// Kit's charts, which take their series and grid colours from [`theme::apply`].
+/// Kit's charts, which take their series and grid colours from [`theme::set`].
 pub use gpui_kit::component::chart;
 pub use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 pub use gpui_kit::component::date_picker::{DatePickerEvent, DatePickerState};
@@ -123,6 +135,7 @@ pub use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 /// Initialize the Kit; call it once before opening a window.
 pub fn init(cx: &mut gpui_kit::App) {
     gpui_kit::init(cx);
+    theme::set(theme::ThemeSpec::default(), cx);
     commands::init(cx);
     title_bar::init(cx);
     ribbon::init(cx);

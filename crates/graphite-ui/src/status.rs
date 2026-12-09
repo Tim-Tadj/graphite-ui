@@ -11,11 +11,6 @@ use gpui_kit::{
     Window, div, px,
 };
 
-const BADGE: f32 = 20.;
-const CHIP: f32 = 18.;
-const BAR: f32 = 4.;
-const BADGE_ICON: f32 = 12.;
-
 pub fn tone_glyph(tone: Tone) -> Glyph {
     match tone {
         Tone::Neutral | Tone::Info => Glyph::Info,
@@ -27,7 +22,7 @@ pub fn tone_glyph(tone: Tone) -> Glyph {
 
 /// A status icon in its tone colour.
 pub fn tone_icon(tone: Tone) -> impl IntoElement {
-    icon(tone_glyph(tone), theme::ICON).text_color(palette().tone(tone).solid)
+    icon(tone_glyph(tone), theme::metrics().icon).text_color(palette().tone(tone).solid)
 }
 
 #[derive(IntoElement)]
@@ -62,9 +57,9 @@ impl RenderOnce for Badge {
         let colors = palette().tone(self.tone);
         text::row()
             .flex_none()
-            .h(px(BADGE))
-            .px(px(theme::S8))
-            .gap(px(theme::S4))
+            .h(px(theme::metrics().badge))
+            .px(px(theme::metrics().s8))
+            .gap(px(theme::metrics().s4))
             .rounded_full()
             .bg(colors.tint)
             .text_color(colors.text)
@@ -72,12 +67,15 @@ impl RenderOnce for Badge {
                 this.child(
                     div()
                         .flex_none()
-                        .size(px(theme::S6))
+                        .size(px(theme::metrics().s6))
                         .rounded_full()
                         .bg(colors.solid),
                 )
             })
-            .children(self.glyph.map(|path| icon_at(path, BADGE_ICON)))
+            .children(
+                self.glyph
+                    .map(|path| icon_at(path, theme::metrics().badge_icon)),
+            )
             .child(
                 text::small(self.label)
                     .font_weight(text::MEDIUM)
@@ -92,9 +90,9 @@ pub fn count_badge(count: impl Into<SharedString>) -> Div {
     text::row()
         .flex_none()
         .justify_center()
-        .h(px(CHIP))
-        .min_w(px(CHIP))
-        .px(px(theme::S6))
+        .h(px(theme::metrics().status_chip))
+        .min_w(px(theme::metrics().status_chip))
+        .px(px(theme::metrics().s6))
         .rounded_full()
         .bg(p.hover)
         .child(text::small(count).font_weight(text::MEDIUM).tabular())
@@ -104,9 +102,9 @@ pub fn count_badge(count: impl Into<SharedString>) -> Div {
 pub fn tag(label: impl Into<SharedString>) -> Div {
     text::row()
         .flex_none()
-        .h(px(CHIP))
-        .px(px(theme::S6))
-        .rounded(px(theme::S4))
+        .h(px(theme::metrics().status_chip))
+        .px(px(theme::metrics().s6))
+        .rounded(px(theme::metrics().s4))
         .border_1()
         .border_color(palette().border_strong)
         .child(text::small(label))
@@ -141,12 +139,12 @@ impl RenderOnce for Banner {
         text::row()
             .flex_none()
             .items_start()
-            .px(px(theme::S12))
-            .py(px(theme::S8))
-            .gap(px(theme::S8))
-            .rounded(px(theme::RADIUS))
+            .px(px(theme::metrics().s12))
+            .py(px(theme::metrics().s8))
+            .gap(px(theme::metrics().s8))
+            .rounded(px(theme::metrics().radius))
             .border_1()
-            .border_color(colors.solid.opacity(0.35))
+            .border_color(colors.solid.opacity(theme::palette().alpha.tone_border))
             .bg(colors.tint)
             .child(div().flex_none().pt(px(1.)).child(tone_icon(self.tone)))
             .child(
@@ -164,7 +162,7 @@ pub fn progress_bar(id: impl Into<ElementId>, fraction: f32, tone: Tone) -> impl
         Tone::Neutral => palette().accent,
         tone => palette().tone(tone).solid,
     };
-    div().w_full().h(px(BAR)).child(
+    div().w_full().h(px(theme::metrics().progress_bar)).child(
         Progress::new(id)
             .value(fraction.clamp(0., 1.) * 100.)
             .color(color)
@@ -175,5 +173,5 @@ pub fn progress_bar(id: impl Into<ElementId>, fraction: f32, tone: Tone) -> impl
 pub fn spinner() -> Spinner {
     Spinner::new()
         .color(palette().accent)
-        .with_size(Size::Size(px(theme::ICON_SM)))
+        .with_size(Size::Size(px(theme::metrics().icon_sm)))
 }

@@ -2,13 +2,13 @@
 use super::{FIELD_WIDTH, GalleryPage, said, sample, sample_group, wrap};
 use crate::theme::{self, palette};
 use crate::{
-    self as ui, Button, Glyph, IconButton, InputState, Menu, MenuButton, MenuItem, PanelHeader,
-    Segmented, SplitButton, TextExt, Toolbar, text,
+    self as ui, Button, Glyph, HotkeyInput, HotkeyState, IconButton, InputState, Menu, MenuButton,
+    MenuItem, PanelHeader, Segmented, ShortcutSheet, SplitButton, TextExt, Toolbar, text,
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    WeakEntity, Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 const UNITS: [&str; 3] = ["Millimetres", "Metres", "Inches"];
@@ -27,6 +27,7 @@ pub struct Menus {
     tool: usize,
     preview: Option<Entity<PopupMenu>>,
     filter: Entity<InputState>,
+    hotkey: Entity<HotkeyState>,
 }
 
 impl Menus {
@@ -37,6 +38,7 @@ impl Menus {
             tool: 0,
             preview: None,
             filter: ui::input_state("Filter layers", window, cx),
+            hotkey: cx.new(|cx| HotkeyState::for_command("view.grid", cx)),
         };
         menus.preview = Some(menus.build_preview(cx.weak_entity(), window, cx));
         menus
@@ -218,11 +220,11 @@ impl GalleryPage {
                 .id("context-target")
                 .justify_center()
                 .h(px(64.))
-                .rounded(px(theme::RADIUS))
+                .rounded(px(theme::metrics().radius))
                 .border_1()
                 .border_color(p.border)
                 .bg(p.sunken)
-                .child(ui::icon(Glyph::File, theme::ICON).faint())
+                .child(ui::icon(Glyph::File, theme::metrics().icon).faint())
                 .child(text::body("Right-click A-101 Ground Floor Plan.dwg").muted()),
             menu(),
         );
@@ -274,21 +276,21 @@ impl GalleryPage {
         let viewport = div()
             .relative()
             .h(px(VIEWPORT))
-            .rounded(px(theme::RADIUS))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border)
             .bg(p.sunken)
             .child(
                 text::row()
                     .absolute()
-                    .top(px(theme::S8))
-                    .left(px(theme::S8))
-                    .right(px(theme::S8))
+                    .top(px(theme::metrics().s8))
+                    .left(px(theme::metrics().s8))
+                    .right(px(theme::metrics().s8))
                     .child(
                         div()
                             .flex()
-                            .p(px(theme::S2))
-                            .rounded(px(theme::PANEL_RADIUS))
+                            .p(px(theme::metrics().s2))
+                            .rounded(px(theme::metrics().panel_radius))
                             .border_1()
                             .border_color(p.border)
                             .bg(p.surface)
@@ -325,8 +327,8 @@ impl GalleryPage {
             .child(
                 div()
                     .absolute()
-                    .bottom(px(theme::S8))
-                    .left(px(theme::S12))
+                    .bottom(px(theme::metrics().s8))
+                    .left(px(theme::metrics().s12))
                     .child(text::small(format!("Viewport · {} tool", TOOLS[tool].1))),
             );
         (
@@ -346,6 +348,12 @@ impl GalleryPage {
                         "Icons, shortcut hints, a toggle, disabled, a heading, a radio group, a submenu, danger",
                     )
                     .child(preview),
+                ),
+                sample(
+                    "Shortcuts",
+                    sample_group("Click the field and press keys to rebind Grid; the sheet follows")
+                        .child(HotkeyInput::new(&self.menus.hotkey))
+                        .child(ShortcutSheet::new()),
                 ),
                 sample(
                     "Viewport toolbar",

@@ -35,10 +35,10 @@ pub(super) enum Join {
 pub(super) fn focus_ring(style: StyleRefinement) -> StyleRefinement {
     let accent = palette().accent;
     style.border_color(accent).shadow(vec![BoxShadow {
-        color: accent.opacity(0.35),
+        color: accent.opacity(theme::palette().alpha.focus_ring),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
-        spread_radius: px(theme::S2),
+        spread_radius: px(theme::metrics().s2),
         inset: false,
     }])
 }
@@ -113,7 +113,7 @@ pub(super) fn control(
     let solid = matches!(variant, Variant::Primary | Variant::Danger);
     BaseButton::new(id)
         .flex_none()
-        .rounded(px(theme::RADIUS))
+        .rounded(px(theme::metrics().radius))
         .border_1()
         .border_color(skin.border)
         .map(|this| match join {
@@ -126,13 +126,13 @@ pub(super) fn control(
         })
         .bg(skin.bg)
         .text_color(skin.fg)
-        .text_size(px(theme::BODY))
+        .text_size(px(theme::typography().body))
         .selected(selected)
         .disabled(disabled)
         .styles(|styles| {
             styles
                 .selected(|style| style.when(!solid, |s| s.bg(p.selected).text_color(p.text)))
-                .disabled(|style| style.opacity(theme::DISABLED))
+                .disabled(|style| style.opacity(theme::palette().alpha.disabled))
         })
         .focus_visible(focus_ring)
         .when(!disabled, |this| {
@@ -231,9 +231,17 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let (height, inset, glyph) = if self.small {
-            (theme::CONTROL_SM, theme::S8, theme::ICON_SM)
+            (
+                theme::metrics().control_sm,
+                theme::metrics().s8,
+                theme::metrics().icon_sm,
+            )
         } else {
-            (theme::CONTROL, theme::S12, theme::ICON)
+            (
+                theme::metrics().control,
+                theme::metrics().s12,
+                theme::metrics().icon,
+            )
         };
         let button = control(
             self.id,
@@ -245,7 +253,7 @@ impl RenderOnce for Button {
         )
         .h(px(height))
         .px(px(inset))
-        .gap(px(theme::S6))
+        .gap(px(theme::metrics().s6))
         .accessibility_label(self.label.clone())
         .children(self.icon.map(|path| icon_at(path, glyph)))
         .child(
@@ -256,7 +264,7 @@ impl RenderOnce for Button {
             },
         )
         .when(self.caret, |this| {
-            this.child(icon(Glyph::ChevronDown, theme::ICON_SM))
+            this.child(icon(Glyph::ChevronDown, theme::metrics().icon_sm))
         })
         .when_some(self.on_click, |this, f| this.on_click(f));
         tooltip(button, self.tooltip)
@@ -327,9 +335,9 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let (size, glyph) = if self.small {
-            (theme::CONTROL_SM, theme::ICON_SM)
+            (theme::metrics().control_sm, theme::metrics().icon_sm)
         } else {
-            (theme::CONTROL, theme::ICON)
+            (theme::metrics().control, theme::metrics().icon)
         };
         let button = control(
             self.id,

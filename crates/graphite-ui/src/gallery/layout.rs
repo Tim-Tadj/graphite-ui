@@ -71,7 +71,7 @@ impl GalleryPage {
                 ),
             );
         let typography = text::column()
-            .gap(px(theme::S6))
+            .gap(px(theme::metrics().s6))
             .child(text::title("Title 15 semibold"))
             .child(text::heading("Heading 13 semibold"))
             .child(text::label("Label 13 medium · Segoe UI draws it semibold"))

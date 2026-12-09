@@ -43,7 +43,10 @@ fn window_options(cx: &App) -> WindowOptions {
 fn main() {
     application().with_assets(Assets::default()).run(|cx| {
         graphite_ui::init(cx);
-        theme::apply(var_os("GRAPHITE_UI_DARK").is_some(), cx);
+        theme::set_appearance(
+            theme::Appearance::from_dark(var_os("GRAPHITE_UI_DARK").is_some()),
+            cx,
+        );
         let overlay = var("GRAPHITE_UI_OPEN").ok();
         let tab = var("GRAPHITE_UI_TAB").ok().and_then(|tab| tab.parse().ok());
         let tab = overlay.as_deref().and_then(gallery::overlay_page).or(tab);

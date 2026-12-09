@@ -11,7 +11,8 @@ description = "Reusable GPUI Kit component library: themed controls, lists, form
 
 [features]
 default = []
-gallery = ["phosphor"]
+# The sample pictures of the media page are encoded at run time.
+gallery = ["phosphor", "image/png", "image/gif"]
 # Every Phosphor regular icon as the `Phosphor` enum (about 600 KB of SVG).
 phosphor = []
 # The other Phosphor weights, each about 0.55 to 0.75 MB of SVG.
@@ -27,6 +28,9 @@ required-features = ["gallery"]
 
 [dependencies]
 gpui-kit.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 gpui-pre = { workspace = true, features = ["test-support"] }

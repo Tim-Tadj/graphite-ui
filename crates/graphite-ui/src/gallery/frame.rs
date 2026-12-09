@@ -64,7 +64,8 @@ fn register(page: WeakEntity<GalleryPage>, window: &Window, cx: &mut App) -> Sub
             .icon(Glyph::Moon)
             .checked_when(|_, _| theme::is_dark())
             .on_run(|window, cx| {
-                theme::apply(!theme::is_dark(), cx);
+                let dark = !theme::is_dark();
+                theme::set_appearance(theme::Appearance::from_dark(dark), cx);
                 window.refresh();
             }),
         Command::new(PALETTE, "Command palette…")

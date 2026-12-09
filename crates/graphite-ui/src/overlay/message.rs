@@ -6,6 +6,7 @@ use crate::button::Button;
 use crate::choice::Stepper;
 use crate::field::{checkbox, text_field};
 use crate::status::{Banner, spinner, tone_icon};
+use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, Tone};
 use gpui_kit::component::WindowExt;
@@ -95,13 +96,13 @@ pub struct MessageBox {
 }
 
 pub fn alert(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
-    MessageBox::of(Kind::Alert, title, message).confirm_label("OK")
+    MessageBox::of(Kind::Alert, title, message).confirm_label(Text::Ok.get())
 }
 pub fn confirm(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
     MessageBox::of(Kind::Confirm, title, message)
 }
 pub fn prompt(title: impl Into<SharedString>, message: impl Into<SharedString>) -> MessageBox {
-    MessageBox::of(Kind::Prompt, title, message).confirm_label("OK")
+    MessageBox::of(Kind::Prompt, title, message).confirm_label(Text::Ok.get())
 }
 
 impl MessageBox {
@@ -111,8 +112,8 @@ impl MessageBox {
             title: title.into(),
             message: message.into(),
             tone: Tone::Neutral,
-            confirm: "Confirm".into(),
-            cancel: "Cancel".into(),
+            confirm: Text::Confirm.get(),
+            cancel: Text::Cancel.get(),
             dont_ask: None,
             require: None,
             initial: SharedString::default(),
@@ -358,11 +359,11 @@ impl DialogView for MessageView {
             .on_click(cx.listener(|this, _, window, cx| this.cancel(true, window, cx)));
         let field = self.input.as_ref().map(|input| {
             let label = match &spec.require {
-                Some(required) => format!("Type {required} to confirm"),
+                Some(required) => Text::TypeToConfirm.fill(&[("text", required)]).to_string(),
                 None => String::new(),
             };
             text::column()
-                .gap(px(theme::S4))
+                .gap(px(theme::metrics().s4))
                 .when(!label.is_empty(), |this| this.child(text::small(label)))
                 .child(text_field(input))
         });
@@ -392,7 +393,7 @@ impl DialogView for MessageView {
             .child(
                 text::row()
                     .items_start()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .when(spec.tone != Tone::Neutral, |this| {
                         this.child(div().flex_none().pt(px(1.)).child(tone_icon(spec.tone)))
                     })
@@ -408,9 +409,9 @@ impl DialogView for MessageView {
             .when(self.busy.is_some(), |dialog| {
                 dialog.footer(
                     text::row()
-                        .gap(px(theme::S6))
+                        .gap(px(theme::metrics().s6))
                         .child(spinner())
-                        .child(text::small("Working…")),
+                        .child(text::small(Text::Working.get())),
                 )
             });
         if spec.kind == Kind::Alert {
@@ -508,15 +509,18 @@ impl<V: WizardView> DialogView for Wizard<V> {
         let (step, count) = (self.step, steps.len());
         let body = view.update(cx, |view, cx| view.step(step, window, cx));
         let stepper = steps.into_iter().fold(
-            Stepper::new("wizard-steps", "Steps", step)
+            Stepper::new("wizard-steps", Text::Steps.get(), step)
                 .on_change(cx.listener(|this, to: &usize, _, cx| this.back(*to, cx))),
             |stepper, name| stepper.option(name),
         );
         let last = step + 1 >= count;
-        let next = Button::new("wizard-next", if last { "Finish" } else { "Next" })
-            .primary()
-            .on_click(cx.listener(|this, _, window, cx| this.next(window, cx)));
-        let back = Button::new("wizard-back", "Back")
+        let next = Button::new(
+            "wizard-next",
+            if last { Text::Finish } else { Text::Next }.get(),
+        )
+        .primary()
+        .on_click(cx.listener(|this, _, window, cx| this.next(window, cx)));
+        let back = Button::new("wizard-back", Text::Back.get())
             .disabled(step == 0)
             .on_click(cx.listener(move |this, _, _, cx| this.back(step.saturating_sub(1), cx)));
         let dialog = Dialog::new(title)
@@ -530,11 +534,13 @@ impl<V: WizardView> DialogView for Wizard<V> {
                     .clone()
                     .map(|error| Banner::new(Tone::Danger, error)),
             )
-            .footer(text::small(format!("Step {} of {count}", step + 1)))
+            .footer(text::small(
+                Text::StepOf.fill(&[("step", &(step + 1)), ("count", &count)]),
+            ))
             .action(back);
         ButtonOrder::get(cx).place(
             dialog,
-            Button::new("wizard-cancel", "Cancel")
+            Button::new("wizard-cancel", Text::Cancel.get())
                 .on_click(|_, window, cx| window.close_dialog(cx)),
             next,
         )

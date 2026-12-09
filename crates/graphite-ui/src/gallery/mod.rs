@@ -3,12 +3,14 @@
 mod charts;
 mod chrome;
 mod controls;
+mod docks;
 mod facts;
 mod frame;
 mod icons;
 mod inputs;
 mod layout;
 mod lists;
+mod media;
 mod menus;
 mod overlays;
 mod picks;
@@ -65,6 +67,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (STEPS, "Breadcrumbs and steps"),
             (FINDERS, "Palette and pagination"),
             (CHROME, "Application chrome"),
+            (DOCKS, "Dock and documents"),
         ],
     ),
     (
@@ -80,6 +83,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (TREES, "Trees"),
             (FACTS, "Facts and placeholders"),
             (CHARTS, "Stats and charts"),
+            (MEDIA, "Media"),
         ],
     ),
     ("Layout", &[(2, "Forms and layout")]),
@@ -98,7 +102,9 @@ const CHARTS: usize = 13;
 const FINDERS: usize = 14;
 const CHROME: usize = 15;
 const ICONS: usize = 16;
-const PAGES: usize = 17;
+const DOCKS: usize = 17;
+const MEDIA: usize = 18;
+const PAGES: usize = 19;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 22] = [
     ("select", 0),
@@ -164,6 +170,8 @@ pub struct GalleryPage {
     steps: steps::Steps,
     picks: picks::Picks,
     chrome: chrome::Chrome,
+    media: media::Media,
+    docks: docks::Docks,
 }
 
 fn navigation(
@@ -256,6 +264,8 @@ impl GalleryPage {
             steps: steps::Steps::default(),
             picks: picks::Picks::new(window, cx),
             chrome: chrome::Chrome::new(window, cx),
+            media: media::Media::new(cx),
+            docks: docks::Docks::new(window, cx),
         }
     }
 
@@ -380,7 +390,7 @@ fn command_items<'a>(
 }
 
 fn wrap() -> Div {
-    text::row().flex_wrap().gap(px(theme::S8))
+    text::row().flex_wrap().gap(px(theme::metrics().s8))
 }
 
 fn field(input: impl IntoElement) -> Div {
@@ -389,7 +399,7 @@ fn field(input: impl IntoElement) -> Div {
 
 fn sample_group(label: &'static str) -> Div {
     text::column()
-        .gap(px(theme::S8))
+        .gap(px(theme::metrics().s8))
         .child(text::section_label(label))
 }
 
@@ -403,12 +413,16 @@ fn sample(title: &'static str, content: impl IntoElement) -> AnyElement {
 
 /// Two columns of panels, stacked in a narrow window.
 fn columns((first, second): (Vec<AnyElement>, Vec<AnyElement>), window: &Window) -> Div {
-    let column =
-        |panels: Vec<AnyElement>| text::column().flex_1().gap(px(theme::S8)).children(panels);
+    let column = |panels: Vec<AnyElement>| {
+        text::column()
+            .flex_1()
+            .gap(px(theme::metrics().s8))
+            .children(panels)
+    };
     if ui::is_compact(window) {
-        text::column().gap(px(theme::S8))
+        text::column().gap(px(theme::metrics().s8))
     } else {
-        div().flex().items_start().gap(px(theme::S8))
+        div().flex().items_start().gap(px(theme::metrics().s8))
     }
     .child(column(first))
     .child(column(second))
@@ -432,6 +446,8 @@ impl Render for GalleryPage {
             PICKS => columns(self.picks(window, cx), window),
             CHARTS => columns(self.charts(), window),
             CHROME => self.chrome(window, cx),
+            MEDIA => columns(self.media(cx), window),
+            DOCKS => self.docks(window, cx),
             ICONS => div().child(self.icons(cx)),
             _ => columns(self.finders(cx), window),
         };
@@ -439,7 +455,7 @@ impl Render for GalleryPage {
         let nav = text::column()
             .flex_none()
             .w(px(NAV_WIDTH))
-            .py(px(theme::S8))
+            .py(px(theme::metrics().s8))
             .border_r_1()
             .border_color(p.border)
             .bg(p.surface)

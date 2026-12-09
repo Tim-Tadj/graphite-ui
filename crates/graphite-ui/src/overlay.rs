@@ -18,6 +18,7 @@ pub use tool_window::{ToolWindow, ToolWindowLayer, close_tool_window, open_tool_
 use super::button::IconButton;
 use super::text;
 use crate::icons::Glyph;
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::{Root, Selectable};
 use gpui_kit::component::WindowExt;
@@ -42,9 +43,7 @@ pub(crate) fn init(cx: &mut App) {
 
 /// The Kit puts `gap_y_2` (half a rem) between a dialog's title and body.
 const KIT_TITLE_GAP_REM: f32 = 0.5;
-const FILL_MIN_HEIGHT: f32 = 240.;
 const FULL_HEIGHT: f32 = 10_000.;
-const SHEET_WIDTH: f32 = 380.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DialogSize {
@@ -191,73 +190,76 @@ impl Dialog {
             .child(
                 text::row()
                     .items_start()
-                    .pl(px(theme::S16))
-                    .pr(px(theme::S8))
-                    .pt(px(theme::S12))
+                    .pl(px(theme::metrics().s16))
+                    .pr(px(theme::metrics().s8))
+                    .pt(px(theme::metrics().s12))
                     .pb(px(if self.tabs.is_some() {
-                        theme::S2
+                        theme::metrics().s2
                     } else {
-                        theme::S12
+                        theme::metrics().s12
                     }))
                     .child(
                         text::column()
                             .flex_1()
-                            .gap(px(theme::S2))
+                            .gap(px(theme::metrics().s2))
                             .child(text::title(self.title))
                             .children(self.subtitle.map(text::small)),
                     )
                     .when(self.closable, |this| {
                         this.child(
-                            IconButton::new("dialog-close", Glyph::Close, "Close").on_click(
-                                move |_, window, cx| {
+                            IconButton::new("dialog-close", Glyph::Close, Text::Close.get())
+                                .on_click(move |_, window, cx| {
                                     if header_veto(window, cx) {
                                         header_close(window, cx)
                                     }
-                                },
-                            ),
+                                }),
                         )
                     }),
             )
             .children(self.tabs.map(|tabs| {
                 div()
                     .flex()
-                    .h(px(theme::PANEL_HEADER))
-                    .px(px(theme::S8))
+                    .h(px(theme::metrics().panel_header))
+                    .px(px(theme::metrics().s8))
                     .child(tabs)
             }));
         let body = if self.fill {
-            div().relative().flex_1().min_h(px(FILL_MIN_HEIGHT)).child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .bg(p.background)
-                    .children(self.body),
-            )
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(theme::metrics().fill_min_height))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .bg(p.background)
+                        .children(self.body),
+                )
         } else {
             text::column()
                 .flex_1()
-                .p(px(theme::S16))
-                .gap(px(theme::S12))
+                .p(px(theme::metrics().s16))
+                .gap(px(theme::metrics().s12))
                 .children(self.body)
         };
         let has_footer = !(self.leading.is_empty() && self.actions.is_empty());
         let footer = text::row()
-            .px(px(theme::S16))
-            .py(px(theme::S12))
-            .gap(px(theme::S16))
+            .px(px(theme::metrics().s16))
+            .py(px(theme::metrics().s12))
+            .gap(px(theme::metrics().s16))
             .border_t_1()
             .border_color(p.border)
             .child(
                 text::row()
                     .flex_1()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .children(self.leading),
             )
             .child(
                 text::row()
                     .flex_none()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .children(self.actions),
             );
         kit.w(px(self.size.width()))
@@ -266,9 +268,9 @@ impl Dialog {
             .gap_0()
             .bg(p.surface)
             .border_color(p.border)
-            .rounded(px(theme::PANEL_RADIUS))
+            .rounded(px(theme::metrics().panel_radius))
             .text_color(p.text)
-            .text_size(px(theme::BODY))
+            .text_size(px(theme::typography().body))
             .close_button(false)
             .entrance(self.entrance)
             .on_ok(move |_, window, cx| {
@@ -329,10 +331,10 @@ pub fn popover(
 ) -> Popover {
     Popover::new(id)
         .trigger(trigger)
-        .p(px(theme::S12))
-        .gap(px(theme::S8))
-        .rounded(px(theme::PANEL_RADIUS))
-        .text_size(px(theme::BODY))
+        .p(px(theme::metrics().s12))
+        .gap(px(theme::metrics().s8))
+        .rounded(px(theme::metrics().panel_radius))
+        .text_size(px(theme::typography().body))
 }
 
 /// A drawer on the trailing edge of the window: a title, a scrolling body and
@@ -350,7 +352,7 @@ impl Sheet {
         Self {
             title: title.into(),
             subtitle: None,
-            width: SHEET_WIDTH,
+            width: theme::metrics().sheet_width,
             body: Vec::new(),
             actions: Vec::new(),
         }
@@ -377,10 +379,10 @@ impl Sheet {
             .bg(p.surface)
             .border_color(p.border)
             .text_color(p.text)
-            .text_size(px(theme::BODY))
+            .text_size(px(theme::typography().body))
             .title(
                 text::column()
-                    .gap(px(theme::S2))
+                    .gap(px(theme::metrics().s2))
                     .font_weight(FontWeight::NORMAL)
                     .child(text::title(self.title))
                     .children(self.subtitle.map(text::small)),
@@ -389,8 +391,8 @@ impl Sheet {
             .child(
                 text::column()
                     .flex_none()
-                    .p(px(theme::S16))
-                    .gap(px(theme::S12))
+                    .p(px(theme::metrics().s16))
+                    .gap(px(theme::metrics().s12))
                     .children(self.body),
             )
             .when(has_actions, |kit| {
@@ -398,7 +400,7 @@ impl Sheet {
                     text::row()
                         .flex_1()
                         .justify_end()
-                        .gap(px(theme::S8))
+                        .gap(px(theme::metrics().s8))
                         .children(self.actions),
                 )
             })
@@ -450,7 +452,7 @@ pub fn code_editor(state: &Entity<EditorState>) -> Editor {
         .size_full()
         .bg(p.sunken)
         .border_color(p.border)
-        .rounded(px(theme::RADIUS))
+        .rounded(px(theme::metrics().radius))
 }
 
 #[cfg(test)]

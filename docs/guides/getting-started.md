@@ -25,15 +25,15 @@ viewport, see [viewport-3d](viewport-3d.md). Cargo features of `graphite-ui`:
 ## Start the application
 
 Do this once, in this order: build the application on `Assets`, call
-`graphite_ui::init`, then choose the palette.
+`graphite_ui::init`, which sets the default theme, following the system's
+light or dark.
 
 ```rust
-use graphite_ui::{Assets, TitleBar, gpui_kit, theme};
+use graphite_ui::{Assets, TitleBar, gpui_kit};
 
 fn main() {
     gpui_kit::application().with_assets(Assets::default()).run(|cx| {
         graphite_ui::init(cx);
-        theme::apply(false, cx); // true for the dark palette
         gpui_kit::open_window(TitleBar::window_options(), cx, |_, cx| cx.new(|_| Home))
             .expect("failed to open the window");
     });
@@ -43,7 +43,7 @@ fn main() {
 `init` registers the command registry, title bar, ribbon, dialog, tool-window
 and toast layers; without it those components do nothing. An application with
 its own icons adds them with `Assets::default().with(MyIcons::ASSETS)`.
-Brand colours go through `theme::install` before `apply`: see [theming](theming.md).
+Brand colours, density and scale go through `theme::set`: see [theming](theming.md).
 
 ## A first view
 
@@ -71,8 +71,8 @@ then chained setters. The application owns the data and gets changes back as
 events or callbacks, so a view keeps its state in its own fields or entities.
 
 Wrap the root in `command_scope` to get menus, shortcuts and the palette:
-[app chrome](app-chrome.md). Switch themes at run time with
-`theme::apply(dark, cx)` followed by `window.refresh()`.
+[app chrome](app-chrome.md). Switch light and dark at run time with
+`theme::set_appearance`.
 
 ## Where to go next
 

@@ -401,9 +401,9 @@ impl GalleryPage {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .gap(px(theme::S8))
+                .gap(px(theme::metrics().s8))
                 .bg(p.sunken)
-                .child(ui::icon(Glyph::File, theme::ICON_LG).faint())
+                .child(ui::icon(Glyph::File, theme::metrics().icon_lg).faint())
                 .child(text::body("A-101 Ground Floor Plan").muted())
                 .child(text::small("Right-click for the same commands; the ribbon, toolbar, menus and palette share one registry.").faint()),
             |window, cx| {
@@ -415,7 +415,7 @@ impl GalleryPage {
         let app = text::column()
             .flex_none()
             .h(px(WINDOW_HEIGHT))
-            .rounded(px(theme::PANEL_RADIUS))
+            .rounded(px(theme::metrics().panel_radius))
             .border_1()
             .border_color(p.border_strong)
             .overflow_hidden()
@@ -443,24 +443,24 @@ impl GalleryPage {
                 }),
             );
         let strip = div()
-            .h(px(theme::CONTROL))
+            .h(px(theme::metrics().control))
             .flex()
             .items_center()
-            .px(px(theme::S4))
+            .px(px(theme::metrics().s4))
             .border_1()
             .border_color(p.border)
-            .rounded(px(theme::RADIUS))
+            .rounded(px(theme::metrics().radius))
             .bg(p.surface)
             .child(chrome.strip.clone());
         let tools = drafting.table_tools;
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(app)
             .child(
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(div().flex_1().child(sample(
                         "Menu bar on its own",
                         sample_group("The same menus in a strip of their own").child(strip),

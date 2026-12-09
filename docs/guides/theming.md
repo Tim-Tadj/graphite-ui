@@ -6,45 +6,53 @@ forking a component.
 
 ```mermaid
 flowchart LR
-    app[application] -->|"theme::install(ThemeSpec)"| theme[theme: palette, tokens, fonts]
+    seeds[Seeds] -->|ThemeSpec::from_seeds| spec[ThemeSpec: palettes, metrics, typography]
+    app[application] -->|"theme::set / update"| spec
+    spec --> active[active theme]
+    os[OS appearance] -->|"theme::follow_system"| active
+    active -->|"palette(), metrics(), typography()"| components[components]
+    active -->|projected| kit[Kit theme]
     app -->|"icon_set! + Assets::with"| icons[icons]
-    app -->|InputHighlighter| editor[code_editor]
     app -->|"Viewport3d::with_renderer"| viewport[Viewport3d]
-    theme -->|"theme::apply(dark, cx)"| kit[Kit theme]
-    components[components] --> theme
-    components --> icons
 ```
 
-## Palette and fonts
+## Theme, appearance and density
 
-- **For:** a brand accent, different neutrals or status colours, and the
-  monospace families of code, logs and paths.
-- **How:** build a `ThemeSpec` from `PaletteSource::LIGHT` and
-  `PaletteSource::DARK` with the fields to change, and pass it to
-  `theme::install` once, before the first `theme::palette` or `theme::apply`.
-  A later call changes nothing and returns `false`.
-- **Switching:** `theme::apply(dark, cx)` selects the light or dark palette and
-  projects it onto the Kit theme, so Kit parts and charts follow. Call
-  `window.refresh()` after a switch at run time.
-- **Reading:** `theme::palette()` gives the active `Palette`; `theme::is_dark()`
-  says which; `Tone` colours come from `palette().tone(tone)`.
-- **Tokens:** type sizes, control and row heights, the spacing scale and radii
-  are constants in the same module. Pages use them and never a raw number.
+- **For:** brand colours, a denser or roomier layout, a larger UI, and light or
+  dark that follows the operating system.
+- **Defaults:** `graphite_ui::init` sets `ThemeSpec::default()`, which follows
+  the system's light or dark. Keep it in step while a window is open with
+  `theme::follow_system(window)`; hold the returned subscription.
+- **Seeds:** `ThemeSpec::from_seeds` derives both palettes from an accent, a
+  neutral and four status colours. Seeds give hue and colourfulness; each role
+  keeps its lightness, so contrast holds.
+- **Every token:** a `ThemeSpec` holds the light and dark `Palette`, `Metrics`
+  (heights, spacing, radii, icon and component sizes), `Typography` (sizes,
+  lines, monospace families), `density` and `ui_scale`. Change any field.
+- **Run time:** `theme::set(spec, cx)` or `theme::update(cx, |spec| ...)`
+  applies a theme and refreshes every window; `theme::set_appearance` picks
+  `Light`, `Dark` or `System`. Kit parts and charts follow.
+- **Reading:** while building elements, `theme::palette()`, `theme::metrics()`
+  and `theme::typography()` give the active tokens; `theme::is_dark()` says
+  which palette. Pages use these and never a raw number.
 
 ```rust
-use graphite_ui::theme::{self, PaletteSource, ThemeSpec};
+use graphite_ui::theme::{self, Density, Seeds, ThemeSpec};
 
-theme::install(ThemeSpec {
-    light: PaletteSource { accent: [0x7a3fb0, 0x66339a, 0x5a2d8a], ..PaletteSource::LIGHT },
-    mono_families: &["JetBrains Mono", "Consolas"],
-    ..ThemeSpec::default()
-});
+theme::set(
+    ThemeSpec {
+        density: Density::Compact,
+        ui_scale: 1.25,
+        ..ThemeSpec::from_seeds(Seeds { accent: 0x7a3fb0, ..Seeds::DEFAULT })
+    },
+    cx,
+);
+let _follow = theme::follow_system(window);
 ```
 
-The accent array is rest, hover and active. `mono_families` are in preference
-order: the first one installed on the machine is used. Source:
-[`theme.rs`](../../crates/graphite-ui/src/theme.rs); a working install is
-[`tests/theme.rs`](../../crates/graphite-ui/tests/theme.rs).
+One colour by hand: `theme::update(cx, |spec| spec.dark.accent = my_accent)`.
+`typography.mono_families` are in preference order: the first one installed is
+used. Source: [`theme.rs`](../../crates/graphite-ui/src/theme.rs).
 
 ## Icon sets
 

@@ -238,9 +238,9 @@ impl MenuBar {
                     .role(Role::MenuItem)
                     .aria_label(label.clone())
                     .aria_expanded(open)
-                    .h(px(theme::CONTROL_SM))
-                    .px(px(theme::S8))
-                    .rounded(px(theme::RADIUS))
+                    .h(px(theme::metrics().control_sm))
+                    .px(px(theme::metrics().s8))
+                    .rounded(px(theme::metrics().radius))
                     .when(lit, |this| this.bg(if open { p.pressed } else { p.hover }))
                     .hover(|style| style.bg(p.hover))
                     .child(text::body(label.clone()))
@@ -268,8 +268,8 @@ impl MenuBar {
                 this.child(deferred(
                     anchored()
                         .anchor(Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(theme::S8))
-                        .child(div().occlude().mt(px(theme::S2)).child(popup)),
+                        .snap_to_window_with_margin(px(theme::metrics().s8))
+                        .child(div().occlude().mt(px(theme::metrics().s2)).child(popup)),
                 ))
             })
             .into_any_element()
@@ -380,12 +380,12 @@ impl RenderOnce for TitleBar {
             text::row()
                 .relative()
                 .size_full()
-                .gap(px(theme::S8))
-                .pr(px(theme::S8))
+                .gap(px(theme::metrics().s8))
+                .pr(px(theme::metrics().s8))
                 .children(title)
                 .children(
                     self.glyph
-                        .map(|path| icon_at(path, theme::ICON).text_color(p.accent)),
+                        .map(|path| icon_at(path, theme::metrics().icon).text_color(p.accent)),
                 )
                 .children(self.menu_bar)
                 .child(text::spacer())

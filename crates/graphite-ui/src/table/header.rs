@@ -1,6 +1,6 @@
 //! The sticky header row: quiet labels, the sort glyph and the dividers that
 //! resize a column when dragged.
-use super::cell::INSET;
+use super::cell::inset;
 use super::column::{Align, Column, Sort};
 use super::state::TableState;
 use crate::icons::{Glyph, icon};
@@ -12,10 +12,6 @@ use gpui_kit::{
     ParentElement, Role, StatefulInteractiveElement, Styled, div, px,
 };
 
-pub(crate) const HEADER: f32 = theme::ROW;
-const HANDLE: f32 = 5.;
-const DIVIDER: f32 = 14.;
-const SORT_ICON: f32 = 12.;
 const HANDLE_GROUP: &str = "graphite-column-divider";
 
 /// The column whose divider is being dragged.
@@ -40,10 +36,10 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(theme::S4))
+            .gap(px(theme::metrics().s4))
             .w(px(self.widths[index]))
             .h_full()
-            .px(px(INSET))
+            .px(px(inset()))
             .map(|this| match column.align {
                 Align::Start => this,
                 Align::Center => this.justify_center(),
@@ -60,7 +56,11 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
                 } else {
                     Glyph::MoveUp
                 };
-                this.child(icon(glyph, SORT_ICON).flex_none().muted())
+                this.child(
+                    icon(glyph, crate::theme::metrics().sort_icon)
+                        .flex_none()
+                        .muted(),
+                )
             })
             .when(column.sortable, |this| {
                 this.hover(|style| style.bg(p.hover))
@@ -79,8 +79,8 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(right - HANDLE / 2.))
-            .w(px(HANDLE))
+            .left(px(right - crate::theme::metrics().resize_handle / 2.))
+            .w(px(crate::theme::metrics().resize_handle))
             .flex()
             .items_center()
             .justify_center()
@@ -93,7 +93,7 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .child(
                 div()
                     .w(px(1.))
-                    .h(px(DIVIDER))
+                    .h(px(crate::theme::metrics().header_divider))
                     .bg(p.border_strong)
                     .group_hover(HANDLE_GROUP, |style| style.h_full().bg(p.accent)),
             )
@@ -116,7 +116,7 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .flex()
             .flex_none()
             .w_full()
-            .h(px(HEADER))
+            .h(px(crate::theme::metrics().row))
             .bg(p.sunken)
             .border_b_1()
             .border_color(p.border)

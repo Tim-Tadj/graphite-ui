@@ -5,6 +5,7 @@ use super::state::{TableState, Target};
 use crate::button::{IconButton, tooltip};
 use crate::icons::{Glyph, icon};
 use crate::row::{Check, revealed};
+use crate::strings::Text;
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputState, OutdentInline};
@@ -19,9 +20,19 @@ use gpui_kit::{
 };
 
 /// The inset of cell content: 8px of padding inside a 1px outline.
-pub(crate) const INSET: f32 = theme::S8 + 1.;
-const ADORNMENT: f32 = theme::ICON_SM + theme::S4;
-const BROWSE: f32 = theme::CONTROL_SM + theme::S4;
+pub(crate) fn inset() -> f32 {
+    theme::metrics().s8 + 1.
+}
+
+fn adornment_width() -> f32 {
+    let m = theme::metrics();
+    m.icon_sm + m.s4
+}
+
+fn browse_width() -> f32 {
+    let m = theme::metrics();
+    m.control_sm + m.s4
+}
 
 enum Content {
     Text(SharedString),
@@ -307,15 +318,16 @@ fn overflows(text: &SharedString, width: f32, window: &Window) -> bool {
         underline: None,
         strikethrough: None,
     };
-    let line = window
-        .text_system()
-        .shape_line(text.clone(), px(theme::BODY), &[run], None);
+    let line =
+        window
+            .text_system()
+            .shape_line(text.clone(), px(theme::typography().body), &[run], None);
     line.width > px(width)
 }
 
 fn inset_ring(color: gpui_kit::Hsla) -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: color.opacity(0.35),
+        color: color.opacity(theme::palette().alpha.focus_ring),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(1.),
@@ -344,8 +356,8 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                 .flex()
                 .items_center()
                 .size_full()
-                .px(px(theme::S8))
-                .gap(px(theme::S4))
+                .px(px(theme::metrics().s8))
+                .gap(px(theme::metrics().s4))
                 .border_1()
                 .border_color(if self.active {
                     palette().accent
@@ -405,10 +417,13 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                     .flatten();
                 let choice = matches!(editor, Editor::Choice(_));
                 let browse = matches!(editor, Editor::Path) && editable;
-                let adornments = if error.is_some() { ADORNMENT } else { 0. }
-                    + if choice { ADORNMENT } else { 0. }
-                    + if browse { BROWSE } else { 0. };
-                let clipped = overflows(&shown, self.width - 2. * INSET - adornments, window);
+                let adornments = if error.is_some() {
+                    adornment_width()
+                } else {
+                    0.
+                } + if choice { adornment_width() } else { 0. }
+                    + if browse { browse_width() } else { 0. };
+                let clipped = overflows(&shown, self.width - 2. * inset() - adornments, window);
                 let p = palette();
                 let line = text::body(shown.clone())
                     .flex_1()
@@ -432,7 +447,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                     .child(line)
                     .when_some(error.clone(), |this, _| {
                         this.border_color(p.danger.solid).child(
-                            icon(Glyph::Alert, theme::ICON_SM)
+                            icon(Glyph::Alert, theme::metrics().icon_sm)
                                 .flex_none()
                                 .text_color(p.danger.solid),
                         )
@@ -441,7 +456,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                         this.child(revealed(
                             div()
                                 .flex_none()
-                                .child(icon(Glyph::ChevronDown, theme::ICON_SM).muted()),
+                                .child(icon(Glyph::ChevronDown, theme::metrics().icon_sm).muted()),
                             self.marked || self.menu.is_some(),
                         ))
                     })
@@ -449,7 +464,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                         let (table, key) = (table.clone(), key.clone());
                         this.child(revealed(
                             div().flex_none().child(
-                                IconButton::new("browse", Glyph::FolderOpen, "Browse…")
+                                IconButton::new("browse", Glyph::FolderOpen, Text::Browse.get())
                                     .small()
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
@@ -483,7 +498,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                             div().absolute().left_0().top_full().child(
                                 deferred(
                                     anchored()
-                                        .snap_to_window_with_margin(px(theme::S8))
+                                        .snap_to_window_with_margin(px(theme::metrics().s8))
                                         .child(div().occlude().child(menu)),
                                 )
                                 .with_priority(gpui_kit::base::POPUP_PRIORITY),
@@ -551,11 +566,11 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
         let table = self.table.clone();
         let input = Styled::h(
             Input::new(self.input).appearance(false),
-            px(theme::ROW - 2.),
+            px(theme::metrics().row - 2.),
         )
-        .px(px(theme::S8))
+        .px(px(theme::metrics().s8))
         .pt(px(0.))
-        .pb(px(theme::S2))
+        .pb(px(theme::metrics().s2))
         .map(|this| match self.column.align {
             Align::Start => this,
             Align::Center => this.text_center(),
@@ -563,7 +578,7 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
         })
         .when(self.column.numeric, |this| this.tabular())
         .when_some(error, |this, _| {
-            this.suffix(icon(Glyph::Alert, theme::ICON_SM).text_color(p.danger.solid))
+            this.suffix(icon(Glyph::Alert, theme::metrics().icon_sm).text_color(p.danger.solid))
         });
         div()
             .id(("editor", self.index))

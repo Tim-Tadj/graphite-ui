@@ -2,6 +2,7 @@
 //! them, on a root plugin above the app and below modal dialogs.
 use crate::button::IconButton;
 use crate::icons::Glyph;
+use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, palette};
 use gpui_kit::base::{Root, RootPlugin};
@@ -12,12 +13,6 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, size,
 };
 use std::rc::Rc;
-
-const GRIP: f32 = 12.;
-const MIN_WIDTH: f32 = 200.;
-const MIN_HEIGHT: f32 = 120.;
-/// How much of a dragged panel stays on screen, so its header can be caught.
-const KEEP_VISIBLE: f32 = 48.;
 
 type Build = Rc<dyn Fn(&mut Window, &mut App) -> ToolWindow>;
 type Moved = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
@@ -134,7 +129,7 @@ fn dragged(
     delta: Point<Pixels>,
     viewport: gpui_kit::Size<Pixels>,
 ) -> Bounds<Pixels> {
-    let keep = px(KEEP_VISIBLE);
+    let keep = px(theme::metrics().keep_visible);
     match grab {
         Grab::Move => {
             let x =
@@ -143,8 +138,8 @@ fn dragged(
             Bounds::new(point(x, y), start.size)
         }
         Grab::Resize => {
-            let w = (start.size.width + delta.x).max(px(MIN_WIDTH));
-            let h = (start.size.height + delta.y).max(px(MIN_HEIGHT));
+            let w = (start.size.width + delta.x).max(px(theme::metrics().tool_window_min_width));
+            let h = (start.size.height + delta.y).max(px(theme::metrics().tool_window_min_height));
             Bounds::new(start.origin, size(w, h))
         }
     }
@@ -198,10 +193,10 @@ impl ToolWindowLayer {
             .bg(p.surface)
             .border_1()
             .border_color(p.border_strong)
-            .rounded(px(theme::PANEL_RADIUS))
+            .rounded(px(theme::metrics().panel_radius))
             .shadow_lg()
             .text_color(p.text)
-            .text_size(px(theme::BODY))
+            .text_size(px(theme::typography().body))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -213,9 +208,9 @@ impl ToolWindowLayer {
                 text::row()
                     .id("tool-window-title")
                     .flex_none()
-                    .h(px(theme::PANEL_HEADER))
-                    .pl(px(theme::S12))
-                    .pr(px(theme::S4))
+                    .h(px(theme::metrics().panel_header))
+                    .pl(px(theme::metrics().s12))
+                    .pr(px(theme::metrics().s4))
                     .border_b_1()
                     .border_color(p.border)
                     .cursor(CursorStyle::OpenHand)
@@ -228,7 +223,7 @@ impl ToolWindowLayer {
                     )
                     .child(text::heading(spec.title).flex_1())
                     .child(
-                        IconButton::new("tool-window-close", Glyph::Close, "Close")
+                        IconButton::new("tool-window-close", Glyph::Close, Text::Close.get())
                             .small()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open.retain(|open| open.id != close_id);
@@ -245,8 +240,8 @@ impl ToolWindowLayer {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(theme::S12))
-                    .gap(px(theme::S8))
+                    .p(px(theme::metrics().s12))
+                    .gap(px(theme::metrics().s8))
                     .children(spec.body),
             )
             .when(spec.resizable, |this| {
@@ -256,7 +251,7 @@ impl ToolWindowLayer {
                         .absolute()
                         .right_0()
                         .bottom_0()
-                        .size(px(GRIP))
+                        .size(px(theme::metrics().grip))
                         .cursor(CursorStyle::ResizeUpLeftDownRight)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -338,18 +333,28 @@ mod tests {
             (
                 Grab::Move,
                 (-1000., -1000.),
-                (KEEP_VISIBLE - 300., 0., 300., 200.),
+                (theme::metrics().keep_visible - 300., 0., 300., 200.),
             ),
             (
                 Grab::Move,
                 (1000., 1000.),
-                (800. - KEEP_VISIBLE, 600. - KEEP_VISIBLE, 300., 200.),
+                (
+                    800. - theme::metrics().keep_visible,
+                    600. - theme::metrics().keep_visible,
+                    300.,
+                    200.,
+                ),
             ),
             (Grab::Resize, (40., -30.), (100., 100., 340., 170.)),
             (
                 Grab::Resize,
                 (-500., -500.),
-                (100., 100., MIN_WIDTH, MIN_HEIGHT),
+                (
+                    100.,
+                    100.,
+                    theme::metrics().tool_window_min_width,
+                    theme::metrics().tool_window_min_height,
+                ),
             ),
         ];
         for (grab, (dx, dy), (x, y, w, h)) in cases {

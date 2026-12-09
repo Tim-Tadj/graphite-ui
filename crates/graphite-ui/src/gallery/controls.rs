@@ -100,7 +100,7 @@ impl GalleryPage {
             .child(
                 div()
                     .flex()
-                    .h(px(theme::PANEL_HEADER))
+                    .h(px(theme::metrics().panel_header))
                     .border_b_1()
                     .border_color(theme::palette().border)
                     .child(
@@ -156,7 +156,7 @@ impl GalleryPage {
         let toggles = sample_group("Checkbox")
             .child(
                 wrap()
-                    .gap(px(theme::S16))
+                    .gap(px(theme::metrics().s16))
                     .child(
                         ui::checkbox("check", "Overwrite existing", self.checked).on_click(
                             cx.listener(|this, checked: &bool, _, cx| {
@@ -174,7 +174,7 @@ impl GalleryPage {
             .child(text::section_label("Switch"))
             .child(
                 wrap()
-                    .gap(px(theme::S16))
+                    .gap(px(theme::metrics().s16))
                     .child(
                         ui::switch("switch", "Remove content outside viewports", self.switched)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
@@ -186,10 +186,10 @@ impl GalleryPage {
                     .child(ui::switch("switch-disabled", "Disabled", true).disabled(true))
                     .child(ui::switch("switch-disabled-off", "Disabled off", false).disabled(true)),
             );
-        let glyphs = wrap().gap(px(theme::S12)).children(
+        let glyphs = wrap().gap(px(theme::metrics().s12)).children(
             Glyph::ALL
                 .iter()
-                .map(|glyph| ui::icon(*glyph, theme::ICON).muted()),
+                .map(|glyph| ui::icon(*glyph, theme::metrics().icon).muted()),
         );
         (
             vec![

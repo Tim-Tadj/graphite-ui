@@ -42,7 +42,7 @@ pub fn split(
     second: AnyElement,
     sizes: SplitSizes,
 ) -> impl IntoElement {
-    let half = px(theme::S8 / 2.);
+    let half = px(theme::metrics().s8 / 2.);
     let (group, first, second) = match axis {
         Axis::Horizontal => (
             h_resizable(id),
