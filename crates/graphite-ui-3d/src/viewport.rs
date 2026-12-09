@@ -1,12 +1,12 @@
 //! The viewport entity: it owns the camera, turns input into camera moves,
-//! keeps one render in flight off the UI thread and shows the latest frame.
+//! keeps renders in flight off the UI thread and shows the latest frame.
+use crate::backend::{AutoRenderer, RenderBackend};
 use crate::camera::{Camera, Projection, StandardView};
 use crate::overlay;
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, Pacer, PickBuffer, RenderRequest, RenderSettings, Renderer,
+    Cancel, EyeDome, Frame, FrameStats, Pacer, Picks, RenderRequest, RenderSettings, Renderer,
 };
 use crate::scene::{Rgb, Scene};
-use crate::software::SoftwareRenderer;
 use glam::{Vec2, Vec3};
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Corners, DispatchPhase, Entity, EventEmitter,
@@ -30,6 +30,9 @@ const CLICK_SLOP: f32 = 3.;
 const PICK_RADIUS: f32 = 4.;
 /// How long the view rests before a subsampled frame is refined.
 const REFINE_DELAY: Duration = Duration::from_millis(120);
+/// Frames whose pixels may be on their way back at once; each holds a
+/// thread, a staging buffer and an id target.
+const IN_FLIGHT: usize = 2;
 
 /// A palette colour as a layer or background colour.
 pub fn rgb(color: Hsla) -> Rgb {
@@ -54,6 +57,8 @@ pub enum ViewportEvent {
     Hovered(Option<Pick>),
     /// A new frame is on screen.
     FramePresented(FrameStats),
+    /// The renderer was chosen, or moved to the CPU after losing the GPU.
+    BackendChanged(RenderBackend),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +75,8 @@ pub struct ViewportOptions {
     pub gizmo: bool,
     pub legend: bool,
     pub stats: bool,
+    /// A warning badge in `ViewportPane` while frames are drawn on the CPU.
+    pub backend_badge: bool,
 }
 
 impl Default for ViewportOptions {
@@ -82,6 +89,7 @@ impl Default for ViewportOptions {
             gizmo: true,
             legend: true,
             stats: true,
+            backend_badge: true,
         }
     }
 }
@@ -125,7 +133,10 @@ impl Extent {
 
 struct Shown {
     image: Arc<RenderImage>,
-    picks: PickBuffer,
+    picks: Box<dyn Picks>,
+    /// Frames are numbered as started, as their readbacks may finish out of
+    /// order.
+    sequence: u64,
     camera: Camera,
     scene: Arc<Scene>,
     stats: FrameStats,
@@ -133,10 +144,11 @@ struct Shown {
     painted: bool,
 }
 
+/// A frame being submitted to the renderer; once submitted, its readback
+/// runs on while the next frame is submitted.
 struct Job {
     cancel: Cancel,
     full: bool,
-    _task: Task<()>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -163,15 +175,23 @@ pub struct Viewport3d {
     background: Rgb,
     /// Bumped by every change a frame depends on.
     revision: u64,
+    /// The revision of the latest frame started.
+    requested: u64,
     job: Option<Job>,
     refine: Option<Task<()>>,
     shown: Option<Shown>,
+    sequence: u64,
+    /// Frames submitted whose pixels are not back yet.
+    reading: usize,
+    backend: Option<RenderBackend>,
     /// Replaced images whose textures the next paint releases.
     retired: Vec<Arc<RenderImage>>,
-    spare: Option<PickBuffer>,
+    spare: Option<Box<dyn Picks>>,
     pacer: Pacer,
     drag: Option<Drag>,
     hover: Option<Pick>,
+    /// Where the pointer is over the viewport, in logical pixels.
+    pointer: Option<Vec2>,
 }
 
 impl EventEmitter<ViewportEvent> for Viewport3d {}
@@ -183,10 +203,11 @@ impl Focusable for Viewport3d {
 }
 
 impl Viewport3d {
-    /// A viewport drawn by the [`SoftwareRenderer`], fitted to `scene` once
-    /// it has a size.
+    /// A viewport fitted to `scene` once it has a size, drawn on the GPU, or
+    /// by the [`SoftwareRenderer`](crate::SoftwareRenderer) when there is no
+    /// usable GPU; see [`Self::backend`].
     pub fn new(scene: Scene, cx: &mut Context<Self>) -> Self {
-        Self::with_renderer(scene, Box::new(SoftwareRenderer::default()), cx)
+        Self::with_renderer(scene, Box::new(AutoRenderer::default()), cx)
     }
 
     pub fn with_renderer(
@@ -211,14 +232,19 @@ impl Viewport3d {
             fit_pending: true,
             background: rgb(palette().sunken),
             revision: 0,
+            requested: 0,
             job: None,
             refine: None,
             shown: None,
+            sequence: 0,
+            reading: 0,
+            backend: None,
             retired: Vec::new(),
             spare: None,
             pacer: Pacer::default(),
             drag: None,
             hover: None,
+            pointer: None,
         }
     }
 
@@ -265,6 +291,10 @@ impl Viewport3d {
     }
     pub fn set_projection(&mut self, projection: Projection, cx: &mut Context<Self>) {
         self.move_camera(cx, |camera, _| camera.projection = projection);
+    }
+    /// What draws the frames, once the first has been submitted.
+    pub fn backend(&self) -> Option<&RenderBackend> {
+        self.backend.as_ref()
     }
     /// The statistics of the frame on screen.
     pub fn stats(&self) -> Option<FrameStats> {
@@ -319,9 +349,17 @@ impl Viewport3d {
             // keeps showing frames; a refinement is abandoned.
             Some(job) if job.full => job.cancel.cancel(),
             Some(_) => {}
-            None => self.start(false, cx),
+            None => self.resume(cx),
         }
         cx.notify();
+    }
+
+    /// Starts a frame for the latest revision once the renderer is free and
+    /// fewer than [`IN_FLIGHT`] frames are on their way back.
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.job.is_none() && self.reading < IN_FLIGHT && self.revision != self.requested {
+            self.start(false, cx);
+        }
     }
 
     fn resize(&mut self, logical: Vec2, scale: f32, cx: &mut Context<Self>) {
@@ -358,54 +396,97 @@ impl Viewport3d {
                 background: self.background,
                 eye_dome: self.options.eye_dome,
             },
+            pointer: self.pointer.map(|at| at * extent.ratio()),
         };
         let (cancel, revision) = (Cancel::default(), self.revision);
-        let work = cx.background_spawn({
-            let (renderer, cancel, spare) =
-                (self.renderer.clone(), cancel.clone(), self.spare.take());
+        self.requested = revision;
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let submit = cx.background_spawn({
+            let (renderer, cancel, spare, request) = (
+                self.renderer.clone(),
+                cancel.clone(),
+                self.spare.take(),
+                request.clone(),
+            );
             async move {
                 let mut renderer = renderer.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(spare) = spare {
                     renderer.recycle(spare);
                 }
-                renderer
-                    .render(&request, &cancel)
-                    .map(|frame| (frame, request))
+                let pending = renderer.submit(&request, &cancel);
+                (pending, renderer.backend())
             }
         });
-        let task = cx.spawn(async move |this, cx| {
-            let rendered = work.await;
-            this.update(cx, |this, cx| this.finished(rendered, revision, cx))
+        // Detached: a superseded frame is stopped by its `Cancel`, and one
+        // that outlives the viewport finds no entity to update.
+        cx.spawn(async move |this, cx| {
+            let (pending, backend) = submit.await;
+            let submitted = pending.is_some();
+            this.update(cx, |this, cx| this.submitted(backend, submitted, cx))
                 .ok();
-        });
+            let Some(pending) = pending else {
+                return;
+            };
+            let frame = cx
+                .background_executor()
+                .spawn(async move { pending.wait() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.finished(frame, request, revision, sequence, cx)
+            })
+            .ok();
+        })
+        .detach();
         self.job = Some(Job {
             cancel,
             full: stride == 1,
-            _task: task,
         });
+    }
+
+    /// The renderer is free: the next frame may be submitted while this one
+    /// is read back.
+    fn submitted(&mut self, backend: RenderBackend, submitted: bool, cx: &mut Context<Self>) {
+        self.job = None;
+        self.reading += usize::from(submitted);
+        if self.backend.as_ref() != Some(&backend) {
+            self.backend = Some(backend.clone());
+            cx.emit(ViewportEvent::BackendChanged(backend));
+            cx.notify();
+        }
+        self.resume(cx);
     }
 
     fn finished(
         &mut self,
-        rendered: Option<(Frame, RenderRequest)>,
+        frame: Option<Frame>,
+        request: RenderRequest,
         revision: u64,
+        sequence: u64,
         cx: &mut Context<Self>,
     ) {
-        self.job = None;
-        if let Some((frame, request)) = rendered {
-            self.present(frame, request, cx);
+        self.reading -= 1;
+        let current = self.revision == revision && self.job.is_none();
+        match frame {
+            Some(frame) => self.present(frame, request, sequence, cx),
+            // Lost on the way back, not superseded: the renderer has moved
+            // to the CPU if the GPU is gone, so draw it again.
+            None if current => return self.start(request.stride == 1, cx),
+            None => {}
         }
-        if self.revision != revision {
-            self.start(false, cx);
-        } else if self
-            .shown
-            .as_ref()
-            .is_some_and(|shown| shown.stats.stride > 1)
+        self.resume(cx);
+        if current
+            && self.job.is_none()
+            && self.reading == 0
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.stats.stride > 1)
         {
             self.refine = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REFINE_DELAY).await;
                 this.update(cx, |this, cx| {
-                    if this.job.is_none() {
+                    if this.job.is_none() && this.reading < IN_FLIGHT {
                         this.start(true, cx);
                     }
                 })
@@ -414,7 +495,20 @@ impl Viewport3d {
         }
     }
 
-    fn present(&mut self, frame: Frame, request: RenderRequest, cx: &mut Context<Self>) {
+    fn present(
+        &mut self,
+        frame: Frame,
+        request: RenderRequest,
+        sequence: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.sequence > sequence)
+        {
+            return;
+        }
         let Some(pixels) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
             return;
         };
@@ -422,6 +516,7 @@ impl Viewport3d {
         let replaced = self.shown.replace(Shown {
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             picks: frame.picks,
+            sequence,
             camera: request.camera,
             scene: request.scene,
             stats: frame.stats,
@@ -433,6 +528,8 @@ impl Viewport3d {
                 self.retired.push(replaced.image);
             }
         }
+        // The replaced frame may have held the last scene using some data.
+        crate::gpu::evict();
         cx.emit(ViewportEvent::FramePresented(frame.stats));
         cx.notify();
     }
@@ -503,6 +600,7 @@ impl Viewport3d {
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
+        self.pointer = hovered.then_some(at);
         let Some(drag) = &mut self.drag else {
             let hover = if hovered { self.pick(at) } else { None };
             if hover != self.hover {
@@ -540,6 +638,7 @@ impl Viewport3d {
 
     fn scroll(&mut self, event: &ScrollEvent, at: Vec2, cx: &mut Context<Self>) {
         let lines = f32::from(event.delta.pixel_delta(px(WHEEL_LINE)).y) / WHEEL_LINE;
+        self.pointer = Some(at);
         let size = self.extent.map_or(Vec2::ONE, |extent| extent.logical);
         let anchor = self.anchor(at, size);
         self.move_camera(cx, |camera, _| camera.zoom(ZOOM_STEP.powf(lines), anchor));
@@ -715,6 +814,12 @@ impl ParentElement for ViewportPane {
 impl RenderOnce for ViewportPane {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let view = self.view.read(cx);
+        let badge = match view.backend() {
+            Some(RenderBackend::Cpu(reason)) if view.options.backend_badge => {
+                Some(overlay::cpu_badge(*reason))
+            }
+            _ => None,
+        };
         let anchored: Vec<_> = self
             .anchored
             .into_iter()
@@ -727,6 +832,7 @@ impl RenderOnce for ViewportPane {
             .relative()
             .size_full()
             .child(self.view)
+            .children(badge)
             .children(anchored)
             .children(self.children)
     }
@@ -827,6 +933,44 @@ mod tests {
             .filter(|event| presented(event))
             .count();
         assert_eq!(frames, 6, "one frame per move");
+    }
+
+    #[gpui::test]
+    fn no_frame_starts_while_two_are_on_their_way_back(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        for (reading, starts) in [(0, true), (1, true), (IN_FLIGHT, false)] {
+            let started = view.update(cx, |view, cx| {
+                view.reading += reading;
+                view.move_camera(cx, |camera, _| camera.orbit(Vec2::splat(0.1)));
+                let started = view.job.is_some();
+                view.reading -= reading;
+                view.resume(cx);
+                started
+            });
+            assert_eq!(started, starts, "with {reading} in flight");
+            settle(cx);
+            let caught_up = view.read_with(cx, |view, _| view.requested == view.revision);
+            assert!(caught_up, "a held frame starts once one comes back");
+        }
+    }
+
+    #[gpui::test]
+    fn a_replaced_cloud_leaves_the_gpu(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        let old = view.read_with(cx, |view, _| match &view.scene().layers()[0].content {
+            crate::scene::Content::Points { cloud, .. } => Arc::downgrade(cloud.shared_positions()),
+            crate::scene::Content::Lines { .. } => unreachable!("the plate is points"),
+        });
+        // The weak handle keeps the address from being reused by new data.
+        let key = old.as_ptr().cast::<u8>() as usize;
+        let on_gpu = view.read_with(cx, |view, _| {
+            matches!(view.backend(), Some(RenderBackend::Gpu { .. }))
+        });
+        assert_eq!(crate::gpu::cached(key), on_gpu, "uploaded while shown");
+        view.update(cx, |view, cx| view.set_scene(plate(), cx));
+        settle(cx);
+        assert_eq!(old.strong_count(), 0, "nothing holds the old cloud");
+        assert!(!crate::gpu::cached(key), "its upload is evicted");
     }
 
     #[gpui::test]

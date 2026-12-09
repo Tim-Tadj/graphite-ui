@@ -1,9 +1,10 @@
-//! Prints frame times for large clouds. Run it optimised:
+//! Prints frame and readback times for large clouds on each backend; the GPU
+//! is skipped without a hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
 use graphite_ui_3d::glam::{Vec2, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, EyeDome, Layer, Pacer, PointCloud, PointColor, PointStyle, Ramp, RenderRequest,
-    RenderSettings, Renderer, Scene, SoftwareRenderer,
+    Camera, Cancel, EyeDome, FrameStats, Layer, Pacer, PointCloud, PointColor, PointStyle, Ramp,
+    RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer, WgpuRenderer,
 };
 use std::sync::Arc;
 
@@ -25,61 +26,79 @@ fn terrain(points: usize) -> PointCloud {
     PointCloud::new(positions)
 }
 
+/// The fastest frame is the one other work on the machine disturbed least.
+fn summary(stats: &[FrameStats], time: impl Fn(&FrameStats) -> f32) -> String {
+    let mut times: Vec<f32> = stats.iter().map(time).collect();
+    times.sort_by(f32::total_cmp);
+    format!("{:.1} ms (median {:.1})", times[0], times[times.len() / 2])
+}
+
 #[test]
 #[ignore = "a measurement, not a check"]
 fn frame_times() {
-    for points in [1_000_000, 10_000_000] {
-        let color = PointColor::Height {
-            ramp: Ramp::Viridis,
-            range: None,
-        };
-        let style = PointStyle { color, size: 2. };
-        let scene = Arc::new(Scene::new().with(Layer::points("scan", terrain(points), style)));
-        let mut camera = Camera::default();
-        camera.fit(scene.bounds(), Vec2::new(SIZE.0 as f32, SIZE.1 as f32));
-        let mut renderer = SoftwareRenderer::default();
-        let mut pacer = Pacer::default();
-        let mut frame = |stride: usize, yaw: f32| {
-            let request = RenderRequest {
-                scene: scene.clone(),
-                camera: Camera { yaw, ..camera },
-                width: SIZE.0,
-                height: SIZE.1,
-                scale: 1.,
-                stride,
-                settings: RenderSettings {
-                    background: [247, 248, 250],
-                    eye_dome: Some(EyeDome::default()),
-                },
+    let gpu = WgpuRenderer::new()
+        .inspect_err(|reason| println!("GPU skipped: {}", reason.describe()))
+        .ok();
+    let renderers: Vec<(&str, Box<dyn Renderer>)> = [
+        Some((
+            "cpu",
+            Box::new(SoftwareRenderer::default()) as Box<dyn Renderer>,
+        )),
+        gpu.map(|gpu| ("gpu", Box::new(gpu) as Box<dyn Renderer>)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (name, mut renderer) in renderers {
+        for points in [1_000_000, 10_000_000] {
+            let color = PointColor::Height {
+                ramp: Ramp::Viridis,
+                range: None,
             };
-            let frame = renderer.render(&request, &Cancel::default()).unwrap();
-            renderer.recycle(frame.picks);
-            frame.stats
-        };
-        // The fastest frame is the one other work on the machine disturbed least.
-        let summary = |mut times: Vec<f32>| {
-            times.sort_by(f32::total_cmp);
-            format!("{:.1} ms (median {:.1})", times[0], times[times.len() / 2])
-        };
-        let turn = |step: usize| camera.yaw + step as f32 * 0.02;
-        let full = summary(
-            (0..FRAMES)
-                .map(|step| frame(1, turn(step)).total_ms)
-                .collect(),
-        );
-        let mut stride = 1;
-        let moving: Vec<f32> = (0..FRAMES * 2)
-            .map(|step| {
-                stride = pacer.stride(points, BUDGET_MS);
-                let stats = frame(stride, turn(step));
-                pacer.record(&stats);
-                stats.total_ms
-            })
-            .collect();
-        let interactive = summary(moving[FRAMES..].to_vec());
-        println!(
-            "{points:>10} points at {}x{}: full frame {full},              interactive frame {interactive} at stride {stride}",
-            SIZE.0, SIZE.1
-        );
+            let style = PointStyle { color, size: 2. };
+            let scene = Arc::new(Scene::new().with(Layer::points("scan", terrain(points), style)));
+            let mut camera = Camera::default();
+            camera.fit(scene.bounds(), Vec2::new(SIZE.0 as f32, SIZE.1 as f32));
+            let mut pacer = Pacer::default();
+            let mut frame = |stride: usize, yaw: f32| {
+                let request = RenderRequest {
+                    scene: scene.clone(),
+                    camera: Camera { yaw, ..camera },
+                    width: SIZE.0,
+                    height: SIZE.1,
+                    scale: 1.,
+                    stride,
+                    settings: RenderSettings {
+                        background: [247, 248, 250],
+                        eye_dome: Some(EyeDome::default()),
+                    },
+                    pointer: None,
+                };
+                let frame = renderer.render(&request, &Cancel::default()).unwrap();
+                renderer.recycle(frame.picks);
+                frame.stats
+            };
+            let turn = |step: usize| camera.yaw + step as f32 * 0.02;
+            // The first frame uploads the cloud.
+            frame(1, turn(0));
+            let full: Vec<FrameStats> = (0..FRAMES).map(|step| frame(1, turn(step))).collect();
+            let mut stride = 1;
+            let moving: Vec<FrameStats> = (0..FRAMES * 2)
+                .map(|step| {
+                    stride = pacer.stride(points, BUDGET_MS);
+                    let stats = frame(stride, turn(step));
+                    pacer.record(&stats);
+                    stats
+                })
+                .collect();
+            println!(
+                "{name} {points:>10} points at {}x{}: full frame {}, readback {}; interactive frame {} at stride {stride}",
+                SIZE.0,
+                SIZE.1,
+                summary(&full, |stats| stats.total_ms),
+                summary(&full, |stats| stats.readback_ms),
+                summary(&moving[FRAMES..], |stats| stats.total_ms),
+            );
+        }
     }
 }

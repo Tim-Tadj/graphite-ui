@@ -1,45 +1,45 @@
 # graphite-ui-3d
 
 A 3D viewport for [`graphite-ui`](../graphite-ui): point clouds of millions of
-points, with lines for grids, axes and boxes, in the library's theme tokens.
+points, with lines for grids, axes and boxes, in the library's theme tokens,
+drawn with wgpu and on the CPU when no GPU can.
 Screenshot and parts: [catalogue](../../docs/components/viewport-3d.md). Licensed `MIT OR Apache-2.0`.
 
 ## Parts
 
 ```mermaid
 flowchart LR
-    host[application view] -->|scene, options| viewport
-    host --> pane[ViewportPane<br/>overlay children, world anchors]
-    pane --> viewport[Viewport3d entity<br/>camera, input, pacing, overlays]
-    viewport -->|RenderRequest| renderer[Renderer trait<br/>SoftwareRenderer]
-    renderer -->|Frame: BGRA + pick buffer| viewport
+    host[application view] -->|scene, options| pane[ViewportPane<br/>overlays, anchors, CPU badge]
+    pane --> viewport[Viewport3d<br/>camera, input, pacing]
+    viewport -->|RenderRequest| auto{GPU usable?}
+    auto -->|yes, default| gpu[WgpuRenderer<br/>DX12, Vulkan, Metal, GL]
+    auto -->|"no, or lost twice: logged, reported"| cpu[SoftwareRenderer]
+    gpu & cpu -->|Frame: BGRA image + Picks| viewport
     viewport -->|RenderImage| gpui[GPUI window]
     viewport -->|ViewportEvent| host
-    scene[Scene<br/>layers of PointCloud, LineSet] --> renderer
-    camera[Camera, Projector] --> renderer
 ```
 
-- **`Scene`** holds named layers with visibility. Geometry is behind `Arc`s, so
-  a scene clones cheaply for the render thread.
-- **`Camera`** is a Z-up orbit camera; its `Projector` maps world to pixels for
-  the renderer, picking and overlays alike.
-- **`Renderer`** draws one `RenderRequest` into a `Frame`. `SoftwareRenderer`
-  races splats into a pick buffer on every core, then shades each pixel from
-  the id it kept and applies eye-dome lighting.
-- **`Viewport3d`** keeps one render in flight on the background executor. While
-  the view changes it draws every n-th point to hold its frame budget, and
-  refines to the whole cloud once the view rests.
-- **`ViewportPane`** lays GPUI children over a viewport and pins elements to
-  world positions.
+- **`Scene`** holds named layers; geometry sits behind `Arc`s, so a scene
+  clones cheaply for the render thread. **`Camera`** is a Z-up orbit camera
+  whose `Projector` maps world to pixels for renderers, picking and overlays.
+- **`Renderer`** turns a `RenderRequest` into a `Frame`. `WgpuRenderer` draws
+  points as instanced discs and lines as stepped discs, then shades eye-dome
+  lighting in a full-screen pass; `SoftwareRenderer` does the same on every
+  core and is the reference the GPU output is tested against.
+- **`Viewport3d`** picks the GPU unless there is no adapter, only a software
+  one (WARP, llvmpipe), or the device fails again once reopened, and says why:
+  `backend()`, `ViewportEvent::BackendChanged`, a log warning and a badge.
+  `GRAPHITE_3D_RENDERER=gpu|cpu` forces either. It subsamples while the view
+  moves and refines once it rests.
 
-## Why frames are images
+## Why frames are still images
 
-GPUI on Windows draws with Direct3D 11 and exposes neither its device nor
-custom shaders; the one path for foreign pixels is an image painted into the
-scene. So a frame is rendered on the CPU, off the UI thread, wrapped in a
-`RenderImage` and painted; the frame it replaces is dropped from the atlas, or
-its texture would leak. A GPU backend fits behind `Renderer` as an offscreen
-render with readback.
+GPUI exposes no way to composite a foreign GPU texture: Windows draws with a
+private Direct3D 11 device and `paint_surface` is macOS video only. So the GPU
+renders offscreen and copies the BGRA back into a reused staging buffer,
+mapped while the next frame is submitted; the frame becomes a `RenderImage`.
+Ids stay on the GPU; each frame brings back the tile around the pointer, and
+at most two are in flight. One device and upload cache serve all viewports.
 
 ## Use
 

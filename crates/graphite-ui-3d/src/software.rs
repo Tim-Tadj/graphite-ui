@@ -1,9 +1,10 @@
 //! The CPU renderer. Threads race points and lines into the pick buffer, where
 //! the nearest write wins; a second pass turns each pixel's id into a colour
 //! and applies eye-dome lighting from the depths around it.
+use crate::backend::{CpuReason, RenderBackend};
 use crate::camera::Projector;
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, PickBuffer, RenderRequest, Renderer, Span,
+    Cancel, EyeDome, Frame, FrameStats, PickBuffer, Picks, RenderRequest, Renderer, Span, spans,
 };
 use crate::scene::{Content, LineSet, NO_COLOR, PointCloud, PointColor, Ramp, Rgb};
 use glam::{Vec2, Vec3};
@@ -16,8 +17,8 @@ const CHUNK: usize = 1 << 14;
 const BAND: usize = 16;
 const MAX_SPLAT: i32 = 32;
 /// Subsampled frames grow their splats by the root of the stride, up to this.
-const SUBSAMPLE_GROWTH: f32 = 2.5;
-const RAMP_STEPS: usize = 256;
+pub(crate) const SUBSAMPLE_GROWTH: f32 = 2.5;
+pub(crate) const RAMP_STEPS: usize = 256;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -30,7 +31,7 @@ const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (-0.7, -0.7),
 ];
 
-type Bgr = [u8; 3];
+pub(crate) type Bgr = [u8; 3];
 
 fn bgr([r, g, b]: Rgb) -> Bgr {
     [b, g, r]
@@ -133,15 +134,15 @@ impl Drop for Crew {
 
 /// The pixels a point or a step along a line covers: a disc as one column
 /// span per row, relative to the pixel its centre falls in.
-struct Splat {
+pub(crate) struct Splat {
     rows: Vec<(i32, i32, i32)>,
     /// Even diameters centre on a pixel corner rather than a pixel.
     nudge: f32,
-    reach: f32,
+    pub(crate) reach: f32,
 }
 
 impl Splat {
-    fn new(diameter: f32) -> Self {
+    pub(crate) fn new(diameter: f32) -> Self {
         let size = (diameter.round() as i32).clamp(1, MAX_SPLAT);
         let (half, lead) = (size as f32 * 0.5, size / 2);
         let rows = (0..size).map(|row| {
@@ -195,12 +196,12 @@ struct LineJob<'a> {
     splat: Splat,
 }
 
-enum Values<'a> {
+pub(crate) enum Values<'a> {
     Height(&'a [Vec3]),
     Field(&'a [f32]),
 }
 
-enum Paint<'a> {
+pub(crate) enum Paint<'a> {
     Flat(Bgr),
     Each(&'a [Rgb]),
     Ramp {
@@ -212,7 +213,7 @@ enum Paint<'a> {
 }
 
 impl<'a> Paint<'a> {
-    fn points(cloud: &'a PointCloud, color: &PointColor, height: [f32; 2]) -> Self {
+    pub(crate) fn points(cloud: &'a PointCloud, color: &PointColor, height: [f32; 2]) -> Self {
         let mapped = |values, ramp: Ramp, [low, high]: [f32; 2]| {
             let step = |step| bgr(ramp.color(step as f32 / (RAMP_STEPS - 1) as f32));
             Self::Ramp {
@@ -277,18 +278,23 @@ fn fast_log2(value: f32) -> f32 {
     exponent + mantissa + 0.346_607 * mantissa * (1. - mantissa)
 }
 
-struct Dome {
-    offsets: [(i32, i32); 8],
-    gain: f32,
+pub(crate) struct Dome {
+    pub(crate) offsets: [(i32, i32); 8],
+    pub(crate) gain: f32,
     /// Ids below this are points. Lines get the ids above, and neither take
     /// shade nor cast it.
     lit_below: u32,
     /// An orthographic view compares depths directly, at this scale.
-    linear: Option<f32>,
+    pub(crate) linear: Option<f32>,
 }
 
 impl Dome {
-    fn new(settings: EyeDome, scale: f32, projector: &Projector, lit_below: u32) -> Self {
+    pub(crate) fn new(
+        settings: EyeDome,
+        scale: f32,
+        projector: &Projector,
+        lit_below: u32,
+    ) -> Self {
         let radius = (settings.radius * scale).max(1.);
         Self {
             offsets: DOME_NEIGHBOURS
@@ -353,24 +359,8 @@ impl<'a> Pass<'a> {
         let height_range = [height_range.min.z, height_range.max.z];
 
         let (mut points, mut lines, mut shaders) = (Vec::new(), Vec::new(), Vec::new());
-        let mut layers: Vec<_> = scene.layers().iter().enumerate().collect();
-        layers.sort_by_key(|(_, layer)| matches!(layer.content, Content::Lines { .. }));
-        let (mut base, mut lit_below) = (0_u32, 0_u32);
-        for (layer, shown) in layers {
-            let Some(end) = u32::try_from(shown.len())
-                .ok()
-                .and_then(|len| base.checked_add(len))
-                .filter(|end| shown.visible && *end > base)
-            else {
-                continue;
-            };
-            let span = Span {
-                layer,
-                base,
-                len: end - base,
-                pickable: !shown.reference,
-            };
-            base = end;
+        let (layers, lit_below) = spans(scene);
+        for (span, shown) in layers {
             let paint = match &shown.content {
                 Content::Points { cloud, style } => {
                     points.push(PointJob {
@@ -378,7 +368,6 @@ impl<'a> Pass<'a> {
                         base: span.base,
                         splat: Splat::new(style.size * request.scale * growth),
                     });
-                    lit_below = end;
                     Paint::points(cloud, &style.color, height_range)
                 }
                 Content::Lines { lines: set, style } => {
@@ -533,11 +522,27 @@ fn clip_to_frame(from: Vec2, to: Vec2, size: Vec2, margin: f32) -> Option<(f32, 
     (enter <= leave).then_some((enter, leave))
 }
 
-fn draw_lines(job: &LineJob, projector: &Projector, picks: &PickBuffer) {
-    let size = Vec2::new(picks.width() as f32, picks.height() as f32);
-    let near = projector.near() * 1.001;
-    for (index, [a, b]) in job.lines.segments().iter().enumerate() {
-        let (depth_a, depth_b) = (projector.depth(*a), projector.depth(*b));
+/// A segment as drawn: projected, pulled in front of the near plane and
+/// clipped to the frame grown by `margin`, with depths that interpolate
+/// linearly along the screen.
+pub(crate) struct ScreenSegment {
+    pub(crate) from: Vec2,
+    pub(crate) to: Vec2,
+    pub(crate) depths: [f32; 2],
+}
+
+impl ScreenSegment {
+    pub(crate) fn new(
+        [a, b]: [Vec3; 2],
+        projector: &Projector,
+        size: Vec2,
+        margin: f32,
+    ) -> Option<Self> {
+        let near = projector.near() * 1.001;
+        let (depth_a, depth_b) = (projector.depth(a), projector.depth(b));
+        if depth_a < near && depth_b < near {
+            return None;
+        }
         let pull = |from: Vec3, to: Vec3, depth: f32, other: f32| {
             if depth < near {
                 from + (to - from) * ((near - depth) / (other - depth))
@@ -545,40 +550,43 @@ fn draw_lines(job: &LineJob, projector: &Projector, picks: &PickBuffer) {
                 from
             }
         };
-        if depth_a < near && depth_b < near {
-            continue;
-        }
-        let ends = (
-            projector.project(pull(*a, *b, depth_a, depth_b)),
-            projector.project(pull(*b, *a, depth_b, depth_a)),
-        );
-        let (Some(from), Some(to)) = ends else {
-            continue;
-        };
+        let from = projector.project(pull(a, b, depth_a, depth_b))?;
+        let to = projector.project(pull(b, a, depth_b, depth_a))?;
         let (start, end) = (Vec2::new(from.x, from.y), Vec2::new(to.x, to.y));
-        let Some((enter, leave)) = clip_to_frame(start, end, size, job.splat.reach) else {
+        let (enter, leave) = clip_to_frame(start, end, size, margin)?;
+        let (near_end, far_end) = (Self::warp(projector, from.z), Self::warp(projector, to.z));
+        let depth = |along: f32| near_end + (far_end - near_end) * along;
+        Some(Self {
+            from: start + (end - start) * enter,
+            to: start + (end - start) * leave,
+            depths: [depth(enter), depth(leave)],
+        })
+    }
+
+    /// Depth is linear along the screen in an orthographic view; its
+    /// reciprocal is in perspective. The warp is its own inverse.
+    pub(crate) fn warp(projector: &Projector, depth: f32) -> f32 {
+        if projector.is_perspective() {
+            depth.recip()
+        } else {
+            depth
+        }
+    }
+}
+
+fn draw_lines(job: &LineJob, projector: &Projector, picks: &PickBuffer) {
+    let size = Vec2::new(picks.width() as f32, picks.height() as f32);
+    for (index, segment) in job.lines.segments().iter().enumerate() {
+        let Some(line) = ScreenSegment::new(*segment, projector, size, job.splat.reach) else {
             continue;
         };
-        // Depth is linear along the screen in an orthographic view; its
-        // reciprocal is in perspective.
-        let warp = |depth: f32| {
-            if projector.is_perspective() {
-                depth.recip()
-            } else {
-                depth
-            }
-        };
-        let (depth_from, depth_to) = (warp(from.z), warp(to.z));
-        let steps = ((end - start) * (leave - enter))
-            .abs()
-            .max_element()
-            .ceil()
-            .max(1.);
+        let steps = (line.to - line.from).abs().max_element().ceil().max(1.);
         let id = job.base + index as u32;
+        let [near, far] = line.depths;
         for step in 0..=steps as usize {
-            let along = enter + (leave - enter) * (step as f32 / steps);
-            let at = start + (end - start) * along;
-            let depth = warp(depth_from + (depth_to - depth_from) * along);
+            let along = step as f32 / steps;
+            let at = line.from + (line.to - line.from) * along;
+            let depth = ScreenSegment::warp(projector, near + (far - near) * along);
             job.splat
                 .stamp(picks, at.x, at.y, PickBuffer::key(depth, id));
         }
@@ -642,19 +650,26 @@ impl Renderer for SoftwareRenderer {
                 .bgra
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner),
-            picks: job.picks,
+            picks: Box::new(job.picks),
             stats: FrameStats {
                 points: request.scene.point_count(),
                 drawn: job.drawn.into_inner(),
                 stride: request.stride.max(1),
                 points_ms: job.points_ms.into_inner().unwrap_or_default(),
                 total_ms: elapsed_ms(started),
+                readback_ms: 0.,
             },
         })
     }
 
-    fn recycle(&mut self, picks: PickBuffer) {
-        self.spare = picks;
+    fn recycle(&mut self, picks: Box<dyn Picks>) {
+        if let Ok(picks) = (picks as Box<dyn std::any::Any>).downcast::<PickBuffer>() {
+            self.spare = *picks;
+        }
+    }
+
+    fn backend(&self) -> RenderBackend {
+        RenderBackend::Cpu(CpuReason::Forced)
     }
 }
 
@@ -692,6 +707,7 @@ mod tests {
                 background: BACKGROUND,
                 eye_dome,
             },
+            pointer: None,
         };
         SoftwareRenderer::with_threads(3)
             .render(&request, &Cancel::default())
@@ -858,6 +874,7 @@ mod tests {
                 background: BACKGROUND,
                 eye_dome: None,
             },
+            pointer: None,
         };
         let cancel = Cancel::default();
         cancel.cancel();

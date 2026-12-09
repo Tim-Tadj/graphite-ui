@@ -7,12 +7,16 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "3D viewport for graphite-ui: CPU-rendered point clouds and lines presented as GPUI images"
+description = "3D viewport for graphite-ui: point clouds and lines rendered with wgpu, or on the CPU as a fallback, and presented as GPUI images"
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 graphite-ui.workspace = true
 image.workspace = true
+log.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
 
 [dev-dependencies]
 gpui-pre = { workspace = true, features = ["test-support"] }

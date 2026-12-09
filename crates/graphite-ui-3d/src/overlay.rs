@@ -1,14 +1,19 @@
 //! The viewport's own overlays, in the library's tokens: an orientation
-//! gizmo, a colour-ramp legend and a line of frame statistics.
+//! gizmo, a colour-ramp legend, a line of frame statistics and a badge while
+//! frames are drawn on the CPU.
+use crate::backend::CpuReason;
 use crate::camera::Camera;
 use crate::render::FrameStats;
 use crate::scene::Legend;
 use glam::Vec3;
+use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
-    Div, Hsla, ParentElement, PathBuilder, Rgba, Styled, canvas, div, point, px,
+    Div, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Rgba,
+    StatefulInteractiveElement, Styled, canvas, div, point, px,
 };
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, palette};
+use graphite_ui::{Badge, Tone};
 
 const GIZMO: f32 = 72.;
 const GIZMO_ARM: f32 = 23.;
@@ -122,6 +127,17 @@ fn short(value: f32) -> String {
     format!("{value:.digits$}")
 }
 
+pub(crate) fn cpu_badge(reason: CpuReason) -> impl IntoElement {
+    let tip = format!("Drawn on the CPU: {}.", reason.describe());
+    div()
+        .id("viewport-backend")
+        .absolute()
+        .top(px(theme::S8))
+        .left(px(theme::S8))
+        .child(Badge::new("CPU rendering", Tone::Warning).dot())
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
 pub(crate) fn legend(legend: &Legend) -> Div {
     let steps = (0..LEGEND_STEPS).map(|step| {
         let [r, g, b] = legend.ramp.color(step as f32 / (LEGEND_STEPS - 1) as f32);
@@ -220,6 +236,7 @@ mod tests {
             stride: 6,
             points_ms: 4.,
             total_ms: 11.42,
+            readback_ms: 0.,
         };
         assert_eq!(
             stats_line(&frame),

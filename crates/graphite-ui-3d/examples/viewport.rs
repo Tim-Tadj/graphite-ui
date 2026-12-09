@@ -406,6 +406,7 @@ impl Inspector {
                 });
             }
             ViewportEvent::FramePresented(_) => {}
+            ViewportEvent::BackendChanged(backend) => println!("renderer: {backend}"),
         }
         cx.notify();
     }
@@ -490,6 +491,8 @@ impl Inspector {
 
     fn display_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let options = *self.viewport.read(cx).options();
+        let renderer = (self.viewport.read(cx).backend())
+            .map_or_else(|| "Starting".to_string(), ToString::to_string);
         let camera = *self.viewport.read(cx).camera();
         let coloring = COLORINGS
             .iter()
@@ -601,6 +604,7 @@ impl Inspector {
                     ),
             )
             .child(graphite_ui::divider())
+            .child(row("Renderer").child(text::small(renderer)))
             .child(
                 row("Picked point").child(point_readout(self.picked, viewport.read(cx).scene())),
             );

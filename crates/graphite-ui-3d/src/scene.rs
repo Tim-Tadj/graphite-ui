@@ -153,6 +153,13 @@ impl PointCloud {
     pub fn colors(&self) -> Option<&[Rgb]> {
         self.colors.as_deref()
     }
+    /// The shared data, which identifies it in a GPU upload cache.
+    pub(crate) fn shared_positions(&self) -> &Arc<[Vec3]> {
+        &self.positions
+    }
+    pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
+        self.colors.as_ref()
+    }
     pub fn scalars(&self) -> &[ScalarField] {
         &self.scalars
     }
@@ -282,6 +289,12 @@ impl LineSet {
     }
     pub fn colors(&self) -> Option<&[Rgb]> {
         self.colors.as_deref()
+    }
+    pub(crate) fn shared_segments(&self) -> &Arc<[[Vec3; 2]]> {
+        &self.segments
+    }
+    pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
+        self.colors.as_ref()
     }
     pub fn bounds(&self) -> Aabb {
         self.bounds

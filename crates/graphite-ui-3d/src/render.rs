@@ -1,7 +1,10 @@
 //! The seam between a viewport and whatever draws its frames: the request, the
-//! frame that comes back, the pick buffer and the pacing of subsampled frames.
+//! frame that comes back, picking and the pacing of subsampled frames.
+use crate::backend::RenderBackend;
 use crate::camera::Camera;
-use crate::scene::{Rgb, Scene};
+use crate::scene::{Content, Layer, Rgb, Scene};
+use glam::Vec2;
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -44,6 +47,9 @@ pub struct RenderRequest {
     /// Draw every `stride`-th point; one draws them all.
     pub stride: usize,
     pub settings: RenderSettings,
+    /// The pointer in frame pixels: a GPU renderer copies the picks around
+    /// it back with the frame, so hovering it costs no extra wait.
+    pub pointer: Option<Vec2>,
 }
 
 /// Raised by the viewport when a newer request supersedes a render.
@@ -68,6 +74,15 @@ pub struct FrameStats {
     /// The time spent on points, which grows with how many are examined.
     pub points_ms: f32,
     pub total_ms: f32,
+    /// The part of the total spent copying pixels back from the GPU.
+    pub readback_ms: f32,
+}
+
+/// What a frame shows at a pixel, read on demand around that pixel only.
+pub trait Picks: Any + Send {
+    /// The pickable element drawn closest to `x, y` within `radius` frame
+    /// pixels; of several equally close, the nearest to the eye.
+    fn pick(&self, x: i32, y: i32, radius: i32) -> Option<Hit>;
 }
 
 pub struct Frame {
@@ -75,18 +90,48 @@ pub struct Frame {
     pub height: u32,
     /// Row-major BGRA with straight alpha, as GPUI's `RenderImage` wants.
     pub bgra: Vec<u8>,
-    pub picks: PickBuffer,
+    pub picks: Box<dyn Picks>,
     pub stats: FrameStats,
 }
 
-/// Draws frames off the UI thread. A GPU backend renders offscreen and reads
-/// the colour and pick targets back into the same [`Frame`].
+/// A frame whose drawing has been submitted and whose pixels are still on
+/// their way back, so the next frame can be submitted meanwhile.
+pub struct Pending(Box<dyn FnOnce() -> Option<Frame> + Send>);
+
+impl Pending {
+    pub fn new(finish: impl FnOnce() -> Option<Frame> + Send + 'static) -> Self {
+        Self(Box::new(finish))
+    }
+    pub fn ready(frame: Frame) -> Self {
+        Self::new(move || Some(frame))
+    }
+    /// Blocks until the frame is back; `None` if it was lost on the way.
+    pub fn wait(self) -> Option<Frame> {
+        (self.0)()
+    }
+}
+
+/// Draws frames off the UI thread. A GPU backend renders offscreen, reads
+/// the colour target back into a [`Frame`] and keeps the pick target on the
+/// GPU for [`Picks`] to read from.
 pub trait Renderer: Send + 'static {
     /// `None` when `cancel` was raised before the frame was complete.
     fn render(&mut self, request: &RenderRequest, cancel: &Cancel) -> Option<Frame>;
 
-    /// Takes back the pick buffer of a frame that is no longer shown.
-    fn recycle(&mut self, _picks: PickBuffer) {}
+    /// Starts a frame and returns before its pixels are back. The viewport
+    /// releases the renderer in between, so a backend that overrides this
+    /// draws the next frame while the last one is still being read back.
+    fn submit(&mut self, request: &RenderRequest, cancel: &Cancel) -> Option<Pending> {
+        self.render(request, cancel).map(Pending::ready)
+    }
+
+    /// Takes back the picks of a frame that is no longer shown.
+    fn recycle(&mut self, _picks: Box<dyn Picks>) {}
+
+    /// What draws the frames, for the caller to show or log.
+    fn backend(&self) -> RenderBackend {
+        RenderBackend::Custom
+    }
 }
 
 /// The ids one layer owns in a pick buffer: `base..base + len`.
@@ -96,6 +141,36 @@ pub struct Span {
     pub base: u32,
     pub len: u32,
     pub pickable: bool,
+}
+
+/// The layers a frame draws, points first, each with the ids it owns, and
+/// the first id that is not a point: lines neither take nor cast eye-dome
+/// shade.
+pub(crate) fn spans(scene: &Scene) -> (Vec<(Span, &Layer)>, u32) {
+    let mut layers: Vec<_> = scene.layers().iter().enumerate().collect();
+    layers.sort_by_key(|(_, layer)| matches!(layer.content, Content::Lines { .. }));
+    let (mut base, mut lit_below, mut spans) = (0_u32, 0_u32, Vec::new());
+    for (index, layer) in layers {
+        let Some(end) = u32::try_from(layer.len())
+            .ok()
+            .and_then(|len| base.checked_add(len))
+            .filter(|end| layer.visible && *end > base)
+        else {
+            continue;
+        };
+        let span = Span {
+            layer: index,
+            base,
+            len: end - base,
+            pickable: !layer.reference,
+        };
+        base = end;
+        if matches!(layer.content, Content::Points { .. }) {
+            lit_below = end;
+        }
+        spans.push((span, layer));
+    }
+    (spans, lit_below)
 }
 
 /// What a pixel shows: an element of a layer and its depth from the eye.
@@ -161,31 +236,46 @@ impl PickBuffer {
         let bits = ordered ^ (((!ordered as i32) >> 31) as u32 | SIGN);
         (key != EMPTY).then_some((f32::from_bits(bits), key as u32))
     }
-    pub fn span_of(&self, id: u32) -> Option<&Span> {
-        self.spans
-            .iter()
-            .find(|span| id.wrapping_sub(span.base) < span.len)
+}
+
+impl Picks for PickBuffer {
+    fn pick(&self, x: i32, y: i32, radius: i32) -> Option<Hit> {
+        let size = [self.width as i32, self.height as i32];
+        nearest(x, y, radius, size, &self.spans, |column, row| {
+            self.cell(column as usize + row as usize * self.width)
+        })
     }
-    /// The pickable element drawn closest to the pixel within `radius`; of
-    /// several equally close, the nearest to the eye.
-    pub fn pick(&self, x: i32, y: i32, radius: i32) -> Option<Hit> {
-        let columns = (x - radius).max(0)..(x + radius + 1).min(self.width as i32);
-        let rows = (y - radius).max(0)..(y + radius + 1).min(self.height as i32);
-        rows.flat_map(|row| columns.clone().map(move |column| (column, row)))
-            .filter_map(|(column, row)| {
-                let away = (column - x).pow(2) + (row - y).pow(2);
-                let (depth, id) = self.cell(column as usize + row as usize * self.width)?;
-                let span = self.span_of(id).filter(|span| span.pickable)?;
-                let hit = Hit {
-                    layer: span.layer,
-                    index: (id - span.base) as usize,
-                    depth,
-                };
-                (away <= radius * radius).then_some((away, hit))
-            })
-            .min_by(|(a, near), (b, far)| a.cmp(b).then(near.depth.total_cmp(&far.depth)))
-            .map(|(_, hit)| hit)
-    }
+}
+
+/// The pick rule shared by every backend, over cells of a `size` frame that
+/// `cell` reads as depth and id.
+pub(crate) fn nearest(
+    x: i32,
+    y: i32,
+    radius: i32,
+    [width, height]: [i32; 2],
+    spans: &[Span],
+    cell: impl Fn(i32, i32) -> Option<(f32, u32)>,
+) -> Option<Hit> {
+    let columns = (x - radius).max(0)..(x + radius + 1).min(width);
+    let rows = (y - radius).max(0)..(y + radius + 1).min(height);
+    rows.flat_map(|row| columns.clone().map(move |column| (column, row)))
+        .filter_map(|(column, row)| {
+            let away = (column - x).pow(2) + (row - y).pow(2);
+            let (depth, id) = cell(column, row)?;
+            let span = spans
+                .iter()
+                .find(|span| id.wrapping_sub(span.base) < span.len)
+                .filter(|span| span.pickable)?;
+            let hit = Hit {
+                layer: span.layer,
+                index: (id - span.base) as usize,
+                depth,
+            };
+            (away <= radius * radius).then_some((away, hit))
+        })
+        .min_by(|(a, near), (b, far)| a.cmp(b).then(near.depth.total_cmp(&far.depth)))
+        .map(|(_, hit)| hit)
 }
 
 /// Chooses how much of a cloud an interactive frame may draw, from the
@@ -271,6 +361,7 @@ mod tests {
             stride: 10,
             points_ms,
             total_ms,
+            readback_ms: 0.,
         };
         let mut pacer = Pacer::default();
         for _ in 0..40 {

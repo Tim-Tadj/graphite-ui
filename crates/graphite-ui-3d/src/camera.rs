@@ -150,15 +150,15 @@ impl Camera {
 /// view has no near plane, so its depths may be negative.
 #[derive(Clone, Copy, Debug)]
 pub struct Projector {
-    eye: Vec3,
-    right: Vec3,
-    up: Vec3,
-    forward: Vec3,
-    center: Vec2,
+    pub(crate) eye: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) center: Vec2,
     size: Vec2,
     /// Pixels per unit of offset: at depth one in perspective, everywhere
     /// in an orthographic view.
-    scale: f32,
+    pub(crate) scale: f32,
     perspective: bool,
     near: f32,
     distance: f32,
