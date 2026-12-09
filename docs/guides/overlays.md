@@ -18,6 +18,7 @@ Menus and the palette are in [app chrome](app-chrome.md). Examples:
 | A few controls or a note on one button | `popover` |
 | Something happened; nothing to decide | `notify` |
 | A notice with a title, actions or progress | `Toast`, `toast_job` |
+| A job with progress, cancel and retry, in the status bar | `TaskSpec`, `task_status` |
 | A message that belongs to a place on the page | `Banner`, see [feedback-layout](feedback-layout.md) |
 
 ## Dialogs
@@ -105,3 +106,15 @@ Dismissed toasts are kept as `ToastRecord`s in the window's `ToastLayer`.
 title bar or status bar. Placement, limits and timeouts are one `ToastSettings`
 value: set the `placement` (`ToastPlacement`), `max_visible`, insets, `short`
 and `long` durations, then call `.set(cx)`.
+
+## Tasks
+
+```rust
+TaskSpec::new("export", "Exporting sheets").cancellable(true).run(
+    |progress, _, cx| cx.spawn(async move |_| { progress.set(0.4); Ok(10) }),
+    |n| format!("{n} sheets exported").into(), window, cx);
+```
+
+A `TaskSpec` job joins the app-wide list on your executor, with start and finish toasts, Retry
+on failure and a history entry. `task_status(cx)` in a status bar shows the count, progress and
+a popover of jobs. `TaskSettings` governs the OS notification when a job ends unfocused.

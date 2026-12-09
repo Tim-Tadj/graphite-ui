@@ -1,10 +1,8 @@
 //! Every control that a gallery page or overlay draws has a role, and an
 //! operable one a name, read from Kit's element snapshots.
 use super::*;
-use gpui_base::test_support::{ElementSnapshot, snapshots};
-use gpui_kit::base::Root;
-use gpui_kit::{ElementId, Role, TestAppContext, VisualTestContext};
-use std::cell::RefCell;
+use crate::testing::{self, ElementSnapshot};
+use gpui_kit::{ElementId, Role, TestAppContext};
 use std::time::Duration;
 
 /// Roles a person operates; each must carry a name.
@@ -115,27 +113,16 @@ fn gap(element: &ElementSnapshot) -> Option<&'static str> {
 /// Draws each page, then each overlay on its page, and lists every control
 /// without a role or a name.
 fn audit(cx: &mut TestAppContext, runs: &[(usize, Option<&str>)]) -> Vec<String> {
-    cx.update(crate::init);
     let mut found = Vec::new();
     for &(tab, overlay) in runs {
-        let shown = Rc::new(RefCell::new(None));
-        let slot = shown.clone();
-        let window = cx.add_window(move |window, cx| {
-            let page = cx.new(|cx| GalleryPage::new(tab, window, cx));
-            *slot.borrow_mut() = Some(page.clone());
-            Root::new(page, window, cx)
-        });
-        let window = &mut VisualTestContext::from_window(window.into(), cx);
-        let page = shown.take().expect("the page is built with its window");
-        window.run_until_parked();
+        let mut window =
+            testing::open_view(cx, move |window, cx| GalleryPage::new(tab, window, cx));
         if let Some(name) = overlay {
-            window.update(|window, cx| page.update(cx, |page, cx| page.open(name, window, cx)));
-            window.run_until_parked();
-            window.executor().advance_clock(Duration::from_secs(1));
-            window.run_until_parked();
+            window.update_view(|page, window, cx| page.open(name, window, cx));
+            window.advance(Duration::from_secs(1));
         }
         let shown = overlay.map_or_else(|| format!("page {tab}"), |name| format!("overlay {name}"));
-        for element in window.update(|window, _| snapshots(window)) {
+        for element in window.snapshots() {
             if let Some(why) = gap(&element) {
                 let role = element.role();
                 found.push(format!("{shown}: {why}: {role:?} {}", path(&element)));

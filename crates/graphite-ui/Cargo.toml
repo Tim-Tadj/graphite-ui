@@ -21,16 +21,36 @@ phosphor-fill = []
 phosphor-duotone = []
 phosphor-light = []
 phosphor-thin = []
+# The `testing` module: open views in a headless window, drive them, read
+# accessibility snapshots.
+test-support = [
+    "dep:gpui-base",
+    "dep:gpui-component",
+    "dep:gpui-pre",
+    "gpui-base/test-support",
+    "gpui-component/test-support",
+    "gpui-pre/test-support",
+]
 
 [[example]]
 name = "gallery"
 required-features = ["gallery"]
 
+[[test]]
+name = "starter"
+required-features = ["test-support"]
+
 [dependencies]
 gpui-kit.workspace = true
 image.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
+# Optional, for `test-support`: Kit's own feature does not resolve with the
+# locked `taffy`, so the pieces it would enable are listed here.
+gpui-base = { version = "=0.9.0", optional = true }
+gpui-component = { version = "=0.9.0", optional = true }
+gpui-pre = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui-base = { version = "=0.9.0", features = ["test-support"] }

@@ -272,17 +272,16 @@ impl GalleryPage {
 mod tests {
     use super::super::DOCKS;
     use super::*;
+    use crate::testing::{self, TestWindow};
     use gpui_kit::TestAppContext;
 
     /// F6 walks the regions, Ctrl+W closes a document, and a saved layout
     /// comes back with every panel.
     #[gpui_kit::test]
     fn the_shell_cycles_closes_and_reloads(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let (page, window) = cx.add_window_view(|window, cx| GalleryPage::new(DOCKS, window, cx));
-        window.run_until_parked();
-        let shell = window.update(|_, cx| page.read(cx).docks.shell.clone());
-        let region = |window: &mut gpui_kit::VisualTestContext| {
+        let mut window = testing::open_view(cx, |window, cx| GalleryPage::new(DOCKS, window, cx));
+        let shell = window.update_view(|page, _, _| page.docks.shell.clone());
+        let region = |window: &mut TestWindow<GalleryPage>| {
             window.update(|window, cx| {
                 shell
                     .read(cx)
@@ -290,7 +289,7 @@ mod tests {
                     .map(|region| region.id().to_string())
             })
         };
-        let panels = |window: &mut gpui_kit::VisualTestContext| {
+        let panels = |window: &mut TestWindow<GalleryPage>| {
             window.update(|_, cx| {
                 let json = serde_json::to_string(&shell.read(cx).dump(cx)).unwrap();
                 json.matches("GraphitePanel").count()
@@ -308,17 +307,17 @@ mod tests {
         ];
         // Nothing has focus yet, so the first F6 has no key context to reach.
         window.update(|window, cx| Commands::run("view.next_region", window, cx));
-        assert_eq!(region(window).as_deref(), Some("menu"));
+        assert_eq!(region(&mut window).as_deref(), Some("menu"));
         for (keys, want) in steps.into_iter().skip(1) {
-            window.simulate_keystrokes(keys);
-            assert_eq!(region(window).as_deref(), Some(want), "after {keys}");
+            window.press(keys);
+            assert_eq!(region(&mut window).as_deref(), Some(want), "after {keys}");
         }
-        assert_eq!(panels(window), DOCUMENTS.len() + 3);
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 3);
         window.update(|window, cx| reload(&shell, window, cx));
-        window.run_until_parked();
-        assert_eq!(panels(window), DOCUMENTS.len() + 3);
+        window.settle();
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 3);
         window.update(|window, cx| Commands::run("window.close_document", window, cx));
-        window.run_until_parked();
-        assert_eq!(panels(window), DOCUMENTS.len() + 2);
+        window.settle();
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 2);
     }
 }

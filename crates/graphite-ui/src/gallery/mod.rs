@@ -5,6 +5,7 @@ mod chrome;
 mod controls;
 mod docks;
 mod facts;
+mod forms;
 mod frame;
 mod icons;
 mod inputs;
@@ -20,6 +21,7 @@ mod status;
 mod steps;
 mod surfaces;
 mod tables;
+mod tasks;
 mod trees;
 
 #[cfg(test)]
@@ -117,7 +119,7 @@ const PANES: usize = 19;
 const PLATFORM: usize = 20;
 const PAGES: usize = 21;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 22] = [
+pub const OVERLAYS: [(&str, usize); 23] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -128,6 +130,7 @@ pub const OVERLAYS: [(&str, usize); 22] = [
     ("wizard", 3),
     ("tool-window", 3),
     ("notification-center", 3),
+    ("tasks", 3),
     ("dialog-nested", 3),
     ("menu", MENUS),
     ("context-menu", MENUS),
@@ -178,6 +181,7 @@ pub struct GalleryPage {
     trees: trees::Trees,
     menus: menus::Menus,
     inputs: inputs::Inputs,
+    forms: forms::Forms,
     steps: steps::Steps,
     picks: picks::Picks,
     chrome: chrome::Chrome,
@@ -185,6 +189,7 @@ pub struct GalleryPage {
     docks: docks::Docks,
     panes: panes::Panes,
     platform: platform::Platform,
+    task_status: Entity<ui::TaskStatus>,
 }
 
 fn navigation(
@@ -274,6 +279,7 @@ impl GalleryPage {
             trees,
             menus: menus::Menus::new(window, cx),
             inputs: inputs::Inputs::new(window, cx),
+            forms: forms::Forms::new(window, cx),
             steps: steps::Steps::default(),
             picks: picks::Picks::new(window, cx),
             chrome: chrome::Chrome::new(window, cx),
@@ -281,6 +287,7 @@ impl GalleryPage {
             docks: docks::Docks::new(window, cx),
             panes: panes::Panes::new(cx),
             platform: platform::Platform::new(window, cx),
+            task_status: ui::task_status(cx),
         }
     }
 
@@ -313,6 +320,10 @@ impl GalleryPage {
             "wizard" => overlays::sample_wizard,
             "tool-window" => overlays::sample_tool_window,
             "notification-center" => overlays::sample_notification_center,
+            "tasks" => {
+                tasks::sample_tasks(window, cx);
+                return self.opening.set(Some("tasks"));
+            }
             "dialog-nested" => |window, cx| {
                 overlays::sample_dialog(window, cx);
                 overlays::sample_danger(window, cx);
@@ -448,7 +459,7 @@ impl Render for GalleryPage {
         let content = match self.tab {
             0 => columns(self.controls(cx), window),
             1 => columns(self.status(), window),
-            2 => columns(self.layout(window), window),
+            2 => columns(self.layout(window, cx), window),
             3 => columns(self.overlays(window, cx), window),
             LISTS => columns(self.lists(window, cx), window),
             TABLES => self.tables(window, cx),

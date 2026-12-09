@@ -21,11 +21,12 @@ param(
     # Pages whose samples need more room than that, by image name.
     [hashtable]$PageSizes = @{
         'controls'                 = '1280x1020'
-        'forms-and-layout'         = '1280x1000'
+        'forms-and-layout'         = '1280x1400'
         'numbers-choices-and-text' = '1280x1000'
         'trees'                    = '1600x960'
         'panes-and-sidebars'       = '1280x1400'
         'files-and-clipboard'      = '1280x1040'
+        'application-chrome'       = '1280x1120'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,

@@ -1,14 +1,14 @@
 //! Forms, typography, panels, bands and the split.
-use super::{FIELD_WIDTH, GalleryPage, SAMPLE_HEIGHT, sample};
+use super::{FIELD_WIDTH, GalleryPage, SAMPLE_HEIGHT, forms, sample};
 use crate::theme;
 use crate::{
     self as ui, ActionBar, Button, FormRow, FormSection, Glyph, IconButton, PageBar, PanelHeader,
     PathField, Segmented, SplitSizes, StatusBar, TextExt, Tone, text,
 };
-use gpui_kit::{AnyElement, Axis, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{AnyElement, App, Axis, IntoElement, ParentElement, Styled, Window, div, px};
 
 impl GalleryPage {
-    pub(super) fn layout(&self, window: &Window) -> (Vec<AnyElement>, Vec<AnyElement>) {
+    pub(super) fn layout(&self, window: &Window, cx: &App) -> (Vec<AnyElement>, Vec<AnyElement>) {
         let compact = ui::is_compact(window);
         let form = FormSection::new("Form section")
             .description(
@@ -176,11 +176,16 @@ impl GalleryPage {
             },
         ));
         (
-            vec![form.into_any_element(), sample("Typography", typography)],
+            vec![
+                form.into_any_element(),
+                self.forms.model(compact, cx),
+                sample("Typography", typography),
+            ],
             vec![
                 panel.into_any_element(),
                 bands.into_any_element(),
                 split.into_any_element(),
+                forms::Forms::loads(),
             ],
         )
     }

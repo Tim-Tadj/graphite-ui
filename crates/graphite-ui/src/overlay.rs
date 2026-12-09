@@ -2,6 +2,7 @@
 //! popovers on its popover, toasts and tool windows on Graphite root layers,
 //! and the code editor field.
 mod message;
+mod tasks;
 mod toast;
 mod tool_window;
 
@@ -9,9 +10,13 @@ pub use message::{
     ButtonOrder, MessageBox, MessageResult, MessageView, Wizard, WizardView, alert, confirm,
     open_wizard, prompt,
 };
+pub use tasks::{
+    TaskCentre, TaskId, TaskInfo, TaskList, TaskProgress, TaskSettings, TaskSpec, TaskState,
+    TaskStatus, cancel_task, retry_task, task_centre, task_status, toast_job,
+};
 pub use toast::{
     Job, Toast, ToastLayer, ToastPlacement, ToastRecord, ToastSettings, dismiss_toast,
-    notification_button, notify, open_notification_center, toast_job, toast_layer,
+    notification_button, notify, open_notification_center, toast_layer,
 };
 pub use tool_window::{ToolWindow, ToolWindowLayer, close_tool_window, open_tool_window};
 
@@ -39,6 +44,7 @@ use std::rc::Rc;
 pub(crate) fn init(cx: &mut App) {
     Root::register_plugin(cx, ToolWindowLayer::new);
     Root::register_plugin(cx, ToastLayer::new);
+    tasks::init(cx);
 }
 
 /// The Kit puts `gap_y_2` (half a rem) between a dialog's title and body.

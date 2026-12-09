@@ -13,12 +13,15 @@ mod drop;
 mod expansion;
 mod field;
 mod form;
+mod form_model;
 #[cfg(feature = "gallery")]
 pub mod gallery;
 mod geo;
+mod history;
 mod icons;
 mod keymap;
 mod list;
+mod load;
 mod log;
 mod media;
 mod menu;
@@ -51,11 +54,14 @@ mod status;
 pub mod strings;
 mod table;
 mod tags;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod text;
 pub mod theme;
 mod title_bar;
 mod toolbar;
 mod tree;
+mod undo;
 mod virtual_list;
 
 pub use breakpoint::Breakpoint;
@@ -77,10 +83,13 @@ pub use field::{
     search_field, select, select_state, switch, text_area, text_area_state, text_field,
 };
 pub use form::{FormRow, FormSection, validated};
+pub use form_model::{Form, FormEvent, ValidateOn, Validator, bind_input};
 pub use geo::GeoGlyph;
+pub use history::HistoryList;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
 pub use keymap::{Keymap, KeymapIssue};
 pub use list::{EmptyState, List, ListRow, drag_grip, list_section, scroll_area};
+pub use load::{LoadView, Loadable};
 pub use log::LogView;
 pub use media::{
     Fit, GridEvent, Image, ImageSource, ImageViewer, ImageViewerState, Nav, ThumbnailGrid,
@@ -95,6 +104,10 @@ pub use overlay::{
     code_editor_state, confirm, dismiss_toast, notification_button, notify, open_dialog,
     open_notification_center, open_sheet, open_tool_window, open_wizard, popover, prompt,
     toast_job, toast_layer,
+};
+pub use overlay::{
+    TaskCentre, TaskId, TaskInfo, TaskList, TaskProgress, TaskSettings, TaskSpec, TaskState,
+    TaskStatus, cancel_task, retry_task, task_centre, task_status,
 };
 pub use panel::{
     ActionBar, PageBar, PanelHeader, StatusBar, is_compact, page, panel, panel_body, panel_toolbar,
@@ -129,6 +142,7 @@ pub use theme::Tone;
 pub use title_bar::{MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
+pub use undo::{Edit, UndoEvent, UndoStack};
 pub use virtual_list::{VirtualListState, VirtualRow};
 
 pub use gpui_kit;

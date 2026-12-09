@@ -22,13 +22,20 @@ flowchart TD
 
 ![Forms and layout](../images/gallery/forms-and-layout-light.png)
 
-Example: [`gallery/layout.rs`](../../crates/graphite-ui/src/gallery/layout.rs).
+Examples: [`gallery/layout.rs`](../../crates/graphite-ui/src/gallery/layout.rs) and
+[`gallery/forms.rs`](../../crates/graphite-ui/src/gallery/forms.rs); the form model is
+in the [forms guide](../guides/forms.md).
 
 | Component | For | Module |
 | --- | --- | --- |
 | `FormSection` | A titled, collapsible panel of form rows. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
 | `FormRow` | A label column with a hint beside its control, and the one error presentation; stacks when compact. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
 | `validated` | That error presentation for a field outside a form. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
+| `Form`, `FormEvent` | Values, initial values, dirty, touched and error per field, with reset and submit gating; reports changes and the values to submit. | [`form_model.rs`](../../crates/graphite-ui/src/form_model.rs) |
+| `ValidateOn` | When fields are checked: on change, on blur or on submit. | [`form_model.rs`](../../crates/graphite-ui/src/form_model.rs) |
+| `Validator` | A rule for a field: required, range, pattern, custom or custom async. | [`form_model.rs`](../../crates/graphite-ui/src/form_model.rs) |
+| `bind_input` | Ties a text or number input to a form field, including its focus for the first invalid field. | [`form_model.rs`](../../crates/graphite-ui/src/form_model.rs) |
+| `Loadable`, `LoadView` | Loading, failed (with retry) and empty states for data that arrives later. | [`load.rs`](../../crates/graphite-ui/src/load.rs) |
 | `page`, `workspace` | The page column and its padded area between the bands. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `PageBar` | The band under the top bar: back, title, leading context, trailing actions. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `ActionBar` | The bottom band: summary at the start, actions at the end; stacks when narrow. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |

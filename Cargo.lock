@@ -2941,6 +2941,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre",
  "image",
+ "regex",
  "serde",
  "serde_json",
 ]

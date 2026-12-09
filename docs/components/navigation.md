@@ -66,6 +66,8 @@ Examples: the gallery window itself, [`gallery/frame.rs`](../../crates/graphite-
 | `Keymap`, `KeymapIssue` | Shortcut overrides by command id, saved as `id = keys` text and applied with `Commands::set_keymap`; invalid and shared keys come back as issues. See the [shortcuts guide](../guides/keymap.md). | [`keymap.rs`](../../crates/graphite-ui/src/keymap.rs) |
 | `TitleBar` | Kit's client-drawn title bar (dragging, snapping, window controls) filled with an app icon, a `MenuBar`, a centred title and a trailing slot. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
 | `MenuBar`, `FocusMenuBar` | Top-level `Menu`s: click to open, hover to switch, arrows to move, F10 or Alt to focus, Escape to close; also works as a strip. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
+| `UndoStack`, `Edit`, `UndoEvent` | An undo stack that only orders and calls the application's closures: push labelled edits, merge by key, group a transaction, cap the depth, mark the saved position. `UndoStack::commands` gives `edit.undo` and `edit.redo` with labels such as "Undo Move"; one stack per document or app-wide. See the [undo guide](../guides/undo.md). | [`undo.rs`](../../crates/graphite-ui/src/undo.rs) |
+| `HistoryList` | The stack's steps under a "Start" row, the position selected and redo steps marked; a click undoes or redoes up to it. | [`history.rs`](../../crates/graphite-ui/src/history.rs) |
 | `Ribbon`, `RibbonTab`, `RibbonGroup`, `ToggleRibbon` | Tabs of labelled groups: large, small, split, icon-toggle and menu buttons from the registry, small controls, launchers, contextual tabs; collapses with Ctrl+F1 or a double-click. | [`ribbon.rs`](../../crates/graphite-ui/src/ribbon.rs) |
 
 An open menu-bar menu and the collapsed ribbon:

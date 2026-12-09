@@ -21,6 +21,7 @@ viewport, see [viewport-3d](viewport-3d.md). Cargo features of `graphite-ui`:
 | `phosphor` | Every Phosphor regular icon as `Phosphor`, see [icons](icons.md) |
 | `phosphor-bold`, `-fill`, `-duotone`, `-light`, `-thin` | The same set in another weight |
 | `gallery` | The `gallery` module and the example that shows every component; implies `phosphor` |
+| `test-support` | The `testing` module, see [testing](testing.md) |
 
 ## Start the application
 
@@ -74,6 +75,19 @@ Wrap the root in `command_scope` to get menus, shortcuts and the palette:
 [app chrome](app-chrome.md). Switch light and dark at run time with
 `theme::set_appearance`.
 
+## The starter
+
+[`examples/starter.rs`](../../crates/graphite-ui/examples/starter.rs) is a small
+application to copy: title bar and menus from one command registry, a shell with
+a panel and documents, a layout saved to a file and restored on the next start,
+and a toast. Run it, then read its code from `main` down:
+
+```powershell
+cargo run -p graphite-ui --example starter
+```
+
+Its test shows how to test an application: [testing](testing.md).
+
 ## Where to go next
 
 | To build | Read |
@@ -86,6 +100,7 @@ Wrap the root in `command_scope` to get menus, shortcuts and the palette:
 | Icons | [icons](icons.md) |
 | Palette, fonts, highlighter, renderer | [theming](theming.md) |
 | A 3D point-cloud view | [viewport-3d](viewport-3d.md) |
+| Tests for your own views | [testing](testing.md) |
 
 ## Run the gallery
 

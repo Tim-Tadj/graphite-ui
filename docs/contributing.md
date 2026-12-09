@@ -29,9 +29,9 @@ and delete an entry when Kit gains the hook. The snapshot sees only elements
 that register for observation, so a bare `div` with a click handler is not
 checked: build controls from Kit or `button`, `row` and `choice`, which are.
 
-The test needs `gpui-base` and `gpui-component` with `test-support` as
-dev-dependencies: Kit's own `test-support` feature does not resolve with the
-locked `taffy`.
+The tests open pages through [`testing`](guides/testing.md). Kit's own
+`test-support` feature does not resolve with the locked `taffy`, so the crate's
+`test-support` feature enables `gpui-base` and `gpui-component`'s instead.
 
 The GPU parity test, which compares the wgpu renderer with the CPU one, needs a
 hardware adapter and is `#[ignore]`d: run it with

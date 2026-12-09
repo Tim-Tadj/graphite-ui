@@ -217,36 +217,6 @@ pub fn dismiss_toast(key: &str, window: &mut Window, cx: &mut App) {
 /// Work whose outcome a dialog or toast reports. Dropping it cancels it.
 pub type Job<T = ()> = Task<Result<T, SharedString>>;
 
-/// Show `title` with a spinner while `job` runs, then the same toast as a
-/// success with `done`'s text, or as a danger toast with the error.
-pub fn toast_job<T: 'static>(
-    key: impl Into<SharedString>,
-    title: impl Into<SharedString>,
-    job: Job<T>,
-    done: impl FnOnce(&T) -> SharedString + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let (key, title) = (key.into(), title.into());
-    Toast::new(Tone::Neutral, title.clone(), "")
-        .key(key.clone())
-        .busy()
-        .show(window, cx);
-    window
-        .spawn(cx, async move |cx| {
-            let result = job.await;
-            cx.update(|window, cx| {
-                let toast = match &result {
-                    Ok(value) => Toast::new(Tone::Success, title, done(value)),
-                    Err(error) => Toast::new(Tone::Danger, title, error.clone()),
-                };
-                toast.key(key).show(window, cx);
-            })
-            .ok();
-        })
-        .detach();
-}
-
 /// A toast that has left the stack, for a notification centre.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToastRecord {

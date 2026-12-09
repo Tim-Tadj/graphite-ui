@@ -9,12 +9,13 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 Guides say what an area is for, which component to pick and how to wire it; the catalogue has one row per component.
 
 - [Getting started](docs/guides/getting-started.md): add the crates, features, init, theme, first window, the gallery
-- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`; [translating text](docs/guides/i18n.md): `strings`, `Text`
+- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`; [translating text](docs/guides/i18n.md): `strings`, `Text`; [undo and history](docs/guides/undo.md): `UndoStack`, `Edit`, `HistoryList`
 - [Overlays](docs/guides/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, notification centre
 - [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
 - [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders
 - [Feedback and layout](docs/guides/feedback-layout.md): badges, banners, progress, log view, page bands, panels, split, forms, typography
 - [Platform](docs/guides/platform.md): file dialogs, drop zones, copy as text and TSV, macOS menu bar, recent documents; [catalogue](docs/components/platform.md)
+- [Testing](docs/guides/testing.md): `test-support` feature, `testing::open_view`, `By`, clicks, keys, commands, accessibility snapshots; the [starter](crates/graphite-ui/examples/starter.rs) is a minimal application to copy
 - [Icons](docs/guides/icons.md): `Glyph`, `GeoGlyph`, `Phosphor` and its weight features, `icon_set!`
 - [Theming](docs/guides/theming.md): runtime theme, seeds, density and scale, follow-system, code highlighter, log spans, 3D renderer
 - [3D viewport](docs/guides/viewport-3d.md): scene, camera, events, GPU and CPU fallback, `GRAPHITE_3D_RENDERER`, custom renderers
@@ -37,11 +38,13 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Tick a subset of a hierarchy](docs/guides/data-display.md): `Tree::checkable`
 - [Show facts and numbers](docs/guides/data-display.md): label and value → `KeyValue`; headline number → `Stat`; series → `chart`; shortcut → `kbd`
 - [Show state](docs/guides/feedback-layout.md): of one object → `Badge`; a count → `count_badge`; a neutral label → `tag`; progress → `progress_bar` or `spinner`; loading → `skeleton`; nothing to show → `EmptyState`; run output → `LogView`
-- [Tell the user something](docs/guides/overlays.md): it happened → `notify`; with a title, action or progress → `Toast`, `toast_job`; tied to a place on the page → `Banner`
+- [Tell the user something](docs/guides/overlays.md): it happened → `notify`; with a title, action or progress → `Toast`; a job that takes a while → `TaskSpec` (`toast_job` for one shot) and `task_status`; tied to a place on the page → `Banner`
 - [Ask the user something](docs/guides/overlays.md): yes or no → `confirm`; a note or a typed value → `alert`, `prompt`; ordered steps → `open_wizard`; a task to finish or cancel → `Dialog`; details beside the page → `Sheet`; a few controls on one button → `popover`
 - [Open commands](docs/guides/app-chrome.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`; one definition for all of these → `Commands`; window menus → `TitleBar` with a `MenuBar`; many commands in tabs → `Ribbon`
+- [Undo, redo and a dirty marker](docs/guides/undo.md): `UndoStack` of `Edit`s, bound with `UndoStack::commands`; list the steps → `HistoryList`
 - [Show position or progress](docs/components/navigation.md): place in a hierarchy → `Breadcrumb`; steps of a task → `Stepper`; pages of results → `Pagination`
 - [Lay out a page](docs/guides/feedback-layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`; collapsible groups → `Section` or `Accordion`
+- [Validate and submit a form](docs/guides/forms.md): values, dirty, errors, submit gating → `Form` with `Validator`s and `bind_input`; data that arrives later → `Loadable` and `LoadView`
 - [Show 3D points or lines](docs/guides/viewport-3d.md): `Viewport3d` over a `Scene`, inside a `ViewportPane` for overlays
 - [Arrange an application window](docs/guides/app-shell.md): panels around tabbed documents, saved window and layout → `Shell`, `AppState`; N resizable panes → `PaneGroup`; navigation rail → `Sidebar`; long mixed-height content → `VirtualListState`; width classes → `Breakpoint`
 - [Show pictures](docs/guides/media.md): one image with loading and error states → `Image`; zoom and pan → `ImageViewer`; many → `ThumbnailGrid`

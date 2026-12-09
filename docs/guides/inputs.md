@@ -80,4 +80,5 @@ FormRow::new("Name").hint("Letters and digits").child(text_field(&self.name))
 Group labelled controls in a `FormSection` of `FormRow`s; `FormRow::error(Some(msg))`
 shows the one error presentation (ring and message). Outside a form, wrap a
 control with `validated(control, error)`. Validate when the user leaves the field
-or on submit, and keep the message next to the field.
+or on submit, and keep the message next to the field. To track values, dirty
+state and submit, use a `Form`: see [forms](forms.md).

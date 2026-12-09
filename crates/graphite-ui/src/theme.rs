@@ -439,6 +439,8 @@ metrics! {
         indent: 16.,
         name_column: 168.,
         drop_line: 2.,
+        task_bar: 64.,
+        task_popover: 320.,
     }
 }
 

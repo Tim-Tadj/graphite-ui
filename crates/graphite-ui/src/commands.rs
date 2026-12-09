@@ -36,6 +36,7 @@ pub struct RunCommand {
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 type Test = Rc<dyn Fn(&Window, &App) -> bool>;
+type Label = Rc<dyn Fn(&Window, &App) -> SharedString>;
 type Provide = Rc<dyn Fn(&str, &Window, &App) -> Option<CommandState>>;
 type ChromeHandler = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
@@ -52,6 +53,7 @@ pub struct CommandState {
 pub struct Command {
     id: SharedString,
     label: SharedString,
+    label_with: Option<Label>,
     glyph: Option<SharedString>,
     shortcut: Option<SharedString>,
     rebound: Option<Option<SharedString>>,
@@ -65,6 +67,7 @@ impl Command {
         Self {
             id: id.into(),
             label: label.into(),
+            label_with: None,
             glyph: None,
             shortcut: None,
             rebound: None,
@@ -72,6 +75,12 @@ impl Command {
             checked: None,
             run: None,
         }
+    }
+    /// Replaces the label with `f`'s at every lookup, for a command whose name
+    /// follows the application's state, such as "Undo Move".
+    pub fn label_when(mut self, f: impl Fn(&Window, &App) -> SharedString + 'static) -> Self {
+        self.label_with = Some(Rc::new(f));
+        self
     }
     pub fn icon(mut self, glyph: impl gpui_kit::component::IconNamed) -> Self {
         self.glyph = Some(glyph.path());
@@ -116,6 +125,12 @@ impl Command {
     /// The shortcut the command was defined with.
     pub fn default_shortcut(&self) -> Option<&str> {
         self.shortcut.as_deref()
+    }
+    fn resolved(mut self, window: &Window, cx: &App) -> Self {
+        if let Some(label) = &self.label_with {
+            self.label = label(window, cx);
+        }
+        self
     }
     fn own_state(&self, window: &Window, cx: &App) -> CommandState {
         CommandState {
@@ -283,7 +298,8 @@ impl Commands {
                 None => seen.push(command),
             }
         }
-        seen
+        drop(registry);
+        seen.into_iter().map(|c| c.resolved(window, cx)).collect()
     }
 
     /// The command `id` as `window` sees it.
@@ -294,9 +310,11 @@ impl Commands {
             .entries
             .iter()
             .filter(|e| e.command.id == id && e.window.is_none_or(|w| w == here));
-        visible
+        let found = visible
             .max_by_key(|e| e.window.is_some())
-            .map(|e| registry.with_keymap(e.command.clone()))
+            .map(|e| registry.with_keymap(e.command.clone()));
+        drop(registry);
+        found.map(|command| command.resolved(window, cx))
     }
 
     /// Lets the view that owns `focus` decide the state of the ids it answers,

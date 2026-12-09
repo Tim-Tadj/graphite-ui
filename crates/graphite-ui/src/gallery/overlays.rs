@@ -118,6 +118,19 @@ impl GalleryPage {
                             "Dismissed toasts collect in the notification centre.",
                         )),
                 );
+        let os = ui::switch(
+            "task-os",
+            "OS notifications",
+            ui::TaskSettings::get(cx).os_notifications,
+        )
+        .on_click(cx.listener(|_, on: &bool, _, cx| {
+            ui::TaskSettings {
+                os_notifications: *on,
+            }
+            .set(cx);
+            cx.notify();
+        }));
+        let tasks = super::tasks::group(self.trigger("tasks", self.task_status.clone()), os);
         (
             vec![
                 sample("Dialogs", dialogs),
@@ -125,6 +138,7 @@ impl GalleryPage {
             ],
             vec![
                 sample("Toasts", toasts),
+                sample("Tasks", tasks),
                 sample(
                     "Code editor",
                     div()

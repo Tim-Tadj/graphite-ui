@@ -6,12 +6,14 @@ use crate::{
     self as ui, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand,
     Ribbon, RibbonGroup, RibbonTab, StatusBar, TextExt, Tone, Toolbar, text,
 };
+use crate::{Edit, HistoryList, UndoStack};
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
     Subscription, Window, div, px,
 };
 
 const WINDOW_HEIGHT: f32 = 440.;
+const HISTORY_HEIGHT: f32 = 160.;
 const UNITS: [&str; 3] = ["Millimetres", "Metres", "Inches"];
 const TOGGLES: [&str; 3] = ["view.grid", "view.snap", "view.ortho"];
 
@@ -24,6 +26,8 @@ pub struct Drafting {
     lineweights: bool,
     table_tools: bool,
     running: bool,
+    moved: i32,
+    typed: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -53,8 +57,54 @@ impl Drafting {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Change {
+    Moved,
+    Typed,
+}
+
+fn apply(drafting: &Entity<Drafting>, change: Change, by: i32, cx: &mut App) {
+    drafting.update(cx, |drafting, cx| {
+        match change {
+            Change::Moved => drafting.moved += by,
+            Change::Typed => drafting.typed += by,
+        }
+        cx.notify();
+    });
+}
+
+/// The application changes its own data, then tells the stack how to reverse it.
+fn record(
+    stack: &mut UndoStack,
+    drafting: &Entity<Drafting>,
+    (label, change, by): (&'static str, Change, i32),
+    cx: &mut Context<UndoStack>,
+) {
+    apply(drafting, change, by, cx);
+    let (undo, redo) = (drafting.clone(), drafting.clone());
+    let edit = Edit::new(
+        label,
+        move |_, cx| apply(&undo, change, -by, cx),
+        move |_, cx| apply(&redo, change, by, cx),
+    );
+    let typing = matches!(change, Change::Typed);
+    stack.push(
+        if typing {
+            edit.merge_key("typing")
+        } else {
+            edit
+        },
+        cx,
+    );
+}
+
+const MOVE: (&str, Change, i32) = ("Move", Change::Moved, 10);
+const TYPE: (&str, Change, i32) = ("Type text", Change::Typed, 1);
+
 pub struct Chrome {
     drafting: Entity<Drafting>,
+    history: Entity<UndoStack>,
+    _edit: Subscription,
     strip: Entity<MenuBar>,
     ribbon: Entity<Ribbon>,
     _commands: Subscription,
@@ -82,6 +132,7 @@ fn toggle(
 
 fn register(
     drafting: &Entity<Drafting>,
+    history: &Entity<UndoStack>,
     ribbon: &Entity<Ribbon>,
     window: &Window,
     cx: &mut App,
@@ -92,6 +143,7 @@ fn register(
     };
     let (running, start, stop) = (drafting.clone(), drafting.clone(), drafting.clone());
     let (tools, ribbon) = (drafting.clone(), ribbon.clone());
+    let (dirty, saved) = (history.clone(), history.clone());
     Commands::register_in(
         window,
         [
@@ -106,7 +158,11 @@ fn register(
             Command::new("file.save", "Save")
                 .icon(Glyph::Save)
                 .shortcut("ctrl-s")
-                .on_run(said("Saved")),
+                .enabled_when(move |_, cx| dirty.read(cx).is_dirty())
+                .on_run(move |window, cx| {
+                    saved.update(cx, |history, cx| history.mark_clean(cx));
+                    said("Saved")(window, cx);
+                }),
             Command::new("edit.copy", "Copy")
                 .icon(Glyph::Copy)
                 .shortcut("ctrl-c")
@@ -202,7 +258,15 @@ fn file_menu(window: &mut Window, cx: &mut App) -> Menu {
 fn edit_menu(window: &mut Window, cx: &mut App) -> Menu {
     command_items(
         Menu::new(),
-        ["edit.copy", "edit.paste", "-", "edit.delete"],
+        [
+            "edit.undo",
+            "edit.redo",
+            "-",
+            "edit.copy",
+            "edit.paste",
+            "-",
+            "edit.delete",
+        ],
         window,
         cx,
     )
@@ -260,6 +324,8 @@ pub(super) fn open_palette(window: &mut Window, cx: &mut App) {
             "file.new",
             "file.open",
             "file.save",
+            "edit.undo",
+            "edit.redo",
             "edit.copy",
             "edit.paste",
         ],
@@ -303,6 +369,8 @@ impl Chrome {
                             RibbonGroup::new("Clipboard")
                                 .launcher(said("Clipboard options"))
                                 .large("edit.paste")
+                                .small("edit.undo")
+                                .small("edit.redo")
                                 .small("edit.copy")
                                 .small("edit.delete"),
                         )
@@ -353,13 +421,33 @@ impl Chrome {
                     ),
                 )
         });
-        let commands = register(&drafting, &ribbon, window, cx);
+        let history = cx.new(|_| UndoStack::new());
+        let commands = register(&drafting, &history, &ribbon, window, cx);
+        // A document a little way into its life: saved after the typing, one
+        // step done since and one undone, so every state of the list shows.
+        history.update(cx, |history, cx| {
+            for step in [MOVE, TYPE, TYPE, TYPE] {
+                record(history, &drafting, step, cx);
+            }
+            history.mark_clean(cx);
+            for step in [MOVE, TYPE] {
+                record(history, &drafting, step, cx);
+            }
+        });
+        UndoStack::undo(&history, window, cx);
+        let edit_commands = {
+            let history = history.clone();
+            let commands = UndoStack::commands(move |_, _| Some(history.clone()));
+            Commands::register_in(window, commands, cx)
+        };
         ribbon.update(cx, |ribbon, cx| {
             ribbon.show_contextual("table", true, cx);
             ribbon.select("home", cx);
         });
         Self {
             drafting,
+            history,
+            _edit: edit_commands,
             strip: menu_bar(window, cx),
             ribbon,
             _commands: commands,
@@ -376,6 +464,7 @@ impl GalleryPage {
         let p = palette();
         let chrome = &self.chrome;
         let drafting = *chrome.drafting.read(cx);
+        let dirty = chrome.history.read(cx).is_dirty();
         let on = TOGGLES
             .iter()
             .zip(["Grid", "Snap", "Ortho"])
@@ -387,6 +476,8 @@ impl GalleryPage {
             .join(" · ");
         let toolbar = Toolbar::new("chrome-tools", "Drawing tools")
             .command("file.save", window, cx)
+            .command("edit.undo", window, cx)
+            .command("edit.redo", window, cx)
             .command("edit.copy", window, cx)
             .separator()
             .command("view.grid", window, cx)
@@ -405,6 +496,7 @@ impl GalleryPage {
                 .bg(p.sunken)
                 .child(ui::icon(Glyph::File, theme::metrics().icon_lg).faint())
                 .child(text::body("A-101 Ground Floor Plan").muted())
+                .child(text::small(format!("Moved {} mm · {} characters typed", drafting.moved, drafting.typed)).faint())
                 .child(text::small("Right-click for the same commands; the ribbon, toolbar, menus and palette share one registry.").faint()),
             |window, cx| {
                 command_items(Menu::new(), ["edit.copy", "edit.paste", "-"], window, cx)
@@ -436,11 +528,15 @@ impl GalleryPage {
                         "Ready"
                     },
                 )
-                .note(if on.is_empty() {
-                    "No drafting aids".to_string()
-                } else {
-                    on
-                }),
+                .note(format!(
+                    "{}{}",
+                    if on.is_empty() {
+                        "No drafting aids"
+                    } else {
+                        &on
+                    },
+                    if dirty { " · Unsaved changes" } else { "" }
+                )),
             );
         let strip = div()
             .h(px(theme::metrics().control))
@@ -453,9 +549,51 @@ impl GalleryPage {
             .bg(p.surface)
             .child(chrome.strip.clone());
         let tools = drafting.table_tools;
+        let (stack, doc) = (chrome.history.clone(), chrome.drafting.clone());
+        let edit_button =
+            |id: &'static str,
+             label: &'static str,
+             edits: &'static [(&'static str, Change, i32)]| {
+                let (stack, doc) = (stack.clone(), doc.clone());
+                ui::Button::new(id, label)
+                    .small()
+                    .on_click(move |_, _, cx| {
+                        let doc = &doc;
+                        stack.update(cx, |stack, cx| match edits {
+                            [one] => record(stack, doc, *one, cx),
+                            _ => stack.transaction("Move and type", cx, |stack, cx| {
+                                edits.iter().for_each(|edit| record(stack, doc, *edit, cx))
+                            }),
+                        })
+                    })
+            };
+        let undo = sample(
+            "Undo and history",
+            sample_group("Each button is an edit the application made; undo, redo and a click on a step go through the same stack")
+                .child(
+                    text::row()
+                        .child(edit_button("undo-move", "Move 10 mm", &[MOVE]))
+                        .child(edit_button("undo-type", "Type a character", &[TYPE]))
+                        .child(edit_button("undo-both", "Move and type", &[MOVE, TYPE]))
+                        .child(ui::Button::new("undo-undo", "Undo").small().on_click(|_, window, cx| Commands::dispatch("edit.undo", window, cx)))
+                        .child(ui::Button::new("undo-redo", "Redo").small().on_click(|_, window, cx| Commands::dispatch("edit.redo", window, cx)))
+                        .child(ui::Button::new("undo-save", "Save").small().on_click(|_, window, cx| Commands::dispatch("file.save", window, cx))),
+                )
+                .child(
+                    div()
+                        .h(px(HISTORY_HEIGHT))
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(p.border)
+                        .rounded(px(theme::metrics().radius))
+                        .child(HistoryList::new("chrome-history", &chrome.history)),
+                ),
+        );
         text::column()
             .gap(px(theme::metrics().s8))
             .child(app)
+            .child(undo)
             .child(
                 div()
                     .flex()
@@ -495,23 +633,23 @@ impl GalleryPage {
 mod tests {
     use super::super::CHROME;
     use super::*;
+    use crate::testing;
     use gpui_kit::TestAppContext;
 
     /// The page draws with each menu open and the ribbon in each state.
     #[gpui_kit::test]
     fn every_state_of_the_chrome_page_draws(cx: &mut TestAppContext) {
-        cx.update(crate::init);
-        let (page, window) = cx.add_window_view(|window, cx| GalleryPage::new(CHROME, window, cx));
-        let (bar, ribbon) = window.update(|_, cx| {
-            let chrome = &page.read(cx).chrome;
-            (page.read(cx).frame.menu_bar.clone(), chrome.ribbon())
+        let mut window = testing::open_view(cx, |window, cx| GalleryPage::new(CHROME, window, cx));
+        let (bar, ribbon) = window.update_view(|page, _, _| {
+            let chrome = &page.chrome;
+            (page.frame.menu_bar.clone(), chrome.ribbon())
         });
-        window.run_until_parked();
+        window.settle();
         for menu in 0..5 {
             window.update(|window, cx| bar.update(cx, |bar, cx| bar.open_menu(menu, window, cx)));
-            window.run_until_parked();
+            window.settle();
         }
-        window.simulate_keystrokes("escape escape");
+        window.press("escape escape");
         let steps: [fn(&mut Ribbon, &mut Context<Ribbon>); 5] = [
             |ribbon, cx| ribbon.select("view", cx),
             |ribbon, cx| ribbon.show_contextual("table", false, cx),
@@ -521,7 +659,7 @@ mod tests {
         ];
         for step in steps {
             window.update(|_, cx| ribbon.update(cx, step));
-            window.run_until_parked();
+            window.settle();
         }
         window.update(|_, cx| assert!(ribbon.read(cx).is_collapsed()));
     }

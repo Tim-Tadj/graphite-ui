@@ -83,6 +83,23 @@ texts! {
     LeftPanel, "shell.left_panel", "Left panel";
     RightPanel, "shell.right_panel", "Right panel";
     BottomPanel, "shell.bottom_panel", "Bottom panel";
+    Tasks, "tasks.title", "Tasks";
+    TasksRunning, "tasks.running", "{count} running";
+    TasksFailed, "tasks.failed_count", "{count} failed";
+    NoTasks, "tasks.empty", "No tasks.";
+    TaskDone, "tasks.done", "Done";
+    TaskCancelled, "tasks.cancelled", "Cancelled";
+    ClearFinished, "tasks.clear", "Clear finished";
+    Required, "form.required", "This field is required.";
+    Checking, "form.checking", "Checking…";
+    Loading, "load.loading", "Loading…";
+    LoadFailed, "load.failed", "Couldn't load this.";
+    LoadEmpty, "load.empty", "Nothing to show.";
+    Retry, "load.retry", "Try again";
+    Redo, "edit.redo", "Redo";
+    UndoStep, "edit.undo_step", "Undo {step}";
+    RedoStep, "edit.redo_step", "Redo {step}";
+    HistoryStart, "history.start", "Start";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

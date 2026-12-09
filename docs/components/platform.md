@@ -21,5 +21,13 @@ Example: [`gallery/platform.rs`](../../crates/graphite-ui/src/gallery/platform.r
 | `set_native_menus`, `has_native_menus` | Hands a `MenuBar`'s command items to the macOS menu bar; elsewhere the drawn bar stays. | [`desktop.rs`](../../crates/graphite-ui/src/desktop.rs) |
 | `add_recent_document` | Adds a path to the platform's recent documents. | [`desktop.rs`](../../crates/graphite-ui/src/desktop.rs) |
 
+## Testing
+
+Behind the `test-support` feature, see the [testing guide](../guides/testing.md).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `testing::open_view`, `open_element`, `TestWindow`, `By` | Opens a view or element in a themed headless window, clicks, types, scrolls, runs commands and reads accessibility snapshots by id, name or role. | [`testing.rs`](../../crates/graphite-ui/src/testing.rs) |
+
 `PathField::browse` opens these dialogs from its button; `List::copy_text`
 sets what a list copies.
