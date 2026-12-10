@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// The bytes of a font file and the face's index within it.
 #[derive(Clone, Debug)]
@@ -28,13 +28,68 @@ pub trait TextEngine: Send + Sync {
     fn shape(&self, text: &str, family: Option<&str>, size: f64) -> Option<ShapedText>;
 }
 
+type Face<'a> = rustybuzz::Face<'a>;
+
+self_cell::self_cell!(
+    /// A font parsed once: parsing costs ten times the shaping of a label.
+    struct Parsed {
+        owner: Arc<Vec<u8>>,
+        #[covariant]
+        dependent: Face,
+    }
+);
+
+type PlanKey = (
+    rustybuzz::Direction,
+    rustybuzz::Script,
+    Option<rustybuzz::Language>,
+);
+
+struct Loaded {
+    bytes: FontBytes,
+    face: Parsed,
+    /// Plans by direction, script and language: making one costs three
+    /// times the shaping of a label.
+    plans: RwLock<Vec<(PlanKey, Arc<rustybuzz::ShapePlan>)>>,
+}
+
+impl Loaded {
+    fn plan(&self, buffer: &rustybuzz::UnicodeBuffer) -> Arc<rustybuzz::ShapePlan> {
+        let key = (buffer.direction(), buffer.script(), buffer.language());
+        let find = |plans: &[(PlanKey, Arc<rustybuzz::ShapePlan>)]| {
+            plans
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, plan)| plan.clone())
+        };
+        if let Some(plan) = find(&self.plans.read().unwrap_or_else(PoisonError::into_inner)) {
+            return plan;
+        }
+        let mut plans = self.plans.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(plan) = find(&plans) {
+            return plan;
+        }
+        let (direction, script, language) = key.clone();
+        let plan = Arc::new(rustybuzz::ShapePlan::new(
+            self.face.borrow_dependent(),
+            direction,
+            Some(script),
+            language.as_ref(),
+            &[],
+        ));
+        plans.push((key, plan.clone()));
+        plan
+    }
+}
+
 /// The default engine: installed fonts and fonts the application registers,
 /// shaped with kerning and ligatures.
 #[derive(Default)]
 pub struct SystemText {
     database: OnceLock<fontdb::Database>,
     extra: Mutex<Vec<Arc<Vec<u8>>>>,
-    loaded: Mutex<HashMap<Option<String>, Option<FontBytes>>>,
+    /// By family name, `""` for the default.
+    loaded: RwLock<HashMap<String, Option<Arc<Loaded>>>>,
 }
 
 impl SystemText {
@@ -73,29 +128,47 @@ impl SystemText {
         })
     }
 
-    fn font(&self, family: Option<&str>) -> Option<FontBytes> {
-        let key = family.map(str::to_owned);
-        let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = loaded.get(&key) {
+    fn font(&self, family: Option<&str>) -> Option<Arc<Loaded>> {
+        let key = family.unwrap_or_default();
+        let read = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = read.get(key) {
+            return found.clone();
+        }
+        drop(read);
+        let mut loaded = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = loaded.get(key) {
             return found.clone();
         }
         let database = self.database();
         let mut families = Vec::new();
-        if let Some(name) = family {
-            families.push(fontdb::Family::Name(name));
+        if !key.is_empty() {
+            families.push(fontdb::Family::Name(key));
         }
         families.push(fontdb::Family::SansSerif);
         let query = fontdb::Query {
             families: &families,
             ..fontdb::Query::default()
         };
-        let found = database.query(&query).and_then(|id| {
-            database.with_face_data(id, |data, index| FontBytes {
-                data: Arc::new(data.to_vec()),
-                index,
+        let found = database
+            .query(&query)
+            .and_then(|id| {
+                database.with_face_data(id, |data, index| FontBytes {
+                    data: Arc::new(data.to_vec()),
+                    index,
+                })
             })
-        });
-        loaded.insert(key, found.clone());
+            .and_then(|bytes| {
+                let face = Parsed::try_new(bytes.data.clone(), |data| {
+                    Face::from_slice(data, bytes.index).ok_or(())
+                })
+                .ok()?;
+                Some(Arc::new(Loaded {
+                    bytes,
+                    face,
+                    plans: RwLock::default(),
+                }))
+            });
+        loaded.insert(key.to_owned(), found.clone());
         found
     }
 }
@@ -103,11 +176,12 @@ impl SystemText {
 impl TextEngine for SystemText {
     fn shape(&self, text: &str, family: Option<&str>, size: f64) -> Option<ShapedText> {
         let font = self.font(family)?;
-        let face = rustybuzz::Face::from_slice(&font.data, font.index)?;
+        let face = font.face.borrow_dependent();
         let unit = size / f64::from(face.units_per_em());
         let mut buffer = rustybuzz::UnicodeBuffer::new();
         buffer.push_str(text);
-        let shaped = rustybuzz::shape(&face, &[], buffer);
+        buffer.guess_segment_properties();
+        let shaped = rustybuzz::shape_with_plan(face, &font.plan(&buffer), buffer);
         let mut pen = 0.;
         let glyphs = shaped
             .glyph_infos()
@@ -125,7 +199,7 @@ impl TextEngine for SystemText {
             width: pen,
             ascent: f64::from(face.ascender()) * unit,
             descent: -f64::from(face.descender()) * unit,
-            font,
+            font: font.bytes.clone(),
         })
     }
 }

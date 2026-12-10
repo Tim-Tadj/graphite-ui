@@ -605,11 +605,15 @@ fn live_zoom(
 ) -> String {
     #[cfg(feature = "raster-gpu")]
     {
+        use crate::text::TextEngine;
         use graphite_ui_view::{GpuPreference, RenderBackend};
-        let gpu = crate::gpu::VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
+        let text = Arc::new(SystemText::new());
+        let gpu = crate::gpu::VelloGpu::new(GpuPreference::Auto, text.clone());
         if let backend @ RenderBackend::Cpu(_) = gpu.open() {
             return format!("skipped ({backend})");
         }
+        // An application has loaded its fonts before it zooms.
+        text.shape("N0", Some(&jobs[0].family), 12.);
         gpu.rasterize(&jobs[0], &Cancel::default());
         let mut parts = Vec::new();
         for mut job in jobs {

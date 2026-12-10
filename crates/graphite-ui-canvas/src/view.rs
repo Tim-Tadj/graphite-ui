@@ -54,6 +54,8 @@ const TILE_OVERHANG: f64 = 64.;
 const STRETCH_LIMIT: f64 = 2.;
 /// Device pixels of the whole-view preview drawn while the view turns.
 const PREVIEW_PIXELS: f64 = (1 << 20) as f64;
+/// The logical size of the canvas's own minimap.
+const MINIMAP: (f32, f32) = (200., 130.);
 /// What one live raster of the whole view may take, for 60 frames a second.
 const FRAME_MS: f64 = 16.;
 /// A live zoom may defer at most this share of the view's items; beyond
@@ -81,6 +83,8 @@ pub struct CanvasOptions {
     pub zoom_control: bool,
     /// A scale bar of world units, bottom left; the string is its unit.
     pub scale_bar: Option<SharedString>,
+    /// A [`Minimap`](crate::Minimap), bottom right above the statistics.
+    pub minimap: bool,
     /// Moves, handle drags and resizes change layers that take
     /// transactions; off, they are only reported for the application to make.
     pub apply_edits: bool,
@@ -111,6 +115,7 @@ impl Default for CanvasOptions {
             backend_badge: true,
             zoom_control: false,
             scale_bar: None,
+            minimap: false,
             apply_edits: true,
             #[cfg(feature = "raster-gpu")]
             rasterizer: graphite_ui_view::GpuPreference::Auto,
@@ -140,6 +145,10 @@ impl CanvasOptions {
         self.scale_bar = Some(unit.into());
         self
     }
+    pub fn minimap(mut self, shown: bool) -> Self {
+        self.minimap = shown;
+        self
+    }
     pub fn background(mut self, paint: impl Into<Paint>) -> Self {
         self.background = paint.into();
         self
@@ -165,14 +174,37 @@ pub struct PointerWatch {
 /// One applied change to a layer and its inverse, as history keeps it.
 type Steps = Rc<Vec<(LayerId, Vec<ItemOp>)>>;
 
+/// What went into a tile or preview, summed over those on screen for
+/// [`CanvasStats`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    drawn: usize,
+    dropped: usize,
+    simplified: usize,
+    thinned: usize,
+}
+
+impl std::ops::AddAssign for Counts {
+    fn add_assign(&mut self, other: Self) {
+        self.drawn += other.drawn;
+        self.dropped += other.dropped;
+        self.simplified += other.simplified;
+        self.thinned += other.thinned;
+    }
+}
+
 /// A loaded tile: its image, or nothing when the tile is empty.
-type TileImage = Option<Arc<RenderImage>>;
+struct TileImage {
+    image: Option<Arc<RenderImage>>,
+    counts: Counts,
+}
 
 /// A tile set drawn whole for one view, shown while the view turns.
 struct Preview {
     view: View2d,
     size: DVec2,
     image: Option<Arc<RenderImage>>,
+    counts: Counts,
 }
 
 /// A second planned view of the same layers, sharing the tile cache: the
@@ -247,6 +279,7 @@ pub struct CanvasView {
     /// Items in view at the last whole-view raster, and how many of them
     /// it left out to fit the frame.
     view_items: (usize, usize),
+    minimap: Option<Entity<crate::Minimap>>,
     pointer: Option<DVec2>,
     /// Shared with each [`PointerWatch`]; pointer moves repaint only while one is held.
     pointer_watch: Rc<()>,
@@ -350,6 +383,7 @@ impl CanvasView {
             raster_times: (0., 0),
             pacer: Pacer::new(cautious_pacer()),
             view_items: (0, 0),
+            minimap: None,
             pointer: None,
             pointer_watch: Rc::new(()),
             guide: None,
@@ -1575,11 +1609,6 @@ impl CanvasView {
             }
         }
         let loads = self.tiles.plan(&wanted, now);
-        if !loads.is_empty() {
-            (self.stats.items_drawn, self.stats.items_dropped) = (0, 0);
-            self.stats.items_simplified = 0;
-            self.stats.tile_labels_thinned = 0;
-        }
         for load in loads {
             self.start_tile(load, cx);
         }
@@ -1621,11 +1650,15 @@ impl CanvasView {
             .tile_bounds(load.key.at)
             .inflate(TILE_OVERHANG / grid.scale);
         let layers = layers.clone();
-        let raster_layers = self.raster_layers(&layers, region, grid.scale);
-        let items: usize = raster_layers.iter().map(|l| l.drawings.len()).sum();
+        let (raster_layers, counts) = self.raster_layers(&layers, region, grid.scale);
+        let items = counts.drawn;
         let key = load.key;
         if raster_layers.is_empty() {
-            self.tiles.finish(&key, Ok((None, 0)), self.now());
+            let empty = TileImage {
+                image: None,
+                counts,
+            };
+            self.tiles.finish(&key, Ok((empty, 0)), self.now());
             self.latest.insert(key.place(), key);
             return;
         }
@@ -1655,7 +1688,7 @@ impl CanvasView {
                 if pixels.is_some() {
                     this.pacer.record(items as f64, ms, ms);
                 }
-                this.finish_tile(key, pixels, ms, cx)
+                this.finish_tile(key, pixels, counts, ms, cx)
             })
             .ok();
         })
@@ -1663,8 +1696,13 @@ impl CanvasView {
     }
 
     /// The drawings of a tile set's layers over `region`, as the rasteriser takes them.
-    fn raster_layers(&mut self, layers: &[usize], region: WorldRect, ppu: f64) -> Vec<RasterLayer> {
-        let mut raster_layers = Vec::new();
+    fn raster_layers(
+        &self,
+        layers: &[usize],
+        region: WorldRect,
+        ppu: f64,
+    ) -> (Vec<RasterLayer>, Counts) {
+        let (mut raster_layers, mut counts) = (Vec::new(), Counts::default());
         for &index in layers {
             let entry = &self.state.layers[index];
             let mut sink = DrawSink::default();
@@ -1677,10 +1715,12 @@ impl CanvasView {
                 hidden: self.state.hidden.get(&entry.id).map_or(&[], Vec::as_slice),
             };
             entry.layer.draw(&query, &mut sink);
-            self.stats.items_drawn += sink.len();
-            self.stats.items_dropped += sink.dropped;
-            self.stats.items_simplified += sink.simplified;
-            self.stats.tile_labels_thinned += sink.over_limit;
+            counts += Counts {
+                drawn: sink.len(),
+                dropped: sink.dropped,
+                simplified: sink.simplified,
+                thinned: sink.over_limit,
+            };
             if !sink.is_empty() {
                 raster_layers.push(RasterLayer {
                     opacity: entry.props.opacity,
@@ -1688,7 +1728,7 @@ impl CanvasView {
                 });
             }
         }
-        raster_layers
+        (raster_layers, counts)
     }
 
     fn job(&self, width: u32, height: u32, to_pixels: DAffine2, pixel: f64) -> RasterJob {
@@ -1750,10 +1790,12 @@ impl CanvasView {
         let budget = self.pacer.affordable(FRAME_MS) as usize;
         for (set, layers) in sets {
             let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
-            job.layers = self.raster_layers(&layers, visible, view.scale);
-            let items = job.layers.iter().map(|l| l.drawings.len()).sum();
+            let mut counts;
+            (job.layers, counts) = self.raster_layers(&layers, visible, view.scale);
+            let items = counts.drawn;
             let deferred = defer_smallest(&mut job.layers, budget, &view_transform(&view, size));
             self.view_items = (items, deferred);
+            counts.drawn -= deferred;
             let drawn = (items - deferred) as f64;
             self.previewing.insert(set);
             let rasterizer = self.rasterizer.clone();
@@ -1771,7 +1813,13 @@ impl CanvasView {
                     this.pacer.record(drawn, ms, ms);
                     this.previewing.remove(&set);
                     let image = pixels.and_then(image_of);
-                    let old = this.previews.insert(set, Preview { view, size, image });
+                    let preview = Preview {
+                        view,
+                        size,
+                        image,
+                        counts,
+                    };
+                    let old = this.previews.insert(set, preview);
                     this.retired.extend(old.and_then(|p| p.image));
                     cx.notify();
                 })
@@ -1876,6 +1924,7 @@ impl CanvasView {
         &mut self,
         key: TileKey,
         pixels: Option<TilePixels>,
+        counts: Counts,
         ms: f64,
         cx: &mut Context<Self>,
     ) {
@@ -1893,7 +1942,9 @@ impl CanvasView {
         let Some(image) = image_of(pixels) else {
             return;
         };
-        self.tiles.finish(&key, Ok((Some(image), bytes)), now);
+        let image = Some(image);
+        self.tiles
+            .finish(&key, Ok((TileImage { image, counts }, bytes)), now);
         if self.tiles.get(&key).is_some() {
             self.latest.insert(key.place(), key);
         }
@@ -1927,6 +1978,7 @@ impl CanvasView {
             recolor: None,
         };
         let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
+        let mut counts = Counts::default();
         self.stats.sprites = 0;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (index, band) in plan.bands.iter().enumerate() {
@@ -1937,10 +1989,12 @@ impl CanvasView {
                             p.size == self.state.size
                                 && (plan.preview || (missing && p.view == self.state.view))
                         });
+                        let mut shown_preview = None;
                         if let Some(Preview {
                             image: Some(image),
                             view,
                             size,
+                            counts,
                         }) = preview
                         {
                             let frame = image_at(bounds, preview_rect(view, *size, &self.state));
@@ -1956,10 +2010,14 @@ impl CanvasView {
                                 .is_ok()
                             {
                                 previews += 1;
+                                shown_preview = Some(*counts);
                             }
                         }
                         pending += usize::from(plan.preview && preview.is_none());
-                        let (shown, waiting, fresh) = self.paint_tiles(&plan, keys, bounds, window);
+                        let (shown, waiting, fresh, in_tiles) =
+                            self.paint_tiles(&plan, keys, bounds, window);
+                        // Tiles over a preview show part of what it holds.
+                        counts += shown_preview.unwrap_or(in_tiles);
                         drawn += shown;
                         stretched += if plan.stretch != 1. { shown } else { 0 };
                         pending += waiting;
@@ -2012,6 +2070,10 @@ impl CanvasView {
         }
         self.plan = Some(plan);
         self.stats.tiles_drawn = drawn;
+        self.stats.items_drawn = counts.drawn;
+        self.stats.items_dropped = counts.dropped;
+        self.stats.items_simplified = counts.simplified;
+        self.stats.tile_labels_thinned = counts.thinned;
         self.stats.tiles_stretched = stretched;
         self.stats.tiles_pending = pending;
         self.stats.tiles_uploaded += uploaded;
@@ -2042,18 +2104,23 @@ impl CanvasView {
     /// Plans the minimap: every visible layer's extent at its size, turned
     /// as the tiles are, without labels.
     fn plan_overview(&mut self) {
+        if self.overview.as_ref().is_none_or(|o| o.plan.is_some()) {
+            return;
+        }
+        let mut extent = self.state.bounds();
+        if extent.is_empty() {
+            // Nothing drawn yet: the view itself, so the outline has a place.
+            extent = WorldRect::from_points(self.view_corners());
+        }
         let Some(overview) = &mut self.overview else {
             return;
         };
-        if overview.plan.is_some() {
-            return;
-        }
         let pose = View2d {
             rotation: self.raster.rotation,
             aspect: self.raster.aspect,
             ..self.state.view
         };
-        overview.view = fit_turned(self.state.bounds(), overview.size, pose);
+        overview.view = fit_turned(extent, overview.size, pose);
         overview.plan = Some(plan(&PlanInput {
             layers: &self.state.layers,
             frame: Frame {
@@ -2139,17 +2206,19 @@ impl CanvasView {
     }
 
     /// Paints the tiles of `keys`, each from the newest at its place while
-    /// it draws: how many were drawn, are pending and were new to GPUI.
+    /// it draws: how many were drawn, are pending and were new to GPUI,
+    /// and what the drawn ones hold.
     fn paint_tiles(
         &mut self,
         plan: &Plan,
         keys: &[TileKey],
         bounds: Bounds<Pixels>,
         window: &mut Window,
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize, usize, Counts) {
         let side = f64::from(plan.grid.size);
         let pixel = plan.grid.pixel;
         let (mut drawn, mut pending, mut uploaded) = (0, 0, 0);
+        let mut counts = Counts::default();
         for key in keys {
             let exact = self.tiles.get(key);
             let shown = exact.or_else(|| {
@@ -2157,7 +2226,11 @@ impl CanvasView {
                 self.tiles.get(stale)
             });
             pending += usize::from(exact.is_none());
-            let Some(Some(image)) = shown else {
+            let Some(TileImage {
+                image: Some(image),
+                counts: held,
+            }) = shown
+            else {
                 continue;
             };
             let corner = |offset: IVec2| {
@@ -2173,6 +2246,7 @@ impl CanvasView {
                 .is_ok()
             {
                 drawn += 1;
+                counts += *held;
                 if !self.painted.contains_key(key) {
                     uploaded += 1;
                 }
@@ -2184,7 +2258,7 @@ impl CanvasView {
                 self.painted.insert(key, image.clone());
             }
         }
-        (drawn, pending, uploaded)
+        (drawn, pending, uploaded, counts)
     }
 
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
@@ -2672,15 +2746,21 @@ impl Render for CanvasView {
         .absolute()
         .size_full();
         let editor = self.editor_element(window, cx);
+        if self.options.minimap != self.minimap.is_some() {
+            let canvas = cx.entity();
+            self.minimap =
+                (self.options.minimap).then(|| cx.new(|cx| crate::Minimap::new(&canvas, cx)));
+        }
+        let minimap = self
+            .minimap
+            .clone()
+            .map(|map| div().occlude().w(px(MINIMAP.0)).h(px(MINIMAP.1)).child(map));
         let background = self.options.background.resolve(&self.palette);
         let metrics = theme::metrics();
-        let stats = self.options.stats.then(|| {
-            div()
-                .absolute()
-                .bottom(px(metrics.s8))
-                .right(px(metrics.s8))
-                .child(StatsOverlay::new(ViewInfo::stats(self)))
-        });
+        let stats = self
+            .options
+            .stats
+            .then(|| StatsOverlay::new(ViewInfo::stats(self)));
         let badge = self.options.backend_badge.then(|| {
             let mut badge = QualityBadge::new("canvas-quality", ViewInfo::quality(self));
             if let Some(RenderBackend::Cpu(reason)) = &self.backend {
@@ -2688,11 +2768,7 @@ impl Render for CanvasView {
                     .label(Text::CanvasCpu.get())
                     .tip(Text::CanvasCpuTip.fill(&[("reason", &reason.describe())]));
             }
-            div()
-                .absolute()
-                .top(px(metrics.s8))
-                .left(px(metrics.s8))
-                .child(badge)
+            badge
         });
         let zoom = self.options.zoom_control.then(|| {
             let canvas = cx.entity();
@@ -2701,19 +2777,11 @@ impl Render for CanvasView {
                 .on_command(move |id, _, cx| {
                     canvas.update(cx, |canvas, cx| canvas.run_command(id, cx));
                 });
-            div()
-                .absolute()
-                .top(px(metrics.s8))
-                .right(px(metrics.s8))
-                .occlude()
-                .child(control)
+            div().occlude().child(control)
         });
         let scale_bar = self.options.scale_bar.clone().map(|unit| {
             let bar = ScaleBar::new(Some(1. / self.state.view.scale)).unit(unit);
             div()
-                .absolute()
-                .bottom(px(metrics.s8))
-                .left(px(metrics.s8))
                 .px(px(metrics.s8))
                 .py(px(metrics.s4))
                 .rounded(px(metrics.radius))
@@ -2765,11 +2833,54 @@ impl Render for CanvasView {
             .bg(background)
             .child(surface)
             .children(editor)
-            .children(stats)
-            .children(badge)
-            .children(zoom)
-            .children(scale_bar)
+            .child(corners(badge, zoom, scale_bar, minimap, stats))
     }
+}
+
+/// The canvas's own overlays in its corners, in rows and columns so that
+/// none covers another at any size: a long statistics line shrinks the
+/// space between, and the minimap stands above the statistics.
+fn corners(
+    top_left: Option<impl IntoElement>,
+    top_right: Option<impl IntoElement>,
+    bottom_left: Option<impl IntoElement>,
+    minimap: Option<impl IntoElement>,
+    stats: Option<impl IntoElement>,
+) -> impl IntoElement {
+    fn slot(name: &'static str, element: Option<impl IntoElement>) -> Option<impl IntoElement> {
+        element.map(|element| div().debug_selector(|| name.into()).child(element))
+    }
+    let gap = px(theme::metrics().s8);
+    let row = || div().flex().flex_none().gap(gap);
+    div()
+        .absolute()
+        .size_full()
+        .p(gap)
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            row()
+                .items_start()
+                .children(slot("canvas-badge", top_left))
+                .child(div().flex_1())
+                .children(slot("canvas-zoom", top_right)),
+        )
+        .child(
+            row()
+                .items_end()
+                .children(slot("canvas-scale-bar", bottom_left))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(theme::metrics().s4))
+                        .children(slot("canvas-minimap", minimap))
+                        .children(slot("canvas-stats", stats)),
+                ),
+        )
 }
 
 /// A canvas with GPUI elements laid over it: free children positioned by the
@@ -3004,6 +3115,53 @@ mod tests {
         );
         let stats = canvas.read_with(cx, |c, _| c.stats());
         assert!(stats.tiles_wanted > 0 && stats.bands == 1, "{stats:?}");
+        assert!(stats.items_drawn >= 2, "{stats:?}");
+        // Past a tile's width only empty tiles start; the count is still
+        // what is on screen.
+        canvas.update(cx, |c, cx| {
+            let mut next = *c.view();
+            next.pan(DVec2::new(600., 0.));
+            c.set_view(next, cx);
+        });
+        settle(cx);
+        let stats = canvas.read_with(cx, |c, _| c.stats());
+        assert!(stats.items_drawn >= 2, "{stats:?}");
+    }
+
+    #[gpui::test]
+    fn corner_overlays_never_overlap(cx: &mut TestAppContext) {
+        cx.update(graphite_ui::init);
+        let options = CanvasOptions::default()
+            .stats(true)
+            .zoom_control(true)
+            .scale_bar("mm")
+            .minimap(true);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            CanvasView::new(cx)
+                .with_options(options)
+                .with_layer(LayerProps::new("items"), ItemLayer::new())
+        });
+        let names = [
+            "canvas-zoom",
+            "canvas-scale-bar",
+            "canvas-minimap",
+            "canvas-stats",
+        ];
+        for (width, height) in [(1280., 960.), (480., 260.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            settle(cx);
+            let bounds = names.map(|name| cx.debug_bounds(name).expect(name));
+            for (i, a) in bounds.iter().enumerate() {
+                for (j, b) in bounds.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !a.intersects(b),
+                        "{} and {} at {width}x{height}: {a:?} {b:?}",
+                        names[i],
+                        names[j]
+                    );
+                }
+            }
+        }
     }
 
     /// Two 40 unit squares at x 0 and 100 in an editable layer, at scale 1.

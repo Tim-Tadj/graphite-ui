@@ -32,13 +32,13 @@ impl LayerEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasStats {
-    /// Item drawings sent to the rasteriser for the last tiles started (an
-    /// item across two tiles counts twice), and items left out as too small.
+    /// Item drawings in the tiles and previews on screen (an item across
+    /// two tiles counts twice), and items they left out as too small.
     pub items_drawn: usize,
     pub items_dropped: usize,
     /// Items drawn as a rectangle of their main paint, under `LodPolicy::proxy_pixels`.
     pub items_simplified: usize,
-    /// Pixel-sized text left out of the last tiles started, where it would crowd.
+    /// Pixel-sized text left out of the tiles on screen, where it would crowd.
     pub tile_labels_thinned: usize,
     pub labels_drawn: usize,
     /// Left out by collision or the label cap.

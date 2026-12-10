@@ -46,12 +46,14 @@ readout.
 
 `Minimap` shows every visible layer's extent, turned with the view, and
 outlines the view. Dragging pans the canvas, a press outside the outline
-centres it there and the wheel zooms. It fills its parent; the canvas plans
-it as a second view whose tiles share its cache, without labels.
+centres it there and the wheel zooms. The canvas plans it as a second view
+whose tiles share its cache, without labels. `CanvasOptions::minimap(true)`
+puts one bottom right, above the statistics; to place your own, make one,
+and it fills its parent:
 
 ```rust
 let map = cx.new(|cx| Minimap::new(&canvas, cx));
-CanvasPane::new(&canvas).child(div().absolute().right_2().bottom_2().w_48().h_32().child(map))
+CanvasPane::new(&canvas).child(div().absolute().left_2().bottom_2().w_48().h_32().child(map))
 ```
 
 ## Zoom control, scale bar, statistics and badge
@@ -62,6 +64,8 @@ round length in world units along x at the bottom left. `stats(true)` shows
 `ViewInfo::stats` bottom right and `backend_badge` (on by default) a warning
 top left while the picture is lastingly reduced, such as drawn on the CPU:
 the view core's `StatsOverlay` and `QualityBadge`, usable over any view.
+The canvas lays its own overlays out so that none covers another at any
+size; keep your own children clear of the corners it uses.
 
 ## Snapshots
 

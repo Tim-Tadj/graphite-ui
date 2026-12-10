@@ -47,6 +47,9 @@ pub struct VelloGpu {
     fonts: Fonts,
     cpu: VelloCpu,
     state: Mutex<State>,
+    /// Scenes keep their buffers between frames: growing them anew each
+    /// frame costs more than encoding a large view.
+    scenes: Mutex<Vec<Scene>>,
 }
 
 impl Default for VelloGpu {
@@ -70,6 +73,7 @@ impl VelloGpu {
             cpu: VelloCpu::new(text.clone()),
             text,
             state: Mutex::new(State::Undecided),
+            scenes: Mutex::default(),
         }
     }
 
@@ -153,17 +157,13 @@ impl Rasterizer for VelloGpu {
         }
         // Encoding runs on the calling thread, outside the lock, so tiles
         // encode in parallel and only take turns on the queue.
-        let mut scene = Scene::new();
         let translate = Translate {
             job,
             text: &*self.text,
             fonts: &self.fonts,
         };
         let size = Rect::new(0., 0., f64::from(job.width), f64::from(job.height));
-        let mut target = SceneTarget {
-            scene: &mut scene,
-            size,
-        };
+        let mut target = SceneTarget::new(size, &self.scenes);
         if !translate.layers(&mut target, || cancel.is_cancelled()) {
             return None;
         }
@@ -175,7 +175,7 @@ impl Rasterizer for VelloGpu {
         let gpu = gpu.clone();
         // Only the render and the copy take turns; the readback waits
         // outside the lock, so the next tile renders while this one maps.
-        let read = submit(&gpu, renderer, surface, &scene, job);
+        let read = submit(&gpu, renderer, surface, &target.scene, job);
         drop(state);
         match read.and_then(|read| read.collect(&gpu)) {
             Ok(pixels) => Some(pixels),
@@ -324,11 +324,36 @@ fn make_surface(gpu: &GpuContext, width: u32, height: u32) -> Surface {
 }
 
 struct SceneTarget<'a> {
-    scene: &'a mut Scene,
+    scene: Scene,
     size: Rect,
+    pool: &'a Mutex<Vec<Scene>>,
+}
+
+impl<'a> SceneTarget<'a> {
+    fn new(size: Rect, pool: &'a Mutex<Vec<Scene>>) -> Self {
+        Self {
+            scene: lock(pool).pop().unwrap_or_default(),
+            size,
+            pool,
+        }
+    }
+}
+
+impl Drop for SceneTarget<'_> {
+    fn drop(&mut self) {
+        let mut scene = std::mem::take(&mut self.scene);
+        scene.reset();
+        lock(self.pool).push(scene);
+    }
 }
 
 impl Target for SceneTarget<'_> {
+    fn split(&self) -> Option<Self> {
+        Some(Self::new(self.size, self.pool))
+    }
+    fn merge(&mut self, part: Self) {
+        self.scene.append(&part.scene, None);
+    }
     fn image(&mut self, image: &CanvasImage, place: Affine, opacity: f32, nearest: bool) {
         let quality = if nearest {
             ImageQuality::Low

@@ -11,7 +11,7 @@ use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::Rgba;
 use graphite_ui::theme::Palette;
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, Affine, BezPath};
 use vello_cpu::peniko::{self, BlendMode, Blob, FontData, Mix};
@@ -43,7 +43,25 @@ pub(crate) trait Target {
         color: Color,
         run: &[(u32, f32, f32)],
     );
+    /// An empty target to draw part of a job into on another thread, when
+    /// this one can [`merge`](Target::merge) it back.
+    fn split(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// Appends a part from [`split`](Target::split), drawn over what is here.
+    fn merge(&mut self, _part: Self)
+    where
+        Self: Sized,
+    {
+    }
 }
+
+/// Drawings in a layer worth a thread of their own: a whole view while it
+/// zooms, not a tile.
+const SPLIT: usize = 2048;
 
 /// Fonts as vello holds them, kept by the address of their bytes.
 #[derive(Default)]
@@ -51,7 +69,7 @@ pub(crate) struct Fonts(Mutex<HashMap<usize, FontData>>);
 
 impl Fonts {
     pub fn get(&self, bytes: &FontBytes) -> FontData {
-        let key = std::sync::Arc::as_ptr(&bytes.data) as usize;
+        let key = Arc::as_ptr(&bytes.data) as usize;
         let mut fonts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         fonts
             .entry(key)
@@ -65,12 +83,34 @@ pub(crate) fn color(paint: &Paint, palette: &Palette, opacity: f32) -> Color {
     AlphaColor::new([rgba.r, rgba.g, rgba.b, rgba.a * opacity])
 }
 
+/// A shape's path in output pixels; a plain rectangle, the most common
+/// shape by far, skips the intermediate [`Path`].
+fn outline(shape: &Shape, to: &DAffine2) -> BezPath {
+    match shape {
+        Shape::Rect { rect, radius } if *radius <= 0. => {
+            let mut out = BezPath::from_vec(Vec::with_capacity(5));
+            for (i, corner) in rect.corners().into_iter().enumerate() {
+                let d = to.transform_point2(corner);
+                let at = kurbo::Point::new(d.x, d.y);
+                if i == 0 {
+                    out.move_to(at)
+                } else {
+                    out.line_to(at)
+                }
+            }
+            out.close_path();
+            out
+        }
+        _ => bez(&shape.to_path(), to),
+    }
+}
+
 pub(crate) fn bez(path: &Path, to: &DAffine2) -> BezPath {
     let p = |v: DVec2| {
         let d = to.transform_point2(v);
         kurbo::Point::new(d.x, d.y)
     };
-    let mut out = BezPath::new();
+    let mut out = BezPath::from_vec(Vec::with_capacity(path.segs.len()));
     for seg in &path.segs {
         match *seg {
             Seg::Move(a) => out.move_to(p(a)),
@@ -158,7 +198,7 @@ pub(crate) struct Translate<'a> {
 }
 
 impl Translate<'_> {
-    pub fn layers(&self, target: &mut impl Target, cancelled: impl Fn() -> bool) -> bool {
+    pub fn layers(&self, target: &mut (impl Target + Send), cancelled: impl Fn() -> bool) -> bool {
         for layer in &self.job.layers {
             if cancelled() {
                 return false;
@@ -167,20 +207,50 @@ impl Translate<'_> {
             if faded {
                 target.push(None, BlendMode::default(), layer.opacity);
             }
-            for drawing in &layer.drawings {
-                self.drawing(
-                    target,
-                    drawing,
-                    &self.job.to_pixels,
-                    None,
-                    self.job.native_text,
-                );
-            }
+            self.drawings(target, &layer.drawings);
             if faded {
                 target.pop();
             }
         }
         true
+    }
+
+    /// Encodes large layers in parallel parts when the target can split.
+    fn drawings<T: Target + Send>(&self, target: &mut T, drawings: &[Arc<Drawing>]) {
+        let job = self.job;
+        let draw = |target: &mut T, chunk: &[Arc<Drawing>]| {
+            for drawing in chunk {
+                self.drawing(target, drawing, &job.to_pixels, None, job.native_text);
+            }
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let parts = threads.min(drawings.len() / SPLIT);
+        let split: Option<Vec<T>> = (1..parts).map(|_| target.split()).collect();
+        let Some(split) = split.filter(|split| !split.is_empty()) else {
+            draw(target, drawings);
+            return;
+        };
+        let mut chunks = drawings.chunks(drawings.len().div_ceil(parts));
+        let first = chunks.next().unwrap_or_default();
+        std::thread::scope(|scope| {
+            let draw = &draw;
+            let running: Vec<_> = chunks
+                .zip(split)
+                .map(|(chunk, mut part)| {
+                    scope.spawn(move || {
+                        draw(&mut part, chunk);
+                        part
+                    })
+                })
+                .collect();
+            draw(target, first);
+            for part in running {
+                match part.join() {
+                    Ok(part) => target.merge(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
     }
 
     fn paint(&self, paint: &Paint, recolor: Option<&Paint>, opacity: f32) -> Color {
@@ -225,11 +295,13 @@ impl Translate<'_> {
                         let c = self.paint(&shadow.paint, recolor, 1.);
                         target.shadow(place, r, *radius, blur, c);
                     }
+                    // One outline serves the fill and a plain stroke.
+                    let path = outline(shape, &full);
                     if let Some(fill) = fill {
-                        self.fill(target, shape, fill, &full, recolor);
+                        self.fill(target, shape, &path, fill, &full, recolor);
                     }
                     if let Some(stroke) = stroke {
-                        self.stroke(target, shape, stroke, &full, recolor);
+                        self.stroke(target, shape, &path, stroke, &full, recolor);
                     }
                 }
                 Op::Text {
@@ -339,11 +411,11 @@ impl Translate<'_> {
         &self,
         target: &mut impl Target,
         shape: &Shape,
+        path: &BezPath,
         fill: &Fill,
         full: &DAffine2,
         recolor: Option<&Paint>,
     ) {
-        let path = bez(&shape.to_path(), full);
         let brush = match fill {
             Fill::Solid(paint) => Brush::Solid(self.paint(paint, recolor, 1.)),
             Fill::Linear { from, to, stops } => {
@@ -369,7 +441,7 @@ impl Translate<'_> {
                 let pixel = self.job.pixel;
                 let scale = linear_scale(full);
                 let along = full.transform_vector2(DVec2::from_angle(*angle));
-                let bounds = kurbo::Shape::bounding_box(&path);
+                let bounds = kurbo::Shape::bounding_box(path);
                 let lines = hatch(
                     DVec2::new(bounds.x0, bounds.y0),
                     DVec2::new(bounds.x1, bounds.y1),
@@ -379,20 +451,21 @@ impl Translate<'_> {
                 );
                 let outline: Outline = lines.iter().map(|l| (l.to_vec(), false)).collect();
                 let w = width.pixels(scale / pixel) * pixel;
-                target.push(Some(&path), BlendMode::default(), 1.);
+                target.push(Some(path), BlendMode::default(), 1.);
                 let c = self.paint(paint, recolor, 1.);
                 target.stroke(&polylines(&outline), &kurbo::Stroke::new(w), c);
                 target.pop();
                 return;
             }
         };
-        target.fill(&path, &brush, shape.even_odd());
+        target.fill(path, &brush, shape.even_odd());
     }
 
     fn stroke(
         &self,
         target: &mut impl Target,
         shape: &Shape,
+        path: &BezPath,
         stroke: &Stroke,
         full: &DAffine2,
         recolor: Option<&Paint>,
@@ -401,11 +474,7 @@ impl Translate<'_> {
         let width = stroke_width(stroke, full, job.pixel);
         let c = |opacity| self.paint(&stroke.paint, recolor, opacity);
         if !stroke.is_styled() {
-            target.stroke(
-                &bez(&shape.to_path(), full),
-                &stroke_style(stroke, width),
-                c(1.),
-            );
+            target.stroke(path, &stroke_style(stroke, width), c(1.));
             return;
         }
         let scale = Scale {

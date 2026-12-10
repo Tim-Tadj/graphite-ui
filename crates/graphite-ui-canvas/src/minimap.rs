@@ -5,7 +5,7 @@ use graphite_ui::gpui_kit::{
     App, Bounds, Context, DispatchPhase, Entity, Hitbox, HitboxBehavior, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, Render, Role, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
-    Subscription, Window, canvas, div, px,
+    Subscription, WeakEntity, Window, canvas, div, px,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::theme::{self, palette};
@@ -17,7 +17,8 @@ use graphite_ui_view::View2d;
 /// parent; the canvas plans and rasterises it as a second view through the
 /// same tile cache.
 pub struct Minimap {
-    view: Entity<CanvasView>,
+    /// Weak, so that a canvas may own its minimap.
+    view: WeakEntity<CanvasView>,
     /// The world point held while dragging, and the canvas's centre then.
     grab: Option<(DVec2, DVec2)>,
     /// Its top left in the window, as last painted.
@@ -35,7 +36,7 @@ impl Minimap {
         })
         .detach();
         Self {
-            view: view.clone(),
+            view: view.downgrade(),
             grab: None,
             origin: DVec2::ZERO,
             _observe: cx.observe(view, |_, _, cx| cx.notify()),
@@ -45,16 +46,18 @@ impl Minimap {
     /// The world under a window position, through the minimap's view.
     fn world(&self, at: Point<Pixels>, cx: &App) -> Option<(DVec2, View2d)> {
         let at = DVec2::new(f32::from(at.x).into(), f32::from(at.y).into()) - self.origin;
-        let canvas = self.view.read(cx);
+        let canvas = self.view.upgrade()?;
+        let canvas = canvas.read(cx);
         let overview = canvas.overview_view()?;
         let size = canvas.overview_size()?;
         Some((overview.to_world(at, size), overview))
     }
     fn down(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((world, overview)) = self.world(at, cx) else {
+        let (Some((world, overview)), Some(canvas)) = (self.world(at, cx), self.view.upgrade())
+        else {
             return;
         };
-        let canvas = self.view.read(cx);
+        let canvas = canvas.read(cx);
         let size = canvas.overview_size().unwrap_or(DVec2::ONE);
         let outline = canvas
             .view_corners()
@@ -75,27 +78,31 @@ impl Minimap {
         self.pan_to(center + world - held, cx);
     }
     fn pan_to(&mut self, center: DVec2, cx: &mut Context<Self>) {
-        self.view.update(cx, |canvas, cx| {
-            let next = View2d {
-                center,
-                ..*canvas.view()
-            };
-            canvas.set_view(next, cx);
-        });
+        self.view
+            .update(cx, |canvas, cx| {
+                let next = View2d {
+                    center,
+                    ..*canvas.view()
+                };
+                canvas.set_view(next, cx);
+            })
+            .ok();
     }
     fn wheel(&mut self, notches: f64, cx: &mut Context<Self>) {
-        self.view.update(cx, |canvas, cx| {
-            let size = canvas.state().size();
-            let step = canvas
-                .preset()
-                .bindings
-                .for_action(graphite_ui_view::actions::ZOOM)
-                .next()
-                .map_or(1.2, |b| b.params.step);
-            let mut next = *canvas.view();
-            next.zoom_about(step.powf(notches), size / 2., size, &canvas.preset().nav);
-            canvas.set_view(next, cx);
-        });
+        self.view
+            .update(cx, |canvas, cx| {
+                let size = canvas.state().size();
+                let step = canvas
+                    .preset()
+                    .bindings
+                    .for_action(graphite_ui_view::actions::ZOOM)
+                    .next()
+                    .map_or(1.2, |b| b.params.step);
+                let mut next = *canvas.view();
+                next.zoom_about(step.powf(notches), size / 2., size, &canvas.preset().nav);
+                canvas.set_view(next, cx);
+            })
+            .ok();
     }
 }
 
@@ -164,13 +171,17 @@ impl Render for Minimap {
         let (sized, painted, map) = (self.view.clone(), self.view.clone(), cx.entity());
         let surface = canvas(
             move |bounds, window, cx| {
-                sized.update(cx, |canvas, cx| {
-                    canvas.set_overview_size(Some(size_of(bounds)), cx)
-                });
+                sized
+                    .update(cx, |canvas, cx| {
+                        canvas.set_overview_size(Some(size_of(bounds)), cx)
+                    })
+                    .ok();
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |bounds, hitbox, window, cx| {
-                painted.update(cx, |canvas, cx| canvas.paint_overview(bounds, window, cx));
+                painted
+                    .update(cx, |canvas, cx| canvas.paint_overview(bounds, window, cx))
+                    .ok();
                 let origin = DVec2::new(
                     f32::from(bounds.origin.x).into(),
                     f32::from(bounds.origin.y).into(),

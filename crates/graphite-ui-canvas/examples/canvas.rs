@@ -18,8 +18,8 @@ use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
     Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasRuler, CanvasView, EditKind,
     Ellipse, GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId,
-    LayerProps, Length, Minimap, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke,
-    TextStyle, Token, WorldRect, commands,
+    LayerProps, Length, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke, TextStyle,
+    Token, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, SelectOp, View2d, ViewInput};
 use std::sync::Arc;
@@ -89,7 +89,6 @@ fn scene(count: usize) -> (ItemLayer, ItemLayer) {
 struct Demo {
     canvas: Entity<CanvasView>,
     rulers: Option<[Entity<CanvasRuler>; 2]>,
-    minimap: Option<Entity<Minimap>>,
 }
 
 impl Demo {
@@ -109,7 +108,7 @@ impl Demo {
         let ruled = std::env::var_os("GRAPHITE_CANVAS_RULERS").is_some();
         let mut options = CanvasOptions::default().stats(true).zoom_control(ruled);
         if ruled {
-            options = options.scale_bar("mm");
+            options = options.scale_bar("mm").minimap(true);
         }
         let history = cx.new(|_| UndoStack::new());
         let canvas = cx.new(|cx| {
@@ -174,12 +173,7 @@ impl Demo {
             [RulerAxis::X, RulerAxis::Y]
                 .map(|axis| cx.new(|cx| CanvasRuler::new(&canvas, axis, cx).unit("mm")))
         });
-        let minimap = ruled.then(|| cx.new(|cx| Minimap::new(&canvas, cx)));
-        Self {
-            canvas,
-            rulers,
-            minimap,
-        }
+        Self { canvas, rulers }
     }
 }
 
@@ -321,17 +315,7 @@ impl Render for Demo {
             .flex_none()
             .child(graphite_ui::text::small("0, 0"));
         let m = theme::metrics();
-        let pane = CanvasPane::new(&self.canvas)
-            .anchor(DVec2::new(2., 2.), note)
-            .children(self.minimap.clone().map(|map| {
-                div()
-                    .absolute()
-                    .right(px(m.s8))
-                    .bottom(px(48.))
-                    .w(px(200.))
-                    .h(px(130.))
-                    .child(map)
-            }));
+        let pane = CanvasPane::new(&self.canvas).anchor(DVec2::new(2., 2.), note);
         let root = div().size_full().bg(palette().background);
         let Some([x, y]) = self.rulers.clone() else {
             return root.child(pane);
