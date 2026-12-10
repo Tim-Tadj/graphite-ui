@@ -56,6 +56,7 @@ pub struct PointChunk {
     positions: Arc<[Vec3]>,
     colors: Option<Arc<[Rgb]>>,
     fields: Vec<(Arc<str>, Arc<[f32]>)>,
+    vectors: Option<Arc<[Vec3]>>,
     /// The caller's index of each point, less `base`; `None` when they run
     /// on in order.
     indices: Option<Arc<[u32]>>,
@@ -81,6 +82,7 @@ impl PointChunk {
             positions,
             colors: None,
             fields: Vec::new(),
+            vectors: None,
             indices: None,
             base: 0,
         }
@@ -115,6 +117,10 @@ impl PointChunk {
     pub fn values(&self, index: usize) -> Option<&[f32]> {
         self.fields.get(index).map(|(_, values)| &**values)
     }
+    /// A glyph set's vectors, in drawing order.
+    pub fn vectors(&self) -> Option<&[Vec3]> {
+        self.vectors.as_deref()
+    }
     /// The caller's index of the point at `slot` in drawing order.
     pub fn index(&self, slot: usize) -> usize {
         self.base + self.indices.as_ref().map_or(slot, |i| i[slot] as usize)
@@ -144,6 +150,9 @@ impl PointChunk {
     }
     pub(crate) fn shared_colors(&self) -> Option<&Arc<[Rgb]>> {
         self.colors.as_ref()
+    }
+    pub(crate) fn shared_vectors(&self) -> Option<&Arc<[Vec3]>> {
+        self.vectors.as_ref()
     }
     pub(crate) fn shared_values(&self, index: usize) -> Option<&Arc<[f32]>> {
         self.fields.get(index).map(|(_, values)| values)
@@ -288,6 +297,16 @@ impl PointCloud {
         self.fields.push((name.into(), range));
         self
     }
+    /// A vector per point, for glyphs.
+    pub(crate) fn with_vectors(mut self, vectors: &[Vec3]) -> Self {
+        assert_eq!(vectors.len(), self.len, "one vector per glyph");
+        for chunk in &mut self.chunks {
+            let mut turned = PointChunk::clone(chunk);
+            turned.vectors = Some(chunk.gather(vectors));
+            *chunk = Arc::new(turned);
+        }
+        self
+    }
     /// This cloud with `more` after it, sharing every chunk of both; the
     /// points of `more` are numbered from this cloud's length.
     ///
@@ -313,7 +332,7 @@ impl PointCloud {
         &self.chunks
     }
     /// Chunk and slot of the caller's point `index`.
-    fn locate(&self, index: usize) -> Option<(usize, usize)> {
+    pub(crate) fn locate(&self, index: usize) -> Option<(usize, usize)> {
         let lookup = self.lookup.get_or_init(|| {
             let mut lookup = vec![(u32::MAX, 0); self.len];
             for (number, chunk) in self.chunks.iter().enumerate() {

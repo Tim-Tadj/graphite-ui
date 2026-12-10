@@ -137,7 +137,9 @@ impl SnapProvider<Space3d> for ElementSnap {
         };
         let out = &mut self.candidates;
         match (pick.element, layer.geometry()) {
-            (Element::Point(_), _) => out.push((hit, POINT, 4)),
+            (Element::Point(_) | Element::Glyph(_) | Element::Voxel(_), _) => {
+                out.push((hit, POINT, 4));
+            }
             (Element::Segment { index, .. }, Some(Geometry::Lines(lines))) => {
                 if let Some([a, b]) = lines.segment(index) {
                     edge(at(a), at(b), out);

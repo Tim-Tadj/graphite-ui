@@ -94,6 +94,8 @@ fn kind(layer: &Layer) -> GeoGlyph {
         Content::Points { .. } => GeoGlyph::Crosshair,
         Content::Lines { .. } => GeoGlyph::Polyline,
         Content::Mesh { .. } | Content::Solid { .. } => GeoGlyph::Polygon,
+        Content::Glyphs { .. } => GeoGlyph::Move,
+        Content::Volume { .. } => GeoGlyph::ViewCube,
         _ => GeoGlyph::Basemap,
     }
 }
@@ -103,9 +105,14 @@ fn swatch(layer: &Layer) -> Option<crate::scene::Rgb> {
     match (&layer.content, layer.content.color()) {
         (Content::Lines { style, .. }, _) => Some(style.color),
         (_, Some(ColorBy::Uniform(color))) => Some(*color),
-        (_, Some(ColorBy::Height { ramp, .. } | ColorBy::Attribute { ramp, .. })) => {
-            Some(ramp.color(0.5))
-        }
+        (
+            _,
+            Some(
+                ColorBy::Height { ramp, .. }
+                | ColorBy::Attribute { ramp, .. }
+                | ColorBy::Magnitude { ramp, .. },
+            ),
+        ) => Some(ramp.color(0.5)),
         _ => None,
     }
 }

@@ -2,7 +2,7 @@
 //! which carries a planned [`DrawList`], the frame that comes back, and
 //! picking.
 use crate::camera::{Projection, Projector};
-use crate::plan::{DrawItem, DrawList, PlanStats};
+use crate::plan::{DrawItem, DrawList, Pass, PlanStats};
 use crate::scene::Rgb;
 use crate::section::LocalCuts;
 use glam::Vec2;
@@ -233,6 +233,17 @@ pub struct FrameStats {
     /// Chunks left out because the frame's upload budget was spent; they
     /// arrive in the frames after.
     pub waiting: usize,
+    /// Rays marched per pixel a ray-marched volume covers: one, a quarter
+    /// when each ray spans two pixels a side, zero with no march.
+    pub march_share: f32,
+}
+
+/// [`FrameStats::march_share`] of a list.
+pub(crate) fn march_share(list: &DrawList) -> f32 {
+    let marched = list.items.iter().find(|item| item.pass == Pass::Volumes);
+    marched.map_or(0., |item| {
+        (item.style.volume.factor.max(1) as f32).powi(2).recip()
+    })
 }
 
 /// What a frame shows at a pixel, read on demand around that pixel only.

@@ -4,9 +4,11 @@
 //! the rest are reported `Pending`. Where the data comes from is the
 //! source's business.
 use crate::cloud::PointCloud;
+use crate::glyph::GlyphSet;
 use crate::lines::LineSet;
 use crate::scene::{Aabb, Mesh};
 use crate::solid::Solid;
+use crate::volume::Volume;
 use glam::{DVec3, DVec4};
 use graphite_ui::gpui_kit::BackgroundExecutor;
 use graphite_ui_view::Job;
@@ -42,6 +44,9 @@ pub enum Geometry {
     Points(Arc<PointCloud>),
     Lines(Arc<LineSet>),
     Mesh(Arc<Mesh>),
+    Glyphs(Arc<GlyphSet>),
+    /// Values on a grid, drawn by its layer's `VolumeStyle`.
+    Volume(Arc<Volume>),
     /// A closed mesh: drawn as its surface and, where sections cut it,
     /// capped from its triangles until the source's exact loops arrive.
     Solid(Arc<Solid>),
@@ -53,15 +58,19 @@ impl Geometry {
             Self::Points(cloud) => cloud.bounds(),
             Self::Lines(lines) => lines.bounds(),
             Self::Mesh(mesh) => mesh.bounds(),
+            Self::Glyphs(glyphs) => glyphs.bounds(),
+            Self::Volume(volume) => volume.bounds(),
             Self::Solid(solid) => solid.mesh().bounds(),
         }
     }
-    /// Points, segments or triangles.
+    /// Points, segments, glyphs, triangles or grid points.
     pub fn len(&self) -> usize {
         match self {
             Self::Points(cloud) => cloud.len(),
             Self::Lines(lines) => lines.segments().len(),
             Self::Mesh(mesh) => mesh.len(),
+            Self::Glyphs(glyphs) => glyphs.len(),
+            Self::Volume(volume) => volume.len(),
             Self::Solid(solid) => solid.mesh().len(),
         }
     }
@@ -74,6 +83,8 @@ impl Geometry {
             Self::Points(cloud) => cloud.len() * 20,
             Self::Lines(lines) => lines.segments().len() * 28,
             Self::Mesh(mesh) => mesh.positions().len() * 28 + mesh.len() * 12,
+            Self::Glyphs(glyphs) => glyphs.len() * 32,
+            Self::Volume(volume) => volume.level_bytes(0),
             Self::Solid(solid) => Self::Mesh(solid.mesh().clone()).bytes(),
         }
     }

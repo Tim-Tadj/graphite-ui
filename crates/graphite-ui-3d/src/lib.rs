@@ -9,6 +9,7 @@ mod camera;
 mod cloud;
 mod cube;
 mod gizmo;
+mod glyph;
 mod gpu;
 mod grid;
 mod layers;
@@ -27,6 +28,7 @@ mod software;
 mod solid;
 mod source;
 mod viewport;
+mod volume;
 mod walk;
 
 pub use backend::RENDERER_VAR;
@@ -34,6 +36,7 @@ pub use bookmark::Bookmark;
 pub use camera::{Camera, Projection, Projector, Ray, StandardView, turntable};
 pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
 pub use gizmo::SectionTool;
+pub use glyph::{GlyphDraw, GlyphSet, GlyphShape, GlyphStyle};
 pub use gpu::WgpuRenderer;
 pub use graphite_ui_view::{CpuReason, RenderBackend};
 pub use grid::Grid;
@@ -44,7 +47,7 @@ pub use nav::{Orbit, Overlay, Space3d, ToolContext, actions3d, presets3d};
 pub use overlay::axis_colors;
 pub use plan::{
     Coloring, CostModel, DrawItem, DrawList, DrawStyle, KindStats, LineDraw, NodeKey, NodeLookup,
-    Pass, PlanStats, PlanView, Planner, kind,
+    Pass, PlanStats, PlanView, Planner, RAY_MARCH, kind,
 };
 pub use render::{
     Cancel, EyeDome, Frame, FrameStats, Highlight, Hit, Pending, PickBuffer, Picks, RenderRequest,
@@ -65,6 +68,9 @@ pub use solid::{CapStyle, Hatch, Solid, SolidError, SolidStyle};
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};
 pub use viewport::{
     Element, MotionInput, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb,
+};
+pub use volume::{
+    BRICK, Slice, TransferFunction, Volume, VolumeData, VolumeDraw, VolumeMode, VolumeStyle,
 };
 pub use walk::{FirstPerson, Map};
 

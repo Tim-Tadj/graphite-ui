@@ -3,11 +3,13 @@
 //! to their footprint and to the frame's budget, resolves styles to ramp
 //! tables, assigns pick ids and fits the depth range to what is left.
 use crate::camera::{Camera, Projection};
-use crate::lines::{CHUNK_SEGMENTS, LineUnit};
+use crate::glyph::GlyphDraw;
+use crate::lines::{CHUNK_SEGMENTS, LineSet, LineUnit};
 use crate::render::Span;
 use crate::scene::{Aabb, ColorBy, Content, Layer, LayerId, Rgb, Scene, Shading};
 use crate::section::Cuts;
 use crate::source::{Geometry, NodeId, Refine, SourceNode};
+use crate::volume::{LevelView, VolumeDraw, VolumeMode, VolumeStyle, slice_polygon};
 use glam::{DAffine3, DVec2};
 use graphite_ui_view::{
     Budgets, CacheKey, Capabilities, Cause, Degraded, LodPolicy, PlanMode, Quality, SourceCache,
@@ -22,6 +24,10 @@ const MAX_GROWTH: f32 = 2.5;
 /// widest splat.
 const MARGIN: f64 = 32.;
 
+/// The capability a renderer declares `Reduced` when it ray-marches only at
+/// rest and at a fraction of the pixels, as the CPU does.
+pub const RAY_MARCH: &str = "ray-march";
+
 /// What drawing one element of each kind costs, in the units the `Pacer`
 /// learns per millisecond.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +36,10 @@ pub struct CostModel {
     pub point: f64,
     pub segment: f64,
     pub triangle: f64,
+    /// One glyph: a few dozen instanced triangles.
+    pub glyph: f64,
+    /// One slice through a volume, or one volume's ray-march.
+    pub volume: f64,
     /// A thinned frame keeps at least this many points, so a view stays
     /// legible and a frame's fixed cost is not mistaken for a slow one.
     pub min_points: usize,
@@ -41,6 +51,8 @@ impl Default for CostModel {
             point: 1.,
             segment: 2.,
             triangle: 2.,
+            glyph: 24.,
+            volume: 100_000.,
             min_points: 250_000,
         }
     }
@@ -51,9 +63,11 @@ impl Default for CostModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Pass {
-    /// Points, then surfaces.
+    /// Points, then surfaces, glyphs and slices.
     Opaque,
     Lines,
+    /// Ray-marched volumes, ending at what the passes before left.
+    Volumes,
 }
 
 /// A colouring resolved for drawing: ramps are tables of
@@ -72,6 +86,11 @@ pub enum Coloring {
     /// The attribute at `index` among the geometry's attributes.
     Attribute {
         index: usize,
+        table: Arc<[Rgb]>,
+        range: [f64; 2],
+    },
+    /// Each glyph's vector length.
+    Magnitude {
         table: Arc<[Rgb]>,
         range: [f64; 2],
     },
@@ -102,6 +121,8 @@ pub struct DrawStyle {
     pub shading: Shading,
     pub opacity: f32,
     pub line: LineDraw,
+    pub glyph: GlyphDraw,
+    pub volume: VolumeDraw,
 }
 
 /// One chunk of one layer's geometry, ready to draw.
@@ -137,8 +158,9 @@ impl DrawItem {
     pub fn element(&self, slot: usize) -> usize {
         match &self.geometry {
             Geometry::Points(cloud) => cloud.chunks()[self.chunk].index(slot),
+            Geometry::Glyphs(glyphs) => glyphs.points().chunks()[self.chunk].index(slot),
             Geometry::Lines(_) => self.chunk * CHUNK_SEGMENTS + slot,
-            Geometry::Mesh(_) | Geometry::Solid(_) => slot,
+            Geometry::Mesh(_) | Geometry::Solid(_) | Geometry::Volume(_) => slot,
         }
     }
 }
@@ -161,11 +183,14 @@ pub struct PlanStats {
     pub points: KindStats,
     pub lines: KindStats,
     pub meshes: KindStats,
+    pub glyphs: KindStats,
+    /// Slices and ray-marches.
+    pub volumes: KindStats,
     /// Cost units planned.
     pub cost: f64,
     /// Cost units of visible elements left out to fit the budget.
     pub deferred_cost: f64,
-    /// The share of the points in view that are drawn, 0 to 1.
+    /// The share of the points and glyphs in view that are drawn, 0 to 1.
     pub share: f64,
     pub rested: bool,
     /// Set by whoever timed the plan.
@@ -262,6 +287,8 @@ enum Kind {
     Points,
     Lines,
     Meshes,
+    Glyphs,
+    Volumes,
 }
 
 impl Kind {
@@ -270,6 +297,8 @@ impl Kind {
             Geometry::Points(_) => Self::Points,
             Geometry::Lines(_) => Self::Lines,
             Geometry::Mesh(_) | Geometry::Solid(_) => Self::Meshes,
+            Geometry::Glyphs(_) => Self::Glyphs,
+            Geometry::Volume(_) => Self::Volumes,
         }
     }
     fn name(self) -> &'static str {
@@ -277,6 +306,8 @@ impl Kind {
             Self::Points => "points",
             Self::Lines => "lines",
             Self::Meshes => "meshes",
+            Self::Glyphs => "glyphs",
+            Self::Volumes => "volumes",
         }
     }
     fn stats(self, stats: &mut PlanStats) -> &mut KindStats {
@@ -284,12 +315,15 @@ impl Kind {
             Self::Points => &mut stats.points,
             Self::Lines => &mut stats.lines,
             Self::Meshes => &mut stats.meshes,
+            Self::Glyphs => &mut stats.glyphs,
+            Self::Volumes => &mut stats.volumes,
         }
     }
 }
 
-/// The capability name of a kind of geometry: `points`, `lines` or
-/// `meshes`.
+/// The capability name of a kind of geometry: `points`, `lines`, `meshes`,
+/// `glyphs` or `volumes`. A renderer that marches volumes at less than full
+/// fidelity also declares [`RAY_MARCH`] `Reduced`.
 pub fn kind(geometry: &Geometry) -> &'static str {
     Kind::of(geometry).name()
 }
@@ -450,6 +484,8 @@ impl Planner {
             Kind::Points => self.costs.point,
             Kind::Lines => self.costs.segment,
             Kind::Meshes => self.costs.triangle,
+            Kind::Glyphs => self.costs.glyph,
+            Kind::Volumes => self.costs.volume,
         }
     }
 
@@ -504,6 +540,30 @@ impl Planner {
                     listing.extend(descent.listing);
                     descent.drawn
                 }
+                (
+                    Content::Volume {
+                        style: VolumeStyle::Iso { values, .. },
+                        ..
+                    },
+                    _,
+                ) => {
+                    let mut drawn = Vec::new();
+                    for value in values {
+                        let node = crate::volume::iso_node(*value, 0);
+                        let key = NodeKey {
+                            layer: layer.id,
+                            node,
+                        };
+                        match nodes.node(&key) {
+                            Some(geometry) => drawn.push((Some(node), geometry)),
+                            None => wanted.push((f64::INFINITY, key)),
+                        }
+                    }
+                    if drawn.len() < values.len() {
+                        quality.push(layer.name.to_string(), Degraded::Pending, Cause::Source);
+                    }
+                    drawn
+                }
                 (_, geometry) => geometry
                     .map(|geometry| (None, geometry))
                     .into_iter()
@@ -524,7 +584,11 @@ impl Planner {
                     Support::Full => {}
                 }
                 let style = Arc::new(self.style(layer, &geometry, height, view.scale));
-                let mut add = |chunk: usize, bounds: Aabb, len: usize, origin| {
+                let mut add = |chunk: usize,
+                               bounds: Aabb,
+                               len: usize,
+                               origin,
+                               style: &Arc<(DrawStyle, f32)>| {
                     let counts = kind.stats(&mut stats);
                     counts.elements += len;
                     counts.chunks += 1;
@@ -540,8 +604,11 @@ impl Planner {
                         return;
                     };
                     let thinned = (area * self.lod.density).ceil() as usize;
+                    let spacing = f64::from(style.0.glyph.spacing);
                     let want = if interactive && kind == Kind::Points {
                         len.min(thinned.max(1))
+                    } else if kind == Kind::Glyphs && spacing > 0. {
+                        len.min(((area / (spacing * spacing)).ceil() as usize).max(1))
                     } else {
                         len
                     };
@@ -565,19 +632,121 @@ impl Planner {
                 match &geometry {
                     Geometry::Points(cloud) => {
                         for (chunk, part) in cloud.chunks().iter().enumerate() {
-                            add(chunk, part.bounds(), part.len(), part.origin());
+                            add(chunk, part.bounds(), part.len(), part.origin(), &style);
                         }
                     }
                     Geometry::Lines(lines) => {
                         let total = lines.segments().len();
                         for chunk in 0..lines.chunk_count() {
                             let len = (total - chunk * CHUNK_SEGMENTS).min(CHUNK_SEGMENTS);
-                            add(chunk, lines.chunk_bounds(chunk), len, lines.origin());
+                            add(
+                                chunk,
+                                lines.chunk_bounds(chunk),
+                                len,
+                                lines.origin(),
+                                &style,
+                            );
                         }
                     }
                     Geometry::Mesh(_) | Geometry::Solid(_) => {
                         let mesh = geometry.surface().expect("a surface");
-                        add(0, mesh.bounds(), mesh.len(), mesh.origin())
+                        add(0, mesh.bounds(), mesh.len(), mesh.origin(), &style)
+                    }
+                    Geometry::Volume(volume) => {
+                        let origin = volume.origin();
+                        let place = layer.transform * DAffine3::from_translation(origin);
+                        let slices = match &layer.content {
+                            Content::Volume {
+                                style: VolumeStyle::Slices { slices, .. },
+                                ..
+                            } => slices.as_slice(),
+                            _ => &[],
+                        };
+                        if style.0.volume.mode == VolumeMode::Slice {
+                            for (index, slice) in slices.iter().enumerate() {
+                                let point = place.inverse().transform_point3(slice.point);
+                                let normal = place.matrix3.transpose() * slice.normal;
+                                let polygon = slice_polygon(
+                                    volume.extent(),
+                                    point.as_vec3(),
+                                    normal.as_vec3(),
+                                );
+                                if polygon.is_empty() {
+                                    continue;
+                                }
+                                let bounds =
+                                    crate::scene::local_bounds(polygon.iter().copied(), origin);
+                                let mut own = (*style).clone();
+                                own.0.volume.polygon = polygon.into();
+                                add(index, bounds, 1, origin, &Arc::new(own));
+                            }
+                            continue;
+                        }
+                        let mut own = (*style).clone();
+                        let name = layer.name.to_string();
+                        match capabilities.support(RAY_MARCH) {
+                            Support::Unsupported => {
+                                quality.push(name, Degraded::Unsupported, Cause::Capability);
+                                continue;
+                            }
+                            Support::Reduced if interactive => {
+                                quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                                let outline = LineSet::bounding_box(volume.bounds());
+                                let color = match &own.0.color {
+                                    Coloring::Attribute { table, .. } => table[table.len() / 2],
+                                    _ => crate::scene::NO_COLOR,
+                                };
+                                own.0.color = Coloring::Uniform(color);
+                                own.0.size = view.scale;
+                                own.0.volume = VolumeDraw::default();
+                                let lines = Geometry::Lines(Arc::new(outline));
+                                let world = volume.bounds().transformed(layer.transform);
+                                if footprint(camera, size, &world).is_some() {
+                                    candidates.push(Candidate {
+                                        layer: index,
+                                        node,
+                                        area: 1.,
+                                        clipped: false,
+                                        geometry: lines,
+                                        chunk: 0,
+                                        len: 12,
+                                        want: 12,
+                                        kind: Kind::Lines,
+                                        bounds: world,
+                                        eye_relative: DAffine3::from_translation(-camera.eye)
+                                            * layer.transform,
+                                        style: Arc::new(own),
+                                    });
+                                }
+                                continue;
+                            }
+                            Support::Reduced => {
+                                quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                                own.0.volume.factor = 2;
+                            }
+                            Support::Full => {}
+                        }
+                        if interactive {
+                            own.0.volume.factor = 2;
+                            own.0.volume.step *= 2.;
+                        }
+                        add(0, volume.bounds(), 1, origin, &Arc::new(own));
+                    }
+                    Geometry::Glyphs(glyphs) => {
+                        let glyph = &style.0.glyph;
+                        let reach = if glyph.world {
+                            f64::from(glyph.max.max(glyph.size))
+                        } else {
+                            0.
+                        };
+                        for (chunk, part) in glyphs.points().chunks().iter().enumerate() {
+                            let mut bounds = part.bounds();
+                            if !bounds.is_empty() {
+                                bounds.min -= glam::DVec3::splat(reach);
+                                bounds.max += glam::DVec3::splat(reach);
+                            }
+                            add(chunk, bounds, part.len(), part.origin(), &style);
+                        }
                     }
                 }
             }
@@ -612,13 +781,16 @@ impl Planner {
         let mut kept = deferred.iter();
         candidates.retain(|_| !kept.next().copied().unwrap_or(false));
 
-        let (points, fixed): (Vec<&Candidate>, Vec<&Candidate>) =
-            candidates.iter().partition(|c| c.kind == Kind::Points);
+        let thins = |kind: Kind| matches!(kind, Kind::Points | Kind::Glyphs);
+        let (thinnable, fixed): (Vec<&Candidate>, Vec<&Candidate>) =
+            candidates.iter().partition(|c| thins(c.kind));
         let fixed_cost: f64 = fixed.iter().map(|c| c.len as f64 * self.unit(c.kind)).sum();
-        let wanted_points: usize = points.iter().map(|c| c.want).sum();
         let floor = self.costs.min_points as f64 * self.costs.point;
         let affordable = (budgets.draw_units - fixed_cost).max(floor);
-        let point_cost = wanted_points as f64 * self.costs.point;
+        let point_cost: f64 = thinnable
+            .iter()
+            .map(|c| c.want as f64 * self.unit(c.kind))
+            .sum();
         let share = if point_cost > affordable {
             affordable / point_cost
         } else {
@@ -630,9 +802,11 @@ impl Planner {
             1.
         };
 
+        let marched = |c: &Candidate| c.style.0.volume.mode == VolumeMode::March;
         let order = |c: &Candidate| match c.kind {
             Kind::Points => 0,
-            Kind::Meshes => 1,
+            Kind::Volumes if marched(c) => 3,
+            Kind::Meshes | Kind::Glyphs | Kind::Volumes => 1,
             Kind::Lines => 2,
         };
         let mut sorted: Vec<&Candidate> = candidates.iter().collect();
@@ -642,7 +816,7 @@ impl Planner {
         let mut drawn = Aabb::EMPTY;
         let mut cut_layers = Vec::new();
         for candidate in sorted {
-            let count = if candidate.kind == Kind::Points {
+            let count = if thins(candidate.kind) {
                 ((candidate.want as f64 * share).ceil() as usize).clamp(1, candidate.len)
             } else {
                 candidate.len
@@ -684,10 +858,10 @@ impl Planner {
                 geometry: candidate.geometry.clone(),
                 chunk: candidate.chunk,
                 count,
-                pass: if candidate.kind == Kind::Lines {
-                    Pass::Lines
-                } else {
-                    Pass::Opaque
+                pass: match candidate.kind {
+                    Kind::Lines => Pass::Lines,
+                    Kind::Volumes if marched(candidate) => Pass::Volumes,
+                    _ => Pass::Opaque,
                 },
                 eye_relative: candidate.eye_relative,
                 style,
@@ -739,6 +913,17 @@ impl Planner {
                 .cloned()
                 .unwrap_or_default()
         };
+        let magnitudes = match geometry {
+            Geometry::Glyphs(glyphs) => {
+                let [low, high] = glyphs.magnitude_range();
+                Some(if low <= high {
+                    [low.into(), high.into()]
+                } else {
+                    [0., 1.]
+                })
+            }
+            _ => None,
+        };
         let resolve = |color: &ColorBy,
                        index: &dyn Fn(&str) -> Option<usize>,
                        own_range: &dyn Fn(usize) -> Option<[f64; 2]>| {
@@ -758,9 +943,18 @@ impl Planner {
                     },
                     None => Coloring::Uniform(crate::scene::NO_COLOR),
                 },
+                ColorBy::Magnitude { ramp, range } => match magnitudes {
+                    Some(own) => Coloring::Magnitude {
+                        table: table(ramp),
+                        range: range.unwrap_or(own),
+                    },
+                    None => Coloring::Uniform(crate::scene::NO_COLOR),
+                },
             }
         };
         let mut line = LineDraw::default();
+        let mut glyph = GlyphDraw::default();
+        let mut volume_draw = VolumeDraw::default();
         let (color, size, shading) = match (geometry, &layer.content) {
             (Geometry::Points(cloud), content) => {
                 let style = points(match content {
@@ -780,6 +974,10 @@ impl Planner {
                 let style = match content {
                     Content::Mesh { style, .. } => style.clone(),
                     Content::Solid { style, .. } => style.mesh.clone(),
+                    Content::Volume {
+                        style: VolumeStyle::Iso { surface, .. },
+                        ..
+                    } => surface.clone(),
                     _ => source.map(|s| s.mesh.clone()).unwrap_or_default(),
                 };
                 let range =
@@ -810,6 +1008,88 @@ impl Planner {
                 };
                 (color, style.width * width, Shading::Unlit)
             }
+            (Geometry::Glyphs(glyphs), content) => {
+                let style = match content {
+                    Content::Glyphs { style, .. } => style.clone(),
+                    _ => crate::glyph::GlyphStyle::default(),
+                };
+                let cloud = glyphs.points();
+                let range = |index: usize| {
+                    let name = cloud.attribute_names().nth(index)?;
+                    cloud.attribute_range(name).map(|r| r.map(f64::from))
+                };
+                let index = |name: &str| cloud.attribute_index(name);
+                let unit = match style.unit {
+                    LineUnit::Pixels => scale,
+                    LineUnit::World => 1.,
+                };
+                glyph = GlyphDraw {
+                    shape: style.shape,
+                    world: style.unit == LineUnit::World,
+                    size: style.size * unit,
+                    scale: style.scale * unit,
+                    min: style.min * unit,
+                    max: style.max.max(style.min) * unit,
+                    spacing: style.spacing * scale,
+                };
+                let shading = if style.shape == crate::glyph::GlyphShape::LineArrow {
+                    Shading::Unlit
+                } else {
+                    Shading::Smooth
+                };
+                (resolve(&style.color, &index, &range), glyph.size, shading)
+            }
+            (Geometry::Volume(volume), content) => {
+                let style = match content {
+                    Content::Volume { style, .. } => style.clone(),
+                    _ => VolumeStyle::default(),
+                };
+                let [low, high] = volume.range().map(f64::from);
+                let own = if low <= high { [low, high] } else { [0., 1.] };
+                let (ramp, range, function) = match &style {
+                    VolumeStyle::RayMarch(function) => {
+                        (function.ramp.clone(), function.range, Some(function))
+                    }
+                    VolumeStyle::Slices { ramp, range, .. } => (ramp.clone(), *range, None),
+                    _ => (crate::scene::Ramp::Gray, None, None),
+                };
+                let range = range.unwrap_or(own);
+                let steps = crate::scene::RAMP_STEPS;
+                let alpha: Arc<[u8]> = (0..steps)
+                    .map(|step| {
+                        let at = step as f32 / (steps - 1) as f32;
+                        function.map_or(u8::MAX, |f| (f.alpha(at) * 255.).round() as u8)
+                    })
+                    .collect();
+                let (view, level) = LevelView::at(volume, 0);
+                let scale = (steps - 1) as f64 / (range[1] - range[0]).max(f64::MIN_POSITIVE);
+                let unit = view.spacing.min_element();
+                volume_draw = VolumeDraw {
+                    mode: if function.is_some() {
+                        VolumeMode::March
+                    } else {
+                        VolumeMode::Slice
+                    },
+                    level: 0,
+                    polygon: Arc::new([]),
+                    step: unit * 0.5,
+                    factor: 1,
+                    occupied: if function.is_some() {
+                        crate::volume::occupied(level, &alpha, range[0], scale)
+                    } else {
+                        Arc::new([])
+                    },
+                    alpha,
+                    unit,
+                };
+                let table = Arc::<[Rgb]>::from(ramp.table());
+                let color = Coloring::Attribute {
+                    index: 0,
+                    table,
+                    range,
+                };
+                (color, 0., Shading::Unlit)
+            }
         };
         let style = DrawStyle {
             color,
@@ -817,6 +1097,8 @@ impl Planner {
             shading,
             opacity: layer.opacity.clamp(0., 1.),
             line,
+            glyph,
+            volume: volume_draw,
         };
         (style, size)
     }
@@ -1160,6 +1442,142 @@ mod tests {
             assert_eq!(lines.planned, planned, "{units}");
             let waiting = list.quality.0.iter().any(|d| d.what == Degraded::Deferred);
             assert_eq!(waiting, deferred, "{units}");
+        }
+    }
+
+    #[test]
+    fn glyphs_thin_to_their_spacing_always_and_to_the_budget_as_points_do() {
+        use crate::glyph::{GlyphSet, GlyphStyle};
+        let side = 150;
+        let positions: Vec<Vec3> = (0..side * side)
+            .map(|i| Vec3::new((i % side) as f32, (i / side) as f32, 0.) * 0.01)
+            .collect();
+        let glyphs = GlyphSet::new(positions, vec![Vec3::X; side * side]);
+        let view = looking_down(DVec3::new(0.75, 0.75, 0.), 20.);
+        use PlanMode::{Interactive, Rested};
+        // Spacing, budget, mode: thinned, reported.
+        for (spacing, units, mode, thinned, reported) in [
+            (0., f64::INFINITY, Rested, false, false),
+            (20., f64::INFINITY, Rested, true, false),
+            (0., 1_000., Interactive, true, false),
+            (0., 1_000., Rested, true, true),
+        ] {
+            let style = GlyphStyle::default().spacing(spacing);
+            let scene = Scene::new().with(Layer::glyphs("field", glyphs.clone(), style));
+            let caps = Capabilities::default();
+            let list = Planner::default().plan(&scene, view, &budget(units), &caps, mode, &());
+            let case = format!("{spacing} {units} {mode:?}");
+            let planned = list.stats.glyphs.planned;
+            assert_eq!(planned < glyphs.len(), thinned, "{case}: {planned}");
+            assert!(planned > 0, "{case}");
+            assert_eq!(!list.quality.is_full(), reported, "{case}");
+            assert_eq!(list.items[0].pass, Pass::Opaque);
+        }
+    }
+
+    #[test]
+    fn volumes_plan_by_style_and_report_what_falls_short() {
+        use crate::volume::{Slice, TransferFunction, Volume, VolumeData, VolumeStyle, iso_node};
+        use graphite_ui_view::Degradation;
+        let volume = Arc::new(Volume::new(
+            [8; 3],
+            Vec3::ONE,
+            VolumeData::F32(vec![1.; 512].into()),
+        ));
+        let surface = Geometry::Mesh(Arc::new(crate::scene::Mesh::new(
+            vec![Vec3::ZERO; 3],
+            vec![[0, 1, 2]],
+        )));
+        struct Iso(Geometry);
+        impl NodeLookup for Iso {
+            fn node(&self, key: &NodeKey) -> Option<Geometry> {
+                (key.node == iso_node(2., 0)).then(|| self.0.clone())
+            }
+        }
+        let view = looking_down(DVec3::splat(3.5), 30.);
+        let march = VolumeStyle::RayMarch(TransferFunction::default());
+        let iso = VolumeStyle::Iso {
+            values: vec![2., 3.],
+            surface: crate::scene::MeshStyle::default(),
+        };
+        let slices = VolumeStyle::Slices {
+            slices: vec![Slice::axis(2, 3.), Slice::axis(0, 3.), Slice::axis(0, 30.)],
+            ramp: crate::scene::Ramp::Gray,
+            range: None,
+        };
+        let full = Capabilities::default();
+        let reduced = Capabilities::default().with(RAY_MARCH, Support::Reduced);
+        use PlanMode::{Interactive, Rested};
+        // Style, capabilities, mode; then the items' passes and kinds, the
+        // march's sampling factor and what is reported.
+        for (style, caps, mode, kinds, factor, reported) in [
+            (
+                &slices,
+                &full,
+                Rested,
+                [Kind::Volumes, Kind::Volumes].as_slice(),
+                0,
+                None,
+            ),
+            (&march, &full, Rested, &[Kind::Volumes], 1, None),
+            (
+                &march,
+                &reduced,
+                Rested,
+                &[Kind::Volumes],
+                2,
+                Some((Degraded::Reduced, Cause::CpuBackend)),
+            ),
+            (
+                &march,
+                &reduced,
+                Interactive,
+                &[Kind::Lines],
+                0,
+                Some((Degraded::Reduced, Cause::CpuBackend)),
+            ),
+            (
+                &iso,
+                &full,
+                Rested,
+                &[Kind::Meshes],
+                0,
+                Some((Degraded::Pending, Cause::Source)),
+            ),
+        ] {
+            let scene = Scene::new().with(Layer::volume("ball", volume.clone(), style.clone()));
+            let list = Planner::default().plan(
+                &scene,
+                view,
+                &budget(1e9),
+                caps,
+                mode,
+                &Iso(surface.clone()),
+            );
+            let found: Vec<Kind> = list
+                .items
+                .iter()
+                .map(|item| Kind::of(&item.geometry))
+                .collect();
+            let case = format!("{style:?} {mode:?}");
+            assert!(found == kinds, "{case}");
+            let marched = list.items.iter().find(|item| item.pass == Pass::Volumes);
+            assert_eq!(
+                marched.map_or(0, |item| item.style.volume.factor),
+                factor,
+                "{case}"
+            );
+            let reported_as = |d: &Degradation| (d.what, d.cause.clone());
+            assert_eq!(list.quality.0.first().map(reported_as), reported, "{case}");
+            if matches!(style, VolumeStyle::Iso { .. }) {
+                assert_eq!(
+                    list.wanted,
+                    [NodeKey {
+                        layer: scene.layers()[0].id,
+                        node: iso_node(3., 0)
+                    }]
+                );
+            }
         }
     }
 

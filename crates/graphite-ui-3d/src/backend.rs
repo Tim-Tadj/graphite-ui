@@ -55,6 +55,13 @@ impl Renderer for AutoRenderer {
             .as_ref()
             .map_or(RenderBackend::Undecided, WgpuRenderer::backend)
     }
+
+    fn capabilities(&self) -> graphite_ui_view::Capabilities {
+        self.0
+            .as_ref()
+            .map(WgpuRenderer::capabilities)
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

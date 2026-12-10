@@ -254,7 +254,10 @@ impl SelectionSet {
 /// The index a pick's element has in its layer.
 pub(crate) fn index_of(element: Element) -> usize {
     match element {
-        Element::Point(index) | Element::Triangle(index) => index,
+        Element::Point(index)
+        | Element::Triangle(index)
+        | Element::Glyph(index)
+        | Element::Voxel(index) => index,
         Element::Segment { index, .. } => index,
         Element::Cap { triangle, .. } => triangle,
     }
@@ -392,6 +395,9 @@ pub fn select_region(
         let at = |p: DVec3| screen(world(p));
         let hits: Vec<usize> = match &layer.content {
             Content::Points { cloud, .. } => points_in(cloud, layer, &outline, camera, size, &cuts),
+            Content::Glyphs { glyphs, .. } => {
+                points_in(glyphs.points(), layer, &outline, camera, size, &cuts)
+            }
             Content::Lines { lines, .. } => (0..lines.segments().len())
                 .filter(|i| {
                     let Some(ends) = lines.segment(*i).filter(|ends| kept(ends)) else {

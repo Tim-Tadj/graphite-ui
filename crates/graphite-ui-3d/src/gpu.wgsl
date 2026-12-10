@@ -11,6 +11,16 @@ const FAR: f32 = 0.9999;
 const PAINT_EACH: u32 = 1u;
 const PAINT_HEIGHT: u32 = 2u;
 const PAINT_FIELD: u32 = 3u;
+const PAINT_MAGNITUDE: u32 = 4u;
+// Glyph shapes, and the parts of a shape as its corner normals' w.
+const LINE_ARROW: u32 = 2u;
+const SPHERE: u32 = 3u;
+const HEAD_CONE: f32 = 1.0;
+const WHOLE_CONE: f32 = 2.0;
+const BALL: f32 = 3.0;
+const HEAD: f32 = 1.2;
+const BRICK: u32 = 32u;
+const MAX_STEPS: u32 = 4096u;
 const SHADE_FLAT: u32 = 0u;
 const SHADE_UNLIT: u32 = 2u;
 const AMBIENT: f32 = 0.3;
@@ -76,6 +86,17 @@ struct Draw {
     line_flags: u32,
     arrow_length: f32,
     dashes: vec4<f32>,
+    // The eye in the draw's offsets, or the way to it when w is zero.
+    eye: vec4<f32>,
+    // Length scale, least and most, then the world flag and the shape.
+    glyph_scale: f32,
+    glyph_min: f32,
+    glyph_max: f32,
+    glyph_flags: u32,
+    grid: vec3<u32>,
+    pad3: u32,
+    spacing: vec3<f32>,
+    pad4: u32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -89,6 +110,7 @@ struct Draw {
 @group(1) @binding(7) var color_target: texture_2d<f32>;
 @group(1) @binding(8) var pick_target: texture_2d<u32>;
 @group(1) @binding(9) var<storage, read> selected: array<u32>;
+@group(1) @binding(10) var<storage, read> march: array<u32>;
 
 struct Splat {
     @builtin(position) clip: vec4<f32>,
@@ -572,6 +594,20 @@ fn normal_at(index: u32) -> vec3<f32> {
 
 // Clip space whose divide lands on the CPU's pixel, with z over w the
 // reversed depth: near / depth in perspective, linear in orthographic.
+fn surface_clip(at: vec3<f32>) -> vec4<f32> {
+    let scaled = at.xy * view.scale;
+    if view.perspective != 0u {
+        return vec4(
+            2.0 * (view.center.x * at.z + scaled.x) / view.size.x - at.z,
+            -(2.0 * (view.center.y * at.z - scaled.y) / view.size.y - at.z),
+            view.near,
+            at.z,
+        );
+    }
+    let pixel = view.center + vec2(scaled.x, -scaled.y);
+    return clip_at(pixel, 1.0 - (at.z - view.depth_low) / view.depth_span * FAR);
+}
+
 @vertex
 fn mesh_vertex(@builtin(vertex_index) vertex: u32) -> Corner {
     var out: Corner;
@@ -579,18 +615,7 @@ fn mesh_vertex(@builtin(vertex_index) vertex: u32) -> Corner {
     let index = indices[vertex];
     let local = point_at(index);
     let at = to_camera(local);
-    let scaled = at.xy * view.scale;
-    if view.perspective != 0u {
-        out.clip = vec4(
-            2.0 * (view.center.x * at.z + scaled.x) / view.size.x - at.z,
-            -(2.0 * (view.center.y * at.z - scaled.y) / view.size.y - at.z),
-            view.near,
-            at.z,
-        );
-    } else {
-        let pixel = view.center + vec2(scaled.x, -scaled.y);
-        out.clip = clip_at(pixel, 1.0 - (at.z - view.depth_low) / view.depth_span * FAR);
-    }
+    out.clip = surface_clip(at);
     let first = triangle * 3u;
     let a = point_at(indices[first]);
     out.face = cross(point_at(indices[first + 1u]) - a, point_at(indices[first + 2u]) - a);
@@ -622,17 +647,13 @@ fn light(normal: vec3<f32>) -> f32 {
     return AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z;
 }
 
-@fragment
-fn mesh_fragment(in: Corner) -> Targets {
-    if veiled(in.clip.xy) || !kept(in.local) {
-        discard;
-    }
+fn surface_color(in: Corner) -> vec4<f32> {
     var base = channels(draw.flat);
     if draw.paint == PAINT_EACH {
         base = in.color;
     } else if draw.paint == PAINT_HEIGHT {
         base = ramp(height(in.local));
-    } else if draw.paint == PAINT_FIELD {
+    } else if draw.paint == PAINT_FIELD || draw.paint == PAINT_MAGNITUDE {
         base = ramp(in.value);
     }
     var lit = 1.0;
@@ -641,8 +662,330 @@ fn mesh_fragment(in: Corner) -> Targets {
     } else if draw.shading != SHADE_UNLIT {
         lit = light(in.normal);
     }
-    let color = min(floor(base * lit + 0.5), vec3(255.0)) / 255.0;
-    return Targets(vec4(color, 1.0), vec2(in.id, bitcast<u32>(in.depth)));
+    return vec4(min(floor(base * lit + 0.5), vec3(255.0)) / 255.0, 1.0);
+}
+
+@fragment
+fn mesh_fragment(in: Corner) -> Targets {
+    if veiled(in.clip.xy) || !kept(in.local) {
+        discard;
+    }
+    return Targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
+}
+
+fn vector_at(index: u32) -> vec3<f32> {
+    return vec3(
+        bitcast<f32>(indices[index * 3u]),
+        bitcast<f32>(indices[index * 3u + 1u]),
+        bitcast<f32>(indices[index * 3u + 2u]),
+    );
+}
+
+// The CPU's glyph::across: Duff and others' branchless basis.
+fn across(axis: vec3<f32>) -> array<vec3<f32>, 2> {
+    var sign = 1.0;
+    if axis.z < 0.0 || (axis.z == 0.0 && bitcast<u32>(axis.z) != 0u) {
+        sign = -1.0;
+    }
+    let a = -1.0 / (sign + axis.z);
+    let b = axis.x * axis.y * a;
+    return array(
+        vec3(1.0 + sign * axis.x * axis.x * a, sign * b, -sign * axis.x),
+        vec3(b, sign + axis.y * axis.y * a, -axis.y),
+    );
+}
+
+// From the bits, as a compiler may assume floats are never NaN.
+fn finite(value: f32) -> bool {
+    return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
+}
+
+// The CPU's glyph::Instance: each corner of the shape's mesh placed at the
+// glyph's point, turned along its vector and sized by its length.
+@vertex
+fn glyph_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Corner {
+    var out: Corner;
+    out.clip = vec4(2.0, 2.0, 2.0, 1.0);
+    let index = draw.first + instance;
+    let base = point_at(index);
+    let vector = vector_at(index);
+    let magnitude = length(vector);
+    if !finite(magnitude) || !finite(base.x) || !finite(base.y) || !finite(base.z) {
+        return out;
+    }
+    let shape = draw.glyph_flags >> 1u;
+    var long = clamp(magnitude * draw.glyph_scale, draw.glyph_min, draw.glyph_max);
+    var wide = draw.size;
+    if (draw.glyph_flags & 1u) == 0u {
+        let depth = view_depth(base);
+        if !(depth >= view.near) {
+            return out;
+        }
+        let per = per_unit(depth);
+        long /= per;
+        wide /= per;
+    }
+    var axis = vec3(0.0, 0.0, 1.0);
+    var side = vec3(1.0, 0.0, 0.0);
+    var up = vec3(0.0, 1.0, 0.0);
+    if shape == SPHERE {
+        if !(wide > 0.0) {
+            return out;
+        }
+    } else {
+        if !(magnitude > 0.0) || !(long > 0.0) {
+            return out;
+        }
+        axis = vector / magnitude;
+        let pair = across(axis);
+        side = pair[0];
+        up = pair[1];
+        if shape == LINE_ARROW {
+            var towards = draw.eye.xyz;
+            if draw.eye.w > 0.0 {
+                towards = draw.eye.xyz - base;
+            }
+            let facing = cross(axis, towards);
+            if dot(facing, facing) > 0.0 {
+                side = normalize(facing);
+                up = cross(axis, side);
+            }
+        }
+    }
+    let at = vec4(
+        normals[vertex * 8u], normals[vertex * 8u + 1u], normals[vertex * 8u + 2u], normals[vertex * 8u + 3u],
+    );
+    let n = vec4(
+        normals[vertex * 8u + 4u], normals[vertex * 8u + 5u], normals[vertex * 8u + 6u], normals[vertex * 8u + 7u],
+    );
+    var along = at.z * long + at.w * wide;
+    if n.w != BALL {
+        along = max(along, 0.0);
+    }
+    let local = base + side * (at.x * wide) + up * (at.y * wide) + axis * along;
+    var tall = 1.0;
+    var radius = 1.0;
+    if n.w == HEAD_CONE {
+        tall = min(long, HEAD * wide);
+        radius = wide * 0.5;
+    } else if n.w == WHOLE_CONE {
+        tall = long;
+        radius = wide * 0.5;
+    }
+    let normal = side * (n.x * tall) + up * (n.y * tall) + axis * (n.z * radius);
+    let camera = to_camera(local);
+    out.clip = surface_clip(camera);
+    out.local = local;
+    out.face = normal;
+    out.normal = normal;
+    if draw.paint == PAINT_EACH {
+        out.color = channels(colors[index]);
+    } else if draw.paint == PAINT_FIELD {
+        out.value = values[index];
+    } else if draw.paint == PAINT_MAGNITUDE {
+        out.value = magnitude;
+    }
+    out.depth = camera.z;
+    out.id = draw.id_base + instance;
+    return out;
+}
+
+@fragment
+fn glyph_fragment(in: Corner) -> Targets {
+    if veiled(in.clip.xy) || !kept(in.local) {
+        discard;
+    }
+    return Targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
+}
+
+// LevelView::sample: the trilinear value of the grid in `values` at
+// `local` offsets, and whether there is one: none outside the grid or next
+// to no-data.
+fn sample_grid(local: vec3<f32>, dims: vec3<u32>, spacing: vec3<f32>) -> vec2<f32> {
+    let grid = local / spacing;
+    let last = vec3<f32>(dims - 1u);
+    if any(grid < vec3(0.0)) || any(grid > last) {
+        return vec2(0.0);
+    }
+    let low = min(floor(grid), last - 1.0);
+    let f = grid - low;
+    let at = vec3<u32>(low);
+    var sum = 0.0;
+    for (var corner = 0u; corner < 8u; corner++) {
+        let d = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+        let p = at + d;
+        let value = values[p.x + dims.x * (p.y + dims.y * p.z)];
+        let w = select(1.0 - f, f, d == vec3(1u));
+        if w.x * w.y * w.z == 0.0 {
+            continue;
+        }
+        if !finite(value) {
+            return vec2(0.0);
+        }
+        sum += value * w.x * w.y * w.z;
+    }
+    return vec2(sum, 1.0);
+}
+
+struct SliceCorner {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) local: vec3<f32>,
+    @location(1) depth: f32,
+}
+
+@vertex
+fn slice_vertex(@builtin(vertex_index) vertex: u32) -> SliceCorner {
+    var out: SliceCorner;
+    out.local = point_at(vertex);
+    let at = to_camera(out.local);
+    out.clip = surface_clip(at);
+    out.depth = at.z;
+    return out;
+}
+
+@fragment
+fn slice_fragment(in: SliceCorner) -> Targets {
+    let value = sample_grid(in.local, draw.grid, draw.spacing);
+    if veiled(in.clip.xy) || !kept(in.local) || value.y == 0.0 {
+        discard;
+    }
+    return Targets(vec4(ramp(value.x) / 255.0, 1.0), vec2(draw.id_base, bitcast<u32>(in.depth)));
+}
+
+fn march_float(at: u32) -> f32 {
+    return bitcast<f32>(march[at]);
+}
+
+fn march_vector(at: u32) -> vec3<f32> {
+    return vec3(march_float(at), march_float(at + 1u), march_float(at + 2u));
+}
+
+// LocalCuts::keeps over a march's planes.
+fn march_kept(local: vec3<f32>) -> bool {
+    let count = march[3];
+    if count == 0u {
+        return true;
+    }
+    var inside_box = march[11] != 0u;
+    for (var i = 0u; i < count; i++) {
+        let plane = 36u + i * 4u;
+        let on = dot(march_vector(plane), local) + march_float(plane + 3u) >= 0.0;
+        if ((march[11] >> i) & 1u) == 1u {
+            inside_box = inside_box && on;
+        } else if !on {
+            return false;
+        }
+    }
+    return !inside_box;
+}
+
+// The CPU's volume::jitter.
+fn jitter(x: u32, y: u32) -> f32 {
+    var h = (x * 0x8da6b343u) ^ (y * 0xd8163841u);
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// The CPU's volume::box_span.
+fn box_span(origin: vec3<f32>, direction: vec3<f32>, extent: vec3<f32>) -> vec2<f32> {
+    var span = vec2(-3.4e38, 3.4e38);
+    for (var axis = 0; axis < 3; axis++) {
+        let start = origin[axis];
+        let along = direction[axis];
+        if along == 0.0 {
+            if start < 0.0 || start > extent[axis] {
+                return vec2(1.0, 0.0);
+            }
+            continue;
+        }
+        let a = -start / along;
+        let b = (extent[axis] - start) / along;
+        span = vec2(max(span.x, min(a, b)), min(span.y, max(a, b)));
+    }
+    return span;
+}
+
+// The CPU's March::run for the block of pixels at `block`: premultiplied
+// colour in 0..255 and opacity.
+fn march_block(block: vec2<u32>) -> vec4<f32> {
+    let factor = march[1];
+    let size = vec2<u32>(view.size);
+    var end = 3.4e38;
+    for (var y = block.y * factor; y < min((block.y + 1u) * factor, size.y); y++) {
+        for (var x = block.x * factor; x < min((block.x + 1u) * factor, size.x); x++) {
+            let pick = textureLoad(pick_target, vec2(x, y), 0).xy;
+            if pick.x != EMPTY {
+                end = min(end, bitcast<f32>(pick.y));
+            }
+        }
+    }
+    let pixel = vec2<f32>(block * factor) + f32(factor) * 0.5;
+    let across = (pixel - view.center) / view.scale;
+    var origin = vec3(across.x, -across.y, 0.0);
+    var direction = vec3(0.0, 0.0, 1.0);
+    if view.perspective != 0u {
+        direction = origin + direction;
+        origin = vec3(0.0);
+    }
+    let inverse = mat3x3(march_vector(20u), march_vector(24u), march_vector(28u));
+    origin = inverse * origin - march_vector(32u);
+    direction = inverse * direction;
+    let dims = vec3(march[4], march[5], march[6]);
+    let bricks = vec3(march[8], march[9], march[10]);
+    let spacing = march_vector(12u);
+    let extent = march_vector(16u);
+    let span = box_span(origin, direction, extent);
+    let t1 = min(span.y, end);
+    let length = sqrt(dot(direction, direction));
+    var out = vec4(0.0);
+    if !(length > 0.0) || !(t1 > max(span.x, view.near)) {
+        return out;
+    }
+    let step = march_float(15u) / length;
+    let power = march_float(15u) / march_float(19u);
+    let low = march_float(23u);
+    let scale = march_float(27u);
+    let steps = march[2];
+    let table = 36u + 32u;
+    let occupied = table + steps * 4u;
+    let size_brick = spacing * f32(BRICK);
+    var t = max(span.x, view.near) + jitter(block.x, block.y) * step;
+    for (var k = 0u; k < MAX_STEPS; k++) {
+        if t >= t1 || out.a >= 0.99 {
+            break;
+        }
+        let at = origin + direction * t;
+        let cell = vec3<u32>(max(floor(at / spacing / f32(BRICK)), vec3(0.0)));
+        let b = min(cell, bricks - 1u);
+        let brick = b.x + bricks.x * (b.y + bricks.y * b.z);
+        if ((march[occupied + (brick >> 5u)] >> (brick & 31u)) & 1u) == 0u {
+            let corner = floor(at / size_brick) * size_brick;
+            var exit = 3.4e38;
+            for (var axis = 0; axis < 3; axis++) {
+                let d = direction[axis];
+                if d > 0.0 {
+                    exit = min(exit, (corner[axis] + size_brick[axis] - origin[axis]) / d);
+                } else if d < 0.0 {
+                    exit = min(exit, (corner[axis] - origin[axis]) / d);
+                }
+            }
+            t += max(ceil((exit - t) / step), 1.0) * step;
+            continue;
+        }
+        let value = sample_grid(at, dims, spacing);
+        if value.y != 0.0 && march_kept(at) {
+            let index = min(u32(max((value.x - low) * scale, 0.0)), steps - 1u);
+            let entry = table + index * 4u;
+            let opacity = march_float(entry + 3u);
+            let a = select(1.0 - pow(1.0 - opacity, power), 1.0, opacity >= 1.0);
+            let share = (1.0 - out.a) * a;
+            out = vec4(out.rgb + march_vector(entry) * share, out.a + share);
+        }
+        t += step;
+    }
+    return out;
 }
 
 @vertex
@@ -690,8 +1033,23 @@ fn outlined(at: vec2<i32>) -> bool {
     return false;
 }
 
+// The resolved colour with any ray-march over it, as the CPU's composite.
 @fragment
 fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let under = resolve(position);
+    if march[0] == 0u {
+        return under;
+    }
+    let marched = march_block(vec2<u32>(position.xy) / march[1]);
+    if marched.a <= 0.0 {
+        return under;
+    }
+    let keep = 1.0 - marched.a;
+    let over = min(floor(vec4(marched.rgb, marched.a * 255.0) + keep * round(under * 255.0) + 0.5), vec4(255.0));
+    return over / 255.0;
+}
+
+fn resolve(position: vec4<f32>) -> vec4<f32> {
     let at = vec2<i32>(position.xy);
     let pick = textureLoad(pick_target, at, 0).xy;
     let own = view.selected_words != 0u && chosen(at);

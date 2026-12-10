@@ -4,7 +4,7 @@
 clouds of millions of points, surfaces and CAD line work, cut by sections,
 placed at `f64` origins, in the library's theme tokens. Frames are drawn with wgpu, or on the CPU when no
 GPU can, and the viewport says which. Which parts to use and how to wire them:
-[3D viewport guide](../guides/viewport-3d.md), with [lines and sections](../guides/viewport-3d-lines.md),
+[3D viewport guide](../guides/viewport-3d.md), with [lines and sections](../guides/viewport-3d-lines.md), [fields and volumes](../guides/viewport-3d-fields.md) ([catalogue](viewport-3d-fields.md)),
 [navigation](../guides/viewport-3d-navigation.md), [tools](../guides/viewport-3d-tools.md) and [output](../guides/viewport-3d-output.md). Modules are under
 [`crates/graphite-ui-3d/src`](../../crates/graphite-ui-3d/src).
 
@@ -34,7 +34,7 @@ flowchart LR
 | --- | --- | --- |
 | `Viewport3d`, `ViewportOptions` | The entity that owns the camera, routes input through tools and bindings to its controller, keeps renders in flight off the UI thread and shows the latest frame with its view cube, legend, scale bar and statistics; `fly_to`, `look_from` and `perform` move it from code. It implements `ViewInfo`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `ViewportPane` | The element that shows a viewport with GPUI children laid over it, and a "CPU rendering" badge, with the reason as a tooltip, unless `ViewportOptions::backend_badge` is off. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
-| `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, point, segment, triangle or a solid's cap, world position), presented frames, quality changes, unbound actions, the renderer chosen or lost, the clock's time, measurements, selection and section changes. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
+| `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, point, segment, triangle, glyph, a volume's grid point or a solid's cap, world position), presented frames, quality changes, unbound actions, the renderer chosen or lost, the clock's time, measurements, selection and section changes. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `rgb` | A palette colour as a layer or background `Rgb`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the view cube. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `LayerPanel`, `LayerKey`, `LayerPanelEvent` | A viewport's layers as a tree by group path: visibility toggle, kind icon, legend swatch and a mark with what the frame left out; Ctrl and Shift select, and opacity and colouring change for the selection. | [`layers.rs`](../../crates/graphite-ui-3d/src/layers.rs) |
@@ -45,10 +45,10 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Scene`, `Layer`, `LayerId`, `Content` | Layers with stable ids, visibility, group, transform, opacity, clipping and pickability; a layer's `Content` is points, lines, a mesh, a solid or a streamed source. The scene also holds its sections and the selection renderers tint. Geometry is shared, so a scene clones cheaply. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
+| `Scene`, `Layer`, `LayerId`, `Content` | Layers with stable ids, visibility, group, transform, opacity, clipping and pickability; a layer's `Content` is points, lines, a mesh, a solid, glyphs, a volume or a streamed source. The scene also holds its sections and the selection renderers tint. Geometry is shared, so a scene clones cheaply. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `PointCloud`, `PointChunk`, `CHUNK_POINTS`, `Attribute` | `f32` offsets from an `f64` origin in shuffled, spatially split chunks of up to `CHUNK_POINTS`, with optional colours and named per-point values, each with its range; any prefix of a chunk is an even sample. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `Mesh`, `MeshStyle`, `Shading` | Indexed triangles with smooth normals, height grids with holes, face groups whose caller ids picks report (`with_groups`, `group`), and smooth, flat or unlit shading. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
-| `PointStyle`, `ColorBy`, `Ramp`, `RAMP_STEPS`, `Legend` | Point size; uniform, own, height or attribute colour for points and meshes; the built-in ramps, custom stops and any `graphite_ui::ColorRamp`; and what a ramp-coloured layer's legend shows. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
+| `PointStyle`, `ColorBy`, `Ramp`, `RAMP_STEPS`, `Legend` | Point size; uniform, own, height, attribute or vector-length colour for points, meshes and glyphs; the built-in ramps, custom stops and any `graphite_ui::ColorRamp`; and what a ramp-coloured layer's legend shows. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `LineSet`, `Polyline`, `CHUNK_SEGMENTS` | Polylines and independent segments from an origin, with caller ids, in chunks of up to `CHUNK_SEGMENTS`; builders for grids, axes, boxes, arcs, circles, Béziers and splines to a chord tolerance. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
 | `LineStyle`, `LineUnit`, `Dashes`, `Arrows` | Width in pixels or world units, up to four dash lengths in either, and arrowheads at polyline ends. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
 | `Solid`, `SolidError`, `SolidStyle`, `CapStyle`, `Hatch` | A mesh proven closed, or why it is not; its surface style and the fill, hatch and outline of the caps sections cut in it, which the viewport builds as ordinary geometry and `Solid::cap` returns. | [`solid.rs`](../../crates/graphite-ui-3d/src/solid.rs) |
@@ -98,7 +98,7 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Renderer` | The drawing seam: turns a `RenderRequest` into a `Frame`, and reports its backend and what it can draw. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
+| `Renderer`, `RAY_MARCH` | The drawing seam: turns a `RenderRequest` into a `Frame`, and reports its backend and what it can draw; the capability a renderer reduces when it ray-marches volumes only in part. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `RenderRequest`, `RenderSettings`, `Highlight` | One frame or tile of a draw list, with the pointer; the background, depth shading, the selection's tint and outline, and the GPU's upload budget and memory. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `Frame`, `FrameStats`, `Pending` | A frame as BGRA pixels with its picks, plan, timings, cache use and `Quality`; a submitted frame still on its way back. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `Picks`, `PickBuffer`, `Span`, `Hit` | What a pixel shows, read on demand around it or over a region: the nearest element per pixel, the ids an item owns, and the item, index and depth found. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |

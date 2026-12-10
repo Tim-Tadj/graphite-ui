@@ -3,25 +3,28 @@
 //! turns each pixel's id into a colour, shading surfaces from the triangle
 //! under the pixel and applying eye-dome lighting to points.
 use crate::camera::Projector;
+use crate::glyph::{GlyphDraw, Instance, TemplateCorner, local_eye, template};
 use crate::lines::{CHUNK_SEGMENTS, ENDS_RUN, STARTS_RUN};
-use crate::plan::{Coloring, DrawItem, LineDraw};
+use crate::plan::{Coloring, DrawItem, LineDraw, RAY_MARCH};
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, PickBuffer, Picks,
-    RenderRequest, Renderer, Span, chosen, dash_on, dithered, elapsed_ms, item_cuts,
+    RenderRequest, Renderer, Span, chosen, dash_on, dithered, elapsed_ms, item_cuts, march_share,
 };
 use crate::scene::{Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::source::Geometry;
-use glam::{DAffine3, DMat3, Vec2, Vec3};
-use graphite_ui_view::{CpuReason, RenderBackend};
+use crate::volume::{LevelView, March, Marched, VolumeMode, box_span, jitter, offsets_of};
+use glam::{DAffine3, DMat3, Mat3, Vec2, Vec3, Vec4};
+use graphite_ui_view::{Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
-/// Points examined per unit of work, triangles per unit, and rows shaded
-/// per unit.
+/// Points examined per unit of work, triangles and glyphs per unit, and
+/// rows shaded per unit.
 const CHUNK: usize = 1 << 14;
 const TRIANGLES: usize = 1 << 11;
+const GLYPHS: usize = 1 << 6;
 const BAND: usize = 16;
 pub(crate) const MAX_SPLAT: i32 = 32;
 const DOME_GAIN: f32 = 300.;
@@ -225,6 +228,80 @@ struct MeshJob<'a> {
     cuts: LocalCuts,
 }
 
+#[derive(Clone)]
+struct GlyphJob<'a> {
+    positions: &'a [Vec3],
+    vectors: &'a [Vec3],
+    base: u32,
+    draw: GlyphDraw,
+    template: &'a [TemplateCorner],
+    eye: Vec4,
+    projector: Projector,
+    opacity: f32,
+    cuts: LocalCuts,
+}
+
+/// A volume slice: a polygon coloured by sampling the volume under each
+/// pixel.
+struct SliceJob<'a> {
+    polygon: &'a [Vec3],
+    level: LevelView<'a>,
+    base: u32,
+    projector: Projector,
+    opacity: f32,
+    cuts: LocalCuts,
+}
+
+impl SliceJob<'_> {
+    /// The value where the ray through `pixel` meets the slice's plane.
+    #[inline(always)]
+    fn sample(&self, pixel: Vec2) -> f32 {
+        let local = [self.polygon[0], self.polygon[1], self.polygon[2]];
+        let camera = local.map(|at| to_camera(&self.projector, at));
+        ray_hit(pixel_ray(&self.projector, pixel), camera).map_or(f32::NAN, |(_, w)| {
+            self.level
+                .sample(local[0] * w[0] + local[1] * w[1] + local[2] * w[2])
+        })
+    }
+}
+
+/// A ray-marched volume, composited over each pixel as it is shaded.
+struct MarchJob<'a> {
+    march: March<'a>,
+    projector: Projector,
+    /// From camera space to the volume's offsets: `inverse * at - shift`.
+    inverse: Mat3,
+    shift: Vec3,
+    extent: Vec3,
+    factor: usize,
+    cuts: LocalCuts,
+}
+
+impl MarchJob<'_> {
+    /// The march for the block of pixels `factor` a side at `block`, ending
+    /// at the nearest surface drawn in it.
+    fn run(&self, picks: &PickBuffer, block: [usize; 2]) -> Marched {
+        let f = self.factor;
+        let (width, height) = (picks.width(), picks.height());
+        let mut end = f32::INFINITY;
+        for y in block[1] * f..((block[1] + 1) * f).min(height) {
+            for x in block[0] * f..((block[0] + 1) * f).min(width) {
+                if let Some((depth, _)) = picks.cell(x + y * width) {
+                    end = end.min(depth);
+                }
+            }
+        }
+        let centre = Vec2::new(block[0] as f32, block[1] as f32) * f as f32 + f as f32 * 0.5;
+        let (origin, direction) = pixel_ray(&self.projector, centre);
+        let (origin, direction) = (self.inverse * origin - self.shift, self.inverse * direction);
+        let [enter, leave] = box_span(origin, direction, self.extent);
+        let span = [enter.max(self.projector.near), leave.min(end)];
+        let jitter = jitter(block[0] as u32, block[1] as u32);
+        self.march
+            .run(origin, direction, span, jitter, |at| self.cuts.keeps(at))
+    }
+}
+
 /// A disc of each diameter a step may take, from one pixel up.
 fn splats() -> Vec<Splat> {
     (1..=MAX_SPLAT)
@@ -246,6 +323,10 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
             let chunk = &cloud.chunks()[item.chunk];
             (chunk.positions(), chunk.colors())
         }
+        Geometry::Glyphs(glyphs) => {
+            let chunk = &glyphs.points().chunks()[item.chunk];
+            (chunk.positions(), chunk.colors())
+        }
         Geometry::Mesh(_) | Geometry::Solid(_) => {
             let mesh = item.geometry.surface().expect("a surface");
             (mesh.positions(), mesh.colors())
@@ -255,6 +336,7 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
             let colors = lines.colors().map(|c| &c[first..first + item.count]);
             (&[], colors)
         }
+        Geometry::Volume(_) => (&[], None),
     }
 }
 
@@ -262,11 +344,12 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
 pub(crate) fn item_values(item: &DrawItem, index: usize) -> Option<&[f32]> {
     match &item.geometry {
         Geometry::Points(cloud) => cloud.chunks()[item.chunk].values(index),
+        Geometry::Glyphs(glyphs) => glyphs.points().chunks()[item.chunk].values(index),
         Geometry::Mesh(_) | Geometry::Solid(_) => {
             let mesh = item.geometry.surface()?;
             mesh.attributes().get(index).map(|a| &*a.values)
         }
-        Geometry::Lines(_) => None,
+        Geometry::Lines(_) | Geometry::Volume(_) => None,
     }
 }
 
@@ -279,6 +362,8 @@ pub(crate) enum Values<'a> {
         shift: f32,
     },
     Field(&'a [f32]),
+    /// The length of each vector.
+    Magnitude(&'a [Vec3]),
 }
 
 pub(crate) enum Paint<'a> {
@@ -322,8 +407,13 @@ impl<'a> Paint<'a> {
                 index,
                 table,
                 range,
-            } => match item_values(item, *index) {
-                Some(values) => mapped(Values::Field(values), table, range[0], *range),
+            } => match (item_values(item, *index), &item.geometry) {
+                (Some(values), _) => mapped(Values::Field(values), table, range[0], *range),
+                (None, Geometry::Volume(_)) => mapped(Values::Field(&[]), table, range[0], *range),
+                (None, _) => missing,
+            },
+            Coloring::Magnitude { table, range } => match item_vectors(item) {
+                Some(vectors) => mapped(Values::Magnitude(vectors), table, range[0], *range),
                 None => missing,
             },
         }
@@ -332,6 +422,17 @@ impl<'a> Paint<'a> {
     #[inline(always)]
     fn lookup(table: &[Bgr], value: f32, low: f32, scale: f32) -> Bgr {
         table[(((value - low) * scale) as usize).min(table.len() - 1)]
+    }
+
+    /// The ramp's colour for `value`.
+    #[inline(always)]
+    fn of_value(&self, value: f32) -> Bgr {
+        match self {
+            Self::Ramp {
+                table, low, scale, ..
+            } => Self::lookup(table, value, *low, *scale),
+            _ => self.color(0),
+        }
     }
 
     #[inline(always)]
@@ -352,9 +453,25 @@ impl<'a> Paint<'a> {
                         shift,
                     } => positions[index].dot(*row) + shift,
                     Values::Field(values) => values[index],
+                    Values::Magnitude(vectors) => vectors[index].length(),
                 };
                 Self::lookup(table, value, *low, *scale)
             }
+        }
+    }
+
+    /// A glyph's colour where its offset is `at`: a height from there,
+    /// anything else from the glyph's own value.
+    fn at_glyph(&self, slot: usize, at: Vec3) -> Vec3 {
+        let channels = |color: Bgr| Vec3::from(color.map(f32::from));
+        match self {
+            Self::Ramp {
+                values: Values::Height { row, shift, .. },
+                table,
+                low,
+                scale,
+            } => channels(Self::lookup(table, at.dot(*row) + shift, *low, *scale)),
+            _ => channels(self.color(slot)),
         }
     }
 
@@ -379,10 +496,19 @@ impl<'a> Paint<'a> {
                 let value = match values {
                     Values::Height { row, shift, .. } => at.dot(*row) + shift,
                     Values::Field(values) => mix(&|i| Vec3::splat(values[i])).x,
+                    Values::Magnitude(vectors) => mix(&|i| Vec3::splat(vectors[i].length())).x,
                 };
                 channels(Self::lookup(table, value, *low, *scale))
             }
         }
+    }
+}
+
+/// A glyph's vectors, in drawing order.
+pub(crate) fn item_vectors(item: &DrawItem) -> Option<&[Vec3]> {
+    match &item.geometry {
+        Geometry::Glyphs(glyphs) => glyphs.points().chunks()[item.chunk].vectors(),
+        _ => None,
     }
 }
 
@@ -421,6 +547,53 @@ fn to_camera(projector: &Projector, local: Vec3) -> Vec3 {
     )
 }
 
+/// The ray through the centre of `pixel`, in camera space.
+#[inline(always)]
+pub(crate) fn pixel_ray(p: &Projector, pixel: Vec2) -> (Vec3, Vec3) {
+    let across = (pixel - p.center) / p.scale;
+    let across = Vec3::new(across.x, -across.y, 0.);
+    if p.perspective {
+        (Vec3::ZERO, across + Vec3::Z)
+    } else {
+        (across, Vec3::Z)
+    }
+}
+
+/// Where a ray meets the plane of a triangle in camera space: how far
+/// along, and the corners' weights there, which are negative outside.
+#[inline(always)]
+fn ray_hit((origin, direction): (Vec3, Vec3), [a, b, c]: [Vec3; 3]) -> Option<(f32, [f32; 3])> {
+    let (edge_b, edge_c) = (b - a, c - a);
+    let h = direction.cross(edge_c);
+    let det = edge_b.dot(h);
+    if det.abs() <= f32::MIN_POSITIVE {
+        return None;
+    }
+    let s = origin - a;
+    let q = s.cross(edge_b);
+    let along_b = s.dot(h) / det;
+    let along_c = direction.dot(q) / det;
+    Some((
+        edge_c.dot(q) / det,
+        [1. - along_b - along_c, along_b, along_c],
+    ))
+}
+
+/// Weights clamped into the triangle and summing to one.
+#[inline(always)]
+fn inside(raw: [f32; 3]) -> [f32; 3] {
+    let raw = raw.map(|w| w.max(0.));
+    let sum = raw.iter().sum::<f32>().max(f32::MIN_POSITIVE);
+    raw.map(|w| w / sum)
+}
+
+/// A lit colour: `base` channels times the light, rounded.
+#[inline(always)]
+fn shaded(base: Vec3, lit: f32) -> Bgr {
+    let shaded = base * lit + 0.5;
+    [shaded.x as u8, shaded.y as u8, shaded.z as u8]
+}
+
 struct Surface<'a> {
     mesh: &'a Mesh,
     projector: Projector,
@@ -435,27 +608,9 @@ impl Surface<'_> {
         let p = &self.projector;
         let corners = self.mesh.triangles()[triangle];
         let local = corners.map(|corner| self.mesh.positions()[corner as usize]);
-        let [a, b, c] = local.map(|at| to_camera(p, at));
-        let across = (pixel - p.center) / p.scale;
-        let across = Vec3::new(across.x, -across.y, 0.);
-        let (origin, direction) = if p.perspective {
-            (Vec3::ZERO, across + Vec3::Z)
-        } else {
-            (across, Vec3::Z)
-        };
-        let (edge_b, edge_c) = (b - a, c - a);
-        let h = direction.cross(edge_c);
-        let det = edge_b.dot(h);
-        let weights = if det.abs() > f32::MIN_POSITIVE {
-            let s = origin - a;
-            let along_b = s.dot(h) / det;
-            let along_c = direction.dot(s.cross(edge_b)) / det;
-            let raw = [1. - along_b - along_c, along_b, along_c].map(|w| w.max(0.));
-            let sum = raw.iter().sum::<f32>().max(f32::MIN_POSITIVE);
-            raw.map(|w| w / sum)
-        } else {
-            [1. / 3.; 3]
-        };
+        let camera = local.map(|at| to_camera(p, at));
+        let weights =
+            ray_hit(pixel_ray(p, pixel), camera).map_or([1. / 3.; 3], |(_, raw)| inside(raw));
         let at = (0..3).fold(Vec3::ZERO, |sum, k| sum + local[k] * weights[k]);
         let base = paint.blend(corners, weights, at);
         let lit = match self.shading {
@@ -469,15 +624,102 @@ impl Surface<'_> {
                 light(&self.axes, normal)
             }
         };
-        let shaded = base * lit + 0.5;
-        [shaded.x as u8, shaded.y as u8, shaded.z as u8]
+        shaded(base, lit)
     }
+}
+
+/// Glyphs as the shading pass sees them: each pixel's glyph is placed again
+/// and the ray through the pixel finds the nearest of its triangles.
+struct GlyphSurface<'a> {
+    job: GlyphJob<'a>,
+    axes: [Vec3; 3],
+    shading: Shading,
+}
+
+/// The triangle a pixel's ray meets best so far: its key, its corners'
+/// offsets and normals, and the ray's weights.
+type Nearest = ((bool, f32), [(Vec3, Vec3); 3], [f32; 3]);
+
+/// Ray weights within this of a triangle's edge count as on it.
+const ON_EDGE: f32 = 1e-3;
+
+/// The glyph a shading thread placed last, as neighbouring pixels mostly
+/// show the same one: its shader and slot, and each corner's offset,
+/// camera position and normal.
+#[derive(Default)]
+struct Placed {
+    key: Option<(usize, usize)>,
+    corners: Vec<(Vec3, Vec3, Vec3)>,
+}
+
+impl GlyphSurface<'_> {
+    fn color(
+        &self,
+        paint: &Paint,
+        (shader, slot): (usize, usize),
+        pixel: Vec2,
+        placed: &mut Placed,
+    ) -> Bgr {
+        let job = &self.job;
+        let p = &job.projector;
+        if placed.key != Some((shader, slot)) {
+            placed.key = Some((shader, slot));
+            placed.corners.clear();
+            let at = (job.positions[slot], job.vectors[slot]);
+            if let Some(glyph) = Instance::new(&job.draw, p, job.eye, at.0, at.1) {
+                placed.corners.extend(job.template.iter().map(|corner| {
+                    let (local, normal) = glyph.place(corner);
+                    (local, to_camera(p, local), normal)
+                }));
+            }
+        }
+        let ray = pixel_ray(p, pixel);
+        let mut best: Option<Nearest> = None;
+        for triangle in placed.corners.chunks_exact(3) {
+            let camera = [triangle[0].1, triangle[1].1, triangle[2].1];
+            let placed = [0, 1, 2].map(|k| (triangle[k].0, triangle[k].2));
+            let Some((along, raw)) = ray_hit(ray, camera) else {
+                continue;
+            };
+            let outside = raw.iter().fold(0_f32, |most, w| most.max(-w));
+            let key = if outside <= ON_EDGE {
+                (false, along)
+            } else {
+                (true, outside)
+            };
+            if best.as_ref().is_none_or(|(known, ..)| key < *known) {
+                best = Some((key, placed, raw));
+            }
+        }
+        let Some((_, placed, raw)) = best else {
+            return bgr(NO_COLOR);
+        };
+        let weights = inside(raw);
+        let blend =
+            |of: &dyn Fn(usize) -> Vec3| (0..3).fold(Vec3::ZERO, |sum, k| sum + of(k) * weights[k]);
+        let at = blend(&|k| placed[k].0);
+        let lit = match self.shading {
+            Shading::Unlit => 1.,
+            Shading::Flat => light(
+                &self.axes,
+                (placed[1].0 - placed[0].0).cross(placed[2].0 - placed[0].0),
+            ),
+            Shading::Smooth => light(&self.axes, blend(&|k| placed[k].1)),
+        };
+        shaded(paint.at_glyph(slot, at), lit)
+    }
+}
+
+enum Surfaced<'a> {
+    Mesh(Surface<'a>),
+    Glyphs(GlyphSurface<'a>),
+    Slice(SliceJob<'a>),
 }
 
 struct Shader<'a> {
     span: Span,
     paint: Paint<'a>,
-    surface: Option<Surface<'a>>,
+    surface: Option<Surfaced<'a>>,
 }
 
 /// `log2` of a positive float from its bits, within 0.01.
@@ -548,6 +790,10 @@ enum Work {
     Points(usize, usize),
     /// A mesh job and the first triangle to take.
     Triangles(usize, usize),
+    /// A glyph job and the first glyph to take.
+    Glyphs(usize, usize),
+    /// A slice.
+    Slice(usize),
 }
 
 /// A frame's layers, resolved for drawing. Every thread resolves its own.
@@ -555,6 +801,9 @@ struct Pass<'a> {
     points: Vec<PointJob<'a>>,
     lines: Vec<LineJob<'a>>,
     meshes: Vec<MeshJob<'a>>,
+    glyphs: Vec<GlyphJob<'a>>,
+    slices: Vec<SliceJob<'a>>,
+    march: Option<MarchJob<'a>>,
     shaders: Vec<Shader<'a>>,
     work: Vec<Work>,
     background: Bgr,
@@ -574,6 +823,7 @@ impl<'a> Pass<'a> {
         let basis = list.view.camera.basis();
         let (mut points, mut lines, mut meshes, mut shaders) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut glyphs, mut slices, mut march) = (Vec::new(), Vec::new(), None);
         for (item, span) in list.items.iter().zip(&list.spans) {
             let projector = view.placed(item);
             let paint = Paint::of(item, view.eye_z);
@@ -612,12 +862,64 @@ impl<'a> Pass<'a> {
                         opacity,
                         cuts,
                     });
-                    surface = Some(Surface {
+                    surface = Some(Surfaced::Mesh(Surface {
                         mesh,
                         projector,
                         axes: normal_axes(item.eye_relative, basis),
                         shading: item.style.shading,
-                    });
+                    }));
+                }
+                Geometry::Glyphs(set) => {
+                    let chunk = &set.points().chunks()[item.chunk];
+                    let job = GlyphJob {
+                        positions: &chunk.positions()[..item.count],
+                        vectors: chunk.vectors().unwrap_or_default(),
+                        base,
+                        draw: item.style.glyph,
+                        template: template(item.style.glyph.shape),
+                        eye: local_eye(item.eye_relative, basis[2], projector.perspective),
+                        projector,
+                        opacity,
+                        cuts,
+                    };
+                    surface = Some(Surfaced::Glyphs(GlyphSurface {
+                        job: job.clone(),
+                        axes: normal_axes(item.eye_relative, basis),
+                        shading: item.style.shading,
+                    }));
+                    glyphs.push(job);
+                }
+                Geometry::Volume(volume) => {
+                    let draw = &item.style.volume;
+                    let job = |polygon| SliceJob {
+                        polygon,
+                        level: LevelView::at(volume, draw.level).0,
+                        base,
+                        projector,
+                        opacity,
+                        cuts,
+                    };
+                    match draw.mode {
+                        VolumeMode::Slice if draw.polygon.len() >= 3 => {
+                            slices.push(job(&draw.polygon));
+                            surface = Some(Surfaced::Slice(job(&draw.polygon)));
+                        }
+                        VolumeMode::March => {
+                            if let Coloring::Attribute { table, range, .. } = &item.style.color {
+                                let (inverse, shift) = offsets_of(&projector);
+                                march = Some(MarchJob {
+                                    march: March::new(volume, draw, table, *range),
+                                    projector,
+                                    inverse,
+                                    shift,
+                                    extent: volume.extent(),
+                                    factor: draw.factor.max(1) as usize,
+                                    cuts,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             shaders.push(Shader {
@@ -634,11 +936,21 @@ impl<'a> Pass<'a> {
             let starts = (0..mesh.mesh.len()).step_by(TRIANGLES);
             starts.map(move |start| Work::Triangles(job, start))
         });
+        let glyph_work = glyphs.iter().enumerate().flat_map(|(job, glyphs)| {
+            let starts = (0..glyphs.positions.len()).step_by(GLYPHS);
+            starts.map(move |start| Work::Glyphs(job, start))
+        });
+        let slice_work = (0..slices.len()).map(Work::Slice);
         Self {
-            work: point_work.chain(mesh_work).collect(),
+            work: (point_work.chain(mesh_work).chain(glyph_work))
+                .chain(slice_work)
+                .collect(),
             points,
             lines,
             meshes,
+            glyphs,
+            slices,
+            march,
             shaders,
             background: bgr(request.settings.background),
             alpha: if request.settings.transparent {
@@ -737,6 +1049,10 @@ impl Job {
                 Some(&Work::Triangles(job, start)) => {
                     draw_triangles(&pass.meshes[job], start, &self.picks);
                 }
+                Some(&Work::Glyphs(job, start)) => {
+                    draw_glyphs(&pass.glyphs[job], start, &self.picks);
+                }
+                Some(&Work::Slice(job)) => draw_slice(&pass.slices[job], &self.picks),
                 Some(&Work::Points(job, start)) => {
                     let job = &pass.points[job];
                     let end = (start + CHUNK).min(job.positions.len());
@@ -767,6 +1083,8 @@ impl Job {
         let (width, cells) = (picks.width(), picks.width() * picks.height());
         let mut rows = vec![0; width * BAND * 4];
         let mut current = 0;
+        let mut placed = Placed::default();
+        let mut marched = Vec::new();
         loop {
             let first = self.band.fetch_add(1, Ordering::Relaxed) * BAND * width;
             let band = first..(first + BAND * width).min(cells);
@@ -774,6 +1092,17 @@ impl Job {
                 break;
             }
             let rows = &mut rows[..band.len() * 4];
+            let top = first / width;
+            if let Some(job) = &pass.march {
+                let f = job.factor;
+                let across = width.div_ceil(f);
+                marched.clear();
+                for block in (0..band.len().div_ceil(width).div_ceil(f) * across)
+                    .map(|k| [k % across, top / f + k / across])
+                {
+                    marched.push(job.run(picks, block));
+                }
+            }
             for (cell, pixel) in band.zip(rows.chunks_exact_mut(4)) {
                 let alpha = if picks.cell(cell).is_some() {
                     u8::MAX
@@ -790,9 +1119,19 @@ impl Job {
                     let shader = &shaders[current];
                     let index = (id - shader.span.base) as usize;
                     let (x, y) = ((cell % width) as i32, (cell / width) as i32);
-                    if let Some(surface) = &shader.surface {
-                        let centre = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                        return surface.color(&shader.paint, index, centre);
+                    let centre = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    match &shader.surface {
+                        Some(Surfaced::Mesh(surface)) => {
+                            return surface.color(&shader.paint, index, centre);
+                        }
+                        Some(Surfaced::Glyphs(surface)) => {
+                            let at = (current, index);
+                            return surface.color(&shader.paint, at, centre, &mut placed);
+                        }
+                        Some(Surfaced::Slice(slice)) => {
+                            return shader.paint.of_value(slice.sample(centre));
+                        }
+                        None => {}
                     }
                     let color = shader.paint.color(index);
                     match &pass.dome {
@@ -803,13 +1142,31 @@ impl Job {
                         _ => color,
                     }
                 });
-                let (color, alpha) = pass.highlighted(picks, cell, color, alpha);
+                let (mut color, mut alpha) = pass.highlighted(picks, cell, color, alpha);
+                if let Some(job) = &pass.march {
+                    let f = job.factor;
+                    let block = (cell % width) / f + (cell / width - top) / f * width.div_ceil(f);
+                    (color, alpha) = composite(&marched[block], color, alpha);
+                }
                 pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
             bgra[first * 4..][..rows.len()].copy_from_slice(rows);
         }
     }
+}
+
+/// A march's premultiplied colour over a pixel's: `C + (1 - A) * under`.
+#[inline(always)]
+fn composite(marched: &Marched, [b, g, r]: Bgr, alpha: u8) -> (Bgr, u8) {
+    if marched.alpha <= 0. {
+        return ([b, g, r], alpha);
+    }
+    let keep = 1. - marched.alpha;
+    let over = |march: f32, under: u8| (march + keep * f32::from(under) + 0.5).min(255.) as u8;
+    let c = marched.color;
+    let alpha = over(marched.alpha * 255., alpha);
+    ([over(c.z, b), over(c.y, g), over(c.x, r)], alpha)
 }
 
 /// A triangle corner in camera space with its value for each cut plane.
@@ -870,6 +1227,7 @@ fn raster(
     picks: &PickBuffer,
     opacity: f32,
     cuts: &LocalCuts,
+    covers: &impl Fn(Vec2) -> bool,
 ) {
     let screen = corners.map(|corner| {
         let pixel = projector.screen_of(corner.at);
@@ -925,7 +1283,7 @@ fn raster(
             }
             let kept = cuts.count == 0
                 || cuts.keeps_by(|i| w[0] * ca.cuts[i] + w[1] * cb.cuts[i] + w[2] * cc.cuts[i]);
-            if !kept || !dithered(column, row, opacity) {
+            if !kept || !dithered(column, row, opacity) || !covers(p) {
                 continue;
             }
             let depth = warp(w[0] * da + w[1] * db + w[2] * dc);
@@ -935,29 +1293,90 @@ fn raster(
     }
 }
 
+/// Fills a triangle given in an item's offsets, clipped by the near plane.
+#[inline(always)]
+fn fill(
+    local: [Vec3; 3],
+    id: u32,
+    projector: &Projector,
+    cuts: &LocalCuts,
+    opacity: f32,
+    picks: &PickBuffer,
+    covers: &impl Fn(Vec2) -> bool,
+) {
+    let (planes, cut) = (&cuts.planes, cuts.count);
+    let corners = local.map(|local| {
+        let value = |i: usize| planes[i].truncate().dot(local) + planes[i].w;
+        Corner {
+            at: to_camera(projector, local),
+            cuts: std::array::from_fn(|i| if i < cut { value(i) } else { 0. }),
+        }
+    });
+    if !projector.perspective {
+        raster(corners, projector, id, picks, opacity, cuts, covers);
+        return;
+    }
+    let (clipped, count) = clip_near(corners, projector.near);
+    for k in 1..count.saturating_sub(1) {
+        let part = [clipped[0], clipped[k], clipped[k + 1]];
+        raster(part, projector, id, picks, opacity, cuts, covers);
+    }
+}
+
 fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
-    let (mesh, projector) = (job.mesh, &job.projector);
-    let (positions, triangles) = (mesh.positions(), mesh.triangles());
+    let (positions, triangles) = (job.mesh.positions(), job.mesh.triangles());
     let end = (start + TRIANGLES).min(triangles.len());
-    let (planes, cut) = (&job.cuts.planes, job.cuts.count);
     for (index, triangle) in triangles[start..end].iter().enumerate() {
         let id = job.base + (start + index) as u32;
-        let corners = triangle.map(|corner| {
-            let local = positions[corner as usize];
-            let value = |i: usize| planes[i].truncate().dot(local) + planes[i].w;
-            Corner {
-                at: to_camera(projector, local),
-                cuts: std::array::from_fn(|i| if i < cut { value(i) } else { 0. }),
-            }
-        });
-        if !projector.perspective {
-            raster(corners, projector, id, picks, job.opacity, &job.cuts);
+        let local = triangle.map(|corner| positions[corner as usize]);
+        fill(
+            local,
+            id,
+            &job.projector,
+            &job.cuts,
+            job.opacity,
+            picks,
+            &|_| true,
+        );
+    }
+}
+
+/// Fills a slice where the volume has a value.
+fn draw_slice(job: &SliceJob, picks: &PickBuffer) {
+    let covers = |pixel: Vec2| job.sample(pixel).is_finite();
+    for triangle in job.polygon.chunks_exact(3) {
+        let local = [triangle[0], triangle[1], triangle[2]];
+        fill(
+            local,
+            job.base,
+            &job.projector,
+            &job.cuts,
+            job.opacity,
+            picks,
+            &covers,
+        );
+    }
+}
+
+fn draw_glyphs(job: &GlyphJob, start: usize, picks: &PickBuffer) {
+    let end = (start + GLYPHS).min(job.positions.len());
+    for slot in start..end {
+        let at = (job.positions[slot], job.vectors[slot]);
+        let Some(glyph) = Instance::new(&job.draw, &job.projector, job.eye, at.0, at.1) else {
             continue;
-        }
-        let (clipped, count) = clip_near(corners, projector.near);
-        for k in 1..count.saturating_sub(1) {
-            let part = [clipped[0], clipped[k], clipped[k + 1]];
-            raster(part, projector, id, picks, job.opacity, &job.cuts);
+        };
+        let id = job.base + slot as u32;
+        for triangle in job.template.chunks_exact(3) {
+            let local = [0, 1, 2].map(|k| glyph.place(&triangle[k]).0);
+            fill(
+                local,
+                id,
+                &job.projector,
+                &job.cuts,
+                job.opacity,
+                picks,
+                &|_| true,
+            );
         }
     }
 }
@@ -1228,6 +1647,7 @@ impl Renderer for SoftwareRenderer {
                 drawn: job.drawn.into_inner(),
                 draw_ms: job.points_ms.into_inner().unwrap_or_default(),
                 total_ms: elapsed_ms(started),
+                march_share: march_share(&request.list),
                 ..FrameStats::default()
             },
             quality: request.list.quality.clone(),
@@ -1242,6 +1662,10 @@ impl Renderer for SoftwareRenderer {
 
     fn backend(&self) -> RenderBackend {
         RenderBackend::Cpu(CpuReason::Forced)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default().with(RAY_MARCH, Support::Reduced)
     }
 }
 
@@ -1290,10 +1714,7 @@ mod tests {
     /// The layer and element a pick found.
     fn found(list: &DrawList, hit: crate::render::Hit) -> (usize, usize) {
         let item = &list.items[hit.item];
-        match &item.geometry {
-            Geometry::Points(cloud) => (item.layer, cloud.chunks()[item.chunk].index(hit.index)),
-            _ => (item.layer, hit.index),
-        }
+        (item.layer, item.element(hit.index))
     }
 
     fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 4] {
@@ -1698,6 +2119,49 @@ mod tests {
                 .unwrap_or_else(|| panic!("{projection:?}: the wire keeps its colour"));
             let beside = [brightness(&lit, wire - 1), brightness(&lit, wire + 1)];
             assert_eq!(beside, [255, 255], "{projection:?}: a line casts no shade");
+        }
+    }
+
+    #[test]
+    fn glyphs_stand_along_their_vectors_coloured_by_length_and_picked_whole() {
+        use crate::glyph::{GlyphSet, GlyphShape, GlyphStyle};
+        use crate::lines::LineUnit;
+        let at = [-2., 0., 2.].map(|x| DVec3::new(x, 0., 0.));
+        let glyphs = GlyphSet::from_world(&at, vec![Vec3::Y, Vec3::ZERO, Vec3::Y * 2.]);
+        let magnitude = ColorBy::Magnitude {
+            ramp: Ramp::Gray,
+            range: Some([0., 2.]),
+        };
+        let style = GlyphStyle::new(GlyphShape::Arrow, magnitude)
+            .size(0.6, LineUnit::World)
+            .length(1., 0., 10.);
+        let scene = Scene::new().with(Layer::glyphs("field", glyphs, style));
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let camera = top_down(projection, DVec3::ZERO);
+            let (frame, list) = render(scene.clone(), camera, None);
+            let size = glam::DVec2::splat(SIZE as f64);
+            let mut shades = Vec::new();
+            // Where, and the glyph there: none past a tip or at no length.
+            for (world, glyph) in [
+                (DVec3::new(-2., 0.3, 0.), Some(0)),
+                (DVec3::new(2., 0.3, 0.), Some(2)),
+                (DVec3::new(2., 1.7, 0.), Some(2)),
+                (DVec3::new(-2., 1.6, 0.), None),
+                (DVec3::new(0., 0.3, 0.), None),
+            ] {
+                let p = camera.project(world, size).expect("in front");
+                let (x, y) = (p.x as usize, p.y as usize);
+                let hit = frame.picks.pick(x as i32, y as i32, 0);
+                let case = format!("{projection:?} {world}");
+                assert_eq!(hit.map(|h| found(&list, h).1), glyph, "{case}");
+                let shown = pixel(&frame, x, y);
+                assert_eq!(shown[..3] == bgr(BACKGROUND), glyph.is_none(), "{case}");
+                shades.push(shown[1]);
+            }
+            assert!(
+                shades[1] > shades[0] + 40,
+                "the longer is lighter: {shades:?}"
+            );
         }
     }
 

@@ -3,11 +3,13 @@
 //! `Arc`s, so a scene clones cheaply for the render thread and precision does
 //! not depend on where in the world the data is.
 use crate::cloud::PointCloud;
+use crate::glyph::{GlyphSet, GlyphStyle};
 use crate::lines::{LineSet, LineStyle};
 use crate::section::Section;
 use crate::selection::SelectionSet;
 use crate::solid::{CapStyle, Solid, SolidStyle};
 use crate::source::{Geometry, GeometrySource};
+use crate::volume::{Volume, VolumeStyle};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -239,6 +241,12 @@ pub enum ColorBy {
     },
     Attribute {
         name: Arc<str>,
+        ramp: Ramp,
+        range: Option<[f64; 2]>,
+    },
+    /// The length of each glyph's vector through a ramp; other kinds draw
+    /// mid grey.
+    Magnitude {
         ramp: Ramp,
         range: Option<[f64; 2]>,
     },
@@ -570,6 +578,16 @@ pub enum Content {
         mesh: Arc<Mesh>,
         style: MeshStyle,
     },
+    /// Markers turned along vectors, such as a vector field's arrows.
+    Glyphs {
+        glyphs: Arc<GlyphSet>,
+        style: GlyphStyle,
+    },
+    /// Values on a grid: slices, isosurfaces or a ray-march.
+    Volume {
+        volume: Arc<Volume>,
+        style: VolumeStyle,
+    },
     /// A closed mesh, capped where sections cut it.
     Solid {
         solid: Arc<Solid>,
@@ -589,14 +607,16 @@ impl Content {
             Self::Points { style, .. } => Some(&style.color),
             Self::Mesh { style, .. } => Some(&style.color),
             Self::Solid { style, .. } => Some(&style.mesh.color),
+            Self::Glyphs { style, .. } => Some(&style.color),
             Self::Source { style, .. } => Some(&style.points.color),
-            Self::Lines { .. } => None,
+            Self::Lines { .. } | Self::Volume { .. } => None,
         }
     }
     /// The range of attribute `name`'s values.
     fn attribute_range(&self, name: &str) -> Option<[f32; 2]> {
         match self {
             Self::Points { cloud, .. } => cloud.attribute_range(name),
+            Self::Glyphs { glyphs, .. } => glyphs.points().attribute_range(name),
             Self::Mesh { .. } | Self::Solid { .. } => Some(self.mesh()?.attribute(name)?.range),
             _ => None,
         }
@@ -664,6 +684,14 @@ impl Layer {
         let mesh = mesh.into();
         Self::new(name, Content::Mesh { mesh, style })
     }
+    pub fn glyphs(name: &str, glyphs: impl Into<Arc<GlyphSet>>, style: GlyphStyle) -> Self {
+        let glyphs = glyphs.into();
+        Self::new(name, Content::Glyphs { glyphs, style })
+    }
+    pub fn volume(name: &str, volume: impl Into<Arc<Volume>>, style: VolumeStyle) -> Self {
+        let volume = volume.into();
+        Self::new(name, Content::Volume { volume, style })
+    }
     pub fn solid(name: &str, solid: impl Into<Arc<Solid>>, style: SolidStyle) -> Self {
         let solid = solid.into();
         Self::new(name, Content::Solid { solid, style })
@@ -704,6 +732,8 @@ impl Layer {
             Content::Points { cloud, .. } => Some(Geometry::Points(cloud.clone())),
             Content::Lines { lines, .. } => Some(Geometry::Lines(lines.clone())),
             Content::Mesh { mesh, .. } => Some(Geometry::Mesh(mesh.clone())),
+            Content::Glyphs { glyphs, .. } => Some(Geometry::Glyphs(glyphs.clone())),
+            Content::Volume { volume, .. } => Some(Geometry::Volume(volume.clone())),
             Content::Solid { solid, .. } => Some(Geometry::Mesh(solid.mesh().clone())),
             Content::Source { .. } => None,
         }
@@ -715,7 +745,8 @@ impl Layer {
         };
         local.transformed(self.transform)
     }
-    /// The number of points, segments or triangles; nought for a source.
+    /// The number of points, segments, glyphs or triangles; nought for a
+    /// source.
     pub fn len(&self) -> usize {
         self.geometry().map_or(0, |geometry| geometry.len())
     }
@@ -727,6 +758,12 @@ impl Layer {
     pub fn position(&self, index: usize) -> Option<DVec3> {
         let local = match &self.content {
             Content::Points { cloud, .. } => cloud.position(index)?,
+            Content::Glyphs { glyphs, .. } => glyphs.position(index)?,
+            Content::Volume { volume, .. } => {
+                let [nx, ny, _] = volume.dims();
+                let grid = [index % nx, index / nx % ny, index / nx / ny];
+                volume.origin() + (Vec3::from(grid.map(|v| v as f32)) * volume.spacing()).as_dvec3()
+            }
             Content::Lines { lines, .. } => {
                 let [a, b] = lines.segment(index)?;
                 (a + b) * 0.5
@@ -750,6 +787,12 @@ impl Layer {
         match &mut self.content {
             Content::Lines { style, .. } => Some(style),
             Content::Source { style, .. } => Some(&mut style.lines),
+            _ => None,
+        }
+    }
+    pub fn glyph_style_mut(&mut self) -> Option<&mut GlyphStyle> {
+        match &mut self.content {
+            Content::Glyphs { style, .. } => Some(style),
             _ => None,
         }
     }
@@ -879,6 +922,17 @@ impl Scene {
                 range: range.or_else(|| {
                     let [low, high] = layer.content.attribute_range(name)?;
                     Some([low.into(), high.into()])
+                })?,
+            }),
+            ColorBy::Magnitude { ramp, range } => Some(Legend {
+                title: "Magnitude".into(),
+                ramp: ramp.clone(),
+                range: range.or_else(|| match &layer.content {
+                    Content::Glyphs { glyphs, .. } => {
+                        let [low, high] = glyphs.magnitude_range();
+                        (low <= high).then(|| [low.into(), high.into()])
+                    }
+                    _ => None,
                 })?,
             }),
             _ => None,
@@ -1017,6 +1071,13 @@ mod tests {
                 Some(("Intensity", [0., 1.])),
             ),
             (attribute(&"Missing".into(), None), None),
+            (
+                ColorBy::Magnitude {
+                    ramp: ramp.clone(),
+                    range: None,
+                },
+                None,
+            ),
         ] {
             let legend = layer(color).legend();
             let found = legend.as_ref().map(|legend| (&*legend.title, legend.range));

@@ -10,7 +10,9 @@ use crate::lines::LineSet;
 use crate::measure::Measurement;
 use crate::nav::{MOVES, Overlay, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
+use crate::plan::{Coloring, Pass as DrawPass};
 use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
+use crate::render::item_cuts;
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, Highlight, Picks, RenderRequest, RenderSettings, Renderer,
     elapsed_ms, span_of,
@@ -22,9 +24,11 @@ use crate::selection::{
 };
 use crate::snapping::{ElementSnap, PrioritySnap};
 use crate::snapshot::{self, Overlays, Snapshot, SnapshotContent};
+use crate::software::pixel_ray;
 use crate::solid::{self, Cap, CapFrom, Caps, Loops};
 use crate::source::{Geometry, NodeId, SourceNode};
-use glam::{DVec2, DVec3, Vec2};
+use crate::volume::{March, Volume, box_span, iso_of, isosurface, offsets_of};
+use glam::{DAffine3, DVec2, DVec3, Vec2, Vec3};
 use graphite_ui::RunCommand;
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Corners, DispatchPhase, Entity, EventEmitter,
@@ -91,6 +95,10 @@ pub enum Element {
         polyline: usize,
     },
     Triangle(usize),
+    /// A glyph by its index in its set.
+    Glyph(usize),
+    /// A grid point of a volume by its index, `x + nx * (y + ny * z)`.
+    Voxel(usize),
     /// A triangle of the cap a section cuts in a solid, by the section's
     /// index in the scene.
     Cap {
@@ -321,6 +329,69 @@ struct Queries<'a> {
 }
 
 impl Queries<'_> {
+    /// The grid point where the ray-march under `at` first turns half
+    /// opaque, nearer than `depth`.
+    fn marched(&self, at: DVec2, depth: f32) -> Option<Pick> {
+        let (shown, extent) = (self.shown?, self.extent?);
+        let list = &shown.list;
+        let item = list
+            .items
+            .iter()
+            .find(|item| item.pass == DrawPass::Volumes)?;
+        let (Geometry::Volume(volume), Coloring::Attribute { table, range, .. }) =
+            (&item.geometry, &item.style.color)
+        else {
+            return None;
+        };
+        let view = &list.view;
+        let size = Vec2::new(view.width as f32, view.height as f32);
+        let projector = view
+            .camera
+            .projector(size, view.near)
+            .placed(item.eye_relative);
+        let (inverse, shift) = offsets_of(&projector);
+        let (origin, direction) = pixel_ray(&projector, (at * f64::from(extent.ratio())).as_vec2());
+        let (origin, direction) = (inverse * origin - shift, inverse * direction);
+        let [enter, leave] = box_span(origin, direction, volume.extent());
+        let (cuts, march) = (
+            item_cuts(list, item),
+            March::new(volume, &item.style.volume, table, *range),
+        );
+        let span = [enter.max(projector.near), leave.min(depth)];
+        let t = march
+            .run(origin, direction, span, 0., |p| cuts.keeps(p))
+            .half?;
+        let layer = shown.scene.layers().get(item.layer)?;
+        let local = (origin + direction * t).as_dvec3() + volume.origin();
+        let (element, position) = voxel(
+            volume,
+            layer.transform,
+            layer.transform.transform_point3(local),
+        )?;
+        Some(Pick {
+            layer: layer.id,
+            node: None,
+            element,
+            id: None,
+            position,
+        })
+    }
+}
+
+/// The grid point of `volume` nearest `world`, and where it is.
+fn voxel(volume: &Volume, transform: DAffine3, world: DVec3) -> Option<(Element, DVec3)> {
+    let local = transform.inverse().transform_point3(world) - volume.origin();
+    let [x, y, z] = volume.nearest(local.as_vec3())?;
+    let [nx, ny, _] = volume.dims();
+    let at =
+        volume.origin() + (volume.spacing() * Vec3::new(x as f32, y as f32, z as f32)).as_dvec3();
+    Some((
+        Element::Voxel(x + nx * (y + ny * z)),
+        transform.transform_point3(at),
+    ))
+}
+
+impl Queries<'_> {
     fn hit(&self, at: DVec2) -> Option<(&Shown, crate::render::Hit, DVec3)> {
         let (shown, extent) = (self.shown?, self.extent?);
         let ratio = f64::from(extent.ratio());
@@ -333,7 +404,12 @@ impl Queries<'_> {
         Some((shown, hit, world))
     }
     fn pick(&self, at: DVec2) -> Option<Pick> {
-        let (shown, hit, world) = self.hit(at)?;
+        let hit = self.hit(at);
+        let depth = hit.as_ref().map_or(f32::INFINITY, |(_, hit, _)| hit.depth);
+        if let Some(pick) = self.marched(at, depth) {
+            return Some(pick);
+        }
+        let (shown, hit, world) = hit?;
         let item = shown.list.items.get(hit.item)?;
         if let Geometry::Mesh(mesh) = &item.geometry
             && let Some(cap) =
@@ -361,6 +437,13 @@ impl Queries<'_> {
                     layer.transform.transform_point3(local),
                 )
             }
+            Geometry::Glyphs(glyphs) => {
+                let local = glyphs.position(index)?;
+                (
+                    Element::Glyph(index),
+                    layer.transform.transform_point3(local),
+                )
+            }
             Geometry::Lines(lines) => {
                 let polyline = lines.polyline_of(index)?;
                 id = lines.id(polyline);
@@ -370,6 +453,7 @@ impl Queries<'_> {
                 id = item.geometry.surface().and_then(|mesh| mesh.group(index));
                 (Element::Triangle(index), world)
             }
+            Geometry::Volume(volume) => voxel(volume, layer.transform, world)?,
         };
         Some(Pick {
             layer: layer.id,
@@ -1743,12 +1827,24 @@ impl Viewport3d {
         let now = self.now();
         for load in self.nodes.plan(wanted, now) {
             let layer = self.scene.layers().iter().find(|l| l.id == load.key.layer);
-            let Some(Content::Source { source, .. }) = layer.map(|layer| &layer.content) else {
-                self.nodes
-                    .finish(&load.key, Err("no such layer".into()), now);
-                continue;
+            let executor = cx.background_executor();
+            let job = match layer.map(|layer| &layer.content) {
+                Some(Content::Source { source, .. }) => source.load(load.key.node, executor),
+                Some(Content::Volume { volume, .. }) => {
+                    let (volume, (value, level)) = (volume.clone(), iso_of(load.key.node));
+                    Job::spawn(executor, move |job| {
+                        let cancelled = || job.is_cancelled();
+                        let progress = |share| job.progress.set(share);
+                        let mesh = isosurface(&volume, level, value, &cancelled, &progress)?;
+                        Some(Geometry::Mesh(Arc::new(mesh)))
+                    })
+                }
+                _ => {
+                    self.nodes
+                        .finish(&load.key, Err("no such layer".into()), now);
+                    continue;
+                }
             };
-            let job = source.load(load.key.node, cx.background_executor());
             cx.spawn(async move |this, cx| {
                 let geometry = job.await;
                 this.update(cx, |this, cx| {
@@ -2879,6 +2975,80 @@ mod tests {
                     matches!(element, Some(Element::Cap { section: 0, .. })),
                     "{case}: {pick:?}"
                 );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn volumes_load_their_isosurfaces_and_pick_their_grid_points(cx: &mut TestAppContext) {
+        use crate::volume::{Slice, TransferFunction, VolumeData, VolumeStyle, iso_node};
+        let (view, _, cx) = open(cx);
+        let n = 17;
+        let values: Vec<f32> = (0..n * n * n)
+            .map(|i| Vec3::new((i % n) as f32, (i / n % n) as f32, (i / n / n) as f32))
+            .map(|p| p.distance(Vec3::splat(8.)))
+            .collect();
+        let volume = Arc::new(
+            Volume::new([n; 3], Vec3::ONE, VolumeData::F32(values.into()))
+                .with_origin(DVec3::new(-8., -8., 2.)),
+        );
+        let opaque =
+            TransferFunction::new(crate::scene::Ramp::Gray, [(0., 1.), (0.35, 1.), (0.36, 0.)]);
+        let centre = |z: usize| Element::Voxel(8 + n * (8 + n * z));
+        // Style, the point picked from above, and what is found there.
+        for (style, top, found) in [
+            (
+                VolumeStyle::Iso {
+                    values: vec![6.],
+                    surface: MeshStyle::default(),
+                },
+                16.,
+                &[Element::Triangle(0)][..],
+            ),
+            (
+                VolumeStyle::Slices {
+                    slices: vec![Slice::axis(2, 10.)],
+                    ramp: crate::scene::Ramp::Gray,
+                    range: None,
+                },
+                10.,
+                &[centre(8)],
+            ),
+            (
+                VolumeStyle::RayMarch(opaque),
+                15.,
+                &[centre(12), centre(13)],
+            ),
+        ] {
+            let case = format!("{style:?}");
+            let id = view.update(cx, |view, cx| {
+                let mut id = LayerId::default();
+                view.update_scene(cx, |scene| {
+                    *scene = plate();
+                    id = scene.push(Layer::volume("ball", volume.clone(), style.clone()));
+                });
+                view.look(StandardView::Top, cx);
+                view.fit(cx);
+                id
+            });
+            for _ in 0..4 {
+                settle(cx);
+            }
+            view.read_with(cx, |view, _| {
+                let pending = |d: &graphite_ui_view::Degradation| d.what == Degraded::Pending;
+                assert!(!view.quality().0.iter().any(pending), "{case}");
+                let at = view
+                    .screen_position(DVec3::new(0., 0., top))
+                    .expect("in view");
+                let pick = view.pick_at(at).filter(|p| p.layer == id).expect(&case);
+                let element = match pick.element {
+                    Element::Triangle(_) => Element::Triangle(0),
+                    other => other,
+                };
+                assert!(found.contains(&element), "{case}: {pick:?}");
+                if let VolumeStyle::Iso { .. } = style {
+                    assert_eq!(pick.node, Some(iso_node(6., 0)), "{case}");
+                }
             });
         }
     }

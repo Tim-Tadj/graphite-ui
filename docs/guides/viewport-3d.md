@@ -12,6 +12,7 @@ lines around it.
 | Show points, surfaces or a TIN in 3D | `Viewport3d` over a `Scene` | this one |
 | Lines with widths, dashes, arrows and curves | `LineSet`, `Polyline`, `LineStyle` | [lines and sections](viewport-3d-lines.md) |
 | Cut the scene open with planes or a box | `Scene::set_sections` | [lines and sections](viewport-3d-lines.md) |
+| Vector fields, and values on a 3D grid | `Layer::glyphs`, `Layer::volume` | [fields and volumes](viewport-3d-fields.md) |
 | Data too large to hold, loaded as needed | `Layer::source` with your `GeometrySource` | this one |
 | CAD models from STEP or BREP, exact sections | `graphite-ui-occt` (optional, LGPL kernel) | [B-rep bodies](viewport-3d-brep.md) |
 | Different mouse buttons, keys or camera | `set_preset`, `set_controller` | [navigation](viewport-3d-navigation.md) |

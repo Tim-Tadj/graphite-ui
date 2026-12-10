@@ -10,16 +10,18 @@
 //! the GPU until a pick needs it.
 use crate::backend::{preference, report};
 use crate::camera::Projector;
+use crate::glyph::{GlyphDraw, GlyphShape, local_eye, template_floats};
 use crate::lines::CHUNK_SEGMENTS;
 use crate::plan::{Coloring, DrawItem, DrawList, LineDraw};
 use crate::render::{
     Cancel, Frame, FrameStats, FrameView, Hit, Pending, Picks, RenderRequest, Renderer, Span,
-    elapsed_ms, item_cuts, nearest,
+    elapsed_ms, item_cuts, march_share, nearest,
 };
 use crate::scene::{Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
 use crate::source::Geometry;
+use crate::volume::{LevelView, March, Volume, VolumeDraw, VolumeMode, occupied, offsets_of};
 use graphite_ui_view::{
     Cause, CpuReason, Degraded, GpuContext, GpuFault, GpuPreference, Quality, RenderBackend,
 };
@@ -38,8 +40,11 @@ const EMPTY: u32 = u32::MAX;
 const TILE: f32 = 64.;
 const PICK_BYTES: u32 = 8;
 const VIEW_WORDS: usize = 48;
-/// Placement and paint, the ramp, the cuts, then the line style.
-const DRAW_WORDS: usize = 36 + 256 + 4 * MAX_PLANES + 8;
+/// Placement and paint, the ramp, the cuts, the line style, the eye and
+/// the glyph style, then the volume's grid.
+const DRAW_WORDS: usize = 36 + 256 + 4 * MAX_PLANES + 8 + 8 + 8;
+/// A march's words before its table: see `march_words`.
+const MARCH_HEAD: usize = 36 + 4 * MAX_PLANES;
 /// Storage buffers a mesh draw reads.
 const STORAGE: u32 = 5;
 /// Pick textures kept per size between frames.
@@ -58,6 +63,7 @@ const PAINT_FLAT: u32 = 0;
 const PAINT_EACH: u32 = 1;
 const PAINT_HEIGHT: u32 = 2;
 const PAINT_FIELD: u32 = 3;
+const PAINT_MAGNITUDE: u32 = 4;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -217,7 +223,11 @@ impl From<CpuReason> for Skip {
 enum Pass {
     Points,
     Meshes,
+    Glyphs,
+    Slices,
     Lines,
+    /// A ray-march, run by the shading pass.
+    March,
 }
 
 /// One draw of part of a layer: its uniform words, the buffers it reads
@@ -227,6 +237,10 @@ struct Draw {
     reads: [Option<wgpu::Buffer>; STORAGE as usize],
     count: u32,
     pass: Pass,
+    /// The corners of one glyph's mesh, for a glyph draw.
+    corners: u32,
+    /// A march's words, for the shading pass.
+    march: Vec<u32>,
 }
 
 struct Pipelines {
@@ -237,6 +251,8 @@ struct Pipelines {
     points: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     meshes: wgpu::RenderPipeline,
+    glyphs: wgpu::RenderPipeline,
+    slices: wgpu::RenderPipeline,
     shade: wgpu::RenderPipeline,
     count: wgpu::ComputePipeline,
 }
@@ -278,9 +294,7 @@ impl Pipelines {
             &[entry(0, Stage::VERTEX_FRAGMENT | Stage::COMPUTE, uniform)],
         );
         let mut draw_entries = vec![entry(0, drawing, uniform)];
-        draw_entries.extend(
-            (1..=STORAGE).map(|binding| entry(binding, Stage::VERTEX | Stage::COMPUTE, storage)),
-        );
+        draw_entries.extend((1..=STORAGE).map(|binding| entry(binding, drawing, storage)));
         let draw_layout = layout("draw", &draw_entries);
         let shade_layout = layout(
             "shade",
@@ -292,6 +306,8 @@ impl Pipelines {
                 ),
                 entry(8, Stage::FRAGMENT, target(wgpu::TextureSampleType::Uint)),
                 entry(9, Stage::FRAGMENT, storage),
+                entry(3, Stage::FRAGMENT, storage),
+                entry(10, Stage::FRAGMENT, storage),
             ],
         );
         let counter_layout = layout(
@@ -346,7 +362,9 @@ impl Pipelines {
         };
         let points = pipeline("point", &draw_layout, &geometry, Some(depth.clone()));
         let lines = pipeline("line", &draw_layout, &geometry, Some(depth.clone()));
-        let meshes = pipeline("mesh", &draw_layout, &geometry, Some(depth));
+        let meshes = pipeline("mesh", &draw_layout, &geometry, Some(depth.clone()));
+        let glyphs = pipeline("glyph", &draw_layout, &geometry, Some(depth.clone()));
+        let slices = pipeline("slice", &draw_layout, &geometry, Some(depth));
         let shade = pipeline("shade", &shade_layout, &[Some(OUT.into())], None);
         let count_layout = pipeline_layout(
             "count",
@@ -372,6 +390,8 @@ impl Pipelines {
             points,
             lines,
             meshes,
+            glyphs,
+            slices,
             shade,
             count,
         }
@@ -555,6 +575,10 @@ fn floats<T: bytemuck::Pod>(data: &[T]) -> Cow<'_, [u8]> {
 struct Extras<'a> {
     cuts: &'a LocalCuts,
     line: &'a LineDraw,
+    eye: glam::Vec4,
+    glyph: &'a GlyphDraw,
+    /// The grid's points a side and spacing.
+    grid: ([usize; 3], glam::Vec3),
 }
 
 /// The uniform words of one draw: ids, paint, placement, lighting, cuts and
@@ -590,8 +614,8 @@ fn draw_words(
             Values::Height { row, shift, .. } => {
                 (PAINT_HEIGHT, 0, Some(table), *low, *scale, *row, *shift)
             }
-            Values::Field(_) => (
-                PAINT_FIELD,
+            Values::Field(_) | Values::Magnitude(_) => (
+                paint_kind(paint),
                 0,
                 Some(table),
                 *low,
@@ -642,6 +666,21 @@ fn draw_words(
         line.arrow_length.to_bits(),
     ]);
     words.extend(line.dashes.map(f32::to_bits));
+    words.extend(extras.eye.to_array().map(f32::to_bits));
+    let glyph = extras.glyph;
+    let shape = match glyph.shape {
+        GlyphShape::Arrow => 0,
+        GlyphShape::Cone => 1,
+        GlyphShape::LineArrow => 2,
+        GlyphShape::Sphere => 3,
+    };
+    let flags = u32::from(glyph.world) | shape << 1;
+    words.extend([glyph.scale, glyph.min, glyph.max].map(f32::to_bits));
+    words.push(flags);
+    let (dims, spacing) = extras.grid;
+    words.extend(dims.map(|n| n as u32));
+    words.push(0);
+    words.extend(vector(spacing, 0));
     debug_assert_eq!(words.len(), DRAW_WORDS);
     words
 }
@@ -653,6 +692,10 @@ fn paint_kind(paint: &Paint) -> u32 {
             values: Values::Field(_),
             ..
         } => PAINT_FIELD,
+        Paint::Ramp {
+            values: Values::Magnitude(_),
+            ..
+        } => PAINT_MAGNITUDE,
         _ => PAINT_FLAT,
     }
 }
@@ -667,6 +710,11 @@ fn draws(
 ) -> Result<(Vec<Draw>, usize), CpuReason> {
     let (mut draws, mut waiting) = (Vec::new(), 0);
     for (item, span) in list.items.iter().zip(&list.spans) {
+        if let Geometry::Volume(volume) = &item.geometry
+            && gpu_level(volume, &item.style.volume, kit) != item.style.volume.level
+        {
+            quality.push(item.name.to_string(), Degraded::Reduced, Cause::GpuLimit);
+        }
         match item_draws(uploader, kit, list, item, span.base, view) {
             Ok(more) => draws.extend(more),
             Err(Skip::Wait) => waiting += 1,
@@ -681,6 +729,53 @@ fn draws(
         }
     }
     Ok((draws, waiting))
+}
+
+/// The level of a volume a draw reads: the one planned, or the finest
+/// coarser one that fits a binding.
+fn gpu_level(volume: &Volume, draw: &VolumeDraw, kit: &Kit) -> usize {
+    let fits = volume.level_within(kit.binding);
+    draw.level.max(fits)
+}
+
+/// The words the shading pass marches a volume with: counts, the grid and
+/// its bricks, the step, the camera-to-offsets transform, the cuts, then
+/// the colour and opacity of each ramp step and the bricks to visit.
+fn march_words(
+    march: &March,
+    item: &DrawItem,
+    projector: &Projector,
+    cuts: &LocalCuts,
+) -> Vec<u32> {
+    let (inverse, shift) = offsets_of(projector);
+    let level = &march.level;
+    let extent = level.spacing * glam::Vec3::from(level.dims.map(|n| (n - 1) as f32));
+    let bits = |v: glam::Vec3, last: u32| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), last];
+    let mut words = vec![
+        1,
+        item.style.volume.factor.max(1),
+        march.table.len() as u32,
+        cuts.count as u32,
+    ];
+    words.extend(level.dims.map(|n| n as u32));
+    words.push(0);
+    words.extend(march.bricks.map(|n| n as u32));
+    words.push(cuts.outside);
+    words.extend(bits(level.spacing, march.step.to_bits()));
+    words.extend(bits(extent, march.unit.to_bits()));
+    words.extend(bits(inverse.x_axis, march.low.to_bits()));
+    words.extend(bits(inverse.y_axis, march.scale.to_bits()));
+    words.extend(bits(inverse.z_axis, 0));
+    words.extend(bits(shift, 0));
+    words.extend(
+        cuts.planes
+            .iter()
+            .flat_map(|plane| plane.to_array().map(f32::to_bits)),
+    );
+    debug_assert_eq!(words.len(), MARCH_HEAD);
+    words.extend(march.table.iter().flatten().map(|v| v.to_bits()));
+    words.extend(march.occupied);
+    words
 }
 
 /// The draws of one item, in parts that fit a binding.
@@ -700,6 +795,15 @@ fn item_draws(
     let extras = Extras {
         cuts: &cuts,
         line: &item.style.line,
+        eye: local_eye(item.eye_relative, basis[2], projector.perspective),
+        glyph: &item.style.glyph,
+        grid: match &item.geometry {
+            Geometry::Volume(volume) => {
+                let (level, _) = LevelView::at(volume, gpu_level(volume, &item.style.volume, kit));
+                (level.dims, level.spacing)
+            }
+            _ => ([0; 3], glam::Vec3::ZERO),
+        },
     };
     let placed = |ids: [u32; 3], size: f32, axes: [glam::Vec3; 3], shading: u32| {
         let opacity = item.style.opacity;
@@ -743,6 +847,8 @@ fn item_draws(
                 ],
                 count: item.count as u32,
                 pass: Pass::Points,
+                corners: 0,
+                march: Vec::new(),
             }]
         }
         Geometry::Lines(lines) => {
@@ -774,6 +880,8 @@ fn item_draws(
                 ],
                 count: item.count as u32,
                 pass: Pass::Lines,
+                corners: 0,
+                march: Vec::new(),
             }]
         }
         Geometry::Mesh(_) | Geometry::Solid(_) => {
@@ -817,8 +925,99 @@ fn item_draws(
                     ],
                     count: ((start + per_part).min(triangles.len()) - start) as u32,
                     pass: Pass::Meshes,
+                    corners: 0,
+                    march: Vec::new(),
                 })
                 .collect()
+        }
+        Geometry::Glyphs(set) => {
+            let chunk = &set.points().chunks()[item.chunk];
+            let whole = chunk.len().max(1);
+            let positions = chunk.shared_positions();
+            let places = up.get(positions, 12, whole, || floats(positions))?;
+            let Some(vectors) = chunk.shared_vectors() else {
+                return Ok(Vec::new());
+            };
+            let vectors = up.get(vectors, 12, whole, || floats(vectors))?;
+            let colors = chunk.shared_colors().filter(|_| kind == PAINT_EACH);
+            let colors = colors
+                .map(|c| up.get(c, 4, whole, || packed(c)))
+                .transpose()?;
+            let field = field_index.and_then(|index| chunk.shared_values(index));
+            let field = field
+                .map(|v| up.get(v, 4, whole, || floats(v)))
+                .transpose()?;
+            let shape = template_floats(item.style.glyph.shape);
+            let corners = up.get(shape, 32, shape.len(), || floats(shape))?;
+            let shading = match item.style.shading {
+                Shading::Flat => 0,
+                Shading::Smooth => 1,
+                Shading::Unlit => 2,
+            };
+            let axes = normal_axes(item.eye_relative, basis);
+            vec![Draw {
+                words: words(0, item.style.glyph.size, axes, shading),
+                reads: [
+                    places.first().cloned(),
+                    first(&colors, 0),
+                    first(&field, 0),
+                    vectors.first().cloned(),
+                    corners.first().cloned(),
+                ],
+                count: item.count as u32,
+                pass: Pass::Glyphs,
+                corners: shape.len() as u32,
+                march: Vec::new(),
+            }]
+        }
+        Geometry::Volume(volume) => {
+            let draw = &item.style.volume;
+            let at = gpu_level(volume, draw, kit);
+            let values = volume.floats(at);
+            let whole = values.len().max(1);
+            let values = up.get(&values, 4, whole, || floats(&values))?;
+            match draw.mode {
+                VolumeMode::Slice => {
+                    let polygon = &draw.polygon;
+                    let places = up.get(polygon, 12, polygon.len().max(1), || floats(polygon))?;
+                    vec![Draw {
+                        words: words(0, 0., flat, 2),
+                        reads: [
+                            places.first().cloned(),
+                            None,
+                            values.first().cloned(),
+                            None,
+                            None,
+                        ],
+                        count: polygon.len() as u32,
+                        pass: Pass::Slices,
+                        corners: 0,
+                        march: Vec::new(),
+                    }]
+                }
+                VolumeMode::March => {
+                    let Coloring::Attribute { table, range, .. } = &item.style.color else {
+                        return Ok(Vec::new());
+                    };
+                    let mut draw = draw.clone();
+                    if at != draw.level {
+                        let (_, level) = LevelView::at(volume, at);
+                        let scale =
+                            (table.len() - 1) as f64 / (range[1] - range[0]).max(f64::MIN_POSITIVE);
+                        draw.occupied = occupied(level, &draw.alpha, range[0], scale);
+                        draw.level = at;
+                    }
+                    let march = March::new(volume, &draw, table, *range);
+                    vec![Draw {
+                        words: words(0, 0., flat, 2),
+                        reads: [None, None, values.first().cloned(), None, None],
+                        count: 0,
+                        pass: Pass::March,
+                        corners: 0,
+                        march: march_words(&march, item, &projector, &cuts),
+                    }]
+                }
+            }
         }
     })
 }
@@ -1087,6 +1286,7 @@ struct Frames {
     view_group: wgpu::BindGroup,
     draws: Option<wgpu::Buffer>,
     selected: Option<wgpu::Buffer>,
+    march: Option<wgpu::Buffer>,
     counter: wgpu::Buffer,
     counter_group: wgpu::BindGroup,
     targets: Option<Targets>,
@@ -1133,6 +1333,7 @@ impl Frames {
             view_group,
             draws: None,
             selected: None,
+            march: None,
             counter,
             counter_group,
             targets: None,
@@ -1170,7 +1371,7 @@ impl Frames {
         );
         gpu.queue
             .write_buffer(&uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
-        let groups: Vec<(wgpu::BindGroup, u32, Pass)> = draws
+        let groups: Vec<(wgpu::BindGroup, u32, Pass, u32)> = draws
             .iter()
             .enumerate()
             .map(|(index, draw)| {
@@ -1195,7 +1396,7 @@ impl Frames {
                     layout: &pipes.draw_layout,
                     entries: &entries,
                 });
-                (group, draw.count, draw.pass)
+                (group, draw.count, draw.pass, draw.corners)
             })
             .collect();
         if cancel.is_cancelled() {
@@ -1229,6 +1430,19 @@ impl Frames {
             gpu.queue.write_buffer(&buffer, 0, bytes);
             buffer
         };
+        let marched = draws.iter().find(|draw| draw.pass == Pass::March);
+        let march_words = marched.map_or(vec![0; 4], |draw| draw.march.clone());
+        let march = reserve(
+            device,
+            &mut self.march,
+            march_words.len() * 4,
+            wgpu::BufferUsages::STORAGE,
+        );
+        gpu.queue
+            .write_buffer(&march, 0, bytemuck::cast_slice(&march_words));
+        let volume = marched
+            .and_then(|draw| draw.reads[2].clone())
+            .unwrap_or_else(|| kit.empty.clone());
         let targets = targets(device, &mut self.targets, bucket);
         let shade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shade"),
@@ -1245,6 +1459,14 @@ impl Frames {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: selected.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: volume.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: march.as_entire_binding(),
                 },
             ],
         });
@@ -1271,7 +1493,10 @@ impl Frames {
             pass.set_pipeline(&pipes.count);
             pass.set_bind_group(0, &self.view_group, &[]);
             pass.set_bind_group(2, &self.counter_group, &[]);
-            for (group, count, _) in groups.iter().filter(|(.., kind)| *kind == Pass::Points) {
+            for (group, count, ..) in groups
+                .iter()
+                .filter(|(_, _, kind, _)| *kind == Pass::Points)
+            {
                 let needed = count.div_ceil(COUNT_GROUP);
                 let across = needed.min(MAX_GROUPS);
                 pass.set_bind_group(1, group, &[]);
@@ -1300,15 +1525,18 @@ impl Frames {
             for (pipeline, kind, corners) in [
                 (&pipes.points, Pass::Points, 6),
                 (&pipes.meshes, Pass::Meshes, 3),
+                (&pipes.glyphs, Pass::Glyphs, 0),
+                (&pipes.slices, Pass::Slices, 1),
                 (&pipes.lines, Pass::Lines, 6),
             ] {
                 pass.set_pipeline(pipeline);
-                for (group, count, _) in groups.iter().filter(|(.., of)| *of == kind) {
+                for (group, count, _, shape) in groups.iter().filter(|(_, _, of, _)| *of == kind) {
                     pass.set_bind_group(1, group, &[]);
-                    if kind == Pass::Meshes {
-                        pass.draw(0..count * corners, 0..1);
-                    } else {
-                        pass.draw(0..corners, 0..*count);
+                    match kind {
+                        Pass::Meshes => pass.draw(0..count * corners, 0..1),
+                        Pass::Glyphs => pass.draw(0..*shape, 0..*count),
+                        Pass::Slices => pass.draw(0..*count, 0..1),
+                        _ => pass.draw(0..corners, 0..*count),
                     }
                 }
             }
@@ -1358,6 +1586,7 @@ impl Frames {
 
         let encoded = submitted.duration_since(started);
         let (cancel, plan, spans) = (cancel.clone(), list.stats, list.spans.clone());
+        let march_share = march_share(list);
         Some(Pending::new(move || {
             let busy = match gpu.await_map(submission, &mapped, FRAME_WAIT) {
                 Ok(busy) => busy,
@@ -1409,6 +1638,7 @@ impl Frames {
                     total_ms: draw_ms + readback_ms,
                     cache_bytes,
                     waiting,
+                    march_share,
                 },
                 quality,
             })
@@ -1542,6 +1772,13 @@ impl Renderer for WgpuRenderer {
             Mode::Cpu(reason, _) => RenderBackend::Cpu(*reason),
         }
     }
+
+    fn capabilities(&self) -> graphite_ui_view::Capabilities {
+        match &self.mode {
+            Mode::Gpu(_) => graphite_ui_view::Capabilities::default(),
+            Mode::Cpu(_, software) => software.capabilities(),
+        }
+    }
 }
 
 /// Whether the shared upload cache holds data at `key`.
@@ -1557,6 +1794,7 @@ mod tests {
     use super::*;
     use crate::camera::{Camera, Projection, StandardView, turntable};
     use crate::cloud::PointCloud;
+    use crate::glyph::GlyphSet;
     use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::render::{EyeDome, RenderSettings};
     use crate::scene::{Aabb, ColorBy, Layer, LayerId, Mesh, MeshStyle, PointStyle, Ramp, Scene};
@@ -1751,80 +1989,288 @@ mod tests {
         scene
     }
 
+    /// Draws `scene` on both renderers and checks that the frames, the ids
+    /// in a region and the picks at `probes` agree.
+    fn agree(
+        gpu: &mut WgpuRenderer,
+        cpu: &mut SoftwareRenderer,
+        list: Arc<DrawList>,
+        probes: &[Vec2],
+        case: &str,
+    ) {
+        let centre = SIZE as f32 / 2.;
+        let settings = RenderSettings::new([240, 242, 245], Some(EyeDome::default()));
+        let request = RenderRequest {
+            pointer: Some(Vec2::splat(centre)),
+            ..RenderRequest::new(list, settings)
+        };
+        let reference = cpu.render(&request, &Cancel::default()).expect("cpu frame");
+        let drawn = gpu.render(&request, &Cancel::default()).expect("gpu frame");
+        let pixels = reference.bgra.chunks(4).zip(drawn.bgra.chunks(4));
+        let differ =
+            |(a, b): (&[u8], &[u8])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > CHANNEL);
+        let share = pixels.filter(|pair| differ(*pair)).count() as f32 / (SIZE * SIZE) as f32;
+        assert!(
+            share < PIXELS,
+            "{case}: {:.2}% of pixels differ",
+            share * 100.
+        );
+        assert_eq!(drawn.stats.drawn, reference.stats.drawn, "{case}");
+        let ids = [&reference, &drawn].map(|f| f.picks.ids([50, 60], [40, 30]));
+        let same = ids[0].iter().flatten().zip(ids[1].iter().flatten());
+        let differ = same.filter(|(a, b)| a != b).count();
+        assert!(differ < 12, "{case}: {differ} region ids differ");
+        let inside =
+            |at: &&Vec2| at.cmpge(Vec2::ZERO).all() && at.cmplt(Vec2::splat(SIZE as f32)).all();
+        for at in probes.iter().filter(inside) {
+            let (x, y) = (at.x as i32, at.y as i32);
+            let hits = [&reference, &drawn].map(|frame| frame.picks.pick(x, y, 2));
+            let [Some(expected), Some(hit)] = hits else {
+                panic!("{case} at {at}: {hits:?}");
+            };
+            assert_eq!(
+                (hit.item, hit.index),
+                (expected.item, expected.index),
+                "{case} at {at}"
+            );
+            let off = (hit.depth - expected.depth).abs() / expected.depth.max(1.);
+            assert!(off < 1e-3, "{case} at {at}: {hits:?}");
+        }
+    }
+
+    /// Both projections, from two sides, fitted to `scene`.
+    fn cameras(scene: &Scene) -> Vec<(String, Camera)> {
+        let size = DVec2::splat(f64::from(SIZE));
+        let bounds = scene.bounds();
+        let views = [StandardView::Isometric.angles(), (0.6, 0.5)];
+        [Projection::Perspective, Projection::Orthographic]
+            .into_iter()
+            .flat_map(|projection| views.map(move |view| (projection, view)))
+            .map(|(projection, (heading, elevation))| {
+                let mut camera = Camera {
+                    projection,
+                    ..Camera::default()
+                };
+                camera.set_axes(turntable(heading, elevation));
+                camera.fit(bounds.center(), bounds.radius() * 0.6, size);
+                (format!("{projection:?} {heading}"), camera)
+            })
+            .collect()
+    }
+
+    fn renderers() -> Option<(WgpuRenderer, SoftwareRenderer)> {
+        match WgpuRenderer::new() {
+            Ok(gpu) => Some((gpu, SoftwareRenderer::with_threads(2))),
+            Err(reason) => {
+                println!("GPU skipped: {}", reason.describe());
+                None
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs a hardware GPU adapter; run with --ignored"]
     fn the_gpu_draws_what_the_cpu_draws() {
-        let mut gpu = match WgpuRenderer::new() {
-            Ok(gpu) => gpu,
-            Err(reason) => return println!("GPU skipped: {}", reason.describe()),
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
         };
-        let mut cpu = SoftwareRenderer::with_threads(2);
-        let (centre, size) = (SIZE as f32 / 2., DVec2::splat(f64::from(SIZE)));
-        let views = [StandardView::Isometric.angles(), (0.6, 0.5)];
+        let size = DVec2::splat(f64::from(SIZE));
         for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
             let scene = Arc::new(scene(far));
-            let bounds = scene.bounds();
-            for projection in [Projection::Perspective, Projection::Orthographic] {
-                for (heading, elevation) in views {
-                    let mut camera = Camera {
-                        projection,
-                        ..Camera::default()
-                    };
-                    camera.set_axes(turntable(heading, elevation));
-                    camera.fit(bounds.center(), bounds.radius() * 0.6, size);
+            for (view, camera) in cameras(&scene) {
+                let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+                // The axis, the surface and the sheet are read on demand.
+                let on_sheet = DVec3::new(-3.5, 4., (-7_f64).sin() * 0.3 - 0.8);
+                let probes: Vec<Vec2> = [
+                    DVec3::new(-3.5, -6., 2.5),
+                    DVec3::new(3., -3., 0.),
+                    on_sheet,
+                ]
+                .into_iter()
+                .filter_map(|offset| camera.project(far + offset, size))
+                .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                .chain([Vec2::splat(SIZE as f32 / 2.)])
+                .collect();
+                agree(
+                    &mut gpu,
+                    &mut cpu,
+                    list,
+                    &probes,
+                    &format!("{view} far {far}"),
+                );
+            }
+        }
+    }
+
+    /// A swirl of glyphs on a tilted lattice, with a value for a ramp.
+    fn swirl(far: DVec3) -> GlyphSet {
+        let (mut at, mut vectors, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        for x in -6..=6 {
+            for y in -6..=6 {
+                let (fx, fy) = (f64::from(x), f64::from(y));
+                at.push(far + DVec3::new(fx, fy, fx * 0.2 + fy * 0.1));
+                let turn = glam::Vec3::new(-fy as f32, fx as f32, 0.6) * 0.15;
+                vectors.push(turn);
+                values.push((x * y) as f32);
+            }
+        }
+        GlyphSet::from_world(&at, vectors).with_scalar("value", values)
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn glyphs_draw_alike_on_both_renderers() {
+        use crate::glyph::{GlyphShape, GlyphStyle};
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        let size = DVec2::splat(f64::from(SIZE));
+        let field = ColorBy::Attribute {
+            name: "value".into(),
+            ramp: Ramp::Turbo,
+            range: None,
+        };
+        let magnitude = ColorBy::Magnitude {
+            ramp: Ramp::Viridis,
+            range: None,
+        };
+        let height = ColorBy::Height {
+            ramp: Ramp::Terrain,
+            range: None,
+        };
+        // Shape, colour, size and unit, spacing: thinned when non-zero.
+        let rows = [
+            (
+                GlyphShape::Arrow,
+                magnitude.clone(),
+                (12., LineUnit::Pixels),
+                0.,
+            ),
+            (
+                GlyphShape::Arrow,
+                field.clone(),
+                (0.35, LineUnit::World),
+                30.,
+            ),
+            (GlyphShape::Cone, height.clone(), (0.4, LineUnit::World), 0.),
+            (
+                GlyphShape::Cone,
+                magnitude.clone(),
+                (14., LineUnit::Pixels),
+                30.,
+            ),
+            (
+                GlyphShape::LineArrow,
+                ColorBy::Uniform([30, 60, 200]),
+                (10., LineUnit::Pixels),
+                0.,
+            ),
+            (GlyphShape::LineArrow, field, (0.3, LineUnit::World), 30.),
+            (GlyphShape::Sphere, magnitude, (0.5, LineUnit::World), 0.),
+            (GlyphShape::Sphere, height, (12., LineUnit::Pixels), 30.),
+        ];
+        for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
+            let glyphs = swirl(far);
+            for (shape, color, (width, unit), spacing) in rows.clone() {
+                let length = if unit == LineUnit::World { 1. } else { 20. };
+                let style = GlyphStyle::new(shape, color)
+                    .size(width, unit)
+                    .length(length * 1.2, 0., length)
+                    .spacing(spacing);
+                let mut scene = Scene::new().with(Layer::glyphs("swirl", glyphs.clone(), style));
+                scene.set_sections([Section::plane(far + DVec3::new(4.5, 0., 0.), -DVec3::X)]);
+                for (view, camera) in cameras(&scene) {
                     let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
-                    let settings = RenderSettings::new([240, 242, 245], Some(EyeDome::default()));
-                    let request = RenderRequest {
-                        pointer: Some(Vec2::splat(centre)),
-                        ..RenderRequest::new(list, settings)
-                    };
-                    let case = format!("{projection:?} {heading} far {far}");
-                    let reference = cpu.render(&request, &Cancel::default()).expect("cpu frame");
-                    let drawn = gpu.render(&request, &Cancel::default()).expect("gpu frame");
-                    let pixels = reference.bgra.chunks(4).zip(drawn.bgra.chunks(4));
-                    let differ = |(a, b): (&[u8], &[u8])| {
-                        a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > CHANNEL)
-                    };
-                    let share =
-                        pixels.filter(|pair| differ(*pair)).count() as f32 / (SIZE * SIZE) as f32;
-                    assert!(
-                        share < PIXELS,
-                        "{case}: {:.2}% of pixels differ",
-                        share * 100.
+                    let planned = list.stats.glyphs.planned;
+                    let case = format!("{shape:?} {unit:?} {spacing} {view} far {far}");
+                    assert_eq!(planned < glyphs.len(), spacing > 0., "{case}: {planned}");
+                    let probes: Vec<Vec2> = [DVec3::new(-2., 1., -0.3), DVec3::new(1., -3., -0.1)]
+                        .into_iter()
+                        .filter_map(|offset| camera.project(far + offset, size))
+                        .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                        .collect();
+                    let probes = if spacing > 0. { Vec::new() } else { probes };
+                    agree(&mut gpu, &mut cpu, list, &probes, &case);
+                }
+            }
+        }
+    }
+
+    /// A ball of distances in a 40-point cube with a no-data notch, beside
+    /// a slab that ends the march.
+    fn volume_scene(far: DVec3, style: crate::volume::VolumeStyle) -> Scene {
+        use crate::volume::{Volume, VolumeData};
+        let n = 40;
+        let values: Vec<f32> = (0..n * n * n)
+            .map(|i| {
+                let p = glam::Vec3::new((i % n) as f32, (i / n % n) as f32, (i / n / n) as f32);
+                if p.x > 30. && p.y > 30. {
+                    -1.
+                } else {
+                    p.distance(glam::Vec3::splat(19.5))
+                }
+            })
+            .collect();
+        let volume = Volume::new(
+            [n; 3],
+            glam::Vec3::splat(0.25),
+            VolumeData::F32(values.into()),
+        )
+        .with_origin(far)
+        .with_no_data(-1.);
+        let slab = Mesh::grid(
+            far + DVec3::new(2., -2., 6.),
+            DVec2::splat(0.5),
+            [12, 12],
+            &[0.; 144],
+        );
+        Scene::new()
+            .with(Layer::volume("ball", volume, style))
+            .with(Layer::mesh("slab", slab, MeshStyle::default()))
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn volumes_draw_alike_on_both_renderers() {
+        use crate::volume::{Slice, TransferFunction, VolumeStyle};
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        let size = DVec2::splat(f64::from(SIZE));
+        let marched = TransferFunction::new(Ramp::Turbo, [(0., 0.9), (0.3, 0.4), (0.45, 0.)]);
+        for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
+            let slices = vec![
+                Slice::axis(2, far.z + 4.),
+                Slice::new(far + DVec3::splat(5.), DVec3::new(1., 1., 0.3)),
+            ];
+            let rows = [
+                (
+                    "slices",
+                    VolumeStyle::Slices {
+                        slices,
+                        ramp: Ramp::Viridis,
+                        range: None,
+                    },
+                ),
+                ("march", VolumeStyle::RayMarch(marched.clone())),
+            ];
+            for (name, style) in rows {
+                let scene = volume_scene(far, style);
+                for (view, camera) in cameras(&scene) {
+                    let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+                    let probe = camera.project(far + DVec3::new(5., 3., 4.), size);
+                    let probes: Vec<Vec2> = probe
+                        .filter(|_| name == "slices")
+                        .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                        .into_iter()
+                        .collect();
+                    agree(
+                        &mut gpu,
+                        &mut cpu,
+                        list,
+                        &probes,
+                        &format!("{name} {view} far {far}"),
                     );
-                    assert_eq!(drawn.stats.drawn, reference.stats.drawn, "{case}");
-                    let ids = [&reference, &drawn].map(|f| f.picks.ids([50, 60], [40, 30]));
-                    let same = ids[0].iter().flatten().zip(ids[1].iter().flatten());
-                    let differ = same.filter(|(a, b)| a != b).count();
-                    assert!(differ < 12, "{case}: {differ} region ids differ");
-                    // The centre is in the tile that came with the frame;
-                    // the axis, the surface and the sheet are read on demand.
-                    let on_sheet = DVec3::new(-3.5, 4., (-7_f64).sin() * 0.3 - 0.8);
-                    let probes = [
-                        DVec3::new(-3.5, -6., 2.5),
-                        DVec3::new(3., -3., 0.),
-                        on_sheet,
-                    ]
-                    .into_iter()
-                    .filter_map(|offset| camera.project(far + offset, size))
-                    .map(|at| Vec2::new(at.x as f32, at.y as f32))
-                    .filter(|at| {
-                        at.cmpge(Vec2::ZERO).all() && at.cmplt(Vec2::splat(SIZE as f32)).all()
-                    });
-                    for at in std::iter::once(Vec2::splat(centre)).chain(probes) {
-                        let (x, y) = (at.x as i32, at.y as i32);
-                        let hits = [&reference, &drawn].map(|frame| frame.picks.pick(x, y, 2));
-                        let [Some(expected), Some(hit)] = hits else {
-                            panic!("{case} at {at}: {hits:?}");
-                        };
-                        assert_eq!(
-                            (hit.item, hit.index),
-                            (expected.item, expected.index),
-                            "{case} at {at}"
-                        );
-                        let off = (hit.depth - expected.depth).abs() / expected.depth.max(1.);
-                        assert!(off < 1e-3, "{case} at {at}: {hits:?}");
-                    }
                 }
             }
         }
