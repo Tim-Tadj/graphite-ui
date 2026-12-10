@@ -7,10 +7,10 @@ use crate::scrub;
 use crate::source::{AudioSink, MediaError, MediaInfo, VideoFrame, VideoSource};
 use graphite_ui::gpui_kit::prelude::FluentBuilder;
 use graphite_ui::gpui_kit::{
-    App, Bounds, Context, Corners, ElementId, Entity, EventEmitter, FocusHandle,
+    App, Bounds, BoxShadow, Context, Corners, ElementId, Entity, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Refineable, RenderImage,
-    RenderOnce, Role, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div, px,
-    relative,
+    RenderOnce, Role, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div,
+    point, px, relative,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::theme::{self, palette};
@@ -73,6 +73,7 @@ pub struct VideoPlayerState {
     track: Bounds<Pixels>,
     scrub: Option<Duration>,
     focus: FocusHandle,
+    scrub_focus: FocusHandle,
 }
 
 impl EventEmitter<PlayerEvent> for VideoPlayerState {}
@@ -114,6 +115,7 @@ impl VideoPlayerState {
             track: Bounds::default(),
             scrub: None,
             focus: cx.focus_handle(),
+            scrub_focus: cx.focus_handle().tab_stop(true),
         }
     }
 
@@ -434,19 +436,37 @@ fn fit_name(fit: Fit) -> Text {
 
 /// The scrubber: a hairline track, the buffered range, the played part and a
 /// thumb. It records its bounds for the state, which turns the pointer into time.
+/// Focused, it takes the player's seek keys.
 fn scrubber(
     id: &ElementId,
     state: &Entity<VideoPlayerState>,
-    played: f32,
+    focus: &FocusHandle,
+    (position, duration): (Duration, Option<Duration>),
     loaded: f32,
-    enabled: bool,
 ) -> impl IntoElement {
     let (m, p) = (theme::metrics(), palette());
     let (bounds, down) = (state.clone(), state.clone());
+    let enabled = duration.is_some();
+    let played = duration.map_or(0., |end| scrub::fraction_of(position, end));
     div()
         .id((id.clone(), "scrub"))
         .role(Role::Slider)
         .aria_label(Text::VideoSeek.get())
+        .aria_value(scrub::clock_text(position, duration))
+        .aria_numeric_value(position.as_secs_f64())
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(duration.unwrap_or_default().as_secs_f64())
+        .when(enabled, |track| {
+            track.track_focus(focus).focus_visible(|style| {
+                style.shadow(vec![BoxShadow {
+                    color: palette().accent.opacity(palette().alpha.focus_ring),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(theme::metrics().s2),
+                    inset: false,
+                }])
+            })
+        })
         .relative()
         .flex_1()
         .h(px(m.control))
@@ -517,10 +537,10 @@ impl RenderOnce for VideoPlayer {
         if (slider.read(cx).value().end() - volume).abs() > 1e-3 {
             slider.update(cx, |slider, cx| slider.set_value(volume, window, cx));
         }
-        let (status, playing, fit, muted, focus, position, buffered) = {
+        let (status, playing, fit, muted, focus, scrub_focus, position, buffered) = {
             let state = state.read(cx);
             let position = state.scrub.unwrap_or_else(|| state.position());
-            let focus = state.focus.clone();
+            let (focus, scrub_focus) = (state.focus.clone(), state.scrub_focus.clone());
             let (status, playing) = (state.status.clone(), state.playing);
             (
                 status,
@@ -528,6 +548,7 @@ impl RenderOnce for VideoPlayer {
                 state.fit,
                 state.muted,
                 focus,
+                scrub_focus,
                 position,
                 state.buffered,
             )
@@ -647,7 +668,6 @@ impl RenderOnce for VideoPlayer {
                 .on_click(|_, window, _| window.toggle_fullscreen())
         };
 
-        let played = duration.map_or(0., |end| scrub::fraction_of(position, end));
         let loaded = duration.map_or(0., |end| scrub::fraction_of(buffered.max(position), end));
         let bar = text::row()
             .flex_none()
@@ -659,14 +679,20 @@ impl RenderOnce for VideoPlayer {
             .bg(p.surface)
             .child(toggle)
             .child(readout)
-            .child(scrubber(&id, &state, played, loaded, duration.is_some()))
+            .child(scrubber(
+                &id,
+                &state,
+                &scrub_focus,
+                (position, duration),
+                loaded,
+            ))
             .children(volume_controls)
             .child(fit_button)
             .child(fullscreen);
 
         let (moving, releasing, leaving, keys) =
             (state.clone(), state.clone(), state.clone(), state.clone());
-        let focused = focus.clone();
+        let (focused, scrubbing) = (focus.clone(), scrub_focus.clone());
         let mut root = div()
             .id(id)
             .role(Role::Group)
@@ -696,7 +722,7 @@ impl RenderOnce for VideoPlayer {
                 if modifiers.control || modifiers.alt || modifiers.platform {
                     return;
                 }
-                let own = focused.is_focused(window);
+                let own = focused.is_focused(window) || scrubbing.is_focused(window);
                 let handled = keys.update(cx, |state, cx| state.key(&key.key, own, window, cx));
                 if handled {
                     cx.stop_propagation();
@@ -704,5 +730,41 @@ impl RenderOnce for VideoPlayer {
             });
         root.style().refine(&self.style);
         root.child(viewport).child(bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TestPattern;
+    use graphite_ui::gpui_kit::{self, AppContext, TestAppContext};
+    use graphite_ui::testing;
+
+    #[gpui_kit::test]
+    fn tab_reaches_the_seek_slider_and_right_seeks(cx: &mut TestAppContext) {
+        let source = TestPattern::new(Duration::from_secs(60)).size(16, 9);
+        let state = cx.update(|cx| cx.new(|cx| VideoPlayerState::new(source, cx).autoplay(false)));
+        let shown = state.clone();
+        let mut window = testing::open_element(cx, move |_, _| VideoPlayer::new("player", &shown));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while window.update(|_, cx| state.read(cx).duration().is_none()) {
+            assert!(std::time::Instant::now() < deadline, "the pattern opens");
+            std::thread::sleep(Duration::from_millis(10));
+            window.draw();
+        }
+        let scrubbing = |window: &mut testing::TestWindow<_>| {
+            window.update(|window, cx| state.read(cx).scrub_focus.is_focused(window))
+        };
+        for _ in 0..8 {
+            if scrubbing(&mut window) {
+                break;
+            }
+            window.update(|window, cx| window.focus_next(cx));
+            window.draw();
+        }
+        assert!(scrubbing(&mut window), "Tab reaches the seek slider");
+        window.press("right");
+        let position = window.update(|_, cx| state.read(cx).position());
+        assert_eq!(position, Duration::from_secs(5), "Right seeks");
     }
 }

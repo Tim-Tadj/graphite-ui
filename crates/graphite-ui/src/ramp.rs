@@ -37,6 +37,11 @@ fn blend(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     }
 }
 
+/// `t` on the ramp, with NaN taken as the first end.
+fn unit(t: f32) -> f32 {
+    if t.is_nan() { 0. } else { t.clamp(0., 1.) }
+}
+
 impl ColorRamp {
     /// Stops given in any order; positions are clamped to the ramp. Fewer
     /// than two stops are filled out with the end that is missing.
@@ -44,7 +49,7 @@ impl ColorRamp {
         let mut stops: Vec<Stop> = stops
             .into_iter()
             .map(|(position, color)| Stop {
-                position: position.clamp(0., 1.),
+                position: unit(position),
                 color,
             })
             .collect();
@@ -82,7 +87,7 @@ impl ColorRamp {
     }
 
     fn rgba_at(&self, t: f32) -> Rgba {
-        let t = t.clamp(0., 1.);
+        let t = unit(t);
         let first = self.stops[0];
         let last = self.stops[self.stops.len() - 1];
         if t <= first.position {
@@ -122,7 +127,7 @@ impl ColorRamp {
     /// Adds a stop at `position` in the colour the ramp has there and returns
     /// its index.
     pub fn add(&mut self, position: f32) -> usize {
-        let position = position.clamp(0., 1.);
+        let position = unit(position);
         let color = self.at(position);
         let at = self.stops.partition_point(|stop| stop.position <= position);
         self.stops.insert(at, Stop { position, color });
@@ -148,7 +153,7 @@ impl ColorRamp {
             .checked_sub(1)
             .map_or(0., |at| self.stops[at].position);
         let high = self.stops.get(index + 1).map_or(1., |next| next.position);
-        let moved = position.clamp(low, high);
+        let moved = unit(position).clamp(low, high);
         if stop.position != moved {
             self.stops[index].position = moved;
         }
@@ -513,5 +518,16 @@ mod tests {
         assert_eq!(ramp.stops().len(), 2);
         assert_eq!(ColorRamp::new([(0.3, grey(0.2))]).stops().len(), 2);
         assert_eq!(ColorRamp::new([]).stops().len(), 2);
+    }
+
+    #[test]
+    fn nan_is_taken_as_the_first_end() {
+        let mut ramp = ColorRamp::new([(f32::NAN, grey(0.)), (1., grey(1.))]);
+        assert_eq!(ramp.stops()[0].position, 0.);
+        assert_eq!(lightness(&ramp, f32::NAN), 0.);
+        assert_eq!(ramp.at(f32::NAN), ramp.at(0.));
+        let added = ramp.add(f32::NAN);
+        assert_eq!(ramp.stops()[added].position, 0.);
+        assert_eq!(ramp.move_to(2, f32::NAN), 0., "down to its neighbour");
     }
 }

@@ -99,7 +99,7 @@ impl Markdown {
 }
 
 impl RenderOnce for Markdown {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let p = palette();
         let t = theme::typography();
         let m = theme::metrics();
@@ -120,7 +120,7 @@ impl RenderOnce for Markdown {
             .with_code_background(p.sunken)
             .with_border(p.border)
             .with_dark(theme::is_dark())
-            .with_paragraph_gap(rems(0.5))
+            .with_paragraph_gap(rems(m.s8 / f32::from(window.rem_size())))
             .with_code_block(code)
             .with_inline_code(HighlightStyle {
                 background_color: Some(p.sunken),

@@ -23,10 +23,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const GROUP: &str = "graphite-tab";
-const TAB_MAX: f32 = 200.;
 /// What follows the cursor while a tab is dragged.
 fn preview() -> gpui_kit::Size<Pixels> {
-    gpui_kit::size(px(120.), px(theme::metrics().row))
+    gpui_kit::size(px(theme::metrics().tab_drag), px(theme::metrics().row))
 }
 
 /// Kit's dock chrome (the resize handles, the collapsed strips) with
@@ -272,7 +271,7 @@ impl Tabs {
             .items_center()
             .gap(px(theme::metrics().s6))
             .h_full()
-            .max_w(px(TAB_MAX))
+            .max_w(px(theme::metrics().tab_max))
             .pl(px(theme::metrics().s12))
             .pr(px(theme::metrics().s6))
             .border_r_1()

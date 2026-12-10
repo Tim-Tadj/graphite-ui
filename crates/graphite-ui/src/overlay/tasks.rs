@@ -650,6 +650,15 @@ impl TaskCentre {
     }
 }
 
+/// The row's button: `Some(true)` cancels, `Some(false)` retries.
+fn row_action(task: &TaskInfo) -> Option<bool> {
+    match task.state {
+        TaskState::Running => task.cancellable.then_some(true),
+        TaskState::Failed | TaskState::Cancelled => task.retryable.then_some(false),
+        TaskState::Done => None,
+    }
+}
+
 fn settle(centre: &WeakEntity<TaskCentre>, id: TaskId, outcome: Outcome, cx: &mut App) {
     let finished = centre.update(cx, |centre, cx| centre.finish(id, &outcome, cx));
     let Ok(Some((spec, window, retryable))) = finished else {
@@ -773,25 +782,17 @@ impl TaskList {
             (TaskState::Done, true) => Text::TaskDone.get(),
             _ => task.detail.clone(),
         };
-        let action = match task.state {
-            TaskState::Running if task.cancellable => Some(IconButton::new(
-                ("task-cancel", key),
-                Glyph::Stop,
-                Text::Cancel.get(),
-            )),
-            _ if task.retryable && task.state != TaskState::Done => Some(IconButton::new(
-                ("task-retry", key),
-                Glyph::Reload,
-                Text::Retry.get(),
-            )),
-            _ => None,
-        };
         let running = task.state == TaskState::Running;
-        let action = action.map(|button| {
+        let action = row_action(task).map(|cancel| {
+            let button = if cancel {
+                IconButton::new(("task-cancel", key), Glyph::Stop, Text::Cancel.get())
+            } else {
+                IconButton::new(("task-retry", key), Glyph::Reload, Text::Retry.get())
+            };
             button
                 .small()
                 .on_click(cx.listener(move |_, _, window, cx| {
-                    if running {
+                    if cancel {
                         cancel_task(id, window, cx);
                     } else {
                         retry_task(id, window, cx);
@@ -983,6 +984,31 @@ mod tests {
                 assert_eq!(act(&mut ledger, id), accepted, "case {at} step {step}");
                 assert_eq!(ledger.tasks[0].state, expected, "case {at} step {step}");
             }
+        }
+    }
+
+    #[test]
+    fn a_row_offers_only_an_action_that_works() {
+        use TaskState::*;
+        let mut ledger = Ledger::default();
+        ledger.begin(&spec("job"), false);
+        let task = &mut ledger.tasks[0];
+        // (state, cancellable, retryable, action: Some(true) cancels)
+        for (state, cancellable, retryable, expected) in [
+            (Running, true, true, Some(true)),
+            (Running, false, true, None),
+            (Running, false, false, None),
+            (Failed, false, true, Some(false)),
+            (Cancelled, true, true, Some(false)),
+            (Failed, true, false, None),
+            (Done, true, true, None),
+        ] {
+            (task.state, task.cancellable, task.retryable) = (state, cancellable, retryable);
+            assert_eq!(
+                row_action(task),
+                expected,
+                "{state:?} {cancellable} {retryable}"
+            );
         }
     }
 

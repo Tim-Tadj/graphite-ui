@@ -217,12 +217,13 @@ impl Form {
         }
         self.fields[at].value = value;
         cx.emit(FormEvent::Changed(name.to_owned().into()));
-        if self.on == ValidateOn::Change || self.fields[at].error.is_some() {
+        if self.on == ValidateOn::Change || self.fields[at].error.is_some() || self.submitting {
             self.check(at, window, cx);
         } else {
             self.fields[at].ticket += 1;
             self.fields[at].checking = false;
         }
+        self.settled(window, cx);
         cx.notify();
     }
 
@@ -604,5 +605,39 @@ mod tests {
         });
         window.run_until_parked();
         window.update(|_, cx| assert!(form.read(cx).can_submit()));
+    }
+
+    #[gpui_kit::test]
+    async fn an_edit_during_an_async_submit_still_settles_it(cx: &mut TestAppContext) {
+        for (on, edit) in [
+            (ValidateOn::Change, ""),
+            (ValidateOn::Blur, ""),
+            (ValidateOn::Submit, ""),
+            (ValidateOn::Submit, "y"),
+        ] {
+            let (_, window) = cx.add_window_view(|_, _| Empty);
+            let form = window.update(|_, cx| {
+                cx.new(|_| {
+                    Form::new(on).field(
+                        "name",
+                        "x",
+                        [Validator::custom_async(|_, cx| {
+                            cx.background_spawn(async { None })
+                        })],
+                    )
+                })
+            });
+            let seen = watch(&form, window);
+            act(&form, window, |f, w, cx| f.submit(w, cx));
+            act(&form, window, |f, w, cx| f.set_value("name", edit, w, cx));
+            window.run_until_parked();
+            let submitted = seen
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, FormEvent::Submit(_)));
+            assert!(submitted, "{on:?} {edit:?}");
+            act(&form, window, |f, _, cx| f.finish(cx));
+            window.update(|_, cx| assert!(!form.read(cx).busy(), "{on:?} {edit:?}"));
+        }
     }
 }

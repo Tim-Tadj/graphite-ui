@@ -14,3 +14,7 @@ description = "Video player for graphite-ui: a source trait the application impl
 gpui-pre.workspace = true
 graphite-ui.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }
+graphite-ui = { workspace = true, features = ["test-support"] }
