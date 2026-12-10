@@ -10,6 +10,7 @@ pub const MAX_PLANES: usize = 8;
 
 /// Which part of a box a section keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Keep {
     #[default]
     Inside,
@@ -18,6 +19,7 @@ pub enum Keep {
 
 /// A cut through the scene, in world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Section {
     /// Keeps the side `normal` points to.

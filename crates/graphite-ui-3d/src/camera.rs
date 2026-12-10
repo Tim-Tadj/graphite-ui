@@ -8,6 +8,7 @@ const NEAR: f64 = 1e-5;
 const MIN_NEAR: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Projection {
     Perspective,
     Orthographic,
@@ -65,6 +66,8 @@ pub struct Ray {
 
 /// Where the eye is and which way it looks, and how it projects.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Camera {
     pub eye: DVec3,
     /// Turns the camera's axes into the world: +X right, +Y up, -Z forward.

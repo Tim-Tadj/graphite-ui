@@ -4,9 +4,13 @@
 //! shown as GPUI images. Input goes through the shared view core's tools and
 //! bindings to an [`Orbit`] controller.
 mod backend;
+mod bookmark;
 mod camera;
 mod cloud;
+mod cube;
 mod gpu;
+mod grid;
+mod layers;
 mod lines;
 mod nav;
 mod overlay;
@@ -18,12 +22,16 @@ mod snapshot;
 mod software;
 mod source;
 mod viewport;
+mod walk;
 
 pub use backend::RENDERER_VAR;
+pub use bookmark::Bookmark;
 pub use camera::{Camera, Projection, Projector, Ray, StandardView, turntable};
 pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
 pub use gpu::WgpuRenderer;
 pub use graphite_ui_view::{CpuReason, RenderBackend};
+pub use grid::Grid;
+pub use layers::{LayerKey, LayerPanel, LayerPanelEvent};
 pub use lines::{Arrows, CHUNK_SEGMENTS, Dashes, LineSet, LineStyle, LineUnit, Polyline};
 pub use nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
 pub use overlay::axis_colors;
@@ -43,6 +51,9 @@ pub use section::{Cuts, Keep, MAX_PLANES, Section};
 pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};
-pub use viewport::{Element, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb};
+pub use viewport::{
+    Element, MotionInput, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb,
+};
+pub use walk::{FirstPerson, Map};
 
 pub use glam;

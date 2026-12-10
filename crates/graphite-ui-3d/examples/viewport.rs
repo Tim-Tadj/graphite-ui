@@ -13,13 +13,13 @@ use graphite_ui::prelude::*;
 use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
 use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
-    Aabb, ColorBy, Dashes, Element, EyeDome, Layer, LineSet, LineStyle, LineUnit, Mesh, MeshStyle,
-    Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene, Shading,
-    StandardView, Viewport3d, ViewportEvent, ViewportPane, axis_colors, rgb, turntable,
+    Aabb, ColorBy, Dashes, Element, EyeDome, Grid, Layer, LayerPanel, LineSet, LineStyle, LineUnit,
+    Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene,
+    Shading, StandardView, Viewport3d, ViewportEvent, ViewportPane, axis_colors, presets3d, rgb,
+    turntable,
 };
 use std::f32::consts::TAU;
 use std::f64::consts::FRAC_PI_2;
-use std::ops::Range;
 
 const DEFAULT_POINTS: usize = 3_000_000;
 /// Where the site is: east and north in metres, as a UTM grid gives them.
@@ -35,16 +35,7 @@ const FLOOR: f32 = 90.;
 const SIDE_PANEL: f32 = 264.;
 const CALLOUT_DOT: f32 = 8.;
 const ORBIT_STEP: f64 = 0.02;
-/// Tree keys are layer indices; a group's key is its index above this.
-const GROUP_KEY: usize = 100;
-const GROUPS: [(&str, &[&str]); 3] = [
-    (
-        "Scan",
-        &["Ground", "Building", "Vegetation", "Surroundings"],
-    ),
-    ("Reference", &["Grid", "Axes", "Building bounds"]),
-    ("Survey", &["Boundary", "Set-out"]),
-];
+const PRESETS: [&str; 4] = ["CAD", "Blender", "Map", "Game"];
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
 const RAMPS: [(Ramp, &str); 4] = [
     (Ramp::Viridis, "Viridis"),
@@ -58,15 +49,6 @@ const VIEWS: [(StandardView, &str); 4] = [
     (StandardView::Right, "Right"),
     (StandardView::Isometric, "Iso"),
 ];
-
-/// The layers a tree row stands for.
-fn members(key: usize) -> Range<usize> {
-    let Some(group) = key.checked_sub(GROUP_KEY) else {
-        return key..key + 1;
-    };
-    let before: usize = GROUPS[..group].iter().map(|(_, names)| names.len()).sum();
-    before..before + GROUPS[group].1.len()
-}
 
 fn labels<T>(choices: &[(T, &'static str)]) -> Vec<&'static str> {
     choices.iter().map(|(_, label)| *label).collect()
@@ -269,9 +251,9 @@ fn vegetation(points: usize, random: &mut Random) -> PointCloud {
     cloud.finish()
 }
 
-/// The line colours of the grid, the axes' fallback and the building bounds.
-fn reference_colors() -> [Rgb; 3] {
-    [rgb(palette().border_strong), [0; 3], rgb(palette().accent)]
+/// The line colours of the axes' fallback and the building bounds.
+fn reference_colors() -> [Rgb; 2] {
+    [[0; 3], rgb(palette().accent)]
 }
 
 /// The ground out to the grid's edge, open where the scan covers it.
@@ -304,12 +286,14 @@ fn scan(points: usize) -> Scene {
     let floor = DVec3::new(ORIGIN.x, ORIGIN.y, ground.bounds().min.z.floor());
     let datum = floor - DVec3::new((SITE + 3.).into(), (SITE + 3.).into(), 0.);
     let surface = MeshStyle::new(ColorBy::Uniform(SURFACE_COLOR), Shading::Smooth);
-    let cloud = |name, cloud| Layer::points(name, cloud, PointStyle::default());
+    let cloud = |name, cloud| Layer::points(name, cloud, PointStyle::default()).group("Scan");
     let lines = |name, lines, color, width| {
-        Layer::lines(name, lines, LineStyle::new(color, width)).reference()
+        Layer::lines(name, lines, LineStyle::new(color, width))
+            .reference()
+            .group("Reference")
     };
     let axes = LineSet::axes(datum, 15., axis_colors().map(rgb));
-    let [grid, _, bounds] = reference_colors();
+    let [_, bounds] = reference_colors();
     Scene::new()
         .with(cloud("Ground", ground))
         .with(cloud("Building", building(points * 24 / 100, &mut random)))
@@ -317,13 +301,7 @@ fn scan(points: usize) -> Scene {
             "Vegetation",
             vegetation(points * 14 / 100, &mut random),
         ))
-        .with(Layer::mesh("Surroundings", surroundings(), surface))
-        .with(lines(
-            "Grid",
-            LineSet::grid(floor, FLOOR.into(), 10.),
-            grid,
-            1.,
-        ))
+        .with(Layer::mesh("Surroundings", surroundings(), surface).group("Scan"))
         .with(lines("Axes", axes, [0; 3], 2.))
         .with(lines(
             "Building bounds",
@@ -331,8 +309,8 @@ fn scan(points: usize) -> Scene {
             bounds,
             1.,
         ))
-        .with(Layer::lines("Boundary", boundary(), survey_styles().0))
-        .with(Layer::lines("Set-out", set_out(), survey_styles().1))
+        .with(Layer::lines("Boundary", boundary(), survey_styles().0).group("Survey"))
+        .with(Layer::lines("Set-out", set_out(), survey_styles().1).group("Survey"))
 }
 
 /// The boundary in world-unit dashes, and the set-out lines with arrows.
@@ -428,7 +406,8 @@ const COLORINGS: [(Coloring, &str); 4] = [
 
 struct Inspector {
     viewport: Entity<Viewport3d>,
-    layers: Entity<TreeState<usize>>,
+    layers: Entity<LayerPanel>,
+    preset: usize,
     coloring: Coloring,
     ramp: Ramp,
     point_size: usize,
@@ -445,27 +424,16 @@ impl Inspector {
                 .and_then(|value| value.parse().ok())
         };
         let scene = scan(read("GRAPHITE_3D_POINTS").unwrap_or(DEFAULT_POINTS));
-        let mut next = 0..;
-        let items: Vec<TreeItem<usize>> = GROUPS
-            .iter()
-            .enumerate()
-            .map(|(group, (title, names))| {
-                let children = names.iter().zip(&mut next).map(|(name, layer)| {
-                    TreeItem::new(layer, *name).meta(short_count(scene.layers()[layer].len()))
-                });
-                TreeItem::new(GROUP_KEY + group, *title).children(children)
-            })
-            .collect();
-        let layers = cx.new(|cx| TreeState::new(window, cx));
-        layers.update(cx, |tree, cx| {
-            tree.set_items(items, cx);
-            tree.expand_all(cx);
-        });
         let viewport = cx.new(|cx| {
             let mut viewport = Viewport3d::new(scene, cx);
-            viewport.update_options(cx, |options| options.unit = "m");
+            let floor = scene_floor(viewport.scene());
+            viewport.update_options(cx, |options| {
+                options.unit = "m";
+                options.grid = Some(Grid::horizontal(floor));
+            });
             viewport
         });
+        let layers = cx.new(|cx| LayerPanel::new(&viewport, window, cx));
         cx.subscribe(&viewport, Self::viewport_event).detach();
         let coloring = std::env::var("GRAPHITE_3D_COLOR").ok().and_then(|wanted| {
             let named = |(_, label): &&(Coloring, &str)| label.eq_ignore_ascii_case(&wanted);
@@ -474,6 +442,7 @@ impl Inspector {
         let mut inspector = Self {
             viewport,
             layers,
+            preset: 0,
             coloring: coloring.unwrap_or(Coloring::Rgb),
             ramp: Ramp::Viridis,
             point_size: 2,
@@ -577,38 +546,12 @@ impl Inspector {
     }
 
     fn layer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = self.viewport.clone();
-        let scene = self.viewport.read(cx).scene().clone();
-        let points = short_count(scene.point_count());
-        let rows = Tree::new("layers", &self.layers).rows(move |key, _, _| {
-            let members = members(*key);
-            let shown = scene.layers()[members.clone()]
-                .iter()
-                .any(|layer| layer.visible);
-            let viewport = viewport.clone();
-            let (glyph, label) = if shown {
-                (Glyph::Preview, "Hide")
-            } else {
-                (Glyph::Hidden, "Show")
-            };
-            TreeRow::new().toggle(IconButton::new("visible", glyph, label).small().on_click(
-                move |_, _, cx| {
-                    let members = members.clone();
-                    viewport.update(cx, |viewport, cx| {
-                        viewport.update_scene(cx, |scene| {
-                            for layer in &mut scene.layers_mut()[members] {
-                                layer.visible = !shown;
-                            }
-                        });
-                    });
-                },
-            ))
-        });
+        let points = short_count(self.viewport.read(cx).scene().point_count());
         panel()
             .flex_none()
             .w(px(SIDE_PANEL))
             .child(PanelHeader::new("Layers").count(points))
-            .child(rows)
+            .child(self.layers.clone())
     }
 
     fn display_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -694,6 +637,17 @@ impl Inspector {
                         }),
                     ),
             )
+            .child(row("Navigation").child(
+                segmented("Navigation", Some(self.preset), &PRESETS).on_change(cx.listener(
+                    |this, index: &usize, _, cx| {
+                        this.preset = *index;
+                        let preset = presets3d::all().swap_remove(*index);
+                        this.viewport
+                            .update(cx, |viewport, _| viewport.set_preset(preset));
+                        cx.notify();
+                    },
+                )),
+            ))
             .child(
                 row("Projection").child(
                     segmented(
@@ -736,6 +690,11 @@ impl Inspector {
             .child(PanelHeader::new("Display"))
             .child(graphite_ui::scroll_area("display", body))
     }
+}
+
+/// The lowest whole metre under the site, where the grid lies.
+fn scene_floor(scene: &Scene) -> DVec3 {
+    DVec3::new(ORIGIN.x, ORIGIN.y, scene.bounds().min.z.floor())
 }
 
 fn short_count(count: usize) -> String {

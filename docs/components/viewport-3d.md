@@ -20,8 +20,9 @@ flowchart LR
     host[application view] -->|Scene, ViewportOptions| viewport[Viewport3d]
     host --> pane[ViewportPane]
     pane --> viewport
-    input[GPUI input] --> tools[ToolStack] -->|passed| router[InputRouter] --> orbit[Orbit]
+    input[GPUI input] --> tools[ToolStack] -->|passed| router[InputRouter] --> orbit[Orbit, Map or FirstPerson]
     orbit -->|Camera| viewport
+    panel[LayerPanel] -->|update_scene| viewport
     viewport -->|RenderRequest| renderer[WgpuRenderer<br/>or SoftwareRenderer]
     renderer -->|Frame| viewport
     viewport -->|ViewportEvent| host
@@ -31,11 +32,14 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Viewport3d`, `ViewportOptions` | The entity that owns the camera, routes input through tools and bindings to its controller, keeps renders in flight off the UI thread and shows the latest frame; it implements `ViewInfo`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
+| `Viewport3d`, `ViewportOptions` | The entity that owns the camera, routes input through tools and bindings to its controller, keeps renders in flight off the UI thread and shows the latest frame with its view cube, legend, scale bar and statistics; `fly_to`, `look_from` and `perform` move it from code. It implements `ViewInfo`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `ViewportPane` | The element that shows a viewport with GPUI children laid over it, and a "CPU rendering" badge, with the reason as a tooltip, unless `ViewportOptions::backend_badge` is off. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, point, segment or triangle, world position), presented frames, quality changes, unbound actions, the renderer chosen or lost. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `rgb` | A palette colour as a layer or background `Rgb`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
-| `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the gizmo. | [`overlay.rs`](../../crates/graphite-ui-3d/src/overlay.rs) |
+| `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the snapshot's axes. |
+| `LayerPanel`, `LayerKey`, `LayerPanelEvent` | A viewport's layers as a tree by group path: visibility toggle, kind icon, legend swatch and a mark with what the frame left out; Ctrl and Shift select, and opacity and colouring change for the selection. | [`layers.rs`](../../crates/graphite-ui-3d/src/layers.rs) |
+| `Grid` | `ViewportOptions::grid`: lines on a plane, a decade apart, the finer fading in from 8 pixels apart; reference geometry, drawn alike by both renderers and never picked or fitted. | [`grid.rs`](../../crates/graphite-ui-3d/src/grid.rs) |
+| `Bookmark` | A named view as plain data: camera, time, sections and hidden layers, captured with `Viewport3d::bookmark` and applied with a flight; serde with the `serde` feature. | [`bookmark.rs`](../../crates/graphite-ui-3d/src/bookmark.rs) | [`overlay.rs`](../../crates/graphite-ui-3d/src/overlay.rs) |
 
 ## Scene
 
@@ -61,9 +65,12 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Orbit` | The default controller: turntable orbit, pan and zoom that keep the point under the cursor, centre, fit, the standard views and the projection switch. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
+| `Orbit` | The default controller: turntable orbit, pan and zoom that keep the point under the cursor, centre, fit, the standard views and the projection switch. |
+| `Map` | Ground navigation as map viewers do: the grabbed point slides along the ground, tilt stays between straight down and short of the horizon, N turns north up, and with `flat` and an orthographic camera it is 2.5D. | [`walk.rs`](../../crates/graphite-ui-3d/src/walk.rs) |
+| `FirstPerson` | Walking and flying: held keys move at a set or distance-scaled speed, a drag looks with the pitch clamped, and `walk` follows the ground at eye height. | [`walk.rs`](../../crates/graphite-ui-3d/src/walk.rs) |
+| `MotionInput` | Six axes and buttons of a 3D mouse, fed by the application's driver through `Viewport3d::motion` to the bindings. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
 | `Space3d`, `ToolContext` | The 3D `ViewSpace`, and what a 3D tool reads: camera, frame size and hover. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
-| `presets3d`, `actions3d` | The default `cad` preset and 3D view keys, and the ids of the view and projection actions. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
+| `presets3d`, `actions3d` | The `cad` (default), `blender`, `map` and `game` presets, each naming its controller, `motion` bindings for a 3D mouse, the 3D view keys, and the ids of the view and projection actions. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
 
 ## Planning, streaming and snapshots
 

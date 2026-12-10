@@ -2,11 +2,12 @@
 //! [`Orbit`] controller and the input preset it starts with.
 use crate::camera::{Camera, Projection, StandardView, turntable};
 use crate::viewport::Pick;
+use crate::walk::{FirstPerson, Map};
 use glam::{DQuat, DVec2, DVec3};
 use graphite_ui::Keymap;
 use graphite_ui_view::{
-    Action, ActionParams, Button, CameraController, InputPreset, Modifiers, NavOptions, Phase,
-    Pivot, Trigger, ViewQueries, ViewSpace, actions, presets,
+    Action, ActionParams, Button, CameraController, InputBindings, InputPreset, Modifiers,
+    NavOptions, Phase, Pivot, Trigger, ViewQueries, ViewSpace, actions, presets,
 };
 use std::f64::consts::FRAC_PI_2;
 
@@ -95,10 +96,143 @@ pub mod presets3d {
                 Trigger::touch_scroll().with(Modifiers::SHIFT),
                 actions::ORBIT,
             );
-        InputPreset::new("cad-3d", bindings)
+        InputPreset::new("cad-3d", motion(bindings, actions::ORBIT))
             .keymap(view_keys())
             .nav(base.nav)
             .input(base.input)
+            .controller(ORBIT)
+    }
+
+    /// As Blender: middle drag orbits about the middle of the frame, Shift
+    /// pans and Ctrl zooms; the wheel zooms to the middle too.
+    pub fn blender() -> InputPreset {
+        let base = presets::modeller();
+        let mut nav = base.nav;
+        nav.pivot = Pivot::Center;
+        InputPreset::new("blender", motion(base.bindings, actions::ORBIT))
+            .keymap(view_keys())
+            .nav(nav)
+            .input(base.input)
+            .containment(base.containment)
+            .controller(ORBIT)
+    }
+
+    /// As Google Earth and Cesium: left drag slides the ground and glides,
+    /// middle, right or Shift or Ctrl left drag tilts and turns, the wheel
+    /// zooms to the cursor and a double click zooms in twofold. N turns
+    /// north up.
+    pub fn map() -> InputPreset {
+        let ctrl = Modifiers::SECONDARY;
+        let glide = ActionParams::default().glide(true);
+        let mut bindings = presets::map().bindings;
+        for button in [Button::Left, Button::Middle, Button::Right] {
+            bindings.unbind(&Trigger::drag(button));
+        }
+        let bindings = bindings
+            .with_params(Trigger::drag(Button::Left), actions::PAN, glide)
+            .with(Trigger::drag(Button::Middle), actions::ORBIT)
+            .with(Trigger::drag(Button::Right), actions::ORBIT)
+            .with(Trigger::drag(Button::Left).with(ctrl), actions::ORBIT)
+            .with(
+                Trigger::drag(Button::Left).with(Modifiers::SHIFT),
+                actions::ORBIT,
+            )
+            .with(
+                Trigger::touch_scroll().with(Modifiers::SHIFT),
+                actions::ORBIT,
+            );
+        let base = presets::map();
+        InputPreset::new("map-3d", motion(bindings, actions::ORBIT))
+            .keymap(view_keys().bind(actions::ROTATE_RESET, "n"))
+            .nav(base.nav)
+            .input(base.input)
+            .containment(base.containment)
+            .controller(MAP)
+    }
+
+    /// As Unity and Unreal fly-through: right drag looks, W, A, S and D
+    /// move, Q and E go down and up, middle drag pans, Alt left drag
+    /// orbits and the wheel moves toward the cursor.
+    pub fn game() -> InputPreset {
+        let ctrl = Modifiers::SECONDARY;
+        let key = |id: &'static str, axis: usize, back: bool| {
+            let params = ActionParams::default().axis(Some(axis)).invert(back);
+            (Trigger::key(id), params)
+        };
+        let mut bindings = InputBindings::new()
+            .with(Trigger::drag(Button::Right), actions::LOOK)
+            .with(Trigger::drag(Button::Middle), actions::PAN)
+            .with(
+                Trigger::drag(Button::Left).with(Modifiers::ALT),
+                actions::ORBIT,
+            )
+            .with(Trigger::wheel(), actions::ZOOM)
+            .with(Trigger::touch_scroll(), actions::PAN)
+            .with(Trigger::touch_scroll().with(ctrl), actions::ZOOM)
+            .with(Trigger::pinch(), actions::ZOOM)
+            .with(Trigger::click(Button::Left), actions::SELECT)
+            .with(Trigger::click(Button::Left).with(ctrl), actions::SELECT)
+            .with(
+                Trigger::click(Button::Left).with(Modifiers::SHIFT),
+                actions::SELECT,
+            )
+            .with(Trigger::click(Button::Right), actions::CONTEXT)
+            .with(Trigger::double_click(Button::Left), actions::CENTER);
+        for (trigger, params) in [
+            key("w", 2, false),
+            key("s", 2, true),
+            key("d", 0, false),
+            key("a", 0, true),
+            key("e", 1, false),
+            key("q", 1, true),
+        ] {
+            bindings = bindings.with_params(trigger, actions::MOVE, params);
+        }
+        let base = presets::cad();
+        InputPreset::new("game", motion(bindings, actions::LOOK))
+            .keymap(view_keys())
+            .nav(base.nav)
+            .input(base.input)
+            .controller(FIRST_PERSON)
+    }
+
+    /// `bindings` with a six-axis motion device: pushing pans and zooms,
+    /// twisting and tilting runs `turn` (orbit or look), and device button
+    /// 0 fits. Axis values are read as pixels of drag.
+    pub fn motion(mut bindings: InputBindings, turn: &'static str) -> InputBindings {
+        use graphite_ui_view::MotionAxis::*;
+        for axis in graphite_ui_view::MotionAxis::ALL {
+            bindings.unbind(&Trigger::motion(axis));
+        }
+        let on = |axis: usize| ActionParams::default().axis(Some(axis));
+        bindings
+            .with_params(Trigger::motion(TranslateX), actions::PAN, on(0))
+            .with_params(Trigger::motion(TranslateY), actions::PAN, on(1))
+            .with(Trigger::motion(TranslateZ), actions::ZOOM)
+            .with_params(Trigger::motion(RotateY), turn, on(0))
+            .with_params(Trigger::motion(RotateX), turn, on(1))
+            .with(Trigger::click(Button::Device(0)), actions::FIT)
+    }
+
+    /// The 3D presets: CAD (the default), Blender, map and game.
+    pub fn all() -> Vec<InputPreset> {
+        vec![cad(), blender(), map(), game()]
+    }
+
+    /// Names of the built-in controllers, for `InputPreset::controller`.
+    pub const ORBIT: &str = "orbit";
+    pub const MAP: &str = "map";
+    pub const FIRST_PERSON: &str = "first-person";
+
+    /// The controller `preset` names, with its navigation options; [`Orbit`]
+    /// for none or a name it does not know.
+    pub fn controller(preset: &InputPreset) -> Box<dyn CameraController<Space3d>> {
+        let orbit = Orbit::new(preset.nav);
+        match preset.controller.as_deref() {
+            Some(MAP) => Box::new(Map::new(orbit)),
+            Some(FIRST_PERSON) => Box::new(FirstPerson::new(orbit)),
+            _ => Box::new(orbit),
+        }
     }
 }
 
@@ -150,7 +284,7 @@ impl Orbit {
         let heading = (-right.x).atan2(right.y);
         (heading, (-forward.z).clamp(-1., 1.).asin())
     }
-    fn axes(&self, heading: f64, elevation: f64) -> [DVec3; 3] {
+    pub(crate) fn axes(&self, heading: f64, elevation: f64) -> [DVec3; 3] {
         let frame = self.frame();
         turntable(heading, elevation.clamp(-FRAC_PI_2, FRAC_PI_2)).map(|axis| frame * axis)
     }
@@ -158,7 +292,12 @@ impl Orbit {
     /// What an action at `screen` turns or zooms about: the surface there,
     /// the selection, the last pivot, or the scene's middle depth under the
     /// cursor.
-    fn anchor(&self, camera: &Camera, screen: DVec2, view: &dyn ViewQueries<Space3d>) -> DVec3 {
+    pub(crate) fn anchor(
+        &self,
+        camera: &Camera,
+        screen: DVec2,
+        view: &dyn ViewQueries<Space3d>,
+    ) -> DVec3 {
         let size = view.size();
         let at = match self.options.pivot {
             Pivot::Center => size / 2.,
@@ -181,18 +320,30 @@ impl Orbit {
         })
     }
 
-    fn orbit(&self, camera: &Camera, pivot: DVec3, delta: DVec2) -> Camera {
+    /// The heading and elevation a drag of `delta` pixels turns to.
+    pub(crate) fn turned(&self, camera: &Camera, delta: DVec2) -> (f64, f64) {
         let (heading, elevation) = self.angles(camera);
         let turn = self.options.radians_per_pixel;
+        (heading - delta.x * turn, elevation + delta.y * turn)
+    }
+
+    /// Turns to `heading` and `elevation` about `pivot`, which stays on its pixel.
+    pub(crate) fn orbit_to(
+        &self,
+        camera: &Camera,
+        pivot: DVec3,
+        heading: f64,
+        elevation: f64,
+    ) -> Camera {
         let mut next = *camera;
-        next.set_axes(self.axes(heading - delta.x * turn, elevation + delta.y * turn));
+        next.set_axes(self.axes(heading, elevation));
         let rotation = next.orientation * camera.orientation.inverse();
         next.eye = pivot + rotation * (camera.eye - pivot);
         next
     }
 
     /// Moves toward `anchor` by `factor`, keeping it on its pixel.
-    fn zoom(camera: &Camera, anchor: DVec3, factor: f64) -> Camera {
+    pub(crate) fn zoom(camera: &Camera, anchor: DVec3, factor: f64) -> Camera {
         let mut next = *camera;
         let offset = anchor - camera.eye;
         match camera.projection {
@@ -207,7 +358,7 @@ impl Orbit {
         next
     }
 
-    fn pan(camera: &Camera, delta: DVec2, depth: f64, size: DVec2) -> Camera {
+    pub(crate) fn pan(camera: &Camera, delta: DVec2, depth: f64, size: DVec2) -> Camera {
         let [right, up, _] = camera.basis();
         let per_pixel = camera.pixels_per_unit(depth, size).recip();
         let mut next = *camera;
@@ -258,6 +409,7 @@ impl CameraController<Space3d> for Orbit {
             actions::ORBIT,
             actions::FIT,
             actions::CENTER,
+            actions::PIVOT,
             actions::ZOOM_IN,
             actions::ZOOM_OUT,
             VIEW_TOP,
@@ -289,7 +441,8 @@ impl CameraController<Space3d> for Orbit {
                     let start = action.position - action.delta;
                     self.pivot = Some(self.anchor(camera, start, view));
                 }
-                self.orbit(camera, self.pivot?, action.delta)
+                let (heading, elevation) = self.turned(camera, drag(action));
+                self.orbit_to(camera, self.pivot?, heading, elevation)
             }
             actions::PAN => {
                 if begins || self.grab.is_none() {
@@ -297,7 +450,7 @@ impl CameraController<Space3d> for Orbit {
                     let depth = camera.depth(self.anchor(camera, start, view));
                     self.grab = Some(depth);
                 }
-                Self::pan(camera, action.delta, self.grab?, size)
+                Self::pan(camera, drag(action), self.grab?, size)
             }
             actions::ZOOM => {
                 let anchor = self.anchor(camera, action.position, view);
@@ -311,6 +464,10 @@ impl CameraController<Space3d> for Orbit {
                     step.recip()
                 };
                 Self::zoom(camera, self.anchor(camera, size / 2., view), factor)
+            }
+            actions::PIVOT => {
+                self.pivot = Some(view.point_at(action.position)?);
+                return None;
             }
             actions::CENTER => {
                 let point = view.point_at(action.position)?;
@@ -336,6 +493,20 @@ impl CameraController<Space3d> for Orbit {
             }
         };
         next.eye.is_finite().then_some(next)
+    }
+
+    fn pivot(&self) -> Option<DVec3> {
+        self.pivot
+    }
+}
+
+/// A drag's pixels, or for motion input, which has none, its amount on the
+/// binding's screen axis.
+pub(crate) fn drag(action: &Action) -> DVec2 {
+    match (action.delta, action.params.axis) {
+        (delta, _) if delta != DVec2::ZERO => delta,
+        (_, Some(1)) => DVec2::new(0., action.amount),
+        _ => DVec2::new(action.amount, 0.),
     }
 }
 

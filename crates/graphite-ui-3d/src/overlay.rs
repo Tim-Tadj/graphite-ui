@@ -1,14 +1,12 @@
-//! The viewport's own overlays, in the library's tokens: an orientation
-//! gizmo, a colour-ramp legend, a line of frame statistics and a badge while
+//! The viewport's own overlays, in the library's tokens: the orbit pivot,
+//! a colour-ramp legend, a line of frame statistics and a badge while
 //! frames are drawn on the CPU.
-use crate::camera::Camera;
 use crate::render::FrameStats;
 use crate::scene::Legend;
-use glam::Vec3;
 use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
-    Div, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Rgba,
-    StatefulInteractiveElement, Styled, canvas, div, point, px,
+    Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Rgba,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
@@ -16,12 +14,6 @@ use graphite_ui::theme::{self, palette};
 use graphite_ui::{Badge, Tone};
 use graphite_ui_view::{CpuReason, ScaleBar, ZoomControl};
 
-const GIZMO: f32 = 72.;
-const GIZMO_ARM: f32 = 23.;
-const GIZMO_TIP: f32 = 16.;
-const GIZMO_TAIL: f32 = 6.;
-const GIZMO_LINE: f32 = 2.;
-const GIZMO_LABEL: f32 = 10.;
 const CARD_FILL: f32 = 0.9;
 const LEGEND_STEPS: usize = 48;
 const LEGEND_STEP: f32 = 3.;
@@ -46,76 +38,19 @@ pub fn axis_colors() -> [Hsla; 3] {
     [p.danger.solid, p.success.solid, p.info.solid]
 }
 
-pub(crate) fn gizmo(camera: &Camera) -> Div {
+/// A dot on the point an orbit turns about.
+pub(crate) fn pivot_marker(at: Point<Pixels>) -> Div {
     let p = palette();
-    let [right, up, forward] = camera.basis().map(|axis| axis.as_vec3());
-    let centre = GIZMO * 0.5;
-    let colors = axis_colors();
-    // Each end of each axis: where it is on screen, how far away, and its look.
-    let mut ends: Vec<(f32, f32, f32, usize, bool)> = [Vec3::X, Vec3::Y, Vec3::Z]
-        .into_iter()
-        .enumerate()
-        .flat_map(|(axis, direction)| [(axis, direction, true), (axis, -direction, false)])
-        .map(|(axis, direction, positive)| {
-            let x = centre + direction.dot(right) * GIZMO_ARM;
-            let y = centre - direction.dot(up) * GIZMO_ARM;
-            (x, y, direction.dot(forward), axis, positive)
-        })
-        .collect();
-    ends.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let arms: Vec<(f32, f32, Hsla)> = ends
-        .iter()
-        .filter(|end| end.4)
-        .map(|&(x, y, _, axis, _)| (x, y, colors[axis]))
-        .collect();
-    let lines = canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
-            for (x, y, color) in arms {
-                let mut line = PathBuilder::stroke(px(GIZMO_LINE));
-                line.move_to(at(centre, centre));
-                line.line_to(at(x, y));
-                if let Ok(line) = line.build() {
-                    window.paint_path(line, color);
-                }
-            }
-        },
-    )
-    .absolute()
-    .size_full();
-    let tips = ends.into_iter().map(|(x, y, _, axis, positive)| {
-        let size = if positive { GIZMO_TIP } else { GIZMO_TAIL };
-        let tip = div()
-            .absolute()
-            .left(px(x - size * 0.5))
-            .top(px(y - size * 0.5))
-            .size(px(size))
-            .rounded_full();
-        if !positive {
-            return tip.bg(colors[axis].opacity(0.45));
-        }
-        tip.bg(colors[axis])
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(GIZMO_LABEL))
-            .line_height(px(GIZMO_LABEL))
-            .font_weight(text::STRONG)
-            .text_color(p.on_accent)
-            .child(["X", "Y", "Z"][axis])
-    });
+    let size = theme::metrics().s8;
     div()
         .absolute()
-        .top(px(theme::metrics().s8))
-        .right(px(theme::metrics().s8))
-        .size(px(GIZMO))
+        .left(at.x - px(size / 2.))
+        .top(at.y - px(size / 2.))
+        .size(px(size))
         .rounded_full()
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface.opacity(CARD_FILL))
-        .child(lines)
-        .children(tips)
+        .border_2()
+        .border_color(p.surface)
+        .bg(p.accent)
 }
 
 /// A value with about three significant digits.

@@ -15,6 +15,16 @@ pub trait CameraController<S: ViewSpace> {
         action: &Action,
         view: &dyn ViewQueries<S>,
     ) -> Option<S::Pose>;
+    /// Moves on by `dt` seconds while something it holds, such as a key,
+    /// keeps it going; the view calls it every frame and keeps drawing
+    /// while it returns a pose.
+    fn tick(&mut self, _pose: &S::Pose, _dt: f64, _view: &dyn ViewQueries<S>) -> Option<S::Pose> {
+        None
+    }
+    /// The point it turns about, for a marker while orbiting.
+    fn pivot(&self) -> Option<S::Point> {
+        None
+    }
 }
 
 /// A pose that can be eased between.

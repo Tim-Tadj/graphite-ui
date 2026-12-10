@@ -16,13 +16,13 @@ gallery page: nothing in it draws.
 | `InputBindings`, `Binding`, `ActionParams`, `ActionId`, `Conflict` | A view's ordered trigger-to-action list with speed, step, axis, inversion and glide; the most specific match wins; conflicts for a settings page. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `DeviceClassifier`, `DefaultClassifier`, `DeviceClass`, `ScrollSample`, `ScrollDelta`, `TouchPhase` | Decides wheel or touch surface for each scroll event, never as a sticky mode. | [`input.rs`](../../crates/graphite-ui-view/src/input.rs) |
 | `InputRouter`, `ViewInput`, `Action`, `Phase`, `InputOptions` | Turns GPUI events (via `From`) into actions: drags against clicks, held keys and modifiers, scroll and pinch steps. | [`router.rs`](../../crates/graphite-ui-view/src/router.rs) |
-| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot`, `Nudge` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers, containment and nudge step: `standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
+| `InputPreset`, `presets`, `actions`, `view_commands`, `NavOptions`, `Pivot`, `Nudge` | Named bindings, view-command shortcuts as a `Keymap`, controller numbers, the controller's name, containment and nudge step: `standard`, `cad`, `modeller`, `map`, `image`, `design`, `plot`. | [`preset.rs`](../../crates/graphite-ui-view/src/preset.rs) |
 
 ## Navigation
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CameraController` | Turns actions into a proposed pose from view queries; the view constrains and applies it. | [`nav.rs`](../../crates/graphite-ui-view/src/nav.rs) |
+| `CameraController` | Turns actions into a proposed pose from view queries; the view constrains and applies it. A controller may also move on each frame while a key is held (`tick`) and report the pivot it turns about. | [`nav.rs`](../../crates/graphite-ui-view/src/nav.rs) |
 | `View2d`, `PanZoom2d` | A 2D pose (centre, scale, rotation, y up or down) and the default controller: pan, zoom about the cursor, rotate, fit, centre. | [`nav.rs`](../../crates/graphite-ui-view/src/nav.rs) |
 | `Transition`, `Interpolate`, `Easing`, `easing` | Eases any interpolable pose to another; zero duration jumps. | [`nav.rs`](../../crates/graphite-ui-view/src/nav.rs) |
 | `Inertia` | Carries drag velocity past release and decays it, for bindings that glide. | [`nav.rs`](../../crates/graphite-ui-view/src/nav.rs) |

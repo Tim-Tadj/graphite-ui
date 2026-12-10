@@ -2,9 +2,12 @@
 //! and bindings to a camera controller, keeps renders in flight off the UI
 //! thread and shows the latest frame.
 use crate::backend::AutoRenderer;
-use crate::camera::{Camera, Projection, StandardView};
-use crate::lines::CHUNK_SEGMENTS;
-use crate::nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
+use crate::bookmark::Bookmark;
+use crate::camera::{Camera, Projection, StandardView, turntable};
+use crate::cube::{self, CubeState};
+use crate::grid::{self, Grid};
+use crate::lines::{CHUNK_SEGMENTS, LineSet};
+use crate::nav::{Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
 use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
 use crate::render::{
@@ -20,8 +23,10 @@ use graphite_ui::gpui_kit::{
     FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, OperatingSystem, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
-    RenderOnce, Rgba, ScrollEvent, Styled, Task, ViewElement, Window, canvas, div, point, px,
+    RenderOnce, Rgba, ScrollEvent, SharedString, Styled, Task, ViewElement, Window, canvas, div,
+    point, px,
 };
+use graphite_ui::strings::Text;
 use graphite_ui::theme::palette;
 use graphite_ui_view::{
     Action, BudgetPolicy, CameraController, Capabilities, DefaultClassifier, DeviceClassifier,
@@ -118,7 +123,13 @@ pub struct ViewportOptions {
     pub eye_dome: Option<EyeDome>,
     /// `None` follows the theme.
     pub background: Option<Rgb>,
+    /// The view cube in the top right corner.
     pub gizmo: bool,
+    /// The view cube's face labels for +X, -X, +Y, -Y, +Z and -Z; `None`
+    /// names them Right, Left, Back, Front, Top and Bottom.
+    pub axis_labels: Option<[&'static str; 6]>,
+    /// A grid on a plane, stepped to the view.
+    pub grid: Option<Grid>,
     pub legend: bool,
     pub stats: bool,
     pub zoom_control: bool,
@@ -138,6 +149,8 @@ impl Default for ViewportOptions {
             eye_dome: Some(EyeDome::default()),
             background: None,
             gizmo: true,
+            axis_labels: None,
+            grid: None,
             legend: true,
             stats: true,
             zoom_control: true,
@@ -366,6 +379,13 @@ pub struct Viewport3d {
     hover: Option<Pick>,
     /// Where the pointer is over the viewport, in logical pixels.
     pointer: Option<Vec2>,
+    /// When the controller last moved on by itself, while it does.
+    ticked: Option<f64>,
+    /// An orbit drag is on, so the pivot is marked.
+    orbiting: bool,
+    pub(crate) cube: CubeState,
+    /// Grid lines by step, kept so that their upload is reused.
+    grid_lines: Vec<(u64, Arc<LineSet>)>,
 }
 
 impl EventEmitter<ViewportEvent> for Viewport3d {}
@@ -426,7 +446,7 @@ impl Viewport3d {
             inertia: Inertia::default(),
             glide: None,
             quality: Quality::default(),
-            controller: Box::new(Orbit::new(preset.nav)),
+            controller: presets3d::controller(&preset),
             preset,
             router: InputRouter::new(),
             classifier: Box::new(DefaultClassifier),
@@ -435,6 +455,10 @@ impl Viewport3d {
             clock: Instant::now(),
             hover: None,
             pointer: None,
+            ticked: None,
+            orbiting: false,
+            cube: CubeState::default(),
+            grid_lines: Vec::new(),
         }
     }
 
@@ -526,13 +550,112 @@ impl Viewport3d {
     pub fn preset(&self) -> &InputPreset {
         &self.preset
     }
-    /// Replaces the bindings, shortcuts and the [`Orbit`] controller's options.
+    /// Replaces the bindings, the shortcuts and the controller, which is the
+    /// one the preset names with its options; the camera stays where it is.
     pub fn set_preset(&mut self, preset: InputPreset) {
-        self.controller = Box::new(Orbit::new(preset.nav));
+        self.controller = presets3d::controller(&preset);
         self.preset = preset;
     }
+    /// Replaces the controller; the camera stays where it is.
     pub fn set_controller(&mut self, controller: Box<dyn CameraController<Space3d>>) {
         self.controller = controller;
+        self.ticked = None;
+    }
+    /// Eases the camera to `camera` over `ms`, turning the shortest way;
+    /// any input stops it where it is. Reduced motion jumps.
+    pub fn fly_to(&mut self, camera: Camera, ms: f64, cx: &mut Context<Self>) {
+        self.fit_pending = false;
+        if ms > 0. && !graphite_ui::motion::reduced(cx) {
+            let now = self.now();
+            let easing = easing::ease_in_out_cubic;
+            self.transition = Some(Transition::new(self.camera, camera, now, ms, easing));
+            cx.notify();
+        } else {
+            self.transition = None;
+            self.move_camera(cx, |current, _| *current = camera);
+        }
+    }
+    /// Flies to look at the middle of the frame from `direction`, with +Z
+    /// up and north at the top when looking straight down or up.
+    pub fn look_from(&mut self, direction: DVec3, cx: &mut Context<Self>) {
+        let Some(direction) = direction.try_normalize() else {
+            return;
+        };
+        let size = self.size();
+        let queries = self.queries();
+        let target = queries.point_at(size / 2.).unwrap_or_else(|| {
+            let depth = queries
+                .bounds()
+                .map(|[low, high]| self.camera.depth((low + high) / 2.))
+                .filter(|depth| *depth > 0.)
+                .unwrap_or(10.);
+            self.camera.unproject(size / 2., depth, size)
+        });
+        let heading = if direction.truncate().length() < 1e-9 {
+            StandardView::Top.angles().0
+        } else {
+            direction.y.atan2(direction.x)
+        };
+        let mut next = self.camera;
+        next.set_axes(turntable(heading, direction.z.asin()));
+        next.eye = target - next.forward() * self.camera.depth(target).abs();
+        self.fly_to(next, self.preset.nav.transition_ms, cx);
+    }
+    /// Runs an action as if a binding had produced it: through the
+    /// controller, or as `ViewportEvent::Action` when it has none such.
+    pub fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.transition = None;
+        self.act(action, cx);
+    }
+    /// Feeds a six-axis motion device or its buttons, such as a 3D mouse,
+    /// through the bindings; see `presets3d::motion`.
+    pub fn motion(&mut self, input: MotionInput, cx: &mut Context<Self>) {
+        let position = self.size() / 2.;
+        let modifiers = Default::default();
+        let input = match input {
+            MotionInput::Axes(axes) => ViewInput::Motion { axes, modifiers },
+            MotionInput::Button { index, pressed } => {
+                let button = graphite_ui_view::Button::Device(index);
+                match pressed {
+                    true => ViewInput::Down {
+                        button,
+                        position,
+                        modifiers,
+                        clicks: 1,
+                    },
+                    false => ViewInput::Up {
+                        button,
+                        position,
+                        modifiers,
+                    },
+                }
+            }
+        };
+        self.handle(input, cx);
+    }
+    /// The view as a bookmark: camera, sections and hidden layers.
+    pub fn bookmark(&self, name: impl Into<String>) -> Bookmark {
+        Bookmark {
+            sections: self.scene.sections().to_vec(),
+            hidden: self
+                .scene
+                .layers()
+                .iter()
+                .filter(|layer| !layer.visible)
+                .map(|layer| layer.id)
+                .collect(),
+            ..Bookmark::new(name, self.camera)
+        }
+    }
+    /// Shows a bookmark's layers and sections and flies to its camera.
+    pub fn apply_bookmark(&mut self, bookmark: &Bookmark, cx: &mut Context<Self>) {
+        self.update_scene(cx, |scene| {
+            scene.set_sections(bookmark.sections.clone());
+            for layer in scene.layers_mut() {
+                layer.visible = !bookmark.hidden.contains(&layer.id);
+            }
+        });
+        self.fly_to(bookmark.camera, self.preset.nav.transition_ms, cx);
     }
     pub fn set_classifier(&mut self, classifier: Box<dyn DeviceClassifier>) {
         self.classifier = classifier;
@@ -572,11 +695,19 @@ impl Viewport3d {
         let device = |length: u32| ((length as f32 * scale).round() as u32).max(1);
         let (frame_width, frame_height) = (device(width), device(height));
         let view = PlanView::new(self.camera, frame_width, frame_height, scale);
+        let mut scene = (*self.scene).clone();
+        if let Some(grid) = self.options.grid {
+            let size = DVec2::new(f64::from(width), f64::from(height));
+            let ink = rgb(palette().border_strong);
+            for layer in grid.layers(&self.camera, size, ink, self.background, grid::level) {
+                scene.push(layer);
+            }
+        }
         let budgets = self
             .budget
             .budgets(&self.pacer, PlanMode::Rested, f64::INFINITY);
         let list = self.planner.plan(
-            &self.scene,
+            &scene,
             view,
             &budgets,
             &self.capabilities,
@@ -734,18 +865,13 @@ impl Viewport3d {
         let Some(next) = self.controller.navigate(&from, action, &queries) else {
             return;
         };
-        self.fit_pending = false;
-        let ms = self.preset.nav.transition_ms;
         let eased = action.phase == Phase::Once && EASED.contains(&&*action.id);
-        if eased && ms > 0. && !graphite_ui::motion::reduced(cx) {
-            let now = self.now();
-            let easing = easing::ease_in_out_cubic;
-            self.transition = Some(Transition::new(self.camera, next, now, ms, easing));
-            cx.notify();
+        let ms = if eased {
+            self.preset.nav.transition_ms
         } else {
-            self.transition = None;
-            self.move_camera(cx, |camera, _| *camera = next);
-        }
+            0.
+        };
+        self.fly_to(next, ms, cx);
     }
 
     /// Steps a transition or glide to `now`; `true` while one goes on.
@@ -776,7 +902,52 @@ impl Viewport3d {
                 _ => self.inertia.stop(),
             }
         }
+        let queries = Queries {
+            shown: self.shown.as_ref(),
+            extent: self.extent,
+            scene: &self.scene,
+        };
+        let dt = now - self.ticked.unwrap_or(now);
+        match self.controller.tick(&self.camera, dt, &queries) {
+            Some(next) => {
+                self.ticked = Some(now);
+                self.fit_pending = false;
+                self.move_camera(cx, |camera, _| *camera = next);
+                more = true;
+            }
+            None => self.ticked = None,
+        }
         more
+    }
+
+    /// The scene a frame draws: the application's, with the grid on top.
+    fn drawn_scene(&mut self, camera: &Camera, size: DVec2) -> Arc<Scene> {
+        let Some(grid) = self.options.grid else {
+            return self.scene.clone();
+        };
+        let cache = &mut self.grid_lines;
+        let lines = |step: f64| {
+            let key = step.to_bits();
+            if let Some((_, lines)) = cache.iter().find(|(k, _)| *k == key) {
+                return lines.clone();
+            }
+            let lines = grid::level(step);
+            cache.insert(0, (key, lines.clone()));
+            cache.truncate(4);
+            lines
+        };
+        let ink = rgb(palette().border_strong);
+        let layers = grid.layers(camera, size, ink, self.background, lines);
+        let mut scene = (*self.scene).clone();
+        for layer in layers {
+            scene.push(layer);
+        }
+        Arc::new(scene)
+    }
+
+    /// The frame's logical size.
+    pub(crate) fn frame_size(&self) -> DVec2 {
+        self.size()
     }
 
     fn move_camera(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Camera, DVec2)) {
@@ -839,9 +1010,10 @@ impl Viewport3d {
         let target_ms = f64::from(self.options.frame_budget_ms);
         let budgets = self.budget.budgets(&self.pacer, mode, target_ms);
         let view = PlanView::new(self.camera, extent.width, extent.height, extent.ratio());
+        let scene = self.drawn_scene(&self.camera.clone(), extent.logical.as_dvec2());
         let planning = Instant::now();
         let mut list = self.planner.plan(
-            &self.scene,
+            &scene,
             view,
             &budgets,
             &self.capabilities,
@@ -862,7 +1034,7 @@ impl Viewport3d {
         };
         let planned = Planned {
             request: request.clone(),
-            scene: self.scene.clone(),
+            scene,
             mode,
         };
         let (cancel, revision) = (Cancel::default(), self.revision);
@@ -1076,7 +1248,14 @@ impl Viewport3d {
     }
 
     fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
-        if matches!(input, ViewInput::Down { .. } | ViewInput::Scroll(_)) {
+        if matches!(
+            input,
+            ViewInput::Down { .. }
+                | ViewInput::Scroll(_)
+                | ViewInput::Pinch { .. }
+                | ViewInput::KeyDown { .. }
+                | ViewInput::Motion { .. }
+        ) {
             self.transition = None;
             self.glide = None;
             self.inertia.stop();
@@ -1126,7 +1305,12 @@ impl Viewport3d {
                 if action.params.glide {
                     self.track_glide(&action, cx);
                 }
-                self.navigate(&action, cx)
+                if id == actions::ORBIT {
+                    self.orbiting = matches!(action.phase, Phase::Begin | Phase::Update);
+                }
+                self.navigate(&action, cx);
+                // A held key moves the view from the next frame on.
+                cx.notify();
             }
             _ if action.phase != Phase::Update => cx.emit(ViewportEvent::Action(action)),
             _ => {}
@@ -1168,6 +1352,33 @@ impl Viewport3d {
         }
         self.handle(event.into(), cx);
     }
+}
+
+/// Input from a six-axis motion device, such as a 3D mouse, which the
+/// application reads with its own driver.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum MotionInput {
+    /// Translation along X, Y and Z, then rotation about them, scaled so
+    /// that one unit is about a pixel of drag.
+    Axes([f64; 6]),
+    Button {
+        index: u8,
+        pressed: bool,
+    },
+}
+
+/// The view cube's face names in the current locale.
+fn cube_labels() -> [SharedString; 6] {
+    [
+        Text::Viewport3dRight,
+        Text::Viewport3dLeft,
+        Text::Viewport3dBack,
+        Text::Viewport3dFront,
+        Text::Viewport3dTop,
+        Text::Viewport3dBottom,
+    ]
+    .map(Text::get)
 }
 
 /// Whether `keys`, one stroke in keystroke syntax, is `stroke`.
@@ -1283,6 +1494,11 @@ impl Render for Viewport3d {
             self.background = background;
             self.invalidate(cx);
         }
+        if !self.focus.is_focused(window) && !self.router.held().is_empty() {
+            for action in self.router.cancel() {
+                self.act(action, cx);
+            }
+        }
         let (now, reduced) = (self.now(), graphite_ui::motion::reduced(cx));
         if self.animate(now, reduced, cx) {
             window.request_animation_frame();
@@ -1318,6 +1534,12 @@ impl Render for Viewport3d {
         .absolute()
         .size_full();
         let [red, green, blue] = self.background;
+        let pivot = self
+            .controller
+            .pivot()
+            .filter(|_| self.orbiting)
+            .and_then(|pivot| self.screen_position(pivot))
+            .map(overlay::pivot_marker);
         let shown = self.shown.as_ref();
         div()
             .track_focus(&self.focus)
@@ -1341,11 +1563,12 @@ impl Render for Viewport3d {
                 a: 1.,
             })
             .child(surface)
-            .children(
-                shown
-                    .filter(|_| self.options.gizmo)
-                    .map(|shown| overlay::gizmo(&shown.camera())),
-            )
+            .children(shown.filter(|_| self.options.gizmo).map(|_| {
+                let labels = self.options.axis_labels;
+                let labels = labels.map_or_else(cube_labels, |l| l.map(SharedString::from));
+                cube::view_cube(cx.entity(), &self.camera, labels, self.cube)
+            }))
+            .children(pivot)
             .children(
                 shown
                     .filter(|_| self.options.legend)
@@ -1432,6 +1655,7 @@ impl RenderOnce for ViewportPane {
 mod tests {
     use super::*;
     use crate::cloud::PointCloud;
+    use crate::nav::Orbit;
     use crate::scene::{Layer, Mesh, MeshStyle, PointStyle};
     use graphite_ui::gpui_kit::{
         Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
@@ -1741,5 +1965,65 @@ mod tests {
             on_screen(corner, cx).distance(middle) < 0.5,
             "a double click centres"
         );
+    }
+
+    #[gpui::test]
+    fn keys_motion_bookmarks_and_the_grid_reach_the_camera(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        view.update(cx, |view, cx| {
+            let saved = view.bookmark("start");
+            let layer = view.scene().layers()[1].id;
+
+            let mut game = presets3d::game();
+            game.nav.transition_ms = 0.;
+            view.set_preset(game);
+            let before = *view.camera();
+            let key = |down| match down {
+                true => ViewInput::KeyDown {
+                    key: "w".into(),
+                    modifiers: graphite_ui_view::Modifiers::NONE,
+                },
+                false => ViewInput::KeyUp { key: "w".into() },
+            };
+            view.handle(key(true), cx);
+            let now = view.now();
+            assert!(view.animate(now, false, cx) && view.animate(now + 0.5, false, cx));
+            let ahead = (view.camera().eye - before.eye).dot(before.forward());
+            assert!(ahead > 0., "W walks forward");
+            view.handle(key(false), cx);
+            assert!(!view.animate(now + 1., false, cx), "and stops on release");
+
+            view.set_preset(presets3d::cad());
+            let turned = *view.camera();
+            view.motion(MotionInput::Axes([0., 0., 0., 0., 40., 0.]), cx);
+            assert_ne!(
+                view.camera().orientation,
+                turned.orientation,
+                "a twist orbits"
+            );
+
+            view.update_scene(cx, |scene| scene.get_mut(layer).unwrap().visible = false);
+            view.apply_bookmark(&saved, cx);
+            view.animate(view.now() + 1., false, cx);
+            assert_eq!(*view.camera(), saved.camera);
+            assert!(view.scene().get(layer).unwrap().visible);
+
+            view.look_from(DVec3::Z, cx);
+            view.animate(view.now() + 1., false, cx);
+            assert!(view.camera().forward().distance(DVec3::NEG_Z) < 1e-9);
+
+            let camera = *view.camera();
+            let shown = view.drawn_scene(&camera, view.size()).layers().len();
+            view.update_options(cx, |options| options.grid = Some(Grid::default()));
+            let drawn = view.drawn_scene(&camera, view.size());
+            let grid = &drawn.layers()[shown..];
+            assert_eq!(grid.len(), 2, "two levels of grid");
+            assert!(grid.iter().all(|layer| layer.reference && !layer.pickable));
+            assert_eq!(
+                drawn.bounds(),
+                view.scene().bounds(),
+                "the grid is not fitted"
+            );
+        });
     }
 }

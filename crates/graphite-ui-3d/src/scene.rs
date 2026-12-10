@@ -549,6 +549,7 @@ impl Content {
 
 /// Identifies a layer in its scene, whatever its index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LayerId(pub u64);
 
 /// One geometry, or a source of it, with its style, placement and flags.

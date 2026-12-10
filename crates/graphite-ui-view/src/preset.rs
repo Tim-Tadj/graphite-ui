@@ -40,6 +40,14 @@ pub mod actions {
     pub const PAN_RIGHT: &str = "view.pan_right";
     pub const PAN_UP: &str = "view.pan_up";
     pub const PAN_DOWN: &str = "view.pan_down";
+    /// Turns the view about the eye, as first-person and game views look.
+    pub const LOOK: &str = "view.look";
+    /// Moves the eye along a view axis: `ActionParams::axis` 0 is right, 1
+    /// up and 2 forward, and `invert` goes the other way. Held keys move
+    /// until released; motion input moves by its amount.
+    pub const MOVE: &str = "view.move";
+    /// Sets the point a view turns about without moving the view.
+    pub const PIVOT: &str = "view.pivot";
 }
 
 /// Where a zoom is centred.
@@ -126,6 +134,9 @@ pub struct InputPreset {
     pub containment: Containment,
     pub nudge: Nudge,
     pub nudge_far: f64,
+    /// The name of the controller a view builds for this preset, such as
+    /// `orbit`, `map` or `first-person`; `None` keeps the view's default.
+    pub controller: Option<Cow<'static, str>>,
 }
 
 impl Default for InputPreset {
@@ -145,6 +156,7 @@ impl InputPreset {
             containment: Containment::Directional,
             nudge: Nudge::default(),
             nudge_far: 10.,
+            controller: None,
         }
     }
     pub fn keymap(mut self, keymap: Keymap) -> Self {
@@ -165,6 +177,10 @@ impl InputPreset {
     }
     pub fn nudge(mut self, nudge: Nudge) -> Self {
         self.nudge = nudge;
+        self
+    }
+    pub fn controller(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.controller = Some(name.into());
         self
     }
 }

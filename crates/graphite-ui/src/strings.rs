@@ -144,6 +144,15 @@ texts! {
     Viewport3dTriangles, "viewport3d.triangles", "{count} triangles";
     Viewport3dPreview, "viewport3d.preview", "preview {share}%";
     Viewport3dMillis, "viewport3d.ms", "{ms} ms";
+    Viewport3dRight, "viewport3d.right", "Right";
+    Viewport3dLeft, "viewport3d.left", "Left";
+    Viewport3dBack, "viewport3d.back", "Back";
+    Viewport3dFront, "viewport3d.front", "Front";
+    Viewport3dTop, "viewport3d.top", "Top";
+    Viewport3dBottom, "viewport3d.bottom", "Bottom";
+    Viewport3dLayers, "viewport3d.layers", "Layers";
+    Viewport3dToggleLayer, "viewport3d.toggle_layer", "Show or hide {name}";
+    Viewport3dOpacity, "viewport3d.opacity", "Opacity";
     CanvasStats, "canvas.stats", "{items} items · {tiles} tiles · {labels} labels · {ms} ms";
     CanvasFitSelection, "canvas.fit_selection", "Fit selection";
     CanvasRotateLeft, "canvas.rotate_left", "Rotate left";
@@ -171,6 +180,7 @@ texts! {
     CanvasNext, "canvas.next", "Next item";
     CanvasPrevious, "canvas.previous", "Previous item";
     CanvasActivate, "canvas.activate", "Open item";
+    CanvasEditText, "canvas.edit_text", "Edit text";
     CanvasToolSelect, "canvas.tool_select", "Select tool";
     CanvasToolPan, "canvas.tool_pan", "Pan tool";
     CanvasToolZoom, "canvas.tool_zoom", "Zoom to rectangle";
