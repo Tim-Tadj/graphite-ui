@@ -8,7 +8,7 @@ use crate::camera::Projector;
 use crate::scene::{Aabb, MeshStyle, Ramp, Rgb};
 use glam::{DVec3, Mat3, Vec3};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Cells along each side of a brick.
 pub const BRICK: usize = 32;
@@ -65,8 +65,6 @@ pub struct Volume {
     no_data: Option<f32>,
     range: [f32; 2],
     levels: Arc<[Level]>,
-    /// The first level's values as `f32`, made when a GPU first wants them.
-    floats: OnceLock<Arc<[f32]>>,
 }
 
 impl Volume {
@@ -90,7 +88,6 @@ impl Volume {
             no_data: None,
             range: [0., 0.],
             levels: Arc::new([]),
-            floats: OnceLock::new(),
         };
         volume.prepare();
         volume
@@ -101,7 +98,6 @@ impl Volume {
         self.range = self.finite_range();
         self.levels = Arc::new([]);
         self.levels = self.pyramid();
-        self.floats = OnceLock::new();
     }
     pub fn with_origin(mut self, origin: DVec3) -> Self {
         self.origin = origin;
@@ -269,18 +265,17 @@ impl Volume {
             .find(|&at| self.level_bytes(at) <= bytes)
             .unwrap_or(levels.len() - 1)
     }
-    /// The bytes level `at` takes as the GPU stores it, as `f32`.
+    /// The bytes level `at` takes as the GPU stores it: the first level in
+    /// its own type, packed into words, and coarser ones as `f32`.
     pub(crate) fn level_bytes(&self, at: usize) -> usize {
-        self.levels()[at].dims.iter().product::<usize>() * 4
-    }
-    /// Level `at`'s values as `f32`, no-data as NaN.
-    pub(crate) fn floats(&self, at: usize) -> Arc<[f32]> {
-        match &self.levels()[at].values {
-            Some(values) => values.clone(),
-            None => (self.floats)
-                .get_or_init(|| (0..self.len()).map(|index| self.read(index)).collect())
-                .clone(),
-        }
+        let level = &self.levels()[at];
+        let points: usize = level.dims.iter().product();
+        let width = match (&level.values, &self.data) {
+            (None, VolumeData::U8(_)) => 1,
+            (None, VolumeData::U16(_)) => 2,
+            _ => 4,
+        };
+        (points * width).next_multiple_of(4)
     }
 }
 
@@ -904,6 +899,19 @@ mod tests {
         }
         assert_eq!(volume.level_within(usize::MAX), 0);
         assert_eq!(volume.level_within(36 * 36 * 36 * 4), 1);
+        // The first level packs in its own type; coarser ones are floats.
+        let n = 7 * 7 * 7;
+        for (data, bytes) in [
+            (VolumeData::U8(vec![0; n].into()), 344),
+            (VolumeData::U16(vec![0; n].into()), 688),
+            (VolumeData::F32(vec![0.; n].into()), 1372),
+        ] {
+            let volume = Volume::new([7; 3], Vec3::ONE, data);
+            assert_eq!(
+                [0, 1].map(|at| volume.level_bytes(at)),
+                [bytes, 4 * 4 * 4 * 4]
+            );
+        }
     }
 
     #[test]

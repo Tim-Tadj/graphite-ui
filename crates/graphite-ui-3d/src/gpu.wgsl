@@ -25,7 +25,6 @@ const SHADE_FLAT: u32 = 0u;
 const SHADE_UNLIT: u32 = 2u;
 const AMBIENT: f32 = 0.3;
 const HEADLIGHT: f32 = 0.7;
-const COUNT_GROUP: u32 = 256u;
 const MAX_SPLAT: f32 = 32.0;
 const LINE_BIAS: f32 = 2e-3;
 const WORLD_WIDTH: u32 = 1u;
@@ -79,7 +78,6 @@ struct Draw {
     opacity: f32,
     height_row: vec3<f32>,
     pad2: u32,
-    ramp: array<vec4<u32>, 64>,
     planes: array<vec4<f32>, 8>,
     cut_count: u32,
     cut_outside: u32,
@@ -94,9 +92,10 @@ struct Draw {
     glyph_max: f32,
     glyph_flags: u32,
     grid: vec3<u32>,
-    pad3: u32,
+    // How the grid's values are stored: see `grid_point`.
+    grid_format: u32,
     spacing: vec3<f32>,
-    pad4: u32,
+    no_data: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -107,11 +106,18 @@ struct Draw {
 @group(1) @binding(4) var<storage, read> indices: array<u32>;
 @group(1) @binding(5) var<storage, read> normals: array<f32>;
 @group(1) @binding(6) var<storage, read> uvs: array<f32>;
-@group(2) @binding(0) var<storage, read_write> counted: atomic<u32>;
+// The draw's ramp: 256 colours, packed as `channels` reads them.
+@group(1) @binding(16) var<storage, read> ramp_table: array<u32>;
 @group(1) @binding(7) var color_target: texture_2d<f32>;
 @group(1) @binding(8) var pick_target: texture_2d<u32>;
 @group(1) @binding(9) var<storage, read> selected: array<u32>;
 @group(1) @binding(10) var<storage, read> march: array<u32>;
+// A volume's grid shares the binding of `values`, which its draws never
+// read; the shading pass marches up to four, one in each.
+@group(1) @binding(3) var<storage, read> grid0: array<u32>;
+@group(1) @binding(13) var<storage, read> grid1: array<u32>;
+@group(1) @binding(14) var<storage, read> grid2: array<u32>;
+@group(1) @binding(15) var<storage, read> grid3: array<u32>;
 @group(1) @binding(11) var accum_target: texture_2d<f32>;
 @group(1) @binding(12) var reveal_target: texture_2d<f32>;
 
@@ -251,7 +257,7 @@ fn height(local: vec3<f32>) -> f32 {
 
 fn ramp(value: f32) -> vec3<f32> {
     let step = u32(clamp(floor((value - draw.low) * draw.scale), 0.0, 255.0));
-    return channels(draw.ramp[step / 4u][step % 4u]);
+    return channels(ramp_table[step]);
 }
 
 fn paint(index: u32, local: vec3<f32>) -> vec4<f32> {
@@ -321,36 +327,6 @@ fn point_fragment(in: Splat) -> Targets {
         discard;
     }
     return targets(in.color, vec2(in.id, bitcast<u32>(in.depth.x)));
-}
-
-// Points whose centre lands in the frame, as the CPU counts them; a
-// workgroup adds its tally once.
-var<workgroup> tally: atomic<u32>;
-
-@compute @workgroup_size(256)
-fn count_points(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(num_workgroups) groups: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    let index = draw.first + ((group.y * groups.x + group.x) * COUNT_GROUP + lane) * draw.stride;
-    if index * 3u < arrayLength(&positions) {
-        let local = point_at(index);
-        let depth = view_depth(local);
-        if depth >= view.near && kept(local) {
-            let pixel = to_pixel(local, depth);
-            if all(pixel >= vec2(0.0)) && all(pixel < view.size) {
-                atomicAdd(&tally, 1u);
-            }
-        }
-    }
-    workgroupBarrier();
-    if lane == 0u {
-        let found = atomicLoad(&tally);
-        if found > 0u {
-            atomicAdd(&counted, found);
-        }
-    }
 }
 
 fn unwarp(depth: f32) -> f32 {
@@ -950,31 +926,83 @@ fn glyph_fragment(in: Corner) -> Targets {
     return targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
 }
 
-// LevelView::sample: the trilinear value of the grid in `values` at
-// `local` offsets, and whether there is one: none outside the grid or next
-// to no-data.
-fn sample_grid(local: vec3<f32>, dims: vec3<u32>, spacing: vec3<f32>) -> vec2<f32> {
+// The word holding grid point `index` in a grid stored as `format`: four
+// u8 to a word, two u16, or one f32.
+fn grid_word_of(index: u32, format: u32) -> u32 {
+    let shift = select(select(0u, 1u, (format & 3u) == 2u), 2u, (format & 3u) == 1u);
+    return index >> shift;
+}
+
+// LevelView::point from the word holding grid point `index`: its value, and
+// whether it has one; with format bit 4, `no_data` counts as missing.
+fn grid_point(word: u32, index: u32, format: u32, no_data: f32) -> vec2<f32> {
+    var value: f32;
+    switch format & 3u {
+        case 1u: {
+            value = f32((word >> ((index & 3u) * 8u)) & 0xffu);
+        }
+        case 2u: {
+            value = f32((word >> ((index & 1u) * 16u)) & 0xffffu);
+        }
+        default: {
+            value = bitcast<f32>(word);
+        }
+    }
+    let missing = !finite(value) || ((format & 4u) != 0u && value == no_data);
+    return vec2(value, select(1.0, 0.0, missing));
+}
+
+// Where LevelView::sample reads: the lowest corner of the cell around
+// `local` offsets and the fractions across it, w zero outside the grid.
+struct GridCell {
+    at: vec3<u32>,
+    f: vec3<f32>,
+    inside: bool,
+}
+
+fn grid_cell(local: vec3<f32>, dims: vec3<u32>, spacing: vec3<f32>) -> GridCell {
+    var cell: GridCell;
     let grid = local / spacing;
     let last = vec3<f32>(dims - 1u);
-    if any(grid < vec3(0.0)) || any(grid > last) {
+    cell.inside = !(any(grid < vec3(0.0)) || any(grid > last));
+    let low = min(floor(grid), last - 1.0);
+    cell.f = grid - low;
+    cell.at = vec3<u32>(max(low, vec3(0.0)));
+    return cell;
+}
+
+// A corner of a cell: its grid point and its weight in the trilinear sum.
+struct GridCorner {
+    index: u32,
+    weight: f32,
+}
+
+fn corner_of(cell: GridCell, corner: u32, dims: vec3<u32>) -> GridCorner {
+    let d = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+    let p = cell.at + d;
+    let w = select(1.0 - cell.f, cell.f, d == vec3(1u));
+    return GridCorner(p.x + dims.x * (p.y + dims.y * p.z), w.x * w.y * w.z);
+}
+
+// LevelView::sample of the slice's grid at `local` offsets: the trilinear
+// value and whether there is one: none outside the grid or next to no-data.
+fn sample_grid(local: vec3<f32>) -> vec2<f32> {
+    let cell = grid_cell(local, draw.grid, draw.spacing);
+    if !cell.inside {
         return vec2(0.0);
     }
-    let low = min(floor(grid), last - 1.0);
-    let f = grid - low;
-    let at = vec3<u32>(low);
     var sum = 0.0;
     for (var corner = 0u; corner < 8u; corner++) {
-        let d = vec3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
-        let p = at + d;
-        let value = values[p.x + dims.x * (p.y + dims.y * p.z)];
-        let w = select(1.0 - f, f, d == vec3(1u));
-        if w.x * w.y * w.z == 0.0 {
+        let at = corner_of(cell, corner, draw.grid);
+        if at.weight == 0.0 {
             continue;
         }
-        if !finite(value) {
+        let word = grid0[grid_word_of(at.index, draw.grid_format)];
+        let value = grid_point(word, at.index, draw.grid_format, draw.no_data);
+        if value.y == 0.0 {
             return vec2(0.0);
         }
-        sum += value * w.x * w.y * w.z;
+        sum += value.x * at.weight;
     }
     return vec2(sum, 1.0);
 }
@@ -997,12 +1025,16 @@ fn slice_vertex(@builtin(vertex_index) vertex: u32) -> SliceCorner {
 
 @fragment
 fn slice_fragment(in: SliceCorner) -> Targets {
-    let value = sample_grid(in.local, draw.grid, draw.spacing);
+    let value = sample_grid(in.local);
     if !kept(in.local) || value.y == 0.0 {
         discard;
     }
     return targets(vec4(ramp(value.x) / 255.0, 1.0), vec2(draw.id_base, bitcast<u32>(in.depth)));
 }
+
+// The march buffer holds how many volumes are marched, the word each one's
+// block starts at, then the blocks: see `march_words`.
+const MAX_MARCHES: u32 = 4u;
 
 fn march_float(at: u32) -> f32 {
     return bitcast<f32>(march[at]);
@@ -1012,23 +1044,67 @@ fn march_vector(at: u32) -> vec3<f32> {
     return vec3(march_float(at), march_float(at + 1u), march_float(at + 2u));
 }
 
-// LocalCuts::keeps over a march's planes.
-fn march_kept(local: vec3<f32>) -> bool {
-    let count = march[3];
+// LocalCuts::keeps over the planes of the march at `m`.
+fn march_kept(m: u32, local: vec3<f32>) -> bool {
+    let count = march[m + 3u];
     if count == 0u {
         return true;
     }
-    var inside_box = march[11] != 0u;
+    var inside_box = march[m + 11u] != 0u;
     for (var i = 0u; i < count; i++) {
-        let plane = 36u + i * 4u;
+        let plane = m + 36u + i * 4u;
         let on = dot(march_vector(plane), local) + march_float(plane + 3u) >= 0.0;
-        if ((march[11] >> i) & 1u) == 1u {
+        if ((march[m + 11u] >> i) & 1u) == 1u {
             inside_box = inside_box && on;
         } else if !on {
             return false;
         }
     }
     return !inside_box;
+}
+
+// The word of grid `which` holding grid point `index`.
+fn marched_word(which: u32, index: u32, format: u32) -> u32 {
+    let at = grid_word_of(index, format);
+    switch which {
+        case 1u: {
+            return grid1[at];
+        }
+        case 2u: {
+            return grid2[at];
+        }
+        case 3u: {
+            return grid3[at];
+        }
+        default: {
+            return grid0[at];
+        }
+    }
+}
+
+// LevelView::sample of the grid the march at `m` reads, in binding `which`.
+fn sample_marched(which: u32, m: u32, local: vec3<f32>) -> vec2<f32> {
+    let dims = vec3(march[m + 4u], march[m + 5u], march[m + 6u]);
+    let cell = grid_cell(local, dims, march_vector(m + 12u));
+    if !cell.inside {
+        return vec2(0.0);
+    }
+    let format = march[m + 7u];
+    let no_data = march_float(m + 31u);
+    var sum = 0.0;
+    for (var corner = 0u; corner < 8u; corner++) {
+        let at = corner_of(cell, corner, dims);
+        if at.weight == 0.0 {
+            continue;
+        }
+        let word = marched_word(which, at.index, format);
+        let value = grid_point(word, at.index, format, no_data);
+        if value.y == 0.0 {
+            return vec2(0.0);
+        }
+        sum += value.x * at.weight;
+    }
+    return vec2(sum, 1.0);
 }
 
 // The CPU's volume::jitter.
@@ -1059,10 +1135,17 @@ fn box_span(origin: vec3<f32>, direction: vec3<f32>, extent: vec3<f32>) -> vec2<
     return span;
 }
 
-// The CPU's March::run for the block of pixels at `block`: premultiplied
-// colour in 0..255 and opacity.
-fn march_block(block: vec2<u32>) -> vec4<f32> {
-    let factor = march[1];
+// What one march finds: premultiplied colour in 0..255 and opacity, and
+// where along the ray it starts.
+struct Marched {
+    color: vec4<f32>,
+    enter: f32,
+}
+
+// The CPU's MarchJob::run for march `which`, whose block starts at word
+// `m`, over the block of pixels at `block`.
+fn march_block(which: u32, m: u32, block: vec2<u32>) -> Marched {
+    let factor = march[m + 1u];
     let size = vec2<u32>(view.size);
     var end = 3.4e38;
     for (var y = block.y * factor; y < min((block.y + 1u) * factor, size.y); y++) {
@@ -1081,31 +1164,32 @@ fn march_block(block: vec2<u32>) -> vec4<f32> {
         direction = origin + direction;
         origin = vec3(0.0);
     }
-    let inverse = mat3x3(march_vector(20u), march_vector(24u), march_vector(28u));
-    origin = inverse * origin - march_vector(32u);
+    let inverse = mat3x3(march_vector(m + 20u), march_vector(m + 24u), march_vector(m + 28u));
+    origin = inverse * origin - march_vector(m + 32u);
     direction = inverse * direction;
-    let dims = vec3(march[4], march[5], march[6]);
-    let bricks = vec3(march[8], march[9], march[10]);
-    let spacing = march_vector(12u);
-    let extent = march_vector(16u);
+    let bricks = vec3(march[m + 8u], march[m + 9u], march[m + 10u]);
+    let spacing = march_vector(m + 12u);
+    let extent = march_vector(m + 16u);
     let span = box_span(origin, direction, extent);
+    let t0 = max(span.x, view.near);
     let t1 = min(span.y, end);
     let length = sqrt(dot(direction, direction));
-    var out = vec4(0.0);
-    if !(length > 0.0) || !(t1 > max(span.x, view.near)) {
+    var out = Marched(vec4(0.0), t0);
+    if !(length > 0.0) || !(t1 > t0) {
         return out;
     }
-    let step = march_float(15u) / length;
-    let power = march_float(15u) / march_float(19u);
-    let low = march_float(23u);
-    let scale = march_float(27u);
-    let steps = march[2];
-    let table = 36u + 32u;
+    let step = march_float(m + 15u) / length;
+    let power = march_float(m + 15u) / march_float(m + 19u);
+    let low = march_float(m + 23u);
+    let scale = march_float(m + 27u);
+    let steps = march[m + 2u];
+    let table = m + 36u + 32u;
     let occupied = table + steps * 4u;
     let size_brick = spacing * f32(BRICK);
-    var t = max(span.x, view.near) + jitter(block.x, block.y) * step;
+    var t = t0 + jitter(block.x, block.y) * step;
+    var color = vec4(0.0);
     for (var k = 0u; k < MAX_STEPS; k++) {
-        if t >= t1 || out.a >= 0.99 {
+        if t >= t1 || color.a >= 0.99 {
             break;
         }
         let at = origin + direction * t;
@@ -1126,17 +1210,18 @@ fn march_block(block: vec2<u32>) -> vec4<f32> {
             t += max(ceil((exit - t) / step), 1.0) * step;
             continue;
         }
-        let value = sample_grid(at, dims, spacing);
-        if value.y != 0.0 && march_kept(at) {
+        let value = sample_marched(which, m, at);
+        if value.y != 0.0 && march_kept(m, at) {
             let index = min(u32(max((value.x - low) * scale, 0.0)), steps - 1u);
             let entry = table + index * 4u;
             let opacity = march_float(entry + 3u);
             let a = select(1.0 - pow(1.0 - opacity, power), 1.0, opacity >= 1.0);
-            let share = (1.0 - out.a) * a;
-            out = vec4(out.rgb + march_vector(entry) * share, out.a + share);
+            let share = (1.0 - color.a) * a;
+            color = vec4(color.rgb + march_vector(entry) * share, color.a + share);
         }
         t += step;
     }
+    out.color = color;
     return out;
 }
 
@@ -1185,20 +1270,40 @@ fn outlined(at: vec2<i32>) -> bool {
     return false;
 }
 
-// The resolved colour with any ray-march over it, as the CPU's composite.
+// The resolved colour with any ray-marches over it, the farthest first,
+// as the CPU's composite.
 @fragment
 fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let under = glazed(resolve(position), vec2<i32>(position.xy));
-    if march[0] == 0u {
-        return under;
+    var color = glazed(resolve(position), vec2<i32>(position.xy));
+    let count = min(march[0], MAX_MARCHES);
+    if count == 0u {
+        return color;
     }
-    let marched = march_block(vec2<u32>(position.xy) / march[1]);
-    if marched.a <= 0.0 {
-        return under;
+    var found: array<Marched, MAX_MARCHES>;
+    for (var i = 0u; i < count; i++) {
+        let m = march[1u + i];
+        found[i] = march_block(i, m, vec2<u32>(position.xy) / march[m + 1u]);
     }
-    let keep = 1.0 - marched.a;
-    let over = min(floor(vec4(marched.rgb, marched.a * 255.0) + keep * round(under * 255.0) + 0.5), vec4(255.0));
-    return over / 255.0;
+    // Nearest first, ties in the order planned, as the CPU sorts them.
+    for (var i = 1u; i < count; i++) {
+        let held = found[i];
+        var j = i;
+        while j > 0u && found[j - 1u].enter > held.enter {
+            found[j] = found[j - 1u];
+            j--;
+        }
+        found[j] = held;
+    }
+    for (var k = count; k > 0u; k--) {
+        let marched = found[k - 1u].color;
+        if marched.a <= 0.0 {
+            continue;
+        }
+        let keep = 1.0 - marched.a;
+        let over = min(floor(vec4(marched.rgb, marched.a * 255.0) + keep * round(color * 255.0) + 0.5), vec4(255.0));
+        color = over / 255.0;
+    }
+    return color;
 }
 
 fn resolve(position: vec4<f32>) -> vec4<f32> {

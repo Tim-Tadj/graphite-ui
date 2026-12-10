@@ -281,8 +281,8 @@ struct MarchJob<'a> {
 
 impl MarchJob<'_> {
     /// The march for the block of pixels `factor` a side at `block`, ending
-    /// at the nearest surface drawn in it.
-    fn run(&self, picks: &PickBuffer, block: [usize; 2]) -> Marched {
+    /// at the nearest surface drawn in it, and where along the ray it starts.
+    fn run(&self, picks: &PickBuffer, block: [usize; 2]) -> (f32, Marched) {
         let f = self.factor;
         let (width, height) = (picks.width(), picks.height());
         let mut end = f32::INFINITY;
@@ -299,8 +299,8 @@ impl MarchJob<'_> {
         let [enter, leave] = box_span(origin, direction, self.extent);
         let span = [enter.max(self.projector.near), leave.min(end)];
         let jitter = jitter(block[0] as u32, block[1] as u32);
-        self.march
-            .run(origin, direction, span, jitter, |at| self.cuts.keeps(at))
+        let marched = (self.march).run(origin, direction, span, jitter, |at| self.cuts.keeps(at));
+        (span[0], marched)
     }
 }
 
@@ -373,7 +373,7 @@ pub(crate) enum Paint<'a> {
     Each(&'a [Rgb]),
     Ramp {
         values: Values<'a>,
-        table: Vec<Bgr>,
+        table: &'a [Rgb],
         low: f32,
         scale: f32,
     },
@@ -383,9 +383,9 @@ impl<'a> Paint<'a> {
     /// How an item is coloured in a frame whose eye is at height `eye_z`.
     pub(crate) fn of(item: &'a DrawItem, eye_z: f64) -> Self {
         let (positions, colors) = item_data(item);
-        let mapped = |values, table: &[Rgb], low: f64, [from, to]: [f64; 2]| Self::Ramp {
+        let mapped = |values, table: &'a [Rgb], low: f64, [from, to]: [f64; 2]| Self::Ramp {
             values,
-            table: table.iter().copied().map(bgr).collect(),
+            table,
             low: low as f32,
             scale: ((RAMP_STEPS - 1) as f64 / (to - from).max(f64::MIN_POSITIVE)) as f32,
         };
@@ -422,8 +422,8 @@ impl<'a> Paint<'a> {
     }
 
     #[inline(always)]
-    fn lookup(table: &[Bgr], value: f32, low: f32, scale: f32) -> Bgr {
-        table[(((value - low) * scale) as usize).min(table.len() - 1)]
+    fn lookup(table: &[Rgb], value: f32, low: f32, scale: f32) -> Bgr {
+        bgr(table[(((value - low) * scale) as usize).min(table.len() - 1)])
     }
 
     /// The ramp's colour for `value`.
@@ -827,7 +827,7 @@ struct Pass<'a> {
     meshes: Vec<MeshJob<'a>>,
     glyphs: Vec<GlyphJob<'a>>,
     slices: Vec<SliceJob<'a>>,
-    march: Option<MarchJob<'a>>,
+    marches: Vec<MarchJob<'a>>,
     shaders: Vec<Shader<'a>>,
     work: Vec<Work>,
     /// Work and lines of see-through layers, drawn after the rest.
@@ -852,7 +852,7 @@ impl<'a> Pass<'a> {
         let basis = list.view.camera.basis();
         let (mut points, mut lines, mut meshes, mut shaders) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (mut glyphs, mut slices, mut march) = (Vec::new(), Vec::new(), None);
+        let (mut glyphs, mut slices, mut marches) = (Vec::new(), Vec::new(), Vec::new());
         for (item, span) in list.items.iter().zip(&list.spans) {
             let projector = view.placed(item);
             let paint = Paint::of(item, view.eye_z);
@@ -941,7 +941,7 @@ impl<'a> Pass<'a> {
                         VolumeMode::March => {
                             if let Coloring::Attribute { table, range, .. } = &item.style.color {
                                 let (inverse, shift) = offsets_of(&projector);
-                                march = Some(MarchJob {
+                                marches.push(MarchJob {
                                     march: March::new(volume, draw, table, *range),
                                     projector,
                                     inverse,
@@ -998,7 +998,7 @@ impl<'a> Pass<'a> {
             meshes,
             glyphs,
             slices,
-            march,
+            marches,
             shaders,
             background: bgr(request.settings.background),
             alpha: if request.settings.transparent {
@@ -1244,7 +1244,9 @@ impl Job {
         let mut rows = vec![0; width * BAND * 4];
         let mut current = 0;
         let mut placed = Placed::default();
-        let mut marched = Vec::new();
+        let mut marched: Vec<Vec<(f32, Marched)>> =
+            pass.marches.iter().map(|_| Vec::new()).collect();
+        let mut order = Vec::with_capacity(pass.marches.len());
         loop {
             let first = self.band.fetch_add(1, Ordering::Relaxed) * BAND * width;
             let band = first..(first + BAND * width).min(cells);
@@ -1258,7 +1260,7 @@ impl Job {
                 .get()
                 .filter(|fragments| !fragments.is_empty());
             let mut next = glass.map_or(0, |f| f.partition_point(|&(at, _)| (at as usize) < first));
-            if let Some(job) = &pass.march {
+            for (job, marched) in pass.marches.iter().zip(&mut marched) {
                 let f = job.factor;
                 let across = width.div_ceil(f);
                 marched.clear();
@@ -1303,10 +1305,17 @@ impl Job {
                     }
                     next = end;
                 }
-                if let Some(job) = &pass.march {
+                // Nearest first, ties in the order planned; the farthest
+                // is composited first.
+                order.clear();
+                for (job, marched) in pass.marches.iter().zip(&marched) {
                     let f = job.factor;
                     let block = (cell % width) / f + (cell / width - top) / f * width.div_ceil(f);
-                    (color, alpha) = composite(&marched[block], color, alpha);
+                    order.push(marched[block]);
+                }
+                order.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (_, marched) in order.iter().rev() {
+                    (color, alpha) = composite(marched, color, alpha);
                 }
                 pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }

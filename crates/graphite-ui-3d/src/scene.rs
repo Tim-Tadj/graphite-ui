@@ -191,6 +191,36 @@ impl Ramp {
             .map(|step| self.color(step as f32 / (RAMP_STEPS - 1) as f32))
             .collect()
     }
+    /// [`Self::table`], made once for each built-in ramp and each custom
+    /// ramp's stops while they live, so that every item drawn with a ramp
+    /// shares its table and a GPU uploads it once.
+    pub(crate) fn shared_table(&self) -> Arc<[Rgb]> {
+        type Custom = Vec<(std::sync::Weak<[(f32, Rgb)]>, Arc<[Rgb]>)>;
+        static BUILT_IN: [OnceLock<Arc<[Rgb]>>; 4] = [const { OnceLock::new() }; 4];
+        static CUSTOM: std::sync::Mutex<Custom> = std::sync::Mutex::new(Vec::new());
+        let built_in = |at: usize| BUILT_IN[at].get_or_init(|| self.table().into()).clone();
+        match self {
+            Self::Viridis => built_in(0),
+            Self::Turbo => built_in(1),
+            Self::Terrain => built_in(2),
+            Self::Gray => built_in(3),
+            Self::Custom(stops) => {
+                let mut custom = CUSTOM
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                custom.retain(|(held, _)| held.strong_count() > 0);
+                let found = custom
+                    .iter()
+                    .find(|(held, _)| std::ptr::addr_eq(held.as_ptr(), Arc::as_ptr(stops)));
+                if let Some((_, table)) = found {
+                    return table.clone();
+                }
+                let table: Arc<[Rgb]> = self.table().into();
+                custom.push((Arc::downgrade(stops), table.clone()));
+                table
+            }
+        }
+    }
 }
 
 impl From<&graphite_ui::ColorRamp> for Ramp {

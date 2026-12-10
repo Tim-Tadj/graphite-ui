@@ -10,7 +10,9 @@ use crate::scene::{
     Aabb, CHUNK_TRIANGLES, ColorBy, Content, Layer, LayerId, Mesh, Rgb, Scene, Shading,
 };
 use crate::section::Cuts;
+use crate::selection::Ranges;
 use crate::source::{Geometry, NodeId, Refine, SourceNode};
+use crate::terrain::LEVELS;
 use crate::texture::{MAX_SLOTS, TextureDraw};
 use crate::volume::{LevelView, VolumeDraw, VolumeMode, VolumeStyle, slice_polygon};
 use glam::{DAffine3, DVec2, DVec3};
@@ -178,6 +180,18 @@ impl DrawItem {
             Geometry::Mesh(_) | Geometry::Solid(_) => self.chunk * CHUNK_TRIANGLES + slot,
             Geometry::Volume(_) => slot,
         }
+    }
+}
+
+impl DrawItem {
+    /// In a height grid's tile, the group naming the cell under the
+    /// triangle in `slot`, and the tile's stride level.
+    pub(crate) fn cell(&self, slot: usize) -> Option<(u64, usize)> {
+        let (Geometry::Mesh(mesh), Some(NodeId(node))) = (&self.geometry, self.node) else {
+            return None;
+        };
+        let group = mesh.group(self.chunk * CHUNK_TRIANGLES + slot)?;
+        Some((group, (node >> 32) as usize))
     }
 }
 
@@ -663,12 +677,19 @@ impl Planner {
                         .placements()
                         .map(|(_, place)| place * stretch(&layer.content))
                         .collect();
+                    if !grid.is_prepared() {
+                        quality.push(layer.name.to_string(), Degraded::Pending, Cause::Source);
+                    }
                     (0..grid.tile_count())
                         .filter_map(|tile| {
                             let (bounds, errors) = grid.tile(tile);
+                            // Unprepared, a tile is drawn at its coarsest.
                             let fits = |place: &DAffine3| {
-                                let error = |k: usize| f64::from(errors[k] * lift);
                                 projected(camera, size, &bounds, 0., *place)?;
+                                let Some(errors) = errors else {
+                                    return Some(LEVELS - 1);
+                                };
+                                let error = |k: usize| f64::from(errors[k] * lift);
                                 (0..errors.len()).rev().find(|&k| {
                                     projected(camera, size, &bounds, error(k), *place)
                                         .is_some_and(|e| e <= self.lod.pixel_error)
@@ -1184,7 +1205,7 @@ impl Planner {
         let resolve = |color: &ColorBy,
                        index: &dyn Fn(&str) -> Option<usize>,
                        own_range: &dyn Fn(usize) -> Option<[f64; 2]>| {
-            let table = |ramp: &crate::scene::Ramp| Arc::<[Rgb]>::from(ramp.table());
+            let table = crate::scene::Ramp::shared_table;
             match color {
                 ColorBy::Uniform(rgb) => Coloring::Uniform(*rgb),
                 ColorBy::Own => Coloring::Own,
@@ -1340,7 +1361,7 @@ impl Planner {
                     alpha,
                     unit,
                 };
-                let table = Arc::<[Rgb]>::from(ramp.table());
+                let table = ramp.shared_table();
                 let color = Coloring::Attribute {
                     index: 0,
                     table,
@@ -1418,7 +1439,8 @@ fn add_lines(
 }
 
 /// The bits of the pick ids `scene`'s selection holds among `items`; the
-/// elements of streamed nodes are selected only with their whole layer.
+/// elements of streamed nodes are selected only with their whole layer,
+/// and a terrain tile's triangles with any grid cell under them.
 fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
     let selection = scene.selection();
     let Some(last) = items.last().filter(|_| !selection.is_empty()) else {
@@ -1428,9 +1450,13 @@ fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
     let mut bits = vec![0_u32; total.div_ceil(32)];
     for item in items {
         let whole = selection.contains_layer(item.id);
+        let grid = match scene.layers().get(item.layer).map(|layer| &layer.content) {
+            Some(Content::HeightGrid { grid, .. }) => Some(grid),
+            _ => None,
+        };
         let ranges = selection
             .elements(item.id)
-            .filter(|_| item.node.is_none() && item.pickable);
+            .filter(|_| (item.node.is_none() || grid.is_some()) && item.pickable);
         if !whole && ranges.is_none() {
             continue;
         }
@@ -1440,7 +1466,13 @@ fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
             continue;
         }
         for slot in 0..item.count {
-            if whole || ranges.is_some_and(|r| r.contains(item.element(slot))) {
+            let held = |r: &Ranges| match grid {
+                Some(grid) => item
+                    .cell(slot)
+                    .is_some_and(|(cell, level)| grid.holds(r, cell, level)),
+                None => r.contains(item.element(slot)),
+            };
+            if whole || ranges.is_some_and(held) {
                 let id = item.pick_base as usize + slot;
                 bits[id >> 5] |= 1 << (id & 31);
             }
@@ -1895,6 +1927,60 @@ pub(crate) mod tests {
             assert!(planned > 0, "{case}");
             assert_eq!(!list.quality.is_full(), reported, "{case}");
             assert_eq!(list.items[0].pass, Pass::Opaque);
+        }
+    }
+
+    #[test]
+    fn a_selected_terrain_cell_selects_the_triangles_over_it_at_any_stride() {
+        use crate::terrain::{HeightGrid, HeightStyle};
+        let side = 300;
+        // A ripple's height, the selected cell, whether tiles are coarse.
+        for (ripple, [x, y], coarse) in [(0., [20, 2], true), (3., [150, 140], false)] {
+            let heights: Vec<f32> = (0..side * side)
+                .map(|at| ((at % side) as f32 * 0.7).sin() * ripple)
+                .collect();
+            let grid = HeightGrid::new(DVec3::ZERO, DVec2::ONE, [side, side], heights);
+            let layer = Layer::height_grid("terrain", grid.clone(), HeightStyle::default());
+            let mut scene = Scene::new().with(layer);
+            let mut selection = crate::selection::SelectionSet::new();
+            selection.insert(LayerId(1), [x + y * (side - 1)]);
+            scene.set_selection(selection);
+            let camera = looking_down(DVec3::splat(150.), 200.).camera;
+            // Until its strides are measured, a grid draws coarse and waits.
+            let waiting = rested(&scene, camera, (800, 600));
+            let coarsest = (waiting.items.iter()).all(|i| i.node.is_some_and(|n| n.0 >> 32 == 7));
+            let pending = waiting
+                .quality
+                .0
+                .iter()
+                .any(|d| d.what == Degraded::Pending);
+            assert!(coarsest && pending && !waiting.items.is_empty());
+            grid.prepare();
+            let list = rested(&scene, camera, (800, 600));
+            let centre = DVec2::new(x as f64 + 0.5, y as f64 + 0.5);
+            let (mut held, mut levels) = (0, Vec::new());
+            for item in &list.items {
+                let Geometry::Mesh(mesh) = &item.geometry else {
+                    continue;
+                };
+                levels.push(item.node.map_or(0, |n| n.0 >> 32));
+                for slot in 0..item.count {
+                    let id = item.pick_base + slot as u32;
+                    let chosen = crate::render::chosen(&list.selected, id);
+                    let corners = mesh.triangle(slot).expect("a triangle");
+                    let (low, high) = corners.iter().fold((DVec2::MAX, DVec2::MIN), |(l, h), c| {
+                        (l.min(c.truncate()), h.max(c.truncate()))
+                    });
+                    // Skirts stand upright, so their footprint is a line.
+                    if (high - low).min_element() > 0. {
+                        let over = low.cmple(centre).all() && high.cmpge(centre).all();
+                        assert_eq!(chosen, over, "triangle {slot} from {low} to {high}");
+                    }
+                    held += usize::from(chosen);
+                }
+            }
+            assert!(held >= 2, "{x} {y}");
+            assert_eq!(levels.iter().any(|&l| l > 0), coarse, "{levels:?}");
         }
     }
 

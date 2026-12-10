@@ -143,17 +143,22 @@ pub trait DeviceClassifier {
     fn classify(&self, sample: &ScrollSample) -> DeviceClass;
 }
 
+/// Whether the platform may report a touch surface as wheel lines. X11
+/// does; Windows, through Direct Manipulation, and macOS report touchpads as
+/// pixels with touch phases, so their fractional lines come from
+/// high-resolution and free-spinning wheels.
+const LINES_MAY_BE_TOUCH: bool = cfg!(not(any(target_os = "windows", target_os = "macos")));
+
 /// Pixel deltas or a touch phase mean a touch surface; line deltas a wheel,
-/// unless they are fractional or move both ways at once. Windows reports a
-/// precision touchpad as wheel lines in fractions of a notch, which a wheel
-/// with notches never sends; a free-spinning wheel that does is taken for a
-/// touch surface, the lesser mistake.
+/// unless they move both ways at once. Where the platform may send a
+/// touchpad as lines, fractional ones are taken for a touch surface too,
+/// as a wheel with notches never sends them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultClassifier;
 
 impl DeviceClassifier for DefaultClassifier {
     fn classify(&self, sample: &ScrollSample) -> DeviceClass {
-        let notched = |d: f64| (d - d.round()).abs() < 1e-3;
+        let notched = |d: f64| !LINES_MAY_BE_TOUCH || (d - d.round()).abs() < 1e-3;
         match (sample.delta, sample.touch_phase) {
             (ScrollDelta::Lines(d), None)
                 if notched(d.x) && notched(d.y) && (d.x == 0. || d.y == 0.) =>
@@ -495,7 +500,21 @@ mod tests {
                 sample(ScrollDelta::Lines(DVec2::X * -3.), None),
                 DeviceClass::Wheel,
             ),
-            (sample(part, None), DeviceClass::TouchSurface),
+            (
+                sample(part, None),
+                if LINES_MAY_BE_TOUCH {
+                    DeviceClass::TouchSurface
+                } else {
+                    DeviceClass::Wheel
+                },
+            ),
+            (
+                sample(
+                    ScrollDelta::Pixels(DVec2::Y * 0.4),
+                    Some(TouchPhase::Started),
+                ),
+                DeviceClass::TouchSurface,
+            ),
             (sample(both, None), DeviceClass::TouchSurface),
             (sample(pixels, None), DeviceClass::TouchSurface),
             (

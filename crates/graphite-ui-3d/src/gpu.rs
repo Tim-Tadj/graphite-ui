@@ -4,9 +4,9 @@
 //! the CPU shades them, into colour, id-and-depth and reversed depth targets;
 //! a full-screen pass applies eye-dome lighting into BGRA. Every draw carries
 //! its layer's eye-relative placement, so positions stay `f32` offsets. The
-//! BGRA, the count of points drawn and the ids around the pointer go into one
-//! staging buffer whose mapping is requested with the submission, so the next
-//! frame draws while this one comes back. The rest of the id target stays on
+//! BGRA and the ids around the pointer go into one staging buffer whose
+//! mapping is requested with the submission, so the next frame draws while
+//! this one comes back; the CPU counts the points drawn meanwhile. The rest of the id target stays on
 //! the GPU until a pick needs it.
 use crate::backend::{preference, report};
 use crate::camera::Projector;
@@ -22,12 +22,15 @@ use crate::section::{LocalCuts, MAX_PLANES};
 use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
 use crate::source::Geometry;
 use crate::texture::{Levels, MAX_SLOTS, Texture, TextureDraw};
-use crate::volume::{LevelView, March, Volume, VolumeDraw, VolumeMode, occupied, offsets_of};
+use crate::volume::{
+    LevelView, March, Volume, VolumeData, VolumeDraw, VolumeMode, occupied, offsets_of,
+};
 use graphite_ui_view::{
     Cause, CpuReason, Degraded, GpuContext, GpuFault, GpuPreference, Quality, RenderBackend,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,21 +56,23 @@ const PICK_BYTES: u32 = 8;
 const VIEW_WORDS: usize = 48;
 /// Placement and paint, the ramp, the cuts, the line style, the eye and
 /// the glyph style, then the volume's grid.
-const DRAW_WORDS: usize = 36 + 256 + 4 * MAX_PLANES + 8 + 8 + 8;
+/// A draw's words; its ramp is read from its own buffer, see `ramp_of`.
+const DRAW_WORDS: usize = 36 + 4 * MAX_PLANES + 8 + 8 + 8;
 /// A march's words before its table: see `march_words`.
 const MARCH_HEAD: usize = 36 + 4 * MAX_PLANES;
 /// Storage buffers a mesh draw reads.
 const STORAGE: u32 = 6;
+/// The binding of a draw's ramp, besides its `STORAGE` reads.
+const RAMP: u32 = 16;
+/// The bindings of the grids the shading pass marches, at most one volume
+/// each; the first is the one a slice reads its grid from.
+const MARCH_GRIDS: [u32; 4] = [3, 13, 14, 15];
 /// Frames a dynamic layer's slot outlives its last draw.
 const SLOT_FRAMES: u64 = 120;
 /// Pick textures kept per size between frames.
 const POOL: usize = 3;
 /// Targets grow in steps of this many pixels.
 const BUCKET: u32 = 64;
-const COUNT_GROUP: u32 = 256;
-const MAX_GROUPS: u32 = 65_535;
-/// The counter sits on its own row of the staging buffer, past the frame.
-const COUNT_BYTES: u64 = 256;
 /// A frame that takes longer than this to come back means a lost device.
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 /// How long a pick may wait for its tile before giving up.
@@ -271,6 +276,8 @@ struct Draw {
     corners: u32,
     /// A march's words, for the shading pass.
     march: Vec<u32>,
+    /// The colours of its ramp, if it is painted through one.
+    ramp: Option<wgpu::Buffer>,
     /// A textured surface's slots.
     textures: Option<wgpu::BindGroup>,
     /// Its layer is see-through.
@@ -281,7 +288,6 @@ struct Pipelines {
     view_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     shade_layout: wgpu::BindGroupLayout,
-    counter_layout: wgpu::BindGroupLayout,
     slots_layout: wgpu::BindGroupLayout,
     points: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
@@ -292,7 +298,6 @@ struct Pipelines {
     /// each of `GLASS_MODES`.
     glass: [[wgpu::RenderPipeline; 3]; 5],
     shade: wgpu::RenderPipeline,
-    count: wgpu::ComputePipeline,
 }
 
 impl Pipelines {
@@ -331,41 +336,42 @@ impl Pipelines {
             "view",
             &[entry(0, Stage::VERTEX_FRAGMENT | Stage::COMPUTE, uniform)],
         );
-        let mut draw_entries = vec![entry(0, drawing, uniform)];
+        // A draw's words sit at its own offset, so that its bind group
+        // depends on its data alone and lasts from frame to frame.
+        let words = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: wgpu::BufferSize::new((DRAW_WORDS * 4) as u64),
+        };
+        let mut draw_entries = vec![entry(0, drawing, words)];
         draw_entries.extend((1..=STORAGE).map(|binding| entry(binding, drawing, storage)));
+        draw_entries.push(entry(RAMP, drawing, storage));
         let draw_layout = layout("draw", &draw_entries);
-        let shade_layout = layout(
-            "shade",
-            &[
-                entry(
-                    7,
-                    Stage::FRAGMENT,
-                    target(wgpu::TextureSampleType::Float { filterable: false }),
-                ),
-                entry(8, Stage::FRAGMENT, target(wgpu::TextureSampleType::Uint)),
-                entry(9, Stage::FRAGMENT, storage),
-                entry(3, Stage::FRAGMENT, storage),
-                entry(10, Stage::FRAGMENT, storage),
-                entry(
-                    11,
-                    Stage::FRAGMENT,
-                    target(wgpu::TextureSampleType::Float { filterable: false }),
-                ),
-                entry(
-                    12,
-                    Stage::FRAGMENT,
-                    target(wgpu::TextureSampleType::Float { filterable: false }),
-                ),
-            ],
-        );
-        let counter_layout = layout(
-            "counter",
-            &[entry(
-                0,
-                Stage::COMPUTE,
-                buffer(wgpu::BufferBindingType::Storage { read_only: false }),
-            )],
-        );
+        let mut shade_entries: Vec<_> = MARCH_GRIDS
+            .iter()
+            .map(|&binding| entry(binding, Stage::FRAGMENT, storage))
+            .collect();
+        shade_entries.extend([
+            entry(
+                7,
+                Stage::FRAGMENT,
+                target(wgpu::TextureSampleType::Float { filterable: false }),
+            ),
+            entry(8, Stage::FRAGMENT, target(wgpu::TextureSampleType::Uint)),
+            entry(9, Stage::FRAGMENT, storage),
+            entry(10, Stage::FRAGMENT, storage),
+            entry(
+                11,
+                Stage::FRAGMENT,
+                target(wgpu::TextureSampleType::Float { filterable: false }),
+            ),
+            entry(
+                12,
+                Stage::FRAGMENT,
+                target(wgpu::TextureSampleType::Float { filterable: false }),
+            ),
+        ]);
+        let shade_layout = layout("shade", &shade_entries);
         let mut slot_entries = vec![entry(0, Stage::VERTEX_FRAGMENT, uniform)];
         for (first, sample_type) in [
             (1, wgpu::TextureSampleType::Uint),
@@ -488,27 +494,10 @@ impl Pipelines {
             None,
             0.,
         );
-        let count_layout = pipeline_layout(
-            "count",
-            &[
-                Some(&view_layout),
-                Some(&draw_layout),
-                Some(&counter_layout),
-            ],
-        );
-        let count = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("count"),
-            layout: Some(&count_layout),
-            module: &module,
-            entry_point: Some("count_points"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         Self {
             view_layout,
             draw_layout,
             shade_layout,
-            counter_layout,
             slots_layout,
             points,
             lines,
@@ -517,7 +506,6 @@ impl Pipelines {
             slices,
             glass,
             shade,
-            count,
         }
     }
 }
@@ -548,7 +536,8 @@ impl Kit {
     fn new(gpu: &GpuContext) -> Result<Self, CpuReason> {
         let needed = wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::COMPUTE_SHADERS;
         let limits = &gpu.limits;
-        if !gpu.downlevel.contains(needed) || limits.max_storage_buffers_per_shader_stage < STORAGE
+        if !gpu.downlevel.contains(needed)
+            || limits.max_storage_buffers_per_shader_stage < STORAGE + 1
         {
             log::warn!("the GPU cannot read enough storage buffers or run compute shaders");
             return Err(CpuReason::DeviceFailed);
@@ -934,8 +923,9 @@ struct Extras<'a> {
     line: &'a LineDraw,
     eye: glam::Vec4,
     glyph: &'a GlyphDraw,
-    /// The grid's points a side and spacing.
-    grid: ([usize; 3], glam::Vec3),
+    /// The grid's points a side and spacing, and how its values are
+    /// stored, as `grid_point` unpacks them.
+    grid: ([usize; 3], glam::Vec3, Stored),
 }
 
 /// The uniform words of one draw: ids, paint, placement, lighting, cuts and
@@ -951,35 +941,16 @@ fn draw_words(
     opacity: f32,
     extras: &Extras,
 ) -> Vec<u32> {
-    let (kind, flat, ramp, low, scale, row, shift) = match paint {
-        Paint::Flat(color) => (
-            PAINT_FLAT,
-            pack_bgr(*color),
-            None,
-            0.,
-            0.,
-            glam::Vec3::ZERO,
-            0.,
-        ),
-        Paint::Each(_) => (PAINT_EACH, 0, None, 0., 0., glam::Vec3::ZERO, 0.),
+    let (kind, flat, low, scale, row, shift) = match paint {
+        Paint::Flat(color) => (PAINT_FLAT, pack_bgr(*color), 0., 0., glam::Vec3::ZERO, 0.),
+        Paint::Each(_) => (PAINT_EACH, 0, 0., 0., glam::Vec3::ZERO, 0.),
         Paint::Ramp {
-            values,
-            table,
-            low,
-            scale,
+            values, low, scale, ..
         } => match values {
-            Values::Height { row, shift, .. } => {
-                (PAINT_HEIGHT, 0, Some(table), *low, *scale, *row, *shift)
+            Values::Height { row, shift, .. } => (PAINT_HEIGHT, 0, *low, *scale, *row, *shift),
+            Values::Field(_) | Values::Magnitude(_) => {
+                (paint_kind(paint), 0, *low, *scale, glam::Vec3::ZERO, 0.)
             }
-            Values::Field(_) | Values::Magnitude(_) => (
-                paint_kind(paint),
-                0,
-                Some(table),
-                *low,
-                *scale,
-                glam::Vec3::ZERO,
-                0.,
-            ),
         },
     };
     let vector = |v: glam::Vec3, last: u32| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), last];
@@ -1001,10 +972,6 @@ fn draw_words(
     words.extend(vector(axes[1], f32::to_bits(shift)));
     words.extend(vector(axes[2], opacity.to_bits()));
     words.extend(vector(row, 0));
-    words.resize(36 + 256, 0);
-    for (word, color) in words[36..].iter_mut().zip(ramp.into_iter().flatten()) {
-        *word = pack_bgr(*color);
-    }
     let (cuts, line) = (extras.cuts, extras.line);
     words.extend(
         cuts.planes
@@ -1034,10 +1001,10 @@ fn draw_words(
     let flags = u32::from(glyph.world) | shape << 1;
     words.extend([glyph.scale, glyph.min, glyph.max].map(f32::to_bits));
     words.push(flags);
-    let (dims, spacing) = extras.grid;
+    let (dims, spacing, stored) = extras.grid;
     words.extend(dims.map(|n| n as u32));
-    words.push(0);
-    words.extend(vector(spacing, 0));
+    words.push(stored.format);
+    words.extend(vector(spacing, stored.no_data.to_bits()));
     debug_assert_eq!(words.len(), DRAW_WORDS);
     words
 }
@@ -1065,7 +1032,7 @@ fn draws(
     view: &FrameView,
     quality: &mut Quality,
 ) -> Result<(Vec<Draw>, usize), CpuReason> {
-    let (mut draws, mut waiting) = (Vec::new(), 0);
+    let (mut draws, mut waiting, mut marches) = (Vec::new(), 0, 0);
     for (item, span) in list.items.iter().zip(&list.spans) {
         if let Geometry::Volume(volume) = &item.geometry
             && gpu_level(volume, &item.style.volume, kit) != item.style.volume.level
@@ -1073,11 +1040,23 @@ fn draws(
             quality.push(item.name.to_string(), Degraded::Reduced, Cause::GpuLimit);
         }
         uploader.begin(item);
-        match item_draws(uploader, kit, list, item, span.base, view) {
-            Ok(more) => draws.extend(more.into_iter().map(|draw| Draw {
-                glass: item.pass == crate::plan::Pass::Transparent,
-                ..draw
-            })),
+        let drawn = item_draws(uploader, kit, list, item, span.base, view);
+        let ramp = drawn.and_then(|more| Ok((more, ramp_of(uploader, item)?)));
+        match ramp {
+            Ok((more, ramp)) => {
+                for draw in more {
+                    if draw.pass == Pass::March && marches == MARCH_GRIDS.len() {
+                        quality.push(item.name.to_string(), Degraded::Reduced, Cause::GpuLimit);
+                        continue;
+                    }
+                    marches += usize::from(draw.pass == Pass::March);
+                    draws.push(Draw {
+                        glass: item.pass == crate::plan::Pass::Transparent,
+                        ramp: ramp.clone(),
+                        ..draw
+                    });
+                }
+            }
             Err(Skip::Wait) => waiting += 1,
             Err(Skip::TooLarge) => {
                 quality.push(
@@ -1090,6 +1069,78 @@ fn draws(
         }
     }
     Ok((draws, waiting))
+}
+
+/// How a volume level's values sit in their buffer: the `format` word
+/// `grid_point` unpacks them by, and the no-data value it flags.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stored {
+    format: u32,
+    no_data: f32,
+}
+
+impl Stored {
+    fn of(volume: &Volume, at: usize) -> Self {
+        let first = volume.levels()[at].values.is_none();
+        let format = match volume.data() {
+            VolumeData::U8(_) if first => 1,
+            VolumeData::U16(_) if first => 2,
+            _ => 0,
+        };
+        match volume.no_data().filter(|_| first) {
+            Some(no_data) => Self {
+                format: format | 4,
+                no_data,
+            },
+            None => Self {
+                format,
+                no_data: 0.,
+            },
+        }
+    }
+}
+
+/// Level `at` of a volume on the GPU: the first in its own type, four `u8`
+/// or two `u16` to a word, coarser ones as `f32`.
+fn grid_values(
+    up: &mut Uploader,
+    volume: &Volume,
+    at: usize,
+) -> Result<Option<wgpu::Buffer>, Skip> {
+    fn words(bytes: &[u8]) -> Cow<'_, [u8]> {
+        if bytes.len().is_multiple_of(4) {
+            return Cow::Borrowed(bytes);
+        }
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().next_multiple_of(4), 0);
+        Cow::Owned(padded)
+    }
+    let buffers = match (&volume.levels()[at].values, volume.data()) {
+        (Some(values), _) => up.get(values, 4, values.len(), || floats(values))?,
+        (None, VolumeData::F32(values)) => up.get(values, 4, values.len(), || floats(values))?,
+        (None, VolumeData::U16(values)) => {
+            let whole = values.len().next_multiple_of(2);
+            up.get(values, 2, whole, || words(bytemuck::cast_slice(values)))?
+        }
+        (None, VolumeData::U8(values)) => {
+            let whole = values.len().next_multiple_of(4);
+            up.get(values, 1, whole, || words(values))?
+        }
+    };
+    Ok(buffers.into_iter().next())
+}
+
+/// The buffer of an item's ramp, packed as `channels` reads it: one for
+/// all items sharing a table, as the planner shares them.
+fn ramp_of(up: &mut Uploader, item: &DrawItem) -> Result<Option<wgpu::Buffer>, Skip> {
+    let table = match &item.style.color {
+        Coloring::Height { table, .. }
+        | Coloring::Attribute { table, .. }
+        | Coloring::Magnitude { table, .. } => table,
+        _ => return Ok(None),
+    };
+    let buffers = up.get(table, 4, table.len(), || packed(table))?;
+    Ok(buffers.into_iter().next())
 }
 
 /// The level of a volume a draw reads: the one planned, or the finest
@@ -1107,6 +1158,7 @@ fn march_words(
     item: &DrawItem,
     projector: &Projector,
     cuts: &LocalCuts,
+    stored: Stored,
 ) -> Vec<u32> {
     let (inverse, shift) = offsets_of(projector);
     let level = &march.level;
@@ -1119,14 +1171,14 @@ fn march_words(
         cuts.count as u32,
     ];
     words.extend(level.dims.map(|n| n as u32));
-    words.push(0);
+    words.push(stored.format);
     words.extend(march.bricks.map(|n| n as u32));
     words.push(cuts.outside);
     words.extend(bits(level.spacing, march.step.to_bits()));
     words.extend(bits(extent, march.unit.to_bits()));
     words.extend(bits(inverse.x_axis, march.low.to_bits()));
     words.extend(bits(inverse.y_axis, march.scale.to_bits()));
-    words.extend(bits(inverse.z_axis, 0));
+    words.extend(bits(inverse.z_axis, stored.no_data.to_bits()));
     words.extend(bits(shift, 0));
     words.extend(
         cuts.planes
@@ -1160,10 +1212,11 @@ fn item_draws(
         glyph: &item.style.glyph,
         grid: match &item.geometry {
             Geometry::Volume(volume) => {
-                let (level, _) = LevelView::at(volume, gpu_level(volume, &item.style.volume, kit));
-                (level.dims, level.spacing)
+                let at = gpu_level(volume, &item.style.volume, kit);
+                let (level, _) = LevelView::at(volume, at);
+                (level.dims, level.spacing, Stored::of(volume, at))
             }
-            _ => ([0; 3], glam::Vec3::ZERO),
+            _ => ([0; 3], glam::Vec3::ZERO, Stored::default()),
         },
     };
     let placed = |ids: [u32; 3], size: f32, axes: [glam::Vec3; 3], shading: u32| {
@@ -1213,6 +1266,7 @@ fn item_draws(
                 glass: false,
                 corners: 0,
                 march: Vec::new(),
+                ramp: None,
             }]
         }
         Geometry::Lines(lines) => {
@@ -1249,6 +1303,7 @@ fn item_draws(
                 glass: false,
                 corners: 0,
                 march: Vec::new(),
+                ramp: None,
             }]
         }
         Geometry::Mesh(_) | Geometry::Solid(_) => {
@@ -1302,6 +1357,7 @@ fn item_draws(
                 glass: false,
                 corners: 0,
                 march: Vec::new(),
+                ramp: None,
             }]
         }
         Geometry::Glyphs(set) => {
@@ -1345,34 +1401,27 @@ fn item_draws(
                 glass: false,
                 corners: shape.len() as u32,
                 march: Vec::new(),
+                ramp: None,
             }]
         }
         Geometry::Volume(volume) => {
             let draw = &item.style.volume;
             let at = gpu_level(volume, draw, kit);
-            let values = volume.floats(at);
-            let whole = values.len().max(1);
-            let values = up.get(&values, 4, whole, || floats(&values))?;
+            let values = grid_values(up, volume, at)?;
             match draw.mode {
                 VolumeMode::Slice => {
                     let polygon = &draw.polygon;
                     let places = up.get(polygon, 12, polygon.len().max(1), || floats(polygon))?;
                     vec![Draw {
                         words: words(0, 0., flat, 2),
-                        reads: [
-                            places.first().cloned(),
-                            None,
-                            values.first().cloned(),
-                            None,
-                            None,
-                            None,
-                        ],
+                        reads: [places.first().cloned(), None, values, None, None, None],
                         count: polygon.len() as u32,
                         pass: Pass::Slices,
                         textures: None,
                         glass: false,
                         corners: 0,
                         march: Vec::new(),
+                        ramp: None,
                     }]
                 }
                 VolumeMode::March => {
@@ -1390,13 +1439,14 @@ fn item_draws(
                     let march = March::new(volume, &draw, table, *range);
                     vec![Draw {
                         words: words(0, 0., flat, 2),
-                        reads: [None, None, values.first().cloned(), None, None, None],
+                        reads: [None, None, values, None, None, None],
                         count: 0,
                         pass: Pass::March,
                         textures: None,
                         glass: false,
                         corners: 0,
-                        march: march_words(&march, item, &projector, &cuts),
+                        march: march_words(&march, item, &projector, &cuts, extras.grid.2),
+                        ramp: None,
                     }]
                 }
             }
@@ -1676,10 +1726,70 @@ struct Frames {
     draws: Option<wgpu::Buffer>,
     selected: Option<wgpu::Buffer>,
     march: Option<wgpu::Buffer>,
-    counter: wgpu::Buffer,
-    counter_group: wgpu::BindGroup,
     targets: Option<Targets>,
+    /// Draw bind groups by what they read, made with the `draws` buffer
+    /// as it was, with the frame each was last used in.
+    groups: HashMap<Reads, (wgpu::BindGroup, u64)>,
+    frame: u64,
 }
+
+/// Points that land in the frame, counted as the CPU renderer counts them
+/// as it splats them; on every core while the GPU draws.
+fn landed(list: &DrawList, view: &FrameView, size: (u32, u32)) -> usize {
+    let jobs: Vec<_> = list
+        .items
+        .iter()
+        .filter_map(|item| match &item.geometry {
+            Geometry::Points(cloud) => Some((
+                &cloud.chunks()[item.chunk].positions()[..item.count],
+                view.placed(item),
+                item_cuts(list, item),
+            )),
+            _ => None,
+        })
+        .collect();
+    let (width, height) = (size.0 as f32, size.1 as f32);
+    let count = |(positions, projector, cuts): &(&[glam::Vec3], Projector, LocalCuts)| {
+        positions
+            .iter()
+            .filter(|at| cuts.keeps(**at))
+            .filter_map(|at| projector.project(*at))
+            .filter(|p| p.x >= 0. && p.x < width && p.y >= 0. && p.y < height)
+            .count()
+    };
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut drawn = 0;
+        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            drawn += count(job);
+        }
+        drawn
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if jobs.len() < 2 || workers < 2 {
+        return worker();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers.min(jobs.len()))
+            .map(|_| scope.spawn(worker))
+            .collect();
+        worker()
+            + handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(0))
+                .sum::<usize>()
+    })
+}
+
+/// What a draw's bind group binds besides its words: its reads and ramp.
+type Reads = (
+    [Option<wgpu::Buffer>; STORAGE as usize],
+    Option<wgpu::Buffer>,
+);
+
+/// Frames a draw bind group outlives its last use; it keeps what it reads
+/// alive, so not for long.
+const GROUP_FRAMES: u64 = 8;
 
 impl Frames {
     fn new(gpu: Arc<GpuContext>) -> Result<Self, CpuReason> {
@@ -1699,22 +1809,6 @@ impl Frames {
                 resource: view.as_entire_binding(),
             }],
         });
-        let counter = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("points drawn"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let counter_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("points drawn"),
-            layout: &kit.pipelines.counter_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: counter.as_entire_binding(),
-            }],
-        });
         Ok(Self {
             gpu,
             kit,
@@ -1723,9 +1817,9 @@ impl Frames {
             draws: None,
             selected: None,
             march: None,
-            counter,
-            counter_group,
             targets: None,
+            groups: HashMap::new(),
+            frame: 0,
         })
     }
 
@@ -1752,46 +1846,61 @@ impl Frames {
         for (draw, slot) in draws.iter().zip(uniforms.chunks_mut(stride_words)) {
             slot[..DRAW_WORDS].copy_from_slice(&draw.words);
         }
+        let held = self.draws.clone();
         let uniform_buffer = reserve(
             device,
             &mut self.draws,
             uniforms.len() * 4,
             wgpu::BufferUsages::UNIFORM,
         );
+        if held.as_ref() != Some(&uniform_buffer) {
+            self.groups.clear();
+        }
+        self.frame += 1;
+        let frame_number = self.frame;
         gpu.queue
             .write_buffer(&uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
         let slot_groups: Vec<&wgpu::BindGroup> = draws
             .iter()
             .map(|draw| draw.textures.as_ref().unwrap_or(&kit.no_textures))
             .collect();
-        let groups: Vec<(wgpu::BindGroup, u32, Pass, u32)> = draws
+        let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &uniform_buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new((DRAW_WORDS * 4) as u64),
+        });
+        let groups: Vec<(wgpu::BindGroup, u32, u32, Pass, u32)> = draws
             .iter()
             .enumerate()
             .map(|(index, draw)| {
-                let read = |at: usize| {
-                    draw.reads[at]
-                        .as_ref()
-                        .unwrap_or(&kit.empty)
-                        .as_entire_binding()
-                };
-                let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buffer,
-                    offset: (index * kit.draw_stride) as u64,
-                    size: wgpu::BufferSize::new((DRAW_WORDS * 4) as u64),
+                let reads = (draw.reads.clone(), draw.ramp.clone());
+                let (group, used) = self.groups.entry(reads).or_insert_with(|| {
+                    let read = |at: usize| {
+                        draw.reads[at]
+                            .as_ref()
+                            .unwrap_or(&kit.empty)
+                            .as_entire_binding()
+                    };
+                    let ramp = draw.ramp.as_ref().unwrap_or(&kit.empty);
+                    let entries = std::iter::once(uniform.clone())
+                        .chain((0..STORAGE as usize).map(read))
+                        .zip(0..)
+                        .chain([(ramp.as_entire_binding(), RAMP)])
+                        .map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource })
+                        .collect::<Vec<_>>();
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("draw"),
+                        layout: &pipes.draw_layout,
+                        entries: &entries,
+                    });
+                    (group, 0)
                 });
-                let entries = std::iter::once(uniform)
-                    .chain((0..STORAGE as usize).map(read))
-                    .zip(0..)
-                    .map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource })
-                    .collect::<Vec<_>>();
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("draw"),
-                    layout: &pipes.draw_layout,
-                    entries: &entries,
-                });
-                (group, draw.count, draw.pass, draw.corners)
+                *used = frame_number;
+                let offset = (index * kit.draw_stride) as u32;
+                (group.clone(), offset, draw.count, draw.pass, draw.corners)
             })
             .collect();
+        (self.groups).retain(|_, (_, used)| *used + GROUP_FRAMES > frame_number);
         if cancel.is_cancelled() {
             return None;
         }
@@ -1801,10 +1910,9 @@ impl Frames {
         let pick_texture = kit.pick_texture(&gpu, bucket);
         let pick_view = pick_texture.create_view(&Default::default());
         let row = padded_row(bucket.0 * 4);
-        let count_at = u64::from(row) * u64::from(bucket.1);
         let tile_side = ((TILE * list.view.scale).ceil() as i32).max(1);
         let tile_row = padded_row(tile_side as u32 * PICK_BYTES);
-        let tile_at = count_at + COUNT_BYTES;
+        let tile_at = u64::from(row) * u64::from(bucket.1);
         let staging = gpu.staging(tile_at + u64::from(tile_row) * tile_side as u64);
         let tile = request.pointer.map(|at| {
             let centre = [at.x.floor() as i32, at.y.floor() as i32];
@@ -1823,8 +1931,13 @@ impl Frames {
             gpu.queue.write_buffer(&buffer, 0, bytes);
             buffer
         };
-        let marched = draws.iter().find(|draw| draw.pass == Pass::March);
-        let march_words = marched.map_or(vec![0; 4], |draw| draw.march.clone());
+        let marched: Vec<&Draw> = draws.iter().filter(|d| d.pass == Pass::March).collect();
+        let mut march_words = vec![marched.len() as u32];
+        march_words.resize(1 + MARCH_GRIDS.len(), 0);
+        for (at, draw) in marched.iter().enumerate() {
+            march_words[1 + at] = march_words.len() as u32;
+            march_words.extend(&draw.march);
+        }
         let march = reserve(
             device,
             &mut self.march,
@@ -1833,43 +1946,49 @@ impl Frames {
         );
         gpu.queue
             .write_buffer(&march, 0, bytemuck::cast_slice(&march_words));
-        let volume = marched
-            .and_then(|draw| draw.reads[2].clone())
-            .unwrap_or_else(|| kit.empty.clone());
+        let grids: Vec<wgpu::Buffer> = (0..MARCH_GRIDS.len())
+            .map(|at| {
+                let read = marched.get(at).and_then(|draw| draw.reads[2].clone());
+                read.unwrap_or_else(|| kit.empty.clone())
+            })
+            .collect();
         let targets = targets(device, &mut self.targets, bucket);
+        let mut shade_entries: Vec<_> = (MARCH_GRIDS.iter().zip(&grids))
+            .map(|(&binding, grid)| wgpu::BindGroupEntry {
+                binding,
+                resource: grid.as_entire_binding(),
+            })
+            .collect();
+        shade_entries.extend([
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&targets.color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&pick_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: selected.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: march.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(&targets.accum),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&targets.reveal),
+            },
+        ]);
         let shade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shade"),
             layout: &pipes.shade_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&targets.color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&pick_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: selected.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: volume.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: march.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&targets.accum),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(&targets.reveal),
-                },
-            ],
+            entries: &shade_entries,
         });
         let attach = |view, clear| {
             Some(wgpu::RenderPassColorAttachment {
@@ -1888,22 +2007,6 @@ impl Frames {
         };
         let (width, height) = (size.0 as f32, size.1 as f32);
         let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.clear_buffer(&self.counter, 0, None);
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipes.count);
-            pass.set_bind_group(0, &self.view_group, &[]);
-            pass.set_bind_group(2, &self.counter_group, &[]);
-            for (group, count, ..) in groups
-                .iter()
-                .filter(|(_, _, kind, _)| *kind == Pass::Points)
-            {
-                let needed = count.div_ceil(COUNT_GROUP);
-                let across = needed.min(MAX_GROUPS);
-                pass.set_bind_group(1, group, &[]);
-                pass.dispatch_workgroups(across, needed.div_ceil(across), 1);
-            }
-        }
         let glassy = draws.iter().any(|draw| draw.glass);
         // Draws each kind of the opaque or see-through draws with its pipeline.
         let record =
@@ -1919,14 +2022,14 @@ impl Frames {
                 ] {
                     let chosen = groups.iter().zip(&slot_groups).zip(&draws);
                     let mut chosen = chosen
-                        .filter(|(((_, _, of, _), _), draw)| *of == kind && draw.glass == glass)
+                        .filter(|(((.., of, _), _), draw)| *of == kind && draw.glass == glass)
                         .peekable();
                     if chosen.peek().is_none() {
                         continue;
                     }
                     pass.set_pipeline(pipeline);
-                    for (((group, count, _, shape), slots), _) in chosen {
-                        pass.set_bind_group(1, group, &[]);
+                    for (((group, offset, count, _, shape), slots), _) in chosen {
+                        pass.set_bind_group(1, group, &[*offset]);
                         if kind == Pass::Meshes {
                             pass.set_bind_group(3, *slots, &[]);
                         }
@@ -2041,7 +2144,6 @@ impl Frames {
                 depth_or_array_layers: 1,
             },
         );
-        encoder.copy_buffer_to_buffer(&self.counter, 0, &staging, count_at, 4_u64);
         if let Some(area) = tile {
             copy_ids(
                 &mut encoder,
@@ -2055,6 +2157,7 @@ impl Frames {
         let submitted = Instant::now();
         let submission = gpu.queue.submit([encoder.finish()]);
         let mapped = gpu.request_map(&staging, Some(submitted));
+        let drawn = landed(list, &view, size);
 
         let encoded = submitted.duration_since(started);
         let (cancel, plan, spans) = (cancel.clone(), list.stats, list.spans.clone());
@@ -2077,7 +2180,6 @@ impl Frames {
             for line in bytes.chunks(row as usize).take(size.1 as usize) {
                 bgra.extend_from_slice(&line[..width]);
             }
-            let drawn = word(&bytes, count_at as usize) as usize;
             let tile = tile.map(|area| Tile::read(&bytes[tile_at as usize..], area, tile_row));
             drop(bytes);
             staging.unmap();
@@ -2849,6 +2951,7 @@ mod tests {
         ];
         for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
             let grid = HeightGrid::new(far, DVec2::splat(0.05), [side, side], heights.clone());
+            grid.prepare();
             for (color, draped, lift, coarse) in rows.clone() {
                 let style = HeightStyle::new(color.clone()).exaggeration(lift);
                 let block = crate::scene::tests::block().with_origin(far + DVec3::new(6., 6., 3.));
@@ -2967,37 +3070,58 @@ mod tests {
         }
     }
 
-    /// A ball of distances in a 40-point cube with a no-data notch, beside
-    /// a slab that ends the march.
-    fn volume_scene(far: DVec3, style: crate::volume::VolumeStyle) -> Scene {
+    /// A ball of distances in a 40-point cube with a no-data notch for each
+    /// of `types`, beside a slab that ends the march.
+    fn volume_scene(far: DVec3, style: crate::volume::VolumeStyle, types: &[&str]) -> Scene {
         use crate::volume::{Volume, VolumeData};
         let n = 40;
-        let values: Vec<f32> = (0..n * n * n)
+        let values: Vec<Option<f32>> = (0..n * n * n)
             .map(|i| {
                 let p = glam::Vec3::new((i % n) as f32, (i / n % n) as f32, (i / n / n) as f32);
-                if p.x > 30. && p.y > 30. {
-                    -1.
-                } else {
-                    p.distance(glam::Vec3::splat(19.5))
-                }
+                (p.x <= 30. || p.y <= 30.).then(|| p.distance(glam::Vec3::splat(19.5)))
             })
             .collect();
-        let volume = Volume::new(
-            [n; 3],
-            glam::Vec3::splat(0.25),
-            VolumeData::F32(values.into()),
-        )
-        .with_origin(far)
-        .with_no_data(-1.);
         let slab = Mesh::grid(
             far + DVec3::new(2., -2., 6.),
             DVec2::splat(0.5),
             [12, 12],
             &[0.; 144],
         );
-        Scene::new()
-            .with(Layer::volume("ball", volume, style))
-            .with(Layer::mesh("slab", slab, MeshStyle::default()))
+        let mut scene = Scene::new().with(Layer::mesh("slab", slab, MeshStyle::default()));
+        // Each in its own type, with its own no-data value, each further one
+        // overlapping the one before on screen.
+        for (at, kind) in types.iter().enumerate() {
+            let (data, no_data) = match *kind {
+                "u8" => (
+                    VolumeData::U8(
+                        values
+                            .iter()
+                            .map(|v| v.map_or(255, |v| (v * 7.) as u8))
+                            .collect(),
+                    ),
+                    255.,
+                ),
+                "u16" => (
+                    VolumeData::U16(
+                        values
+                            .iter()
+                            .map(|v| v.map_or(9, |v| (v * 1e3) as u16 + 10))
+                            .collect(),
+                    ),
+                    9.,
+                ),
+                _ => (
+                    VolumeData::F32(values.iter().map(|v| v.unwrap_or(-1.)).collect()),
+                    -1.,
+                ),
+            };
+            let shift = DVec3::new(3., 2., -4.) * at as f64;
+            let volume = Volume::new([n; 3], glam::Vec3::splat(0.25), data)
+                .with_origin(far + shift)
+                .with_no_data(no_data);
+            scene = scene.with(Layer::volume(kind, volume, style.clone()));
+        }
+        scene
     }
 
     #[test]
@@ -3025,13 +3149,28 @@ mod tests {
                 ),
                 ("march", VolumeStyle::RayMarch(marched.clone())),
             ];
-            for (name, style) in rows {
-                let scene = volume_scene(far, style);
+            // A fifth march is past the shading pass's bindings.
+            let style = VolumeStyle::RayMarch(marched.clone());
+            let five = volume_scene(far, style, &["u8"; 5]);
+            let list = crate::plan::rested(&five, cameras(&five)[0].1, (SIZE, SIZE));
+            let settings = RenderSettings::new([240, 242, 245], None);
+            let frame = gpu.render(&RenderRequest::new(list, settings), &Cancel::default());
+            let quality = frame.expect("gpu frame").quality;
+            let reduced = (quality.0.iter())
+                .filter(|d| d.what == Degraded::Reduced && d.cause == Cause::GpuLimit);
+            assert_eq!(reduced.count(), 1, "far {far}");
+            // Several volumes are marched together; their slices would meet.
+            let types: [&[&str]; 4] = [&["f32"], &["u8"], &["u16"], &["u16", "f32", "u8"]];
+            let cases = rows.iter().flat_map(|row| types.map(|t| (row, t)));
+            for ((name, style), types) in
+                cases.filter(|((name, _), t)| *name == "march" || t.len() == 1)
+            {
+                let scene = volume_scene(far, style.clone(), types);
                 for (view, camera) in cameras(&scene) {
                     let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
                     let probe = camera.project(far + DVec3::new(5., 3., 4.), size);
                     let probes: Vec<Vec2> = probe
-                        .filter(|_| name == "slices")
+                        .filter(|_| *name == "slices")
                         .map(|at| Vec2::new(at.x as f32, at.y as f32))
                         .into_iter()
                         .collect();
@@ -3040,7 +3179,7 @@ mod tests {
                         &mut cpu,
                         list,
                         &probes,
-                        &format!("{name} {view} far {far}"),
+                        &format!("{name} {types:?} {view} far {far}"),
                     );
                 }
             }

@@ -136,17 +136,19 @@ fn streamed_terrain_and_dynamic_times() {
         SourceStyle::default(),
     ));
     let side = 8192;
-    let started = Instant::now();
     let heights: Vec<f32> = (0..side * side)
         .map(|at| {
             let (x, y) = ((at % side) as f32 * 0.025, (at / side) as f32 * 0.025);
             6. * (x * 0.05).sin() * (y * 0.04).cos() + 1.5 * (x * 0.31 + y * 0.17).sin()
         })
         .collect();
+    let started = Instant::now();
     let grid = HeightGrid::new(DVec3::ZERO, DVec2::splat(0.025), [side, side], heights);
+    let made = started.elapsed().as_secs_f32() * 1e3;
+    grid.prepare();
     println!(
-        "{side}² height grid tiled in {:.0} ms",
-        started.elapsed().as_secs_f32() * 1e3
+        "{side}² height grid made in {made:.0} ms, prepared off the UI thread in {:.0} ms",
+        started.elapsed().as_secs_f32() * 1e3 - made
     );
     let terrain = Scene::new().with(Layer::height_grid("terrain", grid, HeightStyle::default()));
     let clouds = [0., 1.].map(|lift| {

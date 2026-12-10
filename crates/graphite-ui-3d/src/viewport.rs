@@ -532,7 +532,16 @@ impl Queries<'_> {
             }
             let item = &shown.list.items[span.item];
             let slot = (id - span.base) as usize;
-            found.entry(item.id).or_default().push(item.element(slot));
+            let found = found.entry(item.id).or_default();
+            match (
+                shown.scene.layers().get(item.layer).map(|l| &l.content),
+                item.cell(slot),
+            ) {
+                (Some(Content::HeightGrid { grid, .. }), Some((cell, level))) => {
+                    found.extend(grid.cells(cell, level));
+                }
+                _ => found.push(item.element(slot)),
+            }
         }
         let mut set = SelectionSet::new();
         for (layer, indices) in found {
@@ -574,6 +583,8 @@ pub struct Viewport3d {
     requested: u64,
     job: Option<Pass>,
     refine: Option<Task<()>>,
+    /// Height grids being prepared off the UI thread, by their key.
+    preparing: Vec<usize>,
     shown: Option<Shown>,
     sequence: u64,
     /// Frames submitted whose pixels are not back yet.
@@ -687,6 +698,7 @@ impl Viewport3d {
             requested: 0,
             job: None,
             refine: None,
+            preparing: Vec::new(),
             shown: None,
             sequence: 0,
             reading: 0,
@@ -1792,6 +1804,34 @@ impl Viewport3d {
         self.view_changed();
     }
 
+    /// Prepares the scene's height grids off the UI thread, each once, and
+    /// draws again when one is ready; until then they draw coarse.
+    fn prepare_grids(&mut self, cx: &mut Context<Self>) {
+        for layer in self.scene.layers() {
+            let Content::HeightGrid { grid, .. } = &layer.content else {
+                continue;
+            };
+            let key = grid.key();
+            if grid.is_prepared() || self.preparing.contains(&key) {
+                continue;
+            }
+            self.preparing.push(key);
+            let grid = grid.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { grid.prepare() });
+            cx.spawn(async move |this, cx| {
+                job.await;
+                this.update(cx, |this, cx| {
+                    this.preparing.retain(|held| *held != key);
+                    this.invalidate(cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
     fn start(&mut self, full: bool, cx: &mut Context<Self>) {
         let Some(extent) = self.extent else {
             return;
@@ -1805,6 +1845,7 @@ impl Viewport3d {
         let budgets = self.budget.budgets(&self.pacer, mode, target_ms);
         let view = PlanView::new(self.camera, extent.width, extent.height, extent.ratio());
         self.refresh_caps(cx);
+        self.prepare_grids(cx);
         let scene = self.drawn_scene(&self.camera.clone(), extent.logical.as_dvec2());
         let planning = Instant::now();
         let mut list = self.planner.plan(

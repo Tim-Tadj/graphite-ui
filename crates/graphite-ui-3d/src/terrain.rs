@@ -5,24 +5,21 @@
 //! other strides leave no cracks.
 use crate::lines::LineSet;
 use crate::scene::{Aabb, ColorBy, Edges, FEATURE_ANGLE, Mesh, Ramp, Rgb, Shading};
+use crate::selection::Ranges;
 use glam::{DVec2, DVec3, Vec2, Vec3};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Cells a side of a tile.
 pub const TILE: usize = 128;
 /// Strides from one to a whole tile.
-const LEVELS: usize = TILE.trailing_zeros() as usize + 1;
+pub(crate) const LEVELS: usize = TILE.trailing_zeros() as usize + 1;
 /// Tile meshes and edges kept for reuse.
 const CACHED: usize = 4096;
 
-#[derive(Clone, Copy, Debug)]
-struct TileInfo {
-    low: f32,
-    high: f32,
-    /// The most a stride of `1 << k` strays from the full grid.
-    errors: [f32; LEVELS],
-}
+/// The most each stride, `1 << k`, strays from the full grid, per tile.
+type Errors = Arc<[[f32; LEVELS]]>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
@@ -43,7 +40,10 @@ struct Cache {
 }
 
 /// Heights on a regular grid from an `f64` origin, `NaN` where there is a
-/// hole; tiles and their errors are found when the grid is made.
+/// hole. Each tile's height range is found when the grid is made; how far
+/// each stride strays, which picks the stride to draw, by [`Self::prepare`],
+/// which a viewport runs off the UI thread. Until then tiles are drawn at
+/// their coarsest.
 #[derive(Clone)]
 pub struct HeightGrid {
     origin: DVec3,
@@ -52,7 +52,9 @@ pub struct HeightGrid {
     rows: usize,
     heights: Arc<[f32]>,
     tiles: [usize; 2],
-    info: Arc<[TileInfo]>,
+    /// Each tile's lowest and highest finite height.
+    ranges: Arc<[[f32; 2]]>,
+    errors: Arc<OnceLock<Errors>>,
     bounds: Aabb,
     cache: Arc<Mutex<Cache>>,
 }
@@ -91,35 +93,25 @@ impl HeightGrid {
             rows,
             heights,
             tiles,
-            info: Arc::new([]),
+            ranges: Arc::new([]),
+            errors: Arc::default(),
             bounds: Aabb::EMPTY,
             cache: Arc::default(),
         };
-        let count = tiles[0] * tiles[1];
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let info: Vec<TileInfo> = std::thread::scope(|scope| {
-            let grid = &grid;
-            let parts: Vec<_> = (0..threads)
-                .map(|part| {
-                    scope.spawn(move || {
-                        (part..count)
-                            .step_by(threads)
-                            .map(|tile| (tile, grid.measure(tile)))
-                            .collect::<Vec<_>>()
-                    })
+        let ranges = grid.each_tile(|tile| {
+            let (first, last) = grid.span(tile);
+            (first[1]..=last[1])
+                .flat_map(|y| (first[0]..=last[0]).map(move |x| (x, y)))
+                .map(|(x, y)| grid.height(x, y))
+                .filter(|h| h.is_finite())
+                .fold([f32::INFINITY, f32::NEG_INFINITY], |[l, h], v| {
+                    [l.min(v), h.max(v)]
                 })
-                .collect();
-            let mut all: Vec<_> = parts
-                .into_iter()
-                .flat_map(|part| part.join().unwrap_or_default())
-                .collect();
-            all.sort_by_key(|(tile, _)| *tile);
-            all.into_iter().map(|(_, info)| info).collect()
         });
-        let (low, high) = info
+        let [low, high] = ranges
             .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), t| {
-                (l.min(t.low), h.max(t.high))
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[l, h], [low, high]| {
+                [l.min(*low), h.max(*high)]
             });
         let far = DVec2::new((columns - 1) as f64, (rows - 1) as f64) * spacing;
         grid.bounds = if low <= high {
@@ -130,8 +122,49 @@ impl HeightGrid {
         } else {
             Aabb::EMPTY
         };
-        grid.info = info.into();
+        grid.ranges = ranges.into();
         grid
+    }
+    /// `measure` of every tile, on every core.
+    fn each_tile<T: Send + Default + Clone>(&self, measure: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let count = self.tile_count();
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut all = vec![T::default(); count];
+        std::thread::scope(|scope| {
+            let measure = &measure;
+            let parts: Vec<_> = (0..threads)
+                .map(|part| {
+                    scope.spawn(move || {
+                        (part..count)
+                            .step_by(threads)
+                            .map(|tile| (tile, measure(tile)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for part in parts {
+                for (tile, value) in part.join().unwrap_or_default() {
+                    all[tile] = value;
+                }
+            }
+        });
+        all
+    }
+    /// Finds how far each stride of each tile strays from the full grid,
+    /// once, on every core; a grid's clones share the result.
+    pub fn prepare(&self) {
+        self.errors.get_or_init(|| {
+            let errors = self.each_tile(|tile| self.measure(tile));
+            errors.into()
+        });
+    }
+    /// Whether [`Self::prepare`] has run.
+    pub fn is_prepared(&self) -> bool {
+        self.errors.get().is_some()
+    }
+    /// Identifies the grid's data, which its clones share.
+    pub(crate) fn key(&self) -> usize {
+        Arc::as_ptr(&self.errors) as usize
     }
     pub fn origin(&self) -> DVec3 {
         self.origin
@@ -181,46 +214,41 @@ impl HeightGrid {
         stops.push(last);
         stops
     }
-    /// The height at fractional grid point `x, y`, bilinear between the
-    /// stops around it, or `NaN` beside a hole.
-    fn between(&self, x: usize, y: usize, xs: &[usize], ys: &[usize]) -> f32 {
-        let i = xs.partition_point(|&s| s <= x).clamp(1, xs.len() - 1);
-        let j = ys.partition_point(|&s| s <= y).clamp(1, ys.len() - 1);
-        let (x0, x1, y0, y1) = (xs[i - 1], xs[i], ys[j - 1], ys[j]);
-        let fx = (x - x0) as f32 / (x1 - x0).max(1) as f32;
-        let fy = (y - y0) as f32 / (y1 - y0).max(1) as f32;
-        let top = self.height(x0, y0) * (1. - fx) + self.height(x1, y0) * fx;
-        let bottom = self.height(x0, y1) * (1. - fx) + self.height(x1, y1) * fx;
-        top * (1. - fy) + bottom * fy
+    /// The stops of stride `step` from `first` to `last` around `at`, and
+    /// how far `at` is between them.
+    #[inline(always)]
+    fn around(at: usize, first: usize, last: usize, step: usize) -> (usize, usize, f32) {
+        let low = first + (at.min(last - 1) - first) / step * step;
+        let high = (low + step).min(last);
+        (low, high, (at - low) as f32 / (high - low) as f32)
     }
-    fn measure(&self, tile: usize) -> TileInfo {
+    fn measure(&self, tile: usize) -> [f32; LEVELS] {
         let (first, last) = self.span(tile);
-        let points =
-            || (first[1]..=last[1]).flat_map(move |y| (first[0]..=last[0]).map(move |x| (x, y)));
-        let (low, high) = points()
-            .map(|(x, y)| self.height(x, y))
-            .filter(|h| h.is_finite())
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| {
-                (l.min(v), h.max(v))
-            });
         let mut errors = [0.; LEVELS];
         for (level, error) in errors.iter_mut().enumerate().skip(1) {
-            let xs = Self::stops(first[0], last[0], level);
-            let ys = Self::stops(first[1], last[1], level);
-            *error = points()
-                .map(|(x, y)| (self.height(x, y) - self.between(x, y, &xs, &ys)).abs())
-                .filter(|e| e.is_finite())
-                .fold(0., f32::max);
+            let step = 1 << level;
+            for y in first[1]..=last[1] {
+                let (y0, y1, fy) = Self::around(y, first[1], last[1], step);
+                for x in first[0]..=last[0] {
+                    let (x0, x1, fx) = Self::around(x, first[0], last[0], step);
+                    let top = self.height(x0, y0) * (1. - fx) + self.height(x1, y0) * fx;
+                    let bottom = self.height(x0, y1) * (1. - fx) + self.height(x1, y1) * fx;
+                    let stray = (self.height(x, y) - (top * (1. - fy) + bottom * fy)).abs();
+                    if stray > *error {
+                        *error = stray;
+                    }
+                }
+            }
         }
         for level in 1..LEVELS {
             errors[level] = errors[level].max(errors[level - 1]);
         }
-        TileInfo { low, high, errors }
+        errors
     }
-    /// A tile's bounds and the error of each stride.
-    pub(crate) fn tile(&self, tile: usize) -> (Aabb, [f32; LEVELS]) {
+    /// A tile's bounds and the error of each stride, once prepared.
+    pub(crate) fn tile(&self, tile: usize) -> (Aabb, Option<[f32; LEVELS]>) {
         let (first, last) = self.span(tile);
-        let info = self.info[tile];
+        let [low, high] = self.ranges[tile];
         let at = |p: [usize; 2], z: f32| {
             self.origin
                 + DVec3::new(
@@ -229,15 +257,15 @@ impl HeightGrid {
                     z.into(),
                 )
         };
-        let bounds = if info.low <= info.high {
+        let bounds = if low <= high {
             Aabb {
-                min: at(first, info.low),
-                max: at(last, info.high),
+                min: at(first, low),
+                max: at(last, high),
             }
         } else {
             Aabb::EMPTY
         };
-        (bounds, info.errors)
+        (bounds, self.errors.get().map(|errors| errors[tile]))
     }
     /// Whether the cell of stride `step` at grid point `x, y` has a hole.
     fn holed(&self, [x, y]: [usize; 2], [x1, y1]: [usize; 2]) -> bool {
@@ -338,7 +366,12 @@ impl HeightGrid {
             .into_iter()
             .map(|(dx, dy)| (tx + dx, ty + dy))
             .filter(|&(x, y)| (0..nx).contains(&x) && (0..ny).contains(&y))
-            .map(|(x, y)| self.info[(x + y * nx) as usize].errors[LEVELS - 1])
+            .map(|(x, y)| {
+                // Before the errors are known, the height range bounds them.
+                let tile = (x + y * nx) as usize;
+                let [low, high] = self.ranges[tile];
+                (self.errors.get()).map_or((high - low).max(0.), |errors| errors[tile][LEVELS - 1])
+            })
             .fold(0., f32::max);
         let span = self.spacing.min_element() as f32;
         around * 2. + span * 0.05
@@ -501,6 +534,30 @@ impl HeightGrid {
         }
         LineSet::new(segments).with_origin(corner)
     }
+    /// The grid cells, columns and rows, under the triangle a tile mesh at
+    /// stride `1 << level` names by its group `cell`.
+    fn covered(&self, cell: u64, level: usize) -> [Range<usize>; 2] {
+        let cell = cell as usize;
+        let (x, y) = (cell % (self.columns - 1), cell / (self.columns - 1));
+        let step = 1 << level;
+        [
+            x..(x + step).min(self.columns - 1),
+            y..(y + step).min(self.rows - 1),
+        ]
+    }
+    /// The cells under that triangle, by index.
+    pub(crate) fn cells(&self, cell: u64, level: usize) -> impl Iterator<Item = usize> + use<> {
+        let [columns, rows] = self.covered(cell, level);
+        let width = self.columns - 1;
+        rows.flat_map(move |row| columns.clone().map(move |column| column + row * width))
+    }
+    /// Whether `selected` holds any cell under that triangle.
+    pub(crate) fn holds(&self, selected: &Ranges, cell: u64, level: usize) -> bool {
+        let [columns, rows] = self.covered(cell, level);
+        let width = self.columns - 1;
+        rows.into_iter()
+            .any(|row| selected.overlaps(columns.start + row * width..columns.end + row * width))
+    }
     /// The cell under world point `at`, before any exaggeration, and the
     /// height there between its corners.
     pub fn cell_at(&self, at: DVec3) -> Option<([usize; 2], DVec3)> {
@@ -607,7 +664,12 @@ mod tests {
     fn tiles_coarsen_with_growing_error_and_keep_holes_and_skirts() {
         let grid = hills(300);
         assert_eq!(grid.tile_count(), 9);
-        let (bounds, errors) = grid.tile(0);
+        let (bounds, unknown) = grid.tile(0);
+        assert!(unknown.is_none() && !grid.is_prepared());
+        grid.clone().prepare();
+        let (prepared, errors) = grid.tile(0);
+        let errors = errors.expect("its clone prepared it");
+        assert_eq!(bounds, prepared);
         assert!(
             errors[0] == 0. && errors.windows(2).all(|e| e[0] <= e[1]),
             "{errors:?}"
@@ -649,7 +711,7 @@ mod tests {
             .cell_at(DVec3::new(1010.25, 2001., 0.))
             .expect("on the grid");
         assert_eq!([x, y], [20, 2]);
-        assert!((at.z - 50. - f64::from(grid.between(20, 2, &[20, 21], &[2, 3]))).abs() < 0.2);
+        assert!((at.z - 50. - f64::from(grid.height(20, 2))).abs() < 0.2);
         assert!(
             grid.cell_at(DVec3::new(1030., 2035., 0.)).is_none(),
             "in the hole"

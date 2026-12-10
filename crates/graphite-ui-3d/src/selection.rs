@@ -4,9 +4,10 @@
 use crate::camera::Camera;
 use crate::cloud::PointCloud;
 use crate::nav::{Overlay, Space3d, ToolContext};
-use crate::scene::{Content, LayerId, Scene};
+use crate::scene::{Aabb, Content, LayerId, Scene};
 use crate::section::Cuts;
 use crate::viewport::{Element, Pick};
+use crate::volume::{BRICK, Volume, VolumeStyle};
 use glam::{DAffine3, DVec2, DVec3};
 use graphite_ui_view::{
     Button, Containment, Flow, ModifierPolicy, Modifiers, SelectGesture, SelectOp, SelectionPolicy,
@@ -32,6 +33,19 @@ impl Ranges {
             }
         }
         Self(ranges)
+    }
+    /// The indices of `ranges`, in any order and overlapping.
+    pub(crate) fn from_ranges(mut ranges: Vec<Range<usize>>) -> Self {
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        Self(merged)
     }
     pub fn ranges(&self) -> &[Range<usize>] {
         &self.0
@@ -123,7 +137,9 @@ impl SelectionSet {
         set
     }
     pub fn insert(&mut self, layer: LayerId, indices: impl IntoIterator<Item = usize>) {
-        let added = Ranges::from_indices(indices);
+        self.insert_ranges(layer, Ranges::from_indices(indices));
+    }
+    fn insert_ranges(&mut self, layer: LayerId, added: Ranges) {
         if added.is_empty() {
             return;
         }
@@ -356,8 +372,8 @@ fn segments_cross(p: DVec2, q: DVec2, a: DVec2, b: DVec2) -> bool {
 }
 
 /// What `region` holds of the scene's visible, pickable layers as `camera`
-/// sees them in a frame of `size`: chunk bounds first, then elements, the
-/// points on every core. `containment` is `Inside` or `Touching`; a
+/// sees them in a frame of `size`: chunk and brick bounds first, then
+/// elements, points and voxels on every core. `containment` is `Inside` or `Touching`; a
 /// directional one is resolved from the region first.
 pub fn select_region(
     scene: &Scene,
@@ -374,19 +390,12 @@ pub fn select_region(
     }
     let (cuts, _) = Cuts::resolve(scene.sections(), camera.eye);
     let screen = |p: DVec3| camera.project(p, size).map(|p| p.truncate());
-    let visible = |bounds: crate::scene::Aabb| {
-        let corners: Vec<_> = bounds.corners().into_iter().map(screen).collect();
-        if corners.iter().any(Option::is_none) {
-            return true;
-        }
-        let corners = corners.into_iter().flatten();
-        let (low, high) = corners.fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(l, h), c| {
-            (l.min(c), h.max(c))
-        });
-        low.cmple(outline.high).all() && high.cmpge(outline.low).all()
-    };
     for layer in scene.layers() {
-        if !layer.visible || !layer.pickable || layer.reference || !visible(layer.bounds()) {
+        if !layer.visible
+            || !layer.pickable
+            || layer.reference
+            || !may_show(layer.bounds(), DAffine3::IDENTITY, &outline, camera, size)
+        {
             continue;
         }
         let cuts = if layer.clipped { cuts } else { Cuts::default() };
@@ -414,6 +423,11 @@ pub fn select_region(
                         outline.selects(&[a, b], false, touching)
                     })
                     .collect(),
+                Content::Volume { volume, style } => {
+                    let runs = voxels_in(volume, style, place, &outline, camera, size, &cuts);
+                    set.insert_ranges(layer.id, Ranges::from_ranges(runs));
+                    continue;
+                }
                 content => (0..content.mesh().map_or(0, |mesh| mesh.len()))
                     .filter(|i| {
                         let Some(mesh) = content.mesh() else {
@@ -435,6 +449,56 @@ pub fn select_region(
     set
 }
 
+/// Whether `bounds` placed by `place` may show inside the outline: false
+/// only when all its corners are in front and project clear of it.
+fn may_show(
+    bounds: Aabb,
+    place: DAffine3,
+    outline: &Outline,
+    camera: &Camera,
+    size: DVec2,
+) -> bool {
+    let corners = bounds
+        .transformed(place)
+        .corners()
+        .map(|c| camera.project(c, size));
+    if corners.iter().any(Option::is_none) {
+        return true;
+    }
+    let (low, high) = corners
+        .iter()
+        .flatten()
+        .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(l, h), c| {
+            (l.min(c.truncate()), h.max(c.truncate()))
+        });
+    low.cmple(outline.high).all() && high.cmpge(outline.low).all()
+}
+
+/// `one(job)` for each of `jobs`, spread over every core.
+fn on_every_core<T: Send>(jobs: usize, one: impl Fn(usize) -> Vec<T> + Sync) -> Vec<T> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.max(1));
+    let worker = |first: usize| {
+        (first..jobs)
+            .step_by(workers)
+            .flat_map(&one)
+            .collect::<Vec<T>>()
+    };
+    if workers <= 1 {
+        return worker(0);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|first| scope.spawn(move || worker(first)))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 /// The points of `cloud` inside the outline, chunk by chunk on every core.
 fn points_in(
     cloud: &PointCloud,
@@ -445,49 +509,102 @@ fn points_in(
     cuts: &Cuts,
 ) -> Vec<usize> {
     let chunks = cloud.chunks();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(chunks.len().max(1));
-    let one = |worker: usize| {
+    on_every_core(chunks.len(), |at| {
+        let chunk = &chunks[at];
+        if !may_show(chunk.bounds(), place, outline, camera, size) {
+            return Vec::new();
+        }
         let mut found = Vec::new();
-        for chunk in chunks.iter().skip(worker).step_by(workers) {
-            let bounds = chunk.bounds().transformed(place);
-            let corners = bounds.corners().map(|c| camera.project(c, size));
-            if corners.iter().all(Option::is_some) {
-                let (low, high) = corners
-                    .iter()
-                    .flatten()
-                    .fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(l, h), c| {
-                        (l.min(c.truncate()), h.max(c.truncate()))
-                    });
-                if low.cmpgt(outline.high).any() || high.cmplt(outline.low).any() {
-                    continue;
-                }
-            }
-            for (slot, offset) in chunk.positions().iter().enumerate() {
-                let world = place.transform_point3(chunk.origin() + offset.as_dvec3());
-                if (cuts.is_empty() || cuts.keeps(world - camera.eye))
-                    && camera
-                        .project(world, size)
-                        .is_some_and(|p| outline.holds(p.truncate()))
-                {
-                    found.push(chunk.index(slot));
-                }
+        for (slot, offset) in chunk.positions().iter().enumerate() {
+            let world = place.transform_point3(chunk.origin() + offset.as_dvec3());
+            if (cuts.is_empty() || cuts.keeps(world - camera.eye))
+                && camera
+                    .project(world, size)
+                    .is_some_and(|p| outline.holds(p.truncate()))
+            {
+                found.push(chunk.index(slot));
             }
         }
         found
+    })
+}
+
+/// Runs of the grid points of `volume` inside the outline that its style
+/// shows: those with values, and for a march only those its transfer
+/// function leaves visible; brick by brick on every core.
+fn voxels_in(
+    volume: &Volume,
+    style: &VolumeStyle,
+    place: DAffine3,
+    outline: &Outline,
+    camera: &Camera,
+    size: DVec2,
+    cuts: &Cuts,
+) -> Vec<Range<usize>> {
+    let dims = volume.dims();
+    let bricks = dims.map(|n| (n - 1).div_ceil(BRICK));
+    let transfer = match style {
+        VolumeStyle::RayMarch(transfer) => {
+            let [low, high] = (transfer.range).unwrap_or(volume.range().map(f64::from));
+            Some((transfer, low, (high - low).max(f64::MIN_POSITIVE)))
+        }
+        _ => None,
     };
-    if workers <= 1 {
-        return one(0);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|worker| scope.spawn(move || one(worker)))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap_or_default())
-            .collect()
+    let shown = |value: f32| {
+        value.is_finite()
+            && transfer.is_none_or(|(transfer, low, span)| {
+                transfer.alpha(((f64::from(value) - low) / span) as f32) > 0.
+            })
+    };
+    let spacing = volume.spacing().as_dvec3();
+    let local = |at: [usize; 3]| volume.origin() + DVec3::from(at.map(|v| v as f64)) * spacing;
+    on_every_core(bricks.iter().product(), |brick| {
+        let b = [
+            brick % bricks[0],
+            brick / bricks[0] % bricks[1],
+            brick / bricks[0] / bricks[1],
+        ];
+        // Bricks share their faces' points; each takes its low faces.
+        let span = |axis: usize| {
+            let end = if b[axis] + 1 == bricks[axis] {
+                dims[axis]
+            } else {
+                (b[axis] + 1) * BRICK
+            };
+            b[axis] * BRICK..end
+        };
+        let [xs, ys, zs] = [span(0), span(1), span(2)];
+        let corner = |pick: fn(&Range<usize>) -> usize| local([pick(&xs), pick(&ys), pick(&zs)]);
+        let bounds = Aabb {
+            min: corner(|r| r.start),
+            max: corner(|r| r.end - 1),
+        };
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        if !may_show(bounds, place, outline, camera, size) {
+            return runs;
+        }
+        for z in zs {
+            for y in ys.clone() {
+                for x in xs.clone() {
+                    let value = volume.value([x, y, z]).unwrap_or(f32::NAN);
+                    let world = place.transform_point3(local([x, y, z]));
+                    let inside = shown(value)
+                        && (cuts.is_empty() || cuts.keeps(world - camera.eye))
+                        && camera
+                            .project(world, size)
+                            .is_some_and(|p| outline.holds(p.truncate()));
+                    if !inside {
+                        continue;
+                    }
+                    let index = x + dims[0] * (y + dims[1] * z);
+                    match runs.last_mut() {
+                        Some(run) if run.end == index => run.end += 1,
+                        _ => runs.push(index..index + 1),
+                    }
+                }
+            }
+        }
+        runs
     })
 }
 
@@ -640,8 +757,9 @@ mod tests {
         }
     }
 
-    /// A row of points at x = 0..10 and a floor of two triangles under it,
-    /// seen from straight above, orthographic, one unit to ten pixels.
+    /// A row of points at x = 0..10, a floor of two triangles under it and
+    /// a volume under that valued by x, whose march shows x from 3, seen
+    /// from straight above, orthographic, one unit to ten pixels.
     fn scene_and_camera() -> (Scene, Camera, DVec2) {
         let origin = DVec3::new(500_000., 6_400_000., 50.);
         let row: Vec<DVec3> = (0..10)
@@ -659,7 +777,20 @@ mod tests {
                 PointCloud::from_world(&row),
                 PointStyle::default(),
             ))
-            .with(Layer::mesh("floor", floor, MeshStyle::default()));
+            .with(Layer::mesh("floor", floor, MeshStyle::default()))
+            .with(Layer::volume(
+                "block",
+                Volume::new(
+                    [10, 2, 2],
+                    glam::Vec3::new(1., 0.1, 1.),
+                    crate::volume::VolumeData::U8((0..40).map(|i| i % 10).collect()),
+                )
+                .with_origin(origin - DVec3::Z * 3.),
+                VolumeStyle::RayMarch(crate::volume::TransferFunction::new(
+                    crate::scene::Ramp::Viridis,
+                    [(0., 0.), (0.3, 0.), (0.31, 1.)],
+                )),
+            ));
         let size = DVec2::new(200., 100.);
         let mut camera = Camera {
             projection: Projection::Orthographic,
@@ -678,12 +809,13 @@ mod tests {
     fn regions_select_by_containment() {
         let (scene, camera, size) = scene_and_camera();
         let x = |world: f64| 100. + (world - 4.5) * 10.;
-        let rows = |set: &SelectionSet| -> (Vec<usize>, usize) {
+        let rows = |set: &SelectionSet| -> (Vec<usize>, usize, usize) {
             let points = set
                 .elements(LayerId(1))
                 .map(|r| r.indices().collect())
                 .unwrap_or_default();
-            (points, set.elements(LayerId(2)).map_or(0, Ranges::len))
+            let count = |id| set.elements(LayerId(id)).map_or(0, Ranges::len);
+            (points, count(2), count(3))
         };
         let wide = |from: f64, to: f64| Region::Box {
             from: DVec2::new(x(from), 0.),
@@ -696,17 +828,36 @@ mod tests {
             DVec2::new(x(3.), 56.),
             DVec2::new(x(1.5), 60.),
         ]);
-        for (region, containment, points, triangles) in [
-            (wide(1.5, 4.5), Containment::Directional, vec![2, 3, 4], 0),
-            (wide(4.5, 1.5), Containment::Directional, vec![2, 3, 4], 2),
-            (wide(-1., 10.), Containment::Inside, (0..10).collect(), 2),
-            (wide(1.5, 4.5), Containment::Touching, vec![2, 3, 4], 2),
-            (lasso, Containment::Directional, vec![2, 3, 4], 0),
+        // Voxels: x = 3 and 4, or 3 to 9, at each of four y and z.
+        for (region, containment, points, triangles, voxels) in [
+            (
+                wide(1.5, 4.5),
+                Containment::Directional,
+                vec![2, 3, 4],
+                0,
+                8,
+            ),
+            (
+                wide(4.5, 1.5),
+                Containment::Directional,
+                vec![2, 3, 4],
+                2,
+                8,
+            ),
+            (
+                wide(-1., 10.),
+                Containment::Inside,
+                (0..10).collect(),
+                2,
+                28,
+            ),
+            (wide(1.5, 4.5), Containment::Touching, vec![2, 3, 4], 2, 8),
+            (lasso, Containment::Directional, vec![2, 3, 4], 0, 8),
         ] {
             let set = select_region(&scene, &camera, size, &region, containment);
             assert_eq!(
                 rows(&set),
-                (points, triangles),
+                (points, triangles, voxels),
                 "{region:?} {containment:?}"
             );
         }
@@ -719,7 +870,7 @@ mod tests {
         let set = select_region(&cut, &camera, size, &wide(-1., 10.), Containment::Inside);
         assert_eq!(
             rows(&set),
-            ((3..10).collect(), 2),
+            ((3..10).collect(), 2, 28),
             "a section hides the rest"
         );
     }

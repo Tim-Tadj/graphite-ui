@@ -75,9 +75,10 @@ if self.tools.dispatch(&event, &mut self.cx) == Flow::Pass {
 
 `Action::amount` is in steps (wheel notches, pinch steps, drag height), so a
 zoom is `params.step.powf(amount)` whatever the device. The classifier
-decides wheel or touchpad per event: pixel deltas, touch phases and wheel
-lines in fractions of a notch, as Windows sends for a precision touchpad,
-are a touchpad. Replace it for unusual hardware.
+decides wheel or touchpad per event: pixel deltas and touch phases are a
+touchpad. On Windows and macOS wheel lines are a wheel, fractions of a notch
+too, as high-resolution wheels send; on Linux, where X11 sends a touchpad as
+lines, fractions are a touchpad. Replace it for unusual hardware.
 
 ## Tools, selection and snapping
 

@@ -63,25 +63,55 @@ pub(crate) fn render(
     renderer: &Mutex<Box<dyn Renderer>>,
     list: Arc<DrawList>,
     settings: RenderSettings,
+    region: [u32; 4],
+    cancel: &Cancel,
+) -> Option<(RgbaImage, Quality, RenderBackend)> {
+    tiled(renderer, list, settings, region, cancel, TILE)
+}
+
+/// As [`render`], in tiles at most `tile` a side. Each tile is drawn with
+/// a margin as wide as the outline and eye-dome shading reach, inside the
+/// frame, so that what they read across a tile's edge is there.
+fn tiled(
+    renderer: &Mutex<Box<dyn Renderer>>,
+    list: Arc<DrawList>,
+    settings: RenderSettings,
     [left, top, width, height]: [u32; 4],
     cancel: &Cancel,
+    tile: u32,
 ) -> Option<(RgbaImage, Quality, RenderBackend)> {
     let mut renderer = renderer.lock().unwrap_or_else(PoisonError::into_inner);
     let mut image = RgbaImage::new(width, height);
     let mut quality = Quality::default();
-    for y in (0..height).step_by(TILE as usize) {
-        for x in (0..width).step_by(TILE as usize) {
+    let scale = list.view.scale;
+    let dome = (settings.eye_dome).map_or(0, |dome| (dome.radius * scale).max(1.).ceil() as u32);
+    let margin = (settings.highlight.reach(scale) as u32 + dome).next_multiple_of(4);
+    let step = tile.saturating_sub(2 * margin).max(1);
+    let frame = [list.view.width, list.view.height];
+    for y in (0..height).step_by(step as usize) {
+        for x in (0..width).step_by(step as usize) {
+            let inner = [left + x, top + y];
+            let size = [step.min(width - x), step.min(height - y)];
+            let from = inner.map(|at| at.saturating_sub(margin));
+            let to: [u32; 2] = std::array::from_fn(|axis| {
+                let end = inner[axis] + size[axis];
+                (end + margin).min(frame[axis].max(end))
+            });
             let request = RenderRequest {
-                offset: [left + x, top + y],
-                width: TILE.min(width - x),
-                height: TILE.min(height - y),
+                offset: from,
+                width: to[0] - from[0],
+                height: to[1] - from[1],
                 ..RenderRequest::new(list.clone(), settings)
             };
             let frame = renderer.render(&request, cancel)?;
-            for (at, pixel) in frame.bgra.chunks_exact(4).enumerate() {
-                let (column, row) = (at as u32 % frame.width, at as u32 / frame.width);
-                let rgba = Rgba([pixel[2], pixel[1], pixel[0], pixel[3]]);
-                image.put_pixel(x + column, y + row, rgba);
+            let skip = [inner[0] - from[0], inner[1] - from[1]];
+            for row in 0..size[1] {
+                for column in 0..size[0] {
+                    let at = ((row + skip[1]) * frame.width + column + skip[0]) as usize * 4;
+                    let pixel = &frame.bgra[at..at + 4];
+                    let rgba = Rgba([pixel[2], pixel[1], pixel[0], pixel[3]]);
+                    image.put_pixel(x + column, y + row, rgba);
+                }
             }
             for degradation in frame.quality.0 {
                 if !quality.0.contains(&degradation) {
@@ -327,13 +357,17 @@ mod tests {
                 ramp: Ramp::Turbo,
                 range: None,
             },
-            size: 3.,
+            size: 6.,
         };
-        let scene = Scene::new().with(Layer::points(
+        let mut scene = Scene::new().with(Layer::points(
             "p",
             crate::PointCloud::from_world(&points),
             style,
         ));
+        // Selected points are outlined, which tiles must not cut.
+        let mut selection = crate::SelectionSet::new();
+        selection.insert(crate::LayerId(1), (0..400).step_by(3));
+        scene.set_selection(selection);
         let mut camera = Camera {
             projection: Projection::Orthographic,
             ..Camera::default()
@@ -348,26 +382,27 @@ mod tests {
         let list = crate::plan::rested(&scene, camera, size);
         let renderer: Mutex<Box<dyn Renderer>> =
             Mutex::new(Box::new(SoftwareRenderer::with_threads(2)));
-        let settings = RenderSettings::new([250, 250, 250], None);
+        let settings = RenderSettings::new([250, 250, 250], Some(crate::EyeDome::default()));
         let cancel = Cancel::default();
-        let (tiled, ..) = render(
-            &renderer,
-            list.clone(),
-            settings,
-            [0, 0, size.0, size.1],
-            &cancel,
-        )
-        .unwrap();
         let whole = renderer
             .lock()
             .unwrap()
             .render(&RenderRequest::new(list.clone(), settings), &cancel)
             .unwrap();
-        let same = tiled
-            .pixels()
-            .zip(whole.bgra.chunks_exact(4))
-            .all(|(a, b)| [a[0], a[1], a[2]] == [b[2], b[1], b[0]]);
-        assert!(same, "tiles agree with one frame");
+        let region = [0, 0, size.0, size.1];
+        let mut tiled = None;
+        for side in [TILE, 61] {
+            let (image, ..) =
+                super::tiled(&renderer, list.clone(), settings, region, &cancel, side).unwrap();
+            let differ = image
+                .pixels()
+                .zip(whole.bgra.chunks_exact(4))
+                .filter(|(a, b)| [a[0], a[1], a[2]] != [b[2], b[1], b[0]])
+                .count();
+            assert_eq!(differ, 0, "tiles of {side} agree with one frame");
+            tiled = Some(image);
+        }
+        let tiled = tiled.expect("tiled");
         let (part, ..) = render(&renderer, list, settings, [100, 50, 40, 30], &cancel).unwrap();
         assert_eq!(part.get_pixel(5, 5), tiled.get_pixel(105, 55));
 
