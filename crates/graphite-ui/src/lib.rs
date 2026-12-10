@@ -115,7 +115,7 @@ pub use media::{
     ThumbnailGridState, ThumbnailItem, ViewerBindings,
 };
 pub use menu::{Menu, MenuButton, MenuItem, SplitButton, context_menu};
-pub use number::{NumberField, NumberRange, Slider, number_state, slider_state};
+pub use number::{NumberField, NumberFormat, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
     ButtonOrder, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox, MessageResult,
     MessageView, Sheet, Toast, ToastLayer, ToastPlacement, ToastRecord, ToastSettings, ToolWindow,

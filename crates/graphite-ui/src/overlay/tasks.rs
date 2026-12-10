@@ -233,11 +233,65 @@ type Work = Rc<dyn Fn(&TaskProgress, &mut Window, &mut App) -> Job<SharedString>
 struct Ledger {
     tasks: Vec<TaskInfo>,
     next: u64,
+    batch: Batch,
+}
+
+/// The jobs behind the overall progress since the list was last idle. A job
+/// joining freezes the bar where it is and shares out what is left, so the
+/// bar never moves back.
+#[derive(Default)]
+struct Batch {
+    base: f32,
+    members: Vec<Member>,
+    known: bool,
+}
+
+struct Member {
+    id: TaskId,
+    from: f32,
+    at: f32,
+    done: bool,
+}
+
+impl Batch {
+    fn level(&self) -> f32 {
+        let share = |m: &Member| match m.done || m.from >= 1. {
+            true => 1.,
+            false => ((m.at - m.from) / (1. - m.from)).clamp(0., 1.),
+        };
+        let count = self.members.len().max(1) as f32;
+        self.base + (1. - self.base) * self.members.iter().map(share).sum::<f32>() / count
+    }
+
+    fn join(&mut self, id: TaskId, idle: bool, replaced: Option<TaskId>) {
+        if idle {
+            *self = Self::default();
+        } else {
+            self.base = self.level();
+            self.members.retain(|m| !m.done && Some(m.id) != replaced);
+            for member in &mut self.members {
+                member.from = member.at;
+            }
+        }
+        self.members.retain(|m| m.id != id);
+        self.members.push(Member {
+            id,
+            from: 0.,
+            at: 0.,
+            done: false,
+        });
+    }
+
+    fn member(&mut self, id: TaskId) -> Option<&mut Member> {
+        self.members.iter_mut().find(|m| m.id == id)
+    }
 }
 
 impl Ledger {
     /// A task with the same key is replaced in place; returns the replaced id.
     fn begin(&mut self, spec: &TaskSpec, retryable: bool) -> (TaskId, Option<TaskId>) {
+        let idle = self.count(TaskState::Running) == 0;
+        let replaced = self.tasks.iter().find(|t| t.key == spec.key).map(|t| t.id);
         self.next += 1;
         let id = TaskId(self.next);
         let info = TaskInfo {
@@ -251,6 +305,7 @@ impl Ledger {
             retryable,
             blocking: spec.blocking,
         };
+        self.batch.join(id, idle, replaced);
         match self.tasks.iter_mut().find(|t| t.key == spec.key) {
             Some(task) => (id, Some(std::mem::replace(task, info).id)),
             None => {
@@ -277,7 +332,19 @@ impl Ledger {
         if let Some(detail) = detail {
             task.detail = detail;
         }
+        if let Some(fraction) = progress {
+            self.batch.known = true;
+            if let Some(member) = self.batch.member(id) {
+                member.at = member.at.max(fraction);
+            }
+        }
         changed
+    }
+
+    fn leave_batch(&mut self, id: TaskId) {
+        if let Some(member) = self.batch.member(id) {
+            member.done = true;
+        }
     }
 
     /// False when the task is no longer running, such as after a cancel.
@@ -296,6 +363,7 @@ impl Ledger {
                 task.detail = error.clone();
             }
         }
+        self.leave_batch(id);
         true
     }
 
@@ -303,6 +371,7 @@ impl Ledger {
         match self.running_task(id) {
             Some(task) if task.cancellable => {
                 task.state = TaskState::Cancelled;
+                self.leave_batch(id);
                 true
             }
             _ => false,
@@ -310,6 +379,7 @@ impl Ledger {
     }
 
     fn restart(&mut self, id: TaskId) -> bool {
+        let idle = self.count(TaskState::Running) == 0;
         let task = self.tasks.iter_mut().find(|t| t.id == id);
         match task {
             Some(task)
@@ -318,6 +388,7 @@ impl Ledger {
             {
                 (task.state, task.progress) = (TaskState::Running, None);
                 task.detail = SharedString::default();
+                self.batch.join(id, idle, None);
                 true
             }
             _ => false,
@@ -336,15 +407,10 @@ impl Ledger {
         self.tasks.iter().filter(|t| t.state == state).count()
     }
 
-    /// The mean of the running jobs that know their progress.
+    /// The progress of the jobs run since the list was last idle, finished
+    /// ones counted as whole; `None` while idle or none has reported a fraction.
     fn overall(&self) -> Option<f32> {
-        let known: Vec<f32> = self
-            .tasks
-            .iter()
-            .filter(|t| t.state == TaskState::Running)
-            .filter_map(|t| t.progress)
-            .collect();
-        (!known.is_empty()).then(|| known.iter().sum::<f32>() / known.len() as f32)
+        (self.batch.known && self.count(TaskState::Running) > 0).then(|| self.batch.level())
     }
 }
 
@@ -423,7 +489,8 @@ impl TaskCentre {
     pub fn failed(&self) -> usize {
         self.ledger.count(TaskState::Failed)
     }
-    /// The mean progress of the running jobs that report it.
+    /// The progress of the jobs started since the list was last idle; a job
+    /// starting never moves it back.
     pub fn progress(&self) -> Option<f32> {
         self.ledger.overall()
     }
@@ -665,7 +732,9 @@ impl Render for TaskLayer {
         if !self.centre.read(cx).blocks(window.window_handle()) {
             return div().into_any_element();
         }
-        // GPUI has no wait cursor; the "not allowed" one says input is held.
+        // GPUI has no wait or progress cursor on any platform. "Not allowed"
+        // is the nearest: it asks for a pause, where an arrow says nothing and
+        // the copy, link and menu cursors promise an action.
         canvas(
             |_, _, _| (),
             |_, _, window, _| window.set_window_cursor_style(CursorStyle::OperationNotAllowed),
@@ -938,36 +1007,46 @@ mod tests {
     }
 
     #[test]
-    fn overall_progress_averages_the_running_jobs_that_report_it() {
-        // (progress per job, settle the first?, expected running, expected overall)
-        type Case = (&'static [Option<f32>], bool, usize, Option<f32>);
-        let cases: [Case; 5] = [
-            (&[], false, 0, None),
-            (&[None, None], false, 2, None),
-            (&[Some(0.2), Some(0.6)], false, 2, Some(0.4)),
-            (&[Some(0.5), None], false, 2, Some(0.5)),
-            (&[Some(1.5), Some(0.5)], true, 1, Some(0.5)),
+    fn overall_progress_never_moves_back_when_a_job_starts() {
+        enum Step {
+            Start(&'static str),
+            Report(&'static str, Option<f32>),
+            Settle(&'static str),
+            Cancel(&'static str),
+        }
+        use Step::*;
+        // Each step and the overall progress after it.
+        let script = [
+            (Start("a"), None),
+            (Report("a", None), None),
+            (Report("a", Some(0.5)), Some(0.5)),
+            (Report("a", Some(0.3)), Some(0.5)),
+            (Start("b"), Some(0.5)),
+            (Report("b", Some(0.5)), Some(0.625)),
+            (Report("a", Some(1.)), Some(0.875)),
+            (Settle("a"), Some(0.875)),
+            (Start("c"), Some(0.875)),
+            (Cancel("c"), Some(0.9375)),
+            (Settle("b"), None),
+            (Start("a"), None),
+            (Report("a", Some(0.2)), Some(0.2)),
+            (Start("a"), Some(0.2)),
+            (Report("a", Some(1.5)), Some(1.)),
         ];
-        for (at, (progress, settle_first, running, overall)) in cases.into_iter().enumerate() {
-            let mut ledger = Ledger::default();
-            let ids: Vec<TaskId> = ["a", "b"]
-                .iter()
-                .zip(progress)
-                .map(|(key, fraction)| {
-                    let (id, _) = ledger.begin(&spec(key), false);
-                    ledger.report(id, *fraction, None);
-                    id
-                })
-                .collect();
-            if settle_first {
-                ledger.settle(ids[0], &Ok("".into()));
+        let mut ledger = Ledger::default();
+        let id = |ledger: &Ledger, key| ledger.tasks.iter().find(|t| t.key == key).unwrap().id;
+        for (at, (step, expected)) in script.into_iter().enumerate() {
+            match step {
+                Start(key) => _ = ledger.begin(&spec(key), false),
+                Report(key, fraction) => _ = ledger.report(id(&ledger, key), fraction, None),
+                Settle(key) => _ = ledger.settle(id(&ledger, key), &Ok("".into())),
+                Cancel(key) => _ = ledger.cancel(id(&ledger, key)),
             }
-            assert_eq!(ledger.count(TaskState::Running), running, "case {at}");
             let got = ledger.overall();
             assert!(
-                got.zip(overall).is_none_or(|(a, b)| (a - b).abs() < 1e-6)
-                    && got.is_some() == overall.is_some(),
-                "case {at}: {got:?} vs {overall:?}"
+                got.zip(expected).is_none_or(|(a, b)| (a - b).abs() < 1e-6)
+                    && got.is_some() == expected.is_some(),
+                "step {at}: {got:?} vs {expected:?}"
             );
         }
     }

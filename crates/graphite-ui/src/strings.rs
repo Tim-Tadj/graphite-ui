@@ -68,6 +68,8 @@ texts! {
     NumberBetween, "number.between", "Enter a number from {min} to {max}.";
     NumberAtLeast, "number.at_least", "Enter {min} or more.";
     NumberAtMost, "number.at_most", "Enter {max} or less.";
+    DecimalSeparator, "number.decimal", ".";
+    GroupSeparator, "number.group", ",";
     HotkeyPrompt, "hotkey.prompt", "Press a shortcut";
     HotkeyNone, "hotkey.none", "None";
     HotkeyAdd, "hotkey.add", "Add a shortcut";
@@ -254,13 +256,18 @@ pub fn reset() {
 impl Text {
     /// The text for Kit's current locale.
     pub fn get(self) -> SharedString {
-        let locale = gpui_kit::component::locale();
+        self.overridden(&gpui_kit::component::locale())
+            .unwrap_or_else(|| self.english().into())
+    }
+
+    /// The override [`Self::get`] would use for `locale`, if any.
+    pub fn overridden(self, locale: &str) -> Option<SharedString> {
         let language = locale.split(['-', '_']).next().unwrap_or("");
         let table = TABLE.read().unwrap_or_else(|e| e.into_inner());
-        [&*locale, language, ""]
+        [locale, language, ""]
             .into_iter()
             .find_map(|scope| table.get(&(scope.to_owned(), self.key())))
-            .map_or_else(|| self.english().into(), |text| text.clone().into())
+            .map(|text| text.clone().into())
     }
 
     /// [`Self::get`] with each `{name}` replaced by its value.

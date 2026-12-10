@@ -37,7 +37,7 @@ Example: [`gallery/inputs.rs`](../../crates/graphite-ui/src/gallery/inputs.rs).
 
 | Component | For | Module |
 | --- | --- | --- |
-| `NumberField`, `number_state`, `NumberRange` | A number with step buttons, a unit and a range it clamps to. | [`number.rs`](../../crates/graphite-ui/src/number.rs) |
+| `NumberField`, `number_state`, `NumberRange`, `NumberFormat` | A number with step buttons, a unit and a range it clamps to, written with the locale's decimal and group separators. | [`number.rs`](../../crates/graphite-ui/src/number.rs) |
 | `Slider`, `slider_state` | A value dragged within a range, with an optional readout; Kit's `SliderState` emits `SliderEvent` with a `SliderValue`. | [`number.rs`](../../crates/graphite-ui/src/number.rs) |
 | `RadioGroup` | Exclusive options in a column or a wrapping row. | [`choice.rs`](../../crates/graphite-ui/src/choice.rs) |
 | `combobox`, `combobox_state` | A select that filters as the user types; state is a `ComboboxModel`, changes are `ComboboxChange`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |

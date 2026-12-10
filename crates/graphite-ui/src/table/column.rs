@@ -161,11 +161,8 @@ impl Column {
     /// The value `text` commits as, or why it is rejected.
     pub(crate) fn parse(&self, text: &str) -> Result<CellValue, SharedString> {
         let value = match self.editor {
-            Editor::Number => text
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|number| number.is_finite())
+            Editor::Number => crate::NumberFormat::current()
+                .parse(text)
                 .map(CellValue::Number)
                 .ok_or_else(|| Text::EnterNumber.get())?,
             _ => CellValue::Text(text.to_owned().into()),

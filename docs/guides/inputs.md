@@ -64,7 +64,8 @@ FormRow::new("Name").hint("Letters and digits").child(text_field(&self.name))
   (`text_area_state(placeholder, rows, ..)`) fill the width of their container.
 - `number_state("0.02", range, window, cx)` with `NumberRange::new(0., 2.11, 0.01)`, drawn as
   `NumberField::new(&state, range, "Lineweight").unit("mm")`: it steps with arrows, wheel and
-  buttons and clamps on blur. `NumberRange::parse` validates text you receive.
+  buttons and clamps on blur. `NumberRange::parse` validates text you receive. Text follows
+  Kit's locale through `NumberFormat` (`1,5` in German); override separators with `strings::set`.
 - `Slider::new(&slider_state(min, max, step, value, cx), "Opacity")`; subscribe to
   `SliderEvent`. `.readout(|v| format!("{v:.2}"))` shows the value.
 - `date_state(Some("2026-12-02"), window, cx)` and `date_field(&state, "No date", width)`;
