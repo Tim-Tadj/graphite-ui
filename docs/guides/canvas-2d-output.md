@@ -1,13 +1,14 @@
 # Rulers, controls and export on the 2D canvas
 
-Around a canvas sit rulers and on it a zoom control and a scale bar; out of
-it come images and SVG. None shows unless added. Catalogue:
+Around a canvas sit rulers and on it a minimap, a zoom control and a scale
+bar; out of it come images and SVG. None shows unless added. Catalogue:
 [2D canvas](../components/canvas-2d.md).
 
 | Need | Use |
 | --- | --- |
 | Axes along the edges, a plot's axes | `CanvasRuler` per axis |
-| Zoom buttons, a scale bar | `CanvasOptions::zoom_control`, `scale_bar` |
+| An overview to pan and zoom from | `Minimap` |
+| Zoom buttons, a scale bar, statistics, a quality badge | `CanvasOptions::zoom_control`, `scale_bar`, `stats`, `backend_badge` |
 | A PNG of any size | `CanvasView::snapshot` |
 | Vector output with text as text | `export_svg` |
 
@@ -31,15 +32,36 @@ cx.subscribe(&x, |this, _, event: &RulerEvent, cx| {
 
 The wheel over a ruler zooms about the pointer: that axis alone where the
 preset zooms the axes apart, as `presets::plot()` does, else both. Dragging
-along a ruler pans its axis; dragging from it into the canvas reports
-`RulerEvent::GuideRequested` on release. Without a canvas, `Ruler` draws
-ticks the caller places.
+along a ruler pans its axis; dragging from it into the canvas shows a guide
+line there and reports `RulerEvent::GuideRequested` on release
+(`CanvasView::preview_guide` shows one from your own control). Labels that
+would touch each other or the unit are left out. Without a canvas, `Ruler`
+draws ticks the caller places.
 
-## Zoom control and scale bar
+A pointer move repaints the canvas only while something shows the pointer:
+each ruler holds a `PointerWatch`, and `watch_pointer` gives one to your own
+readout.
+
+## Minimap
+
+`Minimap` shows every visible layer's extent, turned with the view, and
+outlines the view. Dragging pans the canvas, a press outside the outline
+centres it there and the wheel zooms. It fills its parent; the canvas plans
+it as a second view whose tiles share its cache, without labels.
+
+```rust
+let map = cx.new(|cx| Minimap::new(&canvas, cx));
+CanvasPane::new(&canvas).child(div().absolute().right_2().bottom_2().w_48().h_32().child(map))
+```
+
+## Zoom control, scale bar, statistics and badge
 
 `CanvasOptions::zoom_control(true)` puts zoom out, in and fit, with the zoom,
 at the top right; they run the canvas's commands. `scale_bar("m")` shows a
-round length in world units along x at the bottom left.
+round length in world units along x at the bottom left. `stats(true)` shows
+`ViewInfo::stats` bottom right and `backend_badge` (on by default) a warning
+top left while the picture is lastingly reduced, such as drawn on the CPU:
+the view core's `StatsOverlay` and `QualityBadge`, usable over any view.
 
 ## Snapshots
 

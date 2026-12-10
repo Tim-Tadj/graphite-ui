@@ -111,6 +111,11 @@ impl TileKey {
             revision,
         }
     }
+    /// Whether it is a tile of `grid`.
+    pub(crate) fn on(&self, grid: &TileGrid) -> bool {
+        let other = Self::new(self.set, grid, self.at, self.revision);
+        self.place() == other.place()
+    }
     /// The key without its revision: where on the grid it is.
     pub(crate) fn place(&self) -> (u32, [u64; 4], IVec2) {
         (

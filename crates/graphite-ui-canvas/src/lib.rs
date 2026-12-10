@@ -14,6 +14,7 @@ mod grid;
 mod ink;
 mod item;
 mod layer;
+mod minimap;
 mod native;
 mod paint;
 mod plan;
@@ -51,6 +52,7 @@ pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
     LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement,
 };
+pub use minimap::Minimap;
 pub use paint::{
     Align, Baseline, Blend, Cap, Dash, Fill, Join, Length, Marker, Paint, Path, Shadow, ShapeStyle,
     Stops, Stroke, TextStyle, Token,
@@ -70,7 +72,7 @@ pub use svg::CanvasSvg;
 pub use text::{FontBytes, ShapedText, SystemText, TextEngine};
 pub use tiles::TileKey;
 pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};
-pub use view::{CanvasOptions, CanvasPane, CanvasView};
+pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};
 
 pub use glam;
 

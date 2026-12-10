@@ -168,8 +168,8 @@ pub(crate) struct Plan {
     pub to_screen: DAffine2,
     /// The view's rotation on screen.
     pub turn: f64,
-    /// The view turns or its aspect changes: tile sets are shown from a
-    /// preview of the whole view until it rests.
+    /// The view turns, its aspect changes or it zooms live: tile sets are
+    /// shown from a raster of the whole view until it rests.
     pub preview: bool,
     pub bands: Vec<Band>,
     pub labels: Vec<PlacedLabel>,
@@ -185,9 +185,12 @@ pub(crate) struct PlanInput<'a> {
     pub tile_size: u32,
     pub revisions: &'a Revisions,
     pub lod: &'a LodPolicy,
-    /// Below this view scale, labels are hidden.
+    /// Below this view scale, labels are hidden; at infinity none are gathered.
     pub label_min_scale: f64,
     pub pointer: Option<DVec2>,
+    /// A change of scale is shown from whole-view rasters drawn each frame,
+    /// as a rasteriser that keeps up allows, rather than from stretched tiles.
+    pub live: bool,
     /// Items lifted out of their layers, sorted per layer.
     pub hidden: &'a HashMap<LayerId, Vec<ItemId>>,
 }
@@ -201,8 +204,9 @@ impl PlanInput<'_> {
 /// Plans a frame: tiles wanted per tile set, native drawings and labels. Pure.
 pub(crate) fn plan(input: &PlanInput) -> Plan {
     let frame = &input.frame;
-    let preview =
+    let turned =
         input.raster.rotation != frame.view.rotation || input.raster.aspect != frame.view.aspect;
+    let preview = turned || (input.live && input.raster.scale != frame.view.scale);
     let view = if preview {
         frame.view
     } else {
@@ -264,7 +268,8 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
             .iter()
             .map(|at| TileKey::new(set, &grid, *at, input.revisions.of(&grid.tile_bounds(*at))))
             .collect();
-        for &layer in &layers {
+        let labelled = input.label_min_scale < f64::INFINITY;
+        for &layer in layers.iter().filter(|_| labelled) {
             let mut sink = DrawSink::default();
             let query = DrawQuery {
                 region: visible,
@@ -303,7 +308,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     }
     stats.labels_drawn = labels.len();
     stats.bands = bands.len();
-    if preview {
+    if turned {
         quality.push("tiles", Degraded::Reduced, Cause::Other("preview".into()));
     }
     stats.tiles_wanted = bands
@@ -564,6 +569,62 @@ mod tests {
             let (placed, count) = place_labels(candidates, max, frame);
             let texts: Vec<&str> = placed.iter().map(|p| p.text.as_ref()).collect();
             assert_eq!((texts, count), (kept, culled), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_zoom_is_previewed_only_when_live_or_turned() {
+        use crate::item::{ItemId, Rect};
+        use crate::layer::{ItemLayer, LayerProps};
+        use crate::paint::ShapeStyle;
+        let mut layer = ItemLayer::new();
+        let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(40.));
+        layer.insert(
+            ItemId(1),
+            Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+        );
+        let layers = [LayerEntry {
+            id: LayerId(0),
+            props: LayerProps::new("items"),
+            layer: Box::new(layer),
+        }];
+        let view = View2d::default();
+        let (revisions, lod, hidden) = (Revisions::default(), LodPolicy::default(), HashMap::new());
+        // (raster scale, raster rotation, live, then whether tile sets are previewed)
+        for (scale, rotation, live, preview) in [
+            (1., 0., true, false),
+            (1.5, 0., false, false),
+            (1.5, 0., true, true),
+            (1., 0.3, false, true),
+        ] {
+            let made = plan(&PlanInput {
+                layers: &layers,
+                frame: Frame {
+                    view,
+                    size: DVec2::new(200., 100.),
+                    pixel: 1.,
+                },
+                raster: RasterPose {
+                    scale,
+                    rotation,
+                    aspect: 1.,
+                },
+                tile_size: 256,
+                revisions: &revisions,
+                lod: &lod,
+                label_min_scale: 0.,
+                pointer: None,
+                live,
+                hidden: &hidden,
+            });
+            assert_eq!(made.preview, preview, "{scale} {rotation} {live}");
+            assert_eq!(made.stats.tiles_wanted == 0, preview);
+            let reduced = made.quality.0.iter().any(|d| d.layer == "tiles");
+            assert_eq!(
+                reduced,
+                rotation != 0.,
+                "only a turn draws at reduced quality"
+            );
         }
     }
 }

@@ -104,6 +104,7 @@ fn run(pixel_labels: bool) {
             lod: &lod,
             label_min_scale: 0.,
             pointer: None,
+            live: false,
             hidden: &Default::default(),
         });
         (ms(start), made)
@@ -404,4 +405,233 @@ fn ten_million_samples() {
         "{N} samples: pyramid built in {build:.0} ms; a 1920 px view drawn in {overview:.2} ms over all, \
          {close:.2} ms over 20 000; 10 000 appended in {append:.2} ms"
     );
+}
+
+/// What a pointer move costs at 100 000 items: a whole canvas repaint
+/// while a ruler watches the pointer, nothing otherwise.
+#[gpui::test]
+#[ignore = "a benchmark: run explicitly"]
+fn pointer_moves(cx: &mut gpui::TestAppContext) {
+    use crate::view::CanvasView;
+    use graphite_ui_view::{Modifiers, ViewInput};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    cx.update(graphite_ui::init);
+    const N: usize = 100_000;
+    let side = (N as f64).sqrt() as usize;
+    let layer = ItemLayer::from_items((0..N).map(|i| {
+        let at = DVec2::new((i % side) as f64 * 100., (i / side) as f64 * 50.);
+        (
+            ItemId(i as u64),
+            Arc::new(Node(i, true)) as Arc<dyn Item>,
+            Placement::at(at),
+        )
+    }));
+    let view = View2d {
+        center: DVec2::new(5000., 2500.),
+        scale: 1.,
+        ..View2d::default()
+    };
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_view(view)
+            .with_rasterizer(Arc::new(VelloCpu::default()))
+            .with_layer(LayerProps::new("nodes"), layer)
+    });
+    for _ in 0..6 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    let notified = Rc::new(Cell::new(0));
+    let count = notified.clone();
+    cx.update(|_, cx| {
+        cx.observe(&canvas, move |_, _| count.set(count.get() + 1))
+            .detach()
+    });
+    const MOVES: usize = 50;
+    for watched in [false, true] {
+        let _watch = watched.then(|| canvas.read_with(cx, |c, _| c.watch_pointer()));
+        notified.set(0);
+        let mut total = 0.;
+        for i in 0..MOVES {
+            let position = DVec2::new(300. + i as f64 * 3., 200. + (i % 7) as f64);
+            canvas.update(cx, |c, cx| {
+                c.input(
+                    ViewInput::Move {
+                        position,
+                        modifiers: Modifiers::default(),
+                    },
+                    cx,
+                )
+            });
+            let start = Instant::now();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            total += ms(start);
+        }
+        let stats = canvas.read_with(cx, |c, _| c.stats());
+        println!(
+            "pointer moves, watched {watched}: {} of {MOVES} repaint; a repaint takes {:.2} ms ({} labels, {} tiles)",
+            notified.get(),
+            total / MOVES as f64,
+            stats.labels_drawn,
+            stats.tiles_drawn,
+        );
+    }
+}
+
+/// P6.7: a million item layer panned from cached tiles (the UI thread's
+/// frame: input, plan and scene), and 100 000 items zoomed live, each
+/// frame a whole-view raster through `VelloGpu`, in full and deferred to
+/// what a 16 ms frame affords.
+#[gpui::test]
+#[ignore = "a benchmark: run explicitly"]
+fn phase_six_targets(cx: &mut gpui::TestAppContext) {
+    use crate::view::{CanvasView, defer_smallest, view_transform};
+    use graphite_ui_view::{Modifiers, ViewInput};
+
+    cx.update(graphite_ui::init);
+    let grid = |n: usize| {
+        let side = (n as f64).sqrt() as usize;
+        ItemLayer::from_items((0..n).map(move |i| {
+            let at = DVec2::new((i % side) as f64 * 100., (i / side) as f64 * 50.);
+            let node = Arc::new(Node(i, false)) as Arc<dyn Item>;
+            (ItemId(i as u64), node, Placement::at(at))
+        }))
+    };
+    let view = View2d {
+        center: DVec2::new(50_000., 25_000.),
+        scale: 0.5,
+        ..View2d::default()
+    };
+    let layer = grid(1_000_000);
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_view(view)
+            .with_rasterizer(Arc::new(VelloCpu::default()))
+            .with_layer(LayerProps::new("nodes"), layer)
+    });
+    for _ in 0..8 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    let modifiers = Modifiers::default();
+    let mut frames = Vec::new();
+    for i in 0..60 {
+        let start = Instant::now();
+        canvas.update(cx, |c, cx| {
+            let mut next = *c.view();
+            next.pan(DVec2::new(if i < 30 { 4. } else { -4. }, 0.));
+            c.set_view(next, cx);
+            let position = DVec2::new(400., 300.);
+            c.input(
+                ViewInput::Move {
+                    position,
+                    modifiers,
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        frames.push(ms(start));
+    }
+    let mean = frames.iter().sum::<f64>() / frames.len() as f64;
+    let worst = frames.iter().copied().fold(0., f64::max);
+    println!(
+        "1 000 000 items panned from tiles: {mean:.2} ms a frame on the UI thread, worst {worst:.2} ms"
+    );
+
+    let layer = grid(N_ZOOM);
+    let size = DVec2::new(1920., 1080.);
+    let mut overview = View2d::default();
+    let bounds = layer.bounds();
+    overview.fit([bounds.min, bounds.max], size, &Default::default());
+    let lod = LodPolicy::default();
+    let jobs: Vec<RasterJob> = [1., 2., 4.]
+        .iter()
+        .map(|zoom| {
+            let view = View2d {
+                scale: overview.scale * zoom,
+                ..overview
+            };
+            let frame = Frame {
+                view,
+                size,
+                pixel: 1.,
+            };
+            let mut sink = DrawSink::default();
+            layer.draw(
+                &DrawQuery {
+                    region: frame.visible(),
+                    pixels_per_unit: view.scale,
+                    lod: &lod,
+                    texts_only: false,
+                    max_texts: usize::MAX,
+                    hidden: &[],
+                },
+                &mut sink,
+            );
+            RasterJob {
+                width: size.x as u32,
+                height: size.y as u32,
+                to_pixels: view_transform(&view, size),
+                pixel: 1.,
+                turn: 0.,
+                layers: vec![RasterLayer {
+                    opacity: 1.,
+                    drawings: sink.drawings,
+                }],
+                palette: graphite_ui::theme::palette(),
+                family: graphite_ui::theme::ui_family(),
+                native_text: true,
+                legibility: 4.,
+                min_dash: 1.,
+            }
+        })
+        .collect();
+    println!(
+        "{N_ZOOM} items zoomed live: {}",
+        live_zoom(jobs, defer_smallest)
+    );
+}
+
+const N_ZOOM: usize = 100_000;
+
+/// Whole-view rasters through `VelloGpu` at each zoom, then deferred to a
+/// tenth of the items, as a pacer short of time would.
+fn live_zoom(
+    jobs: Vec<RasterJob>,
+    defer: fn(&mut [RasterLayer], usize, &DAffine2) -> usize,
+) -> String {
+    #[cfg(feature = "raster-gpu")]
+    {
+        use graphite_ui_view::{GpuPreference, RenderBackend};
+        let gpu = crate::gpu::VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
+        if let backend @ RenderBackend::Cpu(_) = gpu.open() {
+            return format!("skipped ({backend})");
+        }
+        gpu.rasterize(&jobs[0], &Cancel::default());
+        let mut parts = Vec::new();
+        for mut job in jobs {
+            let items: usize = job.layers.iter().map(|l| l.drawings.len()).sum();
+            let start = Instant::now();
+            gpu.rasterize(&job, &Cancel::default());
+            let full = ms(start);
+            let to_pixels = job.to_pixels;
+            defer(&mut job.layers, items / 10, &to_pixels);
+            let start = Instant::now();
+            gpu.rasterize(&job, &Cancel::default());
+            parts.push(format!(
+                "{items} drawn {full:.1} ms ({:.0} fps), a tenth {:.1} ms",
+                1e3 / full,
+                ms(start)
+            ));
+        }
+        parts.join("; ")
+    }
+    #[cfg(not(feature = "raster-gpu"))]
+    {
+        let _ = (jobs, defer);
+        "off (no raster-gpu feature)".into()
+    }
 }

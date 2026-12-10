@@ -4,7 +4,8 @@
 //! prints plan, raster and paint times once the tiles are drawn,
 //! `GRAPHITE_CANVAS_GESTURE=select` (or `box`, `move`, `reshape`, `snap`,
 //! `edit`) zooms in and stages that gesture mid-way, for captures,
-//! `GRAPHITE_CANVAS_RULERS=1` adds rulers, a zoom control and a scale bar,
+//! `GRAPHITE_CANVAS_RULERS=1` adds rulers, a zoom control, a scale bar and
+//! a minimap,
 //! `GRAPHITE_UI_DARK=1` starts dark, `GRAPHITE_UI_SIZE=1280x800` sizes the
 //! window and `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -17,8 +18,8 @@ use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
     Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasRuler, CanvasView, EditKind,
     Ellipse, GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId,
-    LayerProps, Length, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke, TextStyle,
-    Token, WorldRect, commands,
+    LayerProps, Length, Minimap, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke,
+    TextStyle, Token, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, SelectOp, View2d, ViewInput};
 use std::sync::Arc;
@@ -88,6 +89,7 @@ fn scene(count: usize) -> (ItemLayer, ItemLayer) {
 struct Demo {
     canvas: Entity<CanvasView>,
     rulers: Option<[Entity<CanvasRuler>; 2]>,
+    minimap: Option<Entity<Minimap>>,
 }
 
 impl Demo {
@@ -125,6 +127,13 @@ impl Demo {
                 canvas = canvas.with_view(View2d {
                     center: DVec2::new(300., 165.),
                     scale: 1.4,
+                    ..View2d::default()
+                });
+            } else if ruled {
+                // Part of the scene, so the minimap has a view to outline.
+                canvas = canvas.with_view(View2d {
+                    center: DVec2::new(1100., 800.),
+                    scale: 0.6,
                     ..View2d::default()
                 });
             } else if let Some(rotation) = env::<f64>("GRAPHITE_CANVAS_ROTATE") {
@@ -165,7 +174,12 @@ impl Demo {
             [RulerAxis::X, RulerAxis::Y]
                 .map(|axis| cx.new(|cx| CanvasRuler::new(&canvas, axis, cx).unit("mm")))
         });
-        Self { canvas, rulers }
+        let minimap = ruled.then(|| cx.new(|cx| Minimap::new(&canvas, cx)));
+        Self {
+            canvas,
+            rulers,
+            minimap,
+        }
     }
 }
 
@@ -306,12 +320,22 @@ impl Render for Demo {
             .left(px(theme::metrics().s8))
             .flex_none()
             .child(graphite_ui::text::small("0, 0"));
-        let pane = CanvasPane::new(&self.canvas).anchor(DVec2::new(2., 2.), note);
+        let m = theme::metrics();
+        let pane = CanvasPane::new(&self.canvas)
+            .anchor(DVec2::new(2., 2.), note)
+            .children(self.minimap.clone().map(|map| {
+                div()
+                    .absolute()
+                    .right(px(m.s8))
+                    .bottom(px(48.))
+                    .w(px(200.))
+                    .h(px(130.))
+                    .child(map)
+            }));
         let root = div().size_full().bg(palette().background);
         let Some([x, y]) = self.rulers.clone() else {
             return root.child(pane);
         };
-        let m = theme::metrics();
         let corner = div().flex_none().w(px(m.ruler_wide)).h(px(m.ruler));
         root.flex()
             .flex_col()

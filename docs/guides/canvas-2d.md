@@ -79,7 +79,7 @@ legibility size it becomes a bar, and under a pixel it is left out.
 Selecting, dragging, handles, snapping, commands, undo and editing text in
 place: [editing on the 2D canvas](canvas-2d-editing.md). Map tiles, images,
 plots and ink: [streamed, plotted and live content](canvas-2d-content.md).
-Rulers, zoom control, scale bar, snapshots and SVG:
+Rulers, minimap, zoom control, scale bar, statistics, snapshots and SVG:
 [rulers, controls and export](canvas-2d-output.md).
 
 `fit`, `fit_items`, `fit_rect` and `zoom_to` ease the view, or jump under
@@ -91,11 +91,13 @@ reduced motion, as a map's glide stops; `set_view` jumps. For plots,
 Tiles are rasterised by `VelloGpu` on the device the 3D viewport shares,
 and by `VelloCpu` where there is no compute-capable adapter or the device is
 lost: a warning badge, `CanvasEvent::BackendChanged` and `quality()` say so.
-`GRAPHITE_CANVAS_RASTERIZER=cpu` or `gpu` forces one; `with_rasterizer`
-installs any. Tiles are 512 device pixels by default, keyed by scale, rotation and the
+`CanvasOptions::rasterizer` or `GRAPHITE_CANVAS_RASTERIZER=cpu` or `gpu`
+forces one; `with_rasterizer` installs any. Tiles are 512 device pixels by default, keyed by scale, rotation and the
 revision of the newest change that touched them. A pan reuses them; while
-zooming or turning, stretched tiles or a whole-view preview show until the
-view rests. Native layers' angled text and rotated clips become cached
+turning, a whole-view preview shows until the view rests. While zooming,
+tiles stretch, unless the GPU keeps up: then the whole view is drawn again
+each frame, leaving out the smallest items when a frame cannot fit them all
+(reported as deferred in `quality()`). Native layers' angled text and rotated clips become cached
 sprites. Tiles load through `SourceCache` under a memory budget. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
 and pending, plan, raster and paint times), `CanvasOptions::stats` shows them
 over the canvas, and `ViewInfo::quality` reports anything reduced or pending.

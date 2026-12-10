@@ -10,37 +10,35 @@ use crate::layer::{
     CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx,
 };
 use crate::native::{self, Batch, Painting};
-use crate::paint::{Paint, Token};
+use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels};
+use crate::ruler::RulerAxis;
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 use crate::text_edit::editor_box;
 use crate::tiles::{Revisions, TileGrid, TileKey};
 use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool, box_overlay};
 use glam::{DAffine2, DVec2, IVec2};
 use graphite_ui::Selection;
-use graphite_ui::gpui_kit::StatefulInteractiveElement as _;
 use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
-use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
     DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
     RenderImage, RenderOnce, ScrollEvent, SharedString, Styled, Subscription, Task, TextRun,
-    ViewElement, Window, canvas, div, point, px, size,
+    ViewElement, Window, canvas, div, fill as gpui_fill, point, px, size,
 };
 use graphite_ui::strings::Text;
-use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, Palette, palette};
-use graphite_ui::{Badge, Tone};
 use graphite_ui::{CommandState, Commands, Edit, RunCommand, UndoStack};
 use graphite_ui_view::{
     Action, CachePolicy, CameraController, Cancel, CancelStep, Clock, DefaultClassifier,
     DeviceClassifier, Flow, FrameHook, Inertia, InputPreset, InputRouter, Job, Load, LodPolicy,
-    PanZoom2d, Phase, Quality, RenderBackend, ScaleBar, SelectGesture, SelectOp, SnapProvider,
-    SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition, View2d, ViewInfo,
-    ViewInput, ZoomControl, actions, easing, run_hooks,
+    Pacer, PacerOptions, PanZoom2d, Phase, Quality, QualityBadge, RenderBackend, ScaleBar,
+    SelectGesture, SelectOp, SnapProvider, SnapshotOptions, SourceCache, StatsOverlay, Tool,
+    ToolEvent, ToolStack, Transition, View2d, ViewInfo, ViewInput, ZoomControl, actions, easing,
+    run_hooks,
 };
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +54,11 @@ const TILE_OVERHANG: f64 = 64.;
 const STRETCH_LIMIT: f64 = 2.;
 /// Device pixels of the whole-view preview drawn while the view turns.
 const PREVIEW_PIXELS: f64 = (1 << 20) as f64;
+/// What one live raster of the whole view may take, for 60 frames a second.
+const FRAME_MS: f64 = 16.;
+/// A live zoom may defer at most this share of the view's items; beyond
+/// it, tiles are stretched instead.
+const MOST_DEFERRED: f64 = 0.75;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -71,7 +74,8 @@ pub struct CanvasOptions {
     pub rest_ms: f64,
     pub background: Paint,
     pub stats: bool,
-    /// A warning badge while tiles are rasterised on the CPU.
+    /// A warning badge while the picture is lastingly reduced, such as
+    /// while tiles are rasterised on the CPU.
     pub backend_badge: bool,
     /// Zoom out, in and fit buttons with the zoom, top right.
     pub zoom_control: bool,
@@ -80,6 +84,11 @@ pub struct CanvasOptions {
     /// Moves, handle drags and resizes change layers that take
     /// transactions; off, they are only reported for the application to make.
     pub apply_edits: bool,
+    /// `VelloGpu` where a hardware adapter allows (`Auto`, which the
+    /// environment's `GRAPHITE_CANVAS_RASTERIZER` may override), or either
+    /// rasteriser forced.
+    #[cfg(feature = "raster-gpu")]
+    pub rasterizer: graphite_ui_view::GpuPreference,
 }
 
 impl Default for CanvasOptions {
@@ -103,6 +112,8 @@ impl Default for CanvasOptions {
             zoom_control: false,
             scale_bar: None,
             apply_edits: true,
+            #[cfg(feature = "raster-gpu")]
+            rasterizer: graphite_ui_view::GpuPreference::Auto,
         }
     }
 }
@@ -137,6 +148,18 @@ impl CanvasOptions {
         self.apply_edits = apply;
         self
     }
+    #[cfg(feature = "raster-gpu")]
+    pub fn rasterizer(mut self, preference: graphite_ui_view::GpuPreference) -> Self {
+        self.rasterizer = preference;
+        self
+    }
+}
+
+/// Keeps a canvas repainting as the pointer moves; see
+/// [`CanvasView::watch_pointer`].
+#[derive(Clone)]
+pub struct PointerWatch {
+    _held: Rc<()>,
 }
 
 /// One applied change to a layer and its inverse, as history keeps it.
@@ -150,6 +173,14 @@ struct Preview {
     view: View2d,
     size: DVec2,
     image: Option<Arc<RenderImage>>,
+}
+
+/// A second planned view of the same layers, sharing the tile cache: the
+/// whole extent at a minimap's size.
+struct Overview {
+    size: DVec2,
+    view: View2d,
+    plan: Option<Plan>,
 }
 
 /// A native drawing GPUI cannot draw, rasterised for one placement.
@@ -211,7 +242,18 @@ pub struct CanvasView {
     box_start: Option<DVec2>,
     quality: Quality,
     raster_times: (f64, usize),
+    /// Learns how many items a whole-view raster draws per millisecond.
+    pacer: Pacer,
+    /// Items in view at the last whole-view raster, and how many of them
+    /// it left out to fit the frame.
+    view_items: (usize, usize),
     pointer: Option<DVec2>,
+    /// Shared with each [`PointerWatch`]; pointer moves repaint only while one is held.
+    pointer_watch: Rc<()>,
+    /// A guide being dragged off a ruler: across that ruler's axis, through a world point.
+    guide: Option<(RulerAxis, DVec2)>,
+    /// Planned while a [`Minimap`](crate::Minimap) shows the canvas.
+    overview: Option<Overview>,
     /// The canvas's top left in the window when last painted.
     window_origin: DVec2,
     /// Buttons held down over the canvas, whoever handled the press.
@@ -306,7 +348,12 @@ impl CanvasView {
             box_start: None,
             quality: Quality::default(),
             raster_times: (0., 0),
+            pacer: Pacer::new(cautious_pacer()),
+            view_items: (0, 0),
             pointer: None,
+            pointer_watch: Rc::new(()),
+            guide: None,
+            overview: None,
             window_origin: DVec2::ZERO,
             pressed: 0,
             editor: None,
@@ -325,7 +372,8 @@ impl CanvasView {
     }
     pub fn with_options(mut self, options: CanvasOptions) -> Self {
         self.tiles.set_policy(options.cache);
-        self.options = options;
+        let before = std::mem::replace(&mut self.options, options);
+        self.follow_preference(&before);
         self
     }
     pub fn with_view(mut self, view: View2d) -> Self {
@@ -553,6 +601,25 @@ impl CanvasView {
     pub fn pointer(&self) -> Option<DVec2> {
         self.pointer
     }
+    /// Shows where a guide dragged off an `axis` ruler would go, through
+    /// `world`; `None` hides it.
+    pub fn preview_guide(&mut self, guide: Option<(RulerAxis, DVec2)>, cx: &mut Context<Self>) {
+        if self.guide != guide {
+            self.guide = guide;
+            cx.notify();
+        }
+    }
+    /// The guide being dragged off a ruler, if any.
+    pub fn guide_preview(&self) -> Option<(RulerAxis, DVec2)> {
+        self.guide
+    }
+    /// While the watch is held, a pointer move notifies the canvas's
+    /// observers, as a ruler's marker needs; otherwise it repaints nothing.
+    pub fn watch_pointer(&self) -> PointerWatch {
+        PointerWatch {
+            _held: self.pointer_watch.clone(),
+        }
+    }
     /// The canvas's top left in the window, in logical pixels, as last
     /// painted, so that controls beside it can map their pointer onto it.
     pub fn window_origin(&self) -> DVec2 {
@@ -627,8 +694,10 @@ impl CanvasView {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut CanvasOptions),
     ) {
+        let before = self.options.clone();
         change(&mut self.options);
         self.tiles.set_policy(self.options.cache);
+        self.follow_preference(&before);
         self.reset_tiles();
         self.invalidate(cx);
     }
@@ -1059,8 +1128,26 @@ impl CanvasView {
         self.plan = None;
         id
     }
+    /// Replaces the rasteriser when the options now ask for another.
+    fn follow_preference(&mut self, before: &CanvasOptions) {
+        #[cfg(feature = "raster-gpu")]
+        if self.options.rasterizer != before.rasterizer {
+            self.rasterizer = rasterizer_for(self.options.rasterizer);
+            self.backend = None;
+            self.reset_tiles();
+        }
+        #[cfg(not(feature = "raster-gpu"))]
+        let _ = before;
+    }
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+    /// Whether zooms are drawn live: the GPU rasterises tiles and the
+    /// pacer affords enough of the view's items each frame.
+    fn live(&self) -> bool {
+        let gpu = matches!(self.backend, Some(RenderBackend::Gpu { .. }));
+        let items = self.view_items.0 as f64;
+        gpu && self.pacer.affordable(FRAME_MS) >= items * (1. - MOST_DEFERRED)
     }
     /// Plans again at `at`, so failed source tiles are retried on their
     /// backoff even while nothing else changes.
@@ -1218,8 +1305,8 @@ impl CanvasView {
         }
         if let Some(at) = input.position()
             && self.pointer.replace(at) != Some(at)
+            && Rc::strong_count(&self.pointer_watch) > 1
         {
-            // Rulers and other observers show the pointer.
             cx.notify();
         }
         if matches!(input, ViewInput::Down { .. }) {
@@ -1261,8 +1348,11 @@ impl CanvasView {
             && self.pressed == 0
         {
             let hover = self.state.pick(position);
-            if hover != self.state.hover {
-                self.state.hover = hover;
+            let target = |pick: &Option<Pick>| pick.map(|p| (p.key(), p.part));
+            // Moving within one item is not a change of hover.
+            let changed = target(&hover) != target(&self.state.hover);
+            self.state.hover = hover;
+            if changed {
                 self.state.emit(CanvasEvent::Hovered(hover));
             }
         }
@@ -1410,6 +1500,7 @@ impl CanvasView {
                 lod: &self.options.lod,
                 label_min_scale: self.options.label_min_scale,
                 pointer: self.pointer,
+                live: self.live(),
                 hidden: &self.state.hidden,
             });
             let mut stats = made.stats;
@@ -1450,10 +1541,15 @@ impl CanvasView {
             self.quality = quality;
             self.plan = Some(made);
             self.schedule_retry(retry_at, cx);
+            if let Some(overview) = &mut self.overview {
+                overview.plan = None;
+            }
         }
+        self.plan_overview();
         let wanted: Vec<TileKey> = self
             .plan
             .iter()
+            .chain(self.overview.iter().filter_map(|o| o.plan.as_ref()))
             .flat_map(|p| &p.bands)
             .flat_map(|band| match band {
                 Band::Tiles { keys, .. } => keys.as_slice(),
@@ -1505,7 +1601,13 @@ impl CanvasView {
     }
 
     fn start_tile(&mut self, load: Load<TileKey>, cx: &mut Context<Self>) {
-        let Some(plan) = &self.plan else {
+        let overview = self.overview.as_ref().and_then(|o| o.plan.as_ref());
+        let Some(plan) = self
+            .plan
+            .iter()
+            .chain(overview)
+            .find(|plan| load.key.on(&plan.grid))
+        else {
             return;
         };
         let Some(layers) = plan.bands.iter().find_map(|band| match band {
@@ -1520,6 +1622,7 @@ impl CanvasView {
             .inflate(TILE_OVERHANG / grid.scale);
         let layers = layers.clone();
         let raster_layers = self.raster_layers(&layers, region, grid.scale);
+        let items: usize = raster_layers.iter().map(|l| l.drawings.len()).sum();
         let key = load.key;
         if raster_layers.is_empty() {
             self.tiles.finish(&key, Ok((None, 0)), self.now());
@@ -1548,8 +1651,13 @@ impl CanvasView {
         });
         cx.spawn(async move |this, cx| {
             let (pixels, ms) = work.await;
-            this.update(cx, |this, cx| this.finish_tile(key, pixels, ms, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if pixels.is_some() {
+                    this.pacer.record(items as f64, ms, ms);
+                }
+                this.finish_tile(key, pixels, ms, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -1599,7 +1707,8 @@ impl CanvasView {
         }
     }
 
-    /// Draws each tile set whole for the current view, while it turns.
+    /// Draws each tile set whole for the current view, while it turns or
+    /// zooms live.
     fn start_previews(&mut self, cx: &mut Context<Self>) {
         let (view, size) = (self.state.view, self.state.size);
         let sets: Vec<(u32, Vec<usize>)> = self
@@ -1621,10 +1730,14 @@ impl CanvasView {
         if sets.is_empty() {
             return;
         }
-        let q = self
-            .pixel
-            .min((PREVIEW_PIXELS / (size.x * size.y)).sqrt())
-            .max(0.05);
+        let live = self.plan.as_ref().is_some_and(|p| p.preview) && self.live();
+        let q = if live {
+            self.pixel
+        } else {
+            self.pixel
+                .min((PREVIEW_PIXELS / (size.x * size.y)).sqrt())
+                .max(0.05)
+        };
         let pixels = (size * q).ceil().min(DVec2::splat(f64::from(u16::MAX)));
         let to_pixels = DAffine2::from_scale(DVec2::splat(q)) * view_transform(&view, size);
         let visible = Frame {
@@ -1634,20 +1747,28 @@ impl CanvasView {
         }
         .visible()
         .inflate(TILE_OVERHANG / view.scale);
+        let budget = self.pacer.affordable(FRAME_MS) as usize;
         for (set, layers) in sets {
             let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
             job.layers = self.raster_layers(&layers, visible, view.scale);
+            let items = job.layers.iter().map(|l| l.drawings.len()).sum();
+            let deferred = defer_smallest(&mut job.layers, budget, &view_transform(&view, size));
+            self.view_items = (items, deferred);
+            let drawn = (items - deferred) as f64;
             self.previewing.insert(set);
             let rasterizer = self.rasterizer.clone();
             let work = cx.background_spawn(async move {
                 if job.layers.is_empty() {
-                    return None;
+                    return (None, 0.);
                 }
-                rasterizer.rasterize(&job, &Cancel::default())
+                let start = Instant::now();
+                let pixels = rasterizer.rasterize(&job, &Cancel::default());
+                (pixels, start.elapsed().as_secs_f64() * 1e3)
             });
             cx.spawn(async move |this, cx| {
-                let pixels = work.await;
+                let (pixels, ms) = work.await;
                 this.update(cx, |this, cx| {
+                    this.pacer.record(drawn, ms, ms);
                     this.previewing.remove(&set);
                     let image = pixels.and_then(image_of);
                     let old = this.previews.insert(set, Preview { view, size, image });
@@ -1807,16 +1928,6 @@ impl CanvasView {
         };
         let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
         self.stats.sprites = 0;
-        let side = f64::from(plan.grid.size);
-        let image_at = |rect: WorldRect| {
-            Bounds::new(
-                point(
-                    bounds.origin.x + px(rect.min.x as f32),
-                    bounds.origin.y + px(rect.min.y as f32),
-                ),
-                size(px(rect.size().x as f32), px(rect.size().y as f32)),
-            )
-        };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (index, band) in plan.bands.iter().enumerate() {
                 match band {
@@ -1827,10 +1938,12 @@ impl CanvasView {
                                 && (plan.preview || (missing && p.view == self.state.view))
                         });
                         if let Some(Preview {
-                            image: Some(image), ..
+                            image: Some(image),
+                            view,
+                            size,
                         }) = preview
                         {
-                            let frame = image_at(WorldRect::new(DVec2::ZERO, self.state.size));
+                            let frame = image_at(bounds, preview_rect(view, *size, &self.state));
                             if window
                                 .paint_image(
                                     frame,
@@ -1846,47 +1959,11 @@ impl CanvasView {
                             }
                         }
                         pending += usize::from(plan.preview && preview.is_none());
-                        for key in keys {
-                            let exact = self.tiles.get(key);
-                            let shown = exact.or_else(|| {
-                                let stale = self.latest.get(&key.place())?;
-                                self.tiles.get(stale)
-                            });
-                            pending += usize::from(exact.is_none());
-                            let Some(Some(image)) = shown else {
-                                continue;
-                            };
-                            let corner = |offset: IVec2| {
-                                let device = (key.at + offset).as_dvec2() * side * plan.stretch
-                                    + plan.offset;
-                                device.round() / self.pixel
-                            };
-                            let tile =
-                                image_at(WorldRect::new(corner(IVec2::ZERO), corner(IVec2::ONE)));
-                            if window
-                                .paint_image(
-                                    tile,
-                                    tile,
-                                    Corners::default(),
-                                    image.clone(),
-                                    0,
-                                    false,
-                                )
-                                .is_ok()
-                            {
-                                drawn += 1;
-                                stretched += usize::from(plan.stretch != 1.);
-                                if !self.painted.contains_key(key) {
-                                    uploaded += 1;
-                                }
-                                let key = if exact.is_some() {
-                                    *key
-                                } else {
-                                    self.latest[&key.place()]
-                                };
-                                self.painted.insert(key, image.clone());
-                            }
-                        }
+                        let (shown, waiting, fresh) = self.paint_tiles(&plan, keys, bounds, window);
+                        drawn += shown;
+                        stretched += if plan.stretch != 1. { shown } else { 0 };
+                        pending += waiting;
+                        uploaded += fresh;
                         // A tile set's labels sit above it and below what follows.
                         for label in plan.labels.iter().filter(|l| l.band == index) {
                             native::paint_label(label, &painting(1.), window, cx);
@@ -1942,6 +2019,174 @@ impl CanvasView {
         self.stats.paint_ms = start.elapsed().as_secs_f64() * 1e3;
     }
 
+    /// Shows the canvas on a minimap of `size` logical pixels, or on none.
+    pub(crate) fn set_overview_size(&mut self, size: Option<DVec2>, cx: &mut Context<Self>) {
+        if self.overview.as_ref().map(|o| o.size) == size {
+            return;
+        }
+        self.overview = size.map(|size| Overview {
+            size: size.max(DVec2::ONE),
+            view: View2d::default(),
+            plan: None,
+        });
+        cx.notify();
+    }
+    pub(crate) fn overview_size(&self) -> Option<DVec2> {
+        self.overview.as_ref().map(|o| o.size)
+    }
+    /// The minimap's view of the whole extent, once planned.
+    pub(crate) fn overview_view(&self) -> Option<View2d> {
+        let overview = self.overview.as_ref()?;
+        overview.plan.as_ref().map(|_| overview.view)
+    }
+    /// Plans the minimap: every visible layer's extent at its size, turned
+    /// as the tiles are, without labels.
+    fn plan_overview(&mut self) {
+        let Some(overview) = &mut self.overview else {
+            return;
+        };
+        if overview.plan.is_some() {
+            return;
+        }
+        let pose = View2d {
+            rotation: self.raster.rotation,
+            aspect: self.raster.aspect,
+            ..self.state.view
+        };
+        overview.view = fit_turned(self.state.bounds(), overview.size, pose);
+        overview.plan = Some(plan(&PlanInput {
+            layers: &self.state.layers,
+            frame: Frame {
+                view: overview.view,
+                size: overview.size,
+                pixel: self.pixel,
+            },
+            raster: RasterPose::of(&overview.view),
+            tile_size: self.options.tile_size,
+            revisions: &self.revisions,
+            lod: &self.options.lod,
+            label_min_scale: f64::INFINITY,
+            pointer: None,
+            live: false,
+            hidden: &self.state.hidden,
+        }));
+    }
+    /// Paints the minimap's tiles and native layers into `bounds`, then the
+    /// outline of the canvas's view.
+    pub(crate) fn paint_overview(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(overview) = self.overview.as_mut() else {
+            return;
+        };
+        let Some(plan) = overview.plan.take() else {
+            return;
+        };
+        let (palette, min_dash) = (self.palette, self.options.lod.min_dash_pixels);
+        let fill = self.options.background.resolve(&palette);
+        let painting = |opacity| Painting {
+            to_screen: plan.to_screen,
+            turn: plan.turn,
+            origin: bounds.origin,
+            palette: &palette,
+            opacity,
+            min_dash,
+            recolor: None,
+        };
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.paint_quad(gpui_fill(bounds, fill));
+            for band in &plan.bands {
+                match band {
+                    Band::Tiles { keys, .. } => {
+                        self.paint_tiles(&plan, keys, bounds, window);
+                    }
+                    Band::Native { layer, drawings } => {
+                        let painting = painting(self.state.layers[*layer].props.opacity);
+                        let mut batch = Batch::new();
+                        // Too small here to need what only a sprite draws.
+                        for drawing in drawings {
+                            if !native::needs_sprite(drawing, &painting) {
+                                native::paint_drawing(drawing, &painting, &mut batch, window, cx);
+                            }
+                        }
+                        for (id, image) in std::mem::take(&mut batch.images) {
+                            self.images.insert(id, (image, true));
+                        }
+                        batch.finish(window);
+                    }
+                }
+            }
+            let corners = self.view_corners();
+            let mut painter = Painter::new();
+            let outline = ShapeStyle::filled(Paint::Faded(Token::Accent, 0.12))
+                .stroke(Stroke::new(Token::Accent, Length::Pixels(1.5)));
+            painter.polygon(&corners, &outline);
+            let mut batch = Batch::new();
+            native::paint_drawing(&painter.finish(), &painting(1.), &mut batch, window, cx);
+            batch.finish(window);
+        });
+        if let Some(overview) = self.overview.as_mut() {
+            overview.plan = Some(plan);
+        }
+    }
+    /// The corners of the canvas's view, in world units.
+    pub(crate) fn view_corners(&self) -> [DVec2; 4] {
+        let size = self.state.size;
+        [DVec2::ZERO, size.with_y(0.), size, size.with_x(0.)].map(|c| self.state.to_world(c))
+    }
+
+    /// Paints the tiles of `keys`, each from the newest at its place while
+    /// it draws: how many were drawn, are pending and were new to GPUI.
+    fn paint_tiles(
+        &mut self,
+        plan: &Plan,
+        keys: &[TileKey],
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) -> (usize, usize, usize) {
+        let side = f64::from(plan.grid.size);
+        let pixel = plan.grid.pixel;
+        let (mut drawn, mut pending, mut uploaded) = (0, 0, 0);
+        for key in keys {
+            let exact = self.tiles.get(key);
+            let shown = exact.or_else(|| {
+                let stale = self.latest.get(&key.place())?;
+                self.tiles.get(stale)
+            });
+            pending += usize::from(exact.is_none());
+            let Some(Some(image)) = shown else {
+                continue;
+            };
+            let corner = |offset: IVec2| {
+                let device = (key.at + offset).as_dvec2() * side * plan.stretch + plan.offset;
+                device.round() / pixel
+            };
+            let tile = image_at(
+                bounds,
+                WorldRect::new(corner(IVec2::ZERO), corner(IVec2::ONE)),
+            );
+            if window
+                .paint_image(tile, tile, Corners::default(), image.clone(), 0, false)
+                .is_ok()
+            {
+                drawn += 1;
+                if !self.painted.contains_key(key) {
+                    uploaded += 1;
+                }
+                let key = if exact.is_some() {
+                    *key
+                } else {
+                    self.latest[&key.place()]
+                };
+                self.painted.insert(key, image.clone());
+            }
+        }
+        (drawn, pending, uploaded)
+    }
+
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
     fn paint_interactive(
         &self,
@@ -1972,6 +2217,16 @@ impl CanvasView {
         native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
         if let Some(overlay) = &self.state.overlay {
             native::paint_drawing(overlay, painting, &mut batch, window, cx);
+        }
+        if let Some((axis, at)) = self.guide {
+            let seen = self.state.visible();
+            let [a, b] = match axis {
+                RulerAxis::X => [DVec2::new(seen.min.x, at.y), DVec2::new(seen.max.x, at.y)],
+                RulerAxis::Y => [DVec2::new(at.x, seen.min.y), DVec2::new(at.x, seen.max.y)],
+            };
+            let mut painter = Painter::new();
+            painter.line(a, b, &Stroke::new(Token::Accent, Length::Pixels(1.)));
+            native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
         }
         let images = std::mem::take(&mut batch.images);
         batch.finish(window);
@@ -2097,9 +2352,21 @@ impl CanvasView {
 /// vello on the GPU where the `raster-gpu` feature is on, else on the CPU.
 fn default_rasterizer() -> Arc<dyn Rasterizer> {
     #[cfg(feature = "raster-gpu")]
-    return Arc::new(crate::gpu::VelloGpu::default());
+    return rasterizer_for(graphite_ui_view::GpuPreference::Auto);
     #[cfg(not(feature = "raster-gpu"))]
     Arc::new(crate::raster::VelloCpu::default())
+}
+
+#[cfg(feature = "raster-gpu")]
+fn rasterizer_for(preference: graphite_ui_view::GpuPreference) -> Arc<dyn Rasterizer> {
+    use graphite_ui_view::GpuPreference;
+    match preference {
+        GpuPreference::Auto => Arc::new(crate::gpu::VelloGpu::default()),
+        forced => Arc::new(crate::gpu::VelloGpu::new(
+            forced,
+            Arc::new(crate::text::SystemText::new()),
+        )),
+    }
 }
 
 impl ViewInfo for CanvasView {
@@ -2116,6 +2383,13 @@ impl ViewInfo for CanvasView {
                 "items",
                 graphite_ui_view::Degraded::Reduced,
                 graphite_ui_view::Cause::Other("lod".into()),
+            );
+        }
+        if self.plan.as_ref().is_some_and(|p| p.preview) && self.view_items.1 > 0 {
+            quality.push(
+                "items",
+                graphite_ui_view::Degraded::Deferred,
+                graphite_ui_view::Cause::Budget,
             );
         }
         if let Some(RenderBackend::Cpu(_)) = self.backend {
@@ -2154,6 +2428,99 @@ fn cursor_style(cursor: HandleCursor) -> CursorStyle {
 pub(crate) fn view_transform(view: &View2d, size: DVec2) -> DAffine2 {
     let linear = TileGrid::for_view(view, 1, 1.).linear();
     DAffine2::from_mat2_translation(linear, size / 2. - linear * view.center)
+}
+
+/// Where a whole-view raster made for `view` lies on the canvas now: moved
+/// and scaled with the view, or over the whole canvas while it turns.
+fn preview_rect(view: &View2d, size: DVec2, state: &CanvasState) -> WorldRect {
+    let now = &state.view;
+    let level = (view.rotation, view.aspect, view.y_up) == (now.rotation, now.aspect, now.y_up);
+    if !level {
+        return WorldRect::new(DVec2::ZERO, state.size);
+    }
+    let [a, b] = [DVec2::ZERO, size].map(|c| state.to_screen(view.to_world(c, size)));
+    WorldRect::from_points([a, b])
+}
+
+/// A pacer that affords next to nothing until tiles have been timed, so
+/// that zooms stretch tiles until the rasteriser shows it keeps up.
+fn cautious_pacer() -> PacerOptions {
+    let mut options = PacerOptions::default();
+    options.initial_units_per_ms = 1.;
+    options.initial_overhead_ms = 0.;
+    options
+}
+
+/// Leaves out the drawings smallest on screen until at most `budget`
+/// remain, keeping draw order; how many it left out.
+pub(crate) fn defer_smallest(
+    layers: &mut [RasterLayer],
+    budget: usize,
+    to_screen: &DAffine2,
+) -> usize {
+    let total: usize = layers.iter().map(|l| l.drawings.len()).sum();
+    if total <= budget {
+        return 0;
+    }
+    let mut sizes: Vec<f64> = layers
+        .iter()
+        .flat_map(|l| &l.drawings)
+        .map(|d| on_screen(d, to_screen))
+        .collect();
+    let cut = total - budget;
+    let (_, smallest_kept, _) = sizes.select_nth_unstable_by(cut, f64::total_cmp);
+    let floor = *smallest_kept;
+    // Ties at the floor are kept in order until the budget is spent.
+    let mut room = budget - sizes.iter().filter(|s| **s > floor).count();
+    for layer in layers.iter_mut() {
+        layer.drawings.retain(|d| {
+            let size = on_screen(d, to_screen);
+            size > floor
+                || (size == floor && room > 0 && {
+                    room -= 1;
+                    true
+                })
+        });
+    }
+    cut
+}
+
+/// The larger side of a drawing's bounds on screen, in pixels.
+fn on_screen(drawing: &Drawing, to_screen: &DAffine2) -> f64 {
+    drawing.bounds().transform(to_screen).size().max_element()
+}
+
+/// `pose` turned and stretched as it is, centred on `bounds` and scaled so
+/// that all of it fits `size` with a margin.
+fn fit_turned(bounds: WorldRect, size: DVec2, pose: View2d) -> View2d {
+    let mut view = View2d {
+        center: bounds.center(),
+        scale: 1.,
+        ..pose
+    };
+    if bounds.is_empty() {
+        return view;
+    }
+    let corners = [
+        bounds.min,
+        DVec2::new(bounds.max.x, bounds.min.y),
+        bounds.max,
+        DVec2::new(bounds.min.x, bounds.max.y),
+    ];
+    let seen = WorldRect::from_points(corners.map(|c| view.to_screen(c, size)));
+    view.scale = (size * 0.9 / seen.size().max(DVec2::splat(1e-12))).min_element();
+    view
+}
+
+/// A rectangle of logical pixels within `bounds`.
+fn image_at(bounds: Bounds<Pixels>, rect: WorldRect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(
+            bounds.origin.x + px(rect.min.x as f32),
+            bounds.origin.y + px(rect.min.y as f32),
+        ),
+        size(px(rect.size().x as f32), px(rect.size().y as f32)),
+    )
 }
 
 fn image_of(pixels: TilePixels) -> Option<Arc<RenderImage>> {
@@ -2312,29 +2679,21 @@ impl Render for CanvasView {
                 .absolute()
                 .bottom(px(metrics.s8))
                 .right(px(metrics.s8))
-                .px(px(metrics.s8))
-                .py(px(metrics.s4))
-                .rounded(px(metrics.radius))
-                .border_1()
-                .border_color(self.palette.border)
-                .bg(self.palette.surface)
-                .child(text::small(self.stats_line()).tabular())
+                .child(StatsOverlay::new(ViewInfo::stats(self)))
         });
-        let badge = match &self.backend {
-            Some(RenderBackend::Cpu(reason)) if self.options.backend_badge => {
-                let tip = Text::CanvasCpuTip.fill(&[("reason", &reason.describe())]);
-                Some(
-                    div()
-                        .id("canvas-backend")
-                        .absolute()
-                        .top(px(metrics.s8))
-                        .left(px(metrics.s8))
-                        .child(Badge::new(Text::CanvasCpu.get(), Tone::Warning).dot())
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
-                )
+        let badge = self.options.backend_badge.then(|| {
+            let mut badge = QualityBadge::new("canvas-quality", ViewInfo::quality(self));
+            if let Some(RenderBackend::Cpu(reason)) = &self.backend {
+                badge = badge
+                    .label(Text::CanvasCpu.get())
+                    .tip(Text::CanvasCpuTip.fill(&[("reason", &reason.describe())]));
             }
-            _ => None,
-        };
+            div()
+                .absolute()
+                .top(px(metrics.s8))
+                .left(px(metrics.s8))
+                .child(badge)
+        });
         let zoom = self.options.zoom_control.then(|| {
             let canvas = cx.entity();
             let control = ZoomControl::new("canvas-zoom")
@@ -2488,6 +2847,72 @@ mod tests {
         Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
     };
 
+    #[test]
+    fn live_frames_defer_the_smallest_and_previews_follow_the_view() {
+        let square = |side: f64| {
+            let mut painter = Painter::new();
+            let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(side));
+            painter.rect(rect, &ShapeStyle::filled(Token::Accent));
+            Arc::new(painter.finish())
+        };
+        let layer = |sides: &[f64]| RasterLayer {
+            opacity: 1.,
+            drawings: sides.iter().map(|s| square(*s)).collect(),
+        };
+        let sides = |layers: &[RasterLayer]| -> Vec<Vec<f64>> {
+            let side = |d: &Arc<Drawing>| d.bounds().size().x;
+            layers
+                .iter()
+                .map(|l| l.drawings.iter().map(side).collect())
+                .collect()
+        };
+        // (layers, budget, then what is left and how many were deferred)
+        type Case = (Vec<Vec<f64>>, usize, Vec<Vec<f64>>, usize);
+        let cases: [Case; 3] = [
+            (vec![vec![1., 5.]], 5, vec![vec![1., 5.]], 0),
+            (
+                vec![vec![4., 1., 9.], vec![2., 8.]],
+                3,
+                vec![vec![4., 9.], vec![8.]],
+                2,
+            ),
+            (vec![vec![3., 3., 3.]], 2, vec![vec![3., 3.]], 1),
+        ];
+        for (i, (given, budget, left, deferred)) in cases.into_iter().enumerate() {
+            let mut layers: Vec<RasterLayer> = given.iter().map(|s| layer(s)).collect();
+            let cut = defer_smallest(&mut layers, budget, &DAffine2::IDENTITY);
+            assert_eq!((sides(&layers), cut), (left, deferred), "case {i}");
+        }
+
+        let state = CanvasState {
+            size: DVec2::new(200., 100.),
+            view: View2d {
+                scale: 2.,
+                ..View2d::default()
+            },
+            ..CanvasState::default()
+        };
+        let size = state.size;
+        // (the view a preview was drawn for, then where it lies now)
+        let cases = [
+            (state.view, WorldRect::new(DVec2::ZERO, size)),
+            (
+                View2d::default(),
+                WorldRect::new(DVec2::new(-100., -50.), DVec2::new(300., 150.)),
+            ),
+            (
+                View2d {
+                    rotation: 0.4,
+                    ..View2d::default()
+                },
+                WorldRect::new(DVec2::ZERO, size),
+            ),
+        ];
+        for (view, expected) in cases {
+            assert_eq!(preview_rect(&view, size, &state), expected, "{view:?}");
+        }
+    }
+
     fn settle(cx: &mut VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2512,6 +2937,7 @@ mod tests {
         };
         let (canvas, cx) = cx.add_window_view(|_, cx| {
             CanvasView::new(cx)
+                .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
                 .with_view(view)
                 .with_layer(LayerProps::new("items"), layer)
         });

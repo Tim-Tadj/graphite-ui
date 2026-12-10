@@ -2,7 +2,7 @@
 use crate::drawing::is_level;
 use crate::geom::WorldRect;
 use crate::scale::{LinearScale, Scale};
-use crate::view::CanvasView;
+use crate::view::{CanvasView, PointerWatch};
 use glam::DVec2;
 use graphite_ui::gpui_kit::{
     App, Context, DispatchPhase, Entity, EventEmitter, Hitbox, HitboxBehavior, InteractiveElement,
@@ -74,6 +74,7 @@ pub struct CanvasRuler {
     scale: Arc<dyn Scale>,
     unit: SharedString,
     drag: Option<Drag>,
+    _watch: PointerWatch,
     _observe: Subscription,
 }
 
@@ -87,6 +88,7 @@ impl CanvasRuler {
             scale: Arc::new(LinearScale),
             unit: SharedString::default(),
             drag: None,
+            _watch: view.read(cx).watch_pointer(),
             _observe: cx.observe(view, |_, _, cx| cx.notify()),
         }
     }
@@ -130,7 +132,12 @@ impl CanvasRuler {
         }
         let delta = at - drag.last;
         drag.last = at;
-        if drag.guide == Some(false) {
+        if drag.guide == Some(true) {
+            self.view.update(cx, |canvas, cx| {
+                let guide = canvas_point(canvas, at).map(|world| (axis, world));
+                canvas.preview_guide(guide, cx);
+            });
+        } else if drag.guide == Some(false) {
             self.view.update(cx, |canvas, cx| {
                 let mut next = *canvas.view();
                 next.pan(axis.only(axis.of(delta)));
@@ -142,16 +149,26 @@ impl CanvasRuler {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        let canvas = self.view.read(cx);
-        let inside = WorldRect::new(DVec2::ZERO, canvas.state().size()).contains(at);
-        if drag.guide == Some(true) && inside {
-            let world = canvas.screen_to_world(at);
+        if drag.guide != Some(true) {
+            return;
+        }
+        let world = self.view.update(cx, |canvas, cx| {
+            canvas.preview_guide(None, cx);
+            canvas_point(canvas, at)
+        });
+        if let Some(world) = world {
             cx.emit(RulerEvent::GuideRequested {
                 axis: self.axis,
                 world,
             });
         }
     }
+}
+
+/// The world under canvas point `at`, when it is over the canvas.
+fn canvas_point(canvas: &CanvasView, at: DVec2) -> Option<DVec2> {
+    let inside = WorldRect::new(DVec2::ZERO, canvas.state().size()).contains(at);
+    inside.then(|| canvas.screen_to_world(at))
 }
 
 /// The view after `notches` of wheel at canvas point `at` over an `axis`
@@ -339,6 +356,8 @@ impl Render for CanvasRuler {
             move |_, hitbox, window, _| listen(&this, &hitbox, window),
         )
         .absolute()
+        .top_0()
+        .left_0()
         .size_full();
         let frame = div().relative().flex_none();
         let frame = match axis {
@@ -444,5 +463,92 @@ mod tests {
             let after = next.to_world(at, size);
             assert!((axis.of(before) - axis.of(after)).abs() < 1e-9);
         }
+    }
+
+    struct Host {
+        canvas: Entity<CanvasView>,
+        ruler: Option<Entity<CanvasRuler>>,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .children(self.ruler.clone())
+                .child(div().flex_1().child(self.canvas.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_guide_drag_previews_then_requests_and_rulers_watch_the_pointer(
+        cx: &mut graphite_ui::gpui_kit::TestAppContext,
+    ) {
+        use graphite_ui::gpui_kit::{AppContext, Modifiers, point, px};
+        use graphite_ui_view::ViewInput;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        cx.update(graphite_ui::init);
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            canvas: cx.new(CanvasView::new),
+            ruler: None,
+        });
+        let canvas = host.read_with(cx, |h, _| h.canvas.clone());
+        let notified = Rc::new(Cell::new(0));
+        let count = notified.clone();
+        cx.update(|_, cx| {
+            cx.observe(&canvas, move |_, _| count.set(count.get() + 1))
+                .detach()
+        });
+        let moves = |cx: &mut graphite_ui::gpui_kit::VisualTestContext| {
+            notified.set(0);
+            for x in [10., 20.] {
+                let position = DVec2::new(x, 40.);
+                let modifiers = graphite_ui_view::Modifiers::default();
+                canvas.update(cx, |c, cx| {
+                    c.input(
+                        ViewInput::Move {
+                            position,
+                            modifiers,
+                        },
+                        cx,
+                    )
+                });
+            }
+            notified.get()
+        };
+        assert_eq!(moves(cx), 0, "nothing watches the pointer");
+        let ruler = cx.update(|_, cx| cx.new(|cx| CanvasRuler::new(&canvas, RulerAxis::X, cx)));
+        host.update(cx, |h, cx| {
+            h.ruler = Some(ruler.clone());
+            cx.notify()
+        });
+        assert_eq!(moves(cx), 2, "a ruler shows the pointer");
+
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = requests.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&ruler, move |_, event: &RulerEvent, _| {
+                seen.borrow_mut().push(event.clone())
+            })
+            .detach()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let none = Modifiers::default();
+        let (from, to) = (point(px(100.), px(10.)), point(px(100.), px(120.)));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        let shown = canvas.read_with(cx, |c, _| c.guide_preview());
+        assert!(matches!(shown, Some((RulerAxis::X, _))), "{shown:?}");
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        assert_eq!(canvas.read_with(cx, |c, _| c.guide_preview()), None);
+        let world = shown.map(|(_, world)| world).unwrap_or_default();
+        assert_eq!(
+            *requests.borrow(),
+            [RulerEvent::GuideRequested {
+                axis: RulerAxis::X,
+                world
+            }]
+        );
     }
 }

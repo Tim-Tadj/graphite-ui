@@ -138,6 +138,9 @@ texts! {
     ViewZoomIn, "view.zoom_in", "Zoom in";
     ViewZoomOut, "view.zoom_out", "Zoom out";
     ViewSnap, "view.snap", "Snap";
+    ViewReduced, "view.reduced", "Reduced";
+    ViewReducedTip, "view.reduced_tip", "Not drawn in full: {layers}.";
+    ViewMinimap, "view.minimap", "Overview";
     Viewport3dCpu, "viewport3d.cpu", "CPU rendering";
     Viewport3dCpuTip, "viewport3d.cpu_tip", "Drawn on the CPU: {reason}.";
     Viewport3dPoints, "viewport3d.points", "{drawn} of {points} points";

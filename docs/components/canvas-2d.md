@@ -11,7 +11,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | Component | For | Module |
 | --- | --- | --- |
 | `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, CPU badge, zoom control, scale bar. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -81,9 +81,11 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | `InkStroke`, `InkSample`, `InkSamples` | A stroke built sample by sample with optional widths. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |
 | `InkTool`, `fit_ink`, `widths_by_speed` | Records timed samples and commits on release; smooths them to curves; widths from speed. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |
 
-## Rulers and export
+## Rulers, minimap and export
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasRuler`, `RulerAxis`, `RulerEvent` | A `Ruler` bound to a canvas: one axis through a `Scale`, the pointer and the selection; zooms and pans that axis; reports guide drags. | [`ruler.rs`](../../crates/graphite-ui-canvas/src/ruler.rs) |
+| `CanvasRuler`, `RulerAxis`, `RulerEvent` | A `Ruler` bound to a canvas: one axis through a `Scale`, the pointer and the selection; zooms and pans that axis; previews and reports guide drags. | [`ruler.rs`](../../crates/graphite-ui-canvas/src/ruler.rs) |
+| `PointerWatch` | Held, it makes pointer moves repaint the canvas for a readout of the pointer, as rulers do. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `Minimap` | The whole extent, turned with the view, and the view's outline; drag pans, a press centres, the wheel zooms. | [`minimap.rs`](../../crates/graphite-ui-canvas/src/minimap.rs) |
 | `export_svg`, `SvgOptions` | Visible layers as SVG, text as text, for a world rectangle or everything. | [`export.rs`](../../crates/graphite-ui-canvas/src/export.rs) |

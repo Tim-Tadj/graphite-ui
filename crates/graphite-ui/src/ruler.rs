@@ -1,11 +1,13 @@
 //! A strip of ticks along one edge of a view, measuring one axis.
-use crate::text::{self, TextExt};
+use crate::text;
 use crate::theme::{self, palette};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Div, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, Bounds, ElementId, FontFeatures, InteractiveElement, IntoElement, ParentElement, Pixels,
+    RenderOnce, Role, ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextAlign,
+    TextRun, Window, canvas, div, point, px,
 };
+use std::sync::Arc;
 
 /// A mark on a [`Ruler`], in pixels from its start.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,9 +95,93 @@ impl Ruler {
     }
 }
 
+/// `text` in the ruler's label style.
+fn shape(text: SharedString, window: &Window) -> ShapedLine {
+    let style = window.text_style();
+    let mut font = style.font();
+    font.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: palette().muted,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, px(theme::typography().small), &[run], None)
+}
+
+/// Labels beside their ticks, leaving out any that would touch an earlier
+/// one, the unit at the far end or the end itself.
+fn place_labels(
+    labels: Vec<(f32, SharedString)>,
+    unit: Option<f32>,
+    vertical: bool,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+) -> Vec<(gpui_kit::Point<Pixels>, ShapedLine)> {
+    let (m, t) = (theme::metrics(), theme::typography());
+    let length = f32::from(if vertical {
+        bounds.size.height
+    } else {
+        bounds.size.width
+    });
+    let lines: Vec<_> = labels
+        .into_iter()
+        .map(|(at, label)| (at, shape(label, window)))
+        .collect();
+    let spans: Vec<(f32, f32)> = lines
+        .iter()
+        .map(|(at, line)| {
+            let start = if vertical { *at } else { at + m.s2 };
+            let along = if vertical {
+                t.small_line
+            } else {
+                f32::from(line.width)
+            };
+            (start, start + along)
+        })
+        .collect();
+    let keep = fitting(&spans, length - unit.unwrap_or(0.), m.s2);
+    lines
+        .into_iter()
+        .zip(spans)
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(((_, line), (start, _)), _)| {
+            let origin = if vertical {
+                let right = bounds.size.width - px(m.s4) - line.width;
+                point(right, px(start + t.ink_lift))
+            } else {
+                point(px(start), px(t.ink_lift))
+            };
+            (bounds.origin + origin, line)
+        })
+        .collect()
+}
+
+/// Which `spans` (start, end along the ruler) to keep, in order of start:
+/// each a `gap` clear of the last kept one and ending before `end`.
+fn fitting(spans: &[(f32, f32)], end: f32, gap: f32) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|a, b| spans[*a].0.total_cmp(&spans[*b].0));
+    let mut keep = vec![false; spans.len()];
+    let mut free = f32::NEG_INFINITY;
+    for i in order {
+        let (start, stop) = spans[i];
+        if start >= free && stop <= end && start >= 0. {
+            keep[i] = true;
+            free = stop + gap;
+        }
+    }
+    keep
+}
+
 impl RenderOnce for Ruler {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let (p, m) = (palette(), theme::metrics());
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let (p, m, t) = (palette(), theme::metrics(), theme::typography());
         let vertical = self.vertical;
         // A span along the ruler, `length` pixels across it from its inner edge.
         let span = move |at: f32, along: f32, across: Option<f32>| {
@@ -112,14 +198,6 @@ impl RenderOnce for Ruler {
                     Some(h) => place.h(px(h)),
                     None => place.top_0(),
                 }
-            }
-        };
-        let label = move |at: f32, label: SharedString| -> Div {
-            let text = text::small(label).tabular().whitespace_nowrap();
-            if vertical {
-                div().absolute().top(px(at)).right(px(m.s4)).child(text)
-            } else {
-                div().absolute().left(px(at + m.s2)).top_0().child(text)
             }
         };
         let root = div()
@@ -140,6 +218,30 @@ impl RenderOnce for Ruler {
         if self.hidden {
             return root;
         }
+        let unit_size = self.unit.as_ref().map(|unit| {
+            let width = f32::from(shape(unit.clone(), window).width);
+            if vertical {
+                t.small_line
+            } else {
+                width + 2. * m.s4
+            }
+        });
+        let labels: Vec<(f32, SharedString)> = self
+            .ticks
+            .iter()
+            .filter_map(|tick| Some((tick.at, tick.label.clone()?)))
+            .collect();
+        let labels = canvas(
+            move |bounds, window, _| place_labels(labels, unit_size, vertical, bounds, window),
+            move |_, placed, window, cx| {
+                for (origin, line) in placed {
+                    line.paint(origin, px(t.small_line), TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+            },
+        )
+        .absolute()
+        .size_full();
         let unit = self.unit.map(|unit| {
             let text = text::small(unit).whitespace_nowrap();
             let corner = div().absolute().bg(p.surface).px(px(m.s4)).child(text);
@@ -162,12 +264,32 @@ impl RenderOnce for Ruler {
             };
             span(tick.at, 1., across).bg(color)
         }))
-        .children(
-            self.ticks
-                .into_iter()
-                .filter_map(|tick| Some(label(tick.at, tick.label?))),
-        )
+        .child(labels)
         .children(self.pointer.map(|at| span(at, 1., None).bg(p.accent)))
         .children(unit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fitting;
+
+    #[test]
+    fn labels_never_touch_each_other_the_unit_or_the_end() {
+        // (spans, end, then which are kept)
+        type Case<'a> = (&'a [(f32, f32)], f32, &'a [bool]);
+        let cases: [Case; 4] = [
+            (&[(0., 10.), (20., 30.)], 100., &[true, true]),
+            (
+                &[(0., 10.), (11., 21.), (30., 40.)],
+                100.,
+                &[true, false, true],
+            ),
+            (&[(80., 96.), (60., 70.)], 90., &[false, true]),
+            (&[(-5., 5.), (10., 20.)], 100., &[false, true]),
+        ];
+        for (i, (spans, end, kept)) in cases.into_iter().enumerate() {
+            assert_eq!(fitting(spans, end, 4.), kept, "case {i}");
+        }
     }
 }

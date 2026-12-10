@@ -1,15 +1,18 @@
 //! Controls any view can lay over itself from its [`ViewInfo`](crate::ViewInfo):
-//! zoom buttons that run the view's commands, and a scale bar.
+//! zoom buttons that run the view's commands, a scale bar, a line of
+//! statistics and a badge while the picture is reduced.
 use crate::preset::actions;
+use crate::quality::{Cause, Degraded, Quality};
 use crate::ticks::scale_bar;
+use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
-    App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled, ViewElement,
-    Window, div, px,
+    App, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, ViewElement, Window, div, px,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, palette};
-use graphite_ui::{Glyph, IconButton};
+use graphite_ui::{Badge, Glyph, IconButton, Tone};
 use std::rc::Rc;
 
 type OnCommand = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
@@ -151,6 +154,124 @@ impl RenderOnce for ScaleBar {
     }
 }
 
+/// A view's labelled figures, from [`ViewInfo::stats`](crate::ViewInfo::stats),
+/// on one line of a card; the caller places it, usually bottom right.
+pub struct StatsOverlay {
+    stats: Vec<(SharedString, SharedString)>,
+}
+
+impl StatsOverlay {
+    pub fn new(stats: Vec<(SharedString, SharedString)>) -> Self {
+        Self { stats }
+    }
+    /// The line shown: `value label` pairs, or a value alone, between dots.
+    pub fn line(&self) -> String {
+        let part = |(label, value): &(SharedString, SharedString)| {
+            if label.is_empty() {
+                value.to_string()
+            } else {
+                format!("{value} {label}")
+            }
+        };
+        self.stats.iter().map(part).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+impl IntoElement for StatsOverlay {
+    type Element = ViewElement<Self>;
+    fn into_element(self) -> Self::Element {
+        ViewElement::new(self)
+    }
+}
+
+impl RenderOnce for StatsOverlay {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let (p, m) = (palette(), theme::metrics());
+        div()
+            .px(px(m.s8))
+            .py(px(m.s4))
+            .rounded(px(m.radius))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .child(text::small(self.line()).tabular())
+    }
+}
+
+/// A warning badge while a view's [`Quality`] is lastingly reduced: drawn on
+/// the CPU, past a GPU limit or without a capability. Routine shortfalls,
+/// such as the frame budget or tiles still drawing, show nothing.
+pub struct QualityBadge {
+    id: ElementId,
+    quality: Quality,
+    label: Option<SharedString>,
+    tip: Option<SharedString>,
+}
+
+impl QualityBadge {
+    pub fn new(id: impl Into<ElementId>, quality: Quality) -> Self {
+        Self {
+            id: id.into(),
+            quality,
+            label: None,
+            tip: None,
+        }
+    }
+    /// Replaces the badge's text, such as with the renderer's name.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+    /// Replaces the tooltip, such as with why the view draws on the CPU.
+    pub fn tip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+    /// The degradations the badge stands for; it shows while any remain.
+    pub fn lasting(&self) -> Vec<&str> {
+        let lasting = |d: &&crate::quality::Degradation| {
+            d.what == Degraded::Unsupported
+                || matches!(
+                    d.cause,
+                    Cause::CpuBackend | Cause::GpuLimit | Cause::Capability
+                )
+        };
+        let mut layers: Vec<&str> = self
+            .quality
+            .0
+            .iter()
+            .filter(lasting)
+            .map(|d| d.layer.as_ref())
+            .collect();
+        layers.dedup();
+        layers
+    }
+}
+
+impl IntoElement for QualityBadge {
+    type Element = ViewElement<Self>;
+    fn into_element(self) -> Self::Element {
+        ViewElement::new(self)
+    }
+}
+
+impl RenderOnce for QualityBadge {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let layers = self.lasting().join(", ");
+        if layers.is_empty() {
+            return div().id(self.id);
+        }
+        let label = self.label.unwrap_or_else(|| Text::ViewReduced.get());
+        let tip = self
+            .tip
+            .unwrap_or_else(|| Text::ViewReducedTip.fill(&[("layers", &layers)]));
+        div()
+            .id(self.id)
+            .child(Badge::new(label, Tone::Warning).dot())
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +290,25 @@ mod tests {
             });
             assert_eq!(reading, expected, "{units_per_pixel:?}");
         }
+    }
+
+    #[test]
+    fn overlays_read_the_view() {
+        let stats = |pairs: &[(&'static str, &'static str)]| {
+            let pairs = pairs.iter().map(|(l, v)| ((*l).into(), (*v).into()));
+            StatsOverlay::new(pairs.collect()).line()
+        };
+        assert_eq!(
+            stats(&[("tiles", "3/4"), ("", "2.0 ms")]),
+            "3/4 tiles · 2.0 ms"
+        );
+        let mut quality = Quality::default();
+        quality.push("labels", Degraded::Reduced, Cause::Budget);
+        quality.push("tiles", Degraded::Pending, Cause::Other("raster".into()));
+        assert!(QualityBadge::new("q", quality.clone()).lasting().is_empty());
+        quality.push("raster", Degraded::Reduced, Cause::CpuBackend);
+        quality.push("raster", Degraded::Unsupported, Cause::Capability);
+        quality.push("fog", Degraded::Unsupported, Cause::Other("x".into()));
+        assert_eq!(QualityBadge::new("q", quality).lasting(), ["raster", "fog"]);
     }
 }

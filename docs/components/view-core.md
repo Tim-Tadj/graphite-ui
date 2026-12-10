@@ -54,6 +54,7 @@ gallery page: nothing in it draws.
 | `ViewInfo` | What zoom controls, scale bars and statistics overlays read from a view. | [`frame.rs`](../../crates/graphite-ui-view/src/frame.rs) |
 | `nice_steps`, `nice_step`, `NiceTicks`, `Ticks`, `scale_bar` | Ticks at 1, 2 or 5 times a power of ten, and scale-bar lengths. | [`ticks.rs`](../../crates/graphite-ui-view/src/ticks.rs) |
 | `ZoomControl`, `ScaleBar` | Zoom out, zoom in and fit buttons that hand their command id to the view, with the zoom when given; a round length in world units from `ViewInfo::units_per_pixel`. Used by the 3D viewport and usable over any view. | [`controls.rs`](../../crates/graphite-ui-view/src/controls.rs) |
+| `StatsOverlay`, `QualityBadge` | `ViewInfo::stats` on one line of a card; a warning badge while `ViewInfo::quality` is lastingly reduced (CPU, GPU limit, capability), not for routine budget or loading shortfalls. Used by the 2D canvas. | [`controls.rs`](../../crates/graphite-ui-view/src/controls.rs) |
 
 ## GPU
 
