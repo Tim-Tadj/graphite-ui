@@ -343,7 +343,8 @@ fn shown(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Renders every row through `rasterizer` and compares it with the stored
-/// image; with `write`, a missing or outdated image is written instead.
+/// image; with `write` and `GRAPHITE_GOLDEN_UPDATE` set, the image is
+/// written instead.
 /// Another rasteriser is compared as shown, since the colour of nearly clear
 /// pixels differs between rasterisers and is never seen.
 fn compare(rasterizer: &dyn Rasterizer, write: bool) -> Vec<String> {
@@ -361,16 +362,19 @@ fn compare(rasterizer: &dyn Rasterizer, write: bool) -> Vec<String> {
             .expect("not cancelled");
         let actual = rgba(&pixels.bgra);
         let file = dir.join(format!("{name}.png"));
-        if write && (update || !file.exists()) {
+        if update {
             image::save_buffer(&file, &actual, SIZE, SIZE, image::ColorType::Rgba8)
                 .expect("golden written");
             eprintln!("{name}: written");
             continue;
         }
-        let mut expected = image::open(&file)
-            .expect("golden read")
-            .into_rgba8()
-            .into_raw();
+        let Ok(expected) = image::open(&file) else {
+            failures.push(format!(
+                "{name}: no golden; write it with GRAPHITE_GOLDEN_UPDATE=1"
+            ));
+            continue;
+        };
+        let mut expected = expected.into_rgba8().into_raw();
         let mut actual = actual;
         if !write {
             (actual, expected) = (shown(&actual), shown(&expected));
@@ -399,20 +403,32 @@ fn golden_drawings_match() {
 }
 
 /// The same table through `VelloGpu`, against the same images. Without a
-/// hardware adapter it is reported as skipped, never as passed.
+/// hardware adapter it is reported as skipped, and fails with
+/// `GRAPHITE_REQUIRE_GPU=1`; a device that fails part way hands tiles to the
+/// CPU, so the backend is checked again at the end.
 #[cfg(feature = "raster-gpu")]
 #[test]
 fn gpu_matches_the_golden_table() {
     use graphite_ui_canvas::VelloGpu;
-    use graphite_ui_view::{GpuPreference, RenderBackend};
+    use graphite_ui_view::{CpuReason, GpuPreference, RenderBackend};
     let rasterizer = VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
     match rasterizer.open() {
         RenderBackend::Gpu { adapter, .. } => eprintln!("parity on {adapter}"),
+        RenderBackend::Cpu(reason @ (CpuReason::DeviceFailed | CpuReason::OutOfMemory)) => {
+            panic!("{}", reason.describe())
+        }
         other => {
+            let required = std::env::var_os("GRAPHITE_REQUIRE_GPU").is_some_and(|v| v == "1");
+            assert!(!required, "GRAPHITE_REQUIRE_GPU=1: {other}");
             eprintln!("GPU parity SKIPPED: {other}");
             return;
         }
     }
     let failures = compare(&rasterizer, false);
+    let backend = rasterizer.backend();
+    assert!(
+        matches!(backend, RenderBackend::Gpu { .. }),
+        "drawn by {backend}, not the GPU"
+    );
     assert!(failures.is_empty(), "{failures:#?}");
 }

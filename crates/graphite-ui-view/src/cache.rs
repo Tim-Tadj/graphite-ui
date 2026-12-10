@@ -196,6 +196,18 @@ impl<K: CacheKey, V> SourceCache<K, V> {
             _ => {}
         }
     }
+    /// Forgets every value and cancels every load on its way, keeping the
+    /// policy: for when the keys start naming different things.
+    pub fn clear(&mut self) {
+        for entry in self.entries.values() {
+            if let Slot::Pending(cancel) = &entry.slot {
+                cancel.cancel();
+            }
+        }
+        self.entries.clear();
+        self.protected.clear();
+        self.bytes = 0;
+    }
     pub fn status(&self, key: &K) -> Option<LoadStatus> {
         self.entries.get(key).map(|e| match &e.slot {
             Slot::Loaded(..) => LoadStatus::Loaded,

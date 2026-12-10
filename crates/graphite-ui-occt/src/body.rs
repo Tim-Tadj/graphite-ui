@@ -8,6 +8,7 @@ use graphite_ui_3d::{
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// What the kernel reported when it could not do what was asked.
@@ -94,9 +95,8 @@ impl TopoId {
     }
 }
 
-/// A body at one chord tolerance: its faces as a solid, or as a mesh when
-/// the shape is not closed, its edges as polylines and its vertices as
-/// points, each tagged with its [`TopoId`].
+/// A body's faces at one chord tolerance: a solid, or a mesh when the shape
+/// is not closed, with a face group per face tagged with its [`TopoId`].
 #[derive(Clone, Debug)]
 pub struct BodyMesh {
     pub faces: Geometry,
@@ -155,6 +155,9 @@ struct Inner {
     meshes: Mutex<UniquePtr<bridge::MeshCache>>,
     /// Per face, where a boolean took it from.
     origins: Vec<Vec<Origin>>,
+    /// Every face meshed fresh and still no solid: the shape is open, so
+    /// a mesh of reused faces is not retried.
+    open: AtomicBool,
 }
 
 impl fmt::Debug for Body {
@@ -195,6 +198,7 @@ impl Body {
                 shape,
                 meshes,
                 origins,
+                open: AtomicBool::new(false),
             }),
         }
     }
@@ -297,10 +301,14 @@ impl Body {
     /// tolerance, by this body or the inputs of the boolean that made it,
     /// are reused, as are planes bounded by straight edges at any tolerance.
     pub fn mesh(&self, tolerance: f64, angle: f64) -> Result<BodyMesh, OcctError> {
-        let mesh = self.weld(tolerance, angle, true)?;
-        if mesh.reused_faces > 0 && matches!(mesh.faces, Geometry::Mesh(_)) {
+        let open = |mesh: &BodyMesh| matches!(mesh.faces, Geometry::Mesh(_));
+        let mut mesh = self.weld(tolerance, angle, true)?;
+        if mesh.reused_faces > 0 && open(&mesh) && !self.inner.open.load(Ordering::Relaxed) {
             // Reused faces that do not meet their neighbours: mesh afresh.
-            return self.weld(tolerance, angle, false);
+            mesh = self.weld(tolerance, angle, false)?;
+        }
+        if mesh.reused_faces == 0 && mesh.missing_faces == 0 && open(&mesh) {
+            self.inner.open.store(true, Ordering::Relaxed);
         }
         Ok(mesh)
     }

@@ -41,13 +41,13 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::strings::Text;
 use graphite_ui::theme::palette;
 use graphite_ui_view::{
-    Action, ActionParams, BudgetPolicy, CameraController, CancelStep, Capabilities, Cause, Clock,
-    Containment, DefaultClassifier, Degraded, DeviceClassifier, Flow, FrameHook, Inertia,
-    InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget, Pacer, Phase, PlanMode,
-    Quality, QualityBadge, RenderBackend, ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap,
-    SnapKind, SnapQuery, Snapping, SnapshotOptions, SourceCache, StatsOverlay, Tool, ToolEvent,
-    ToolStack, Transition, ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing,
-    run_hooks,
+    Action, ActionParams, BudgetPolicy, CachePolicy, CameraController, CancelStep, Capabilities,
+    Cause, Clock, Containment, DefaultClassifier, Degraded, DeviceClassifier, Flow, FrameHook,
+    Inertia, InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget, Pacer, Phase,
+    PlanMode, Quality, QualityBadge, RenderBackend, ScaleBar, SelectGesture, SelectOp,
+    SelectionPolicy, Snap, SnapKind, SnapQuery, Snapping, SnapshotOptions, SourceCache,
+    StatsOverlay, Tool, ToolEvent, ToolStack, Transition, ViewInfo, ViewInput, ViewQueries,
+    ZoomControl, actions, easing, run_hooks,
 };
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -601,6 +601,9 @@ pub struct Viewport3d {
     nodes: SourceCache<NodeKey, Geometry>,
     /// The children of source nodes, once listed; `None` while listing.
     listed: HashMap<NodeKey, Option<Arc<[SourceNode]>>>,
+    /// Counts scene replacements; every scene numbers its layers from one,
+    /// so a listing started for an earlier scene must not land in this one.
+    scene_generation: u64,
     transition: Option<Transition<Camera>>,
     inertia: Inertia,
     /// While gliding: when it last stepped and the action it continues.
@@ -711,6 +714,7 @@ impl Viewport3d {
             capabilities: Capabilities::default(),
             nodes: SourceCache::default(),
             listed: HashMap::new(),
+            scene_generation: 0,
             transition: None,
             inertia: Inertia::default(),
             glide: None,
@@ -761,7 +765,9 @@ impl Viewport3d {
     }
     pub fn set_scene(&mut self, scene: Scene, cx: &mut Context<Self>) {
         self.scene = Arc::new(scene);
+        self.nodes.clear();
         self.listed.clear();
+        self.scene_generation += 1;
         self.invalidate(cx);
     }
     /// Changes layers in place: visibility, styles, or the layers themselves.
@@ -1088,9 +1094,14 @@ impl Viewport3d {
         self.budget = budget;
         self.invalidate(cx);
     }
-    /// The loaded nodes of streamed layers, to read or change their limits.
-    pub fn nodes_mut(&mut self) -> &mut SourceCache<NodeKey, Geometry> {
-        &mut self.nodes
+    /// How many bytes of streamed nodes stay loaded, how many load at once
+    /// and how failed loads retry.
+    pub fn node_limits(&self) -> &CachePolicy {
+        self.nodes.policy()
+    }
+    pub fn set_node_limits(&mut self, limits: CachePolicy, cx: &mut Context<Self>) {
+        self.nodes.set_policy(limits);
+        self.invalidate(cx);
     }
     /// An image of the view drawn in full, at any size: the frame alone, or
     /// with the legend, scale bar and view cube drawn in. Elements
@@ -1946,9 +1957,13 @@ impl Viewport3d {
             };
             self.listed.insert(*key, None);
             let (key, job) = (*key, source.children(key.node, cx.background_executor()));
+            let generation = self.scene_generation;
             cx.spawn(async move |this, cx| {
                 let children = job.await.unwrap_or_default();
                 this.update(cx, |this, cx| {
+                    if this.scene_generation != generation {
+                        return;
+                    }
                     if let Some(slot) = this.listed.get_mut(&key) {
                         *slot = Some(children.into());
                         this.invalidate(cx);
@@ -3162,6 +3177,35 @@ mod tests {
             let centre = view.size() / 2.;
             assert!(at.distance(centre) < 1., "{at} is not centred at {centre}");
         });
+    }
+
+    #[gpui::test]
+    fn a_new_scene_never_draws_the_nodes_of_the_last(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        let sourced = |x: f64| {
+            let floor = Mesh::grid(DVec3::new(x, 0., 0.), DVec2::splat(1.), [2, 2], &[0.; 4]);
+            let source = crate::source::MemorySource::new(Geometry::Mesh(Arc::new(floor)));
+            Scene::new().with(Layer::source(
+                "streamed",
+                Arc::new(source),
+                Default::default(),
+            ))
+        };
+        let (a, b) = (sourced(0.), sourced(2.));
+        let key = NodeKey {
+            layer: b.layers()[0].id,
+            node: NodeId(0),
+        };
+        let at = |view: &Viewport3d| view.nodes.get(&key).map(|g| g.bounds().min.x);
+        view.update(cx, |view, cx| view.set_scene(a, cx));
+        settle(cx);
+        view.read_with(cx, |view, _| assert_eq!(at(view), Some(0.)));
+        view.update(cx, |view, cx| view.set_scene(b, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(at(view), None, "the last scene's node")
+        });
+        settle(cx);
+        view.read_with(cx, |view, _| assert_eq!(at(view), Some(2.)));
     }
 
     #[derive(Debug)]

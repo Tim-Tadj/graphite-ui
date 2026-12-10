@@ -40,9 +40,13 @@ the official OCCT 8.0.2 Windows build and its runtime DLLs, about 250 MB and
 under a minute here. Run it after changing the adapter or the 3D crate's
 `GeometrySource`, `Solid` or `Mesh`.
 
-The GPU parity test, which compares the wgpu renderer with the CPU one, needs a
-hardware adapter and is `#[ignore]`d: run it with
-`cargo test --locked -p graphite-ui-3d --lib -- --ignored the_gpu_draws_what_the_cpu_draws`.
+The 3D GPU parity tests, which compare the wgpu renderer with the CPU one, need
+a hardware adapter and are `#[ignore]`d: run them with
+`cargo test --locked -p graphite-ui-3d --lib --release -- --ignored`. The 2D
+`gpu_matches_the_golden_table` runs with the canvas tests. Without an adapter
+both print a skip; set `GRAPHITE_REQUIRE_GPU=1` to fail instead. A frame the
+CPU drew after the device failed fails them. Canvas goldens are written only
+with `GRAPHITE_GOLDEN_UPDATE=1`; a missing one fails.
 
 ## Scripts
 

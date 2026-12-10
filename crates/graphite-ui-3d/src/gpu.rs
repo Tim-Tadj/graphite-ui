@@ -2607,6 +2607,7 @@ mod tests {
         };
         let reference = cpu.render(&request, &Cancel::default()).expect("cpu frame");
         let drawn = gpu.render(&request, &Cancel::default()).expect("gpu frame");
+        on_gpu(gpu, case);
         let pixels = reference.bgra.chunks(4).zip(drawn.bgra.chunks(4));
         let differ =
             |(a, b): (&[u8], &[u8])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > CHANNEL);
@@ -2661,17 +2662,32 @@ mod tests {
 
     fn renderers() -> Option<(WgpuRenderer, SoftwareRenderer)> {
         match WgpuRenderer::new() {
-            Ok(gpu) => Some((gpu, SoftwareRenderer::with_threads(2))),
+            Ok(gpu) => {
+                on_gpu(&gpu, "opened");
+                Some((gpu, SoftwareRenderer::with_threads(2)))
+            }
             // A GPU that is there but cannot build the viewport is a failure,
             // not a reason to skip.
             Err(reason @ (CpuReason::DeviceFailed | CpuReason::OutOfMemory)) => {
                 panic!("{}", reason.describe())
             }
             Err(reason) => {
+                let required = std::env::var_os("GRAPHITE_REQUIRE_GPU").is_some_and(|v| v == "1");
+                assert!(!required, "GRAPHITE_REQUIRE_GPU=1: {}", reason.describe());
                 println!("GPU skipped: {}", reason.describe());
                 None
             }
         }
+    }
+
+    /// A device lost mid-test hands frames to the CPU, which would then be
+    /// compared with itself.
+    fn on_gpu(gpu: &WgpuRenderer, case: &str) {
+        let backend = gpu.backend();
+        assert!(
+            matches!(backend, RenderBackend::Gpu { .. }),
+            "{case}: drawn by {backend:?}, not the GPU"
+        );
     }
 
     #[test]
@@ -2901,6 +2917,7 @@ mod tests {
             let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
             let request = RenderRequest::new(list, settings);
             gpu.render(&request, &Cancel::default()).expect("gpu frame");
+            on_gpu(&gpu, &format!("frame {frame}"));
             let buffers = slot_buffers();
             assert!(!buffers.is_empty(), "frame {frame}");
             assert_eq!(buffers == kept, same, "frame {frame}");
@@ -3156,6 +3173,7 @@ mod tests {
             let settings = RenderSettings::new([240, 242, 245], None);
             let frame = gpu.render(&RenderRequest::new(list, settings), &Cancel::default());
             let quality = frame.expect("gpu frame").quality;
+            on_gpu(&gpu, "five marches");
             let reduced = (quality.0.iter())
                 .filter(|d| d.what == Degraded::Reduced && d.cause == Cause::GpuLimit);
             assert_eq!(reduced.count(), 1, "far {far}");

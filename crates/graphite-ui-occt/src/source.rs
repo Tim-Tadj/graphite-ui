@@ -65,6 +65,10 @@ impl BodySource {
         let bounds = body.bounds();
         let diagonal = (bounds.max - bounds.min).length().max(f64::MIN_POSITIVE);
         let coarsest = levels.coarsest.unwrap_or(diagonal / 20.);
+        let levels = Levels {
+            count: levels.count.max(1),
+            ..levels
+        };
         Self {
             body,
             part,
