@@ -2,9 +2,9 @@
 //! images. `GRAPHITE_GOLDEN_UPDATE=1` rewrites them; a missing one is written.
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Blend, CanvasImage, Dash, Fill, ImageSampling, Length, Marker, Paint, Painter, Path,
-    RasterJob, RasterLayer, Rasterizer, Shadow, ShapeStyle, Stroke, Symbol, SystemText, TextStyle,
-    Token, VelloCpu, WorldRect,
+    Align, Blend, CanvasImage, CanvasSvg, Dash, Fill, ImageSampling, Length, Marker, Paint,
+    Painter, Path, RasterJob, RasterLayer, Rasterizer, Shadow, ShapeStyle, Stroke, Symbol,
+    SystemText, TextStyle, Token, VelloCpu, WorldRect,
 };
 use graphite_ui_view::Cancel;
 use std::path::PathBuf;
@@ -202,6 +202,21 @@ fn images(p: &mut Painter) {
     p.image(at(52., 52.), &checker, 0.7, ImageSampling::Linear);
 }
 
+/// An even-odd ring, a stroked check and a faded dot, tinted twice.
+fn svg(p: &mut Painter) {
+    let icon = CanvasSvg::parse(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <path fill-rule="evenodd" d="M12 2a10 10 0 1 1 0 20a10 10 0 1 1 0-20zm0 4a6 6 0 1 0 0 12a6 6 0 1 0 0-12z"/>
+            <path d="M8 12l3 3l5-6" fill="none" stroke="red" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="20" cy="4" r="3" fill="blue" opacity="0.5"/>
+        </svg>"#,
+    )
+    .expect("parses");
+    let at = |x: f64, y: f64| WorldRect::new(DVec2::new(x, y), DVec2::new(x + 40., y + 40.));
+    p.svg(at(6., 6.), &icon, Token::Accent, 1.);
+    p.svg(at(50., 50.), &icon, Token::Danger, 0.7);
+}
+
 fn about_center(scale: f64, angle: f64) -> DAffine2 {
     let c = DVec2::splat(f64::from(SIZE) / 2.);
     DAffine2::from_translation(c)
@@ -274,8 +289,9 @@ fn rows() -> Vec<(String, Draw, DAffine2, f64, bool)> {
         .into_iter()
         .map(|(name, draw, to, turn, font)| (name.to_string(), draw, to, turn, font))
         .collect();
-    let styled: [(&str, Row); 7] = [
+    let styled: [(&str, Row); 8] = [
         ("images", images),
+        ("svg", svg),
         ("dashes", dashes),
         ("ends", markers_at_ends),
         ("fills", fills),

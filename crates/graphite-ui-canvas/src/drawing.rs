@@ -14,6 +14,9 @@ pub(crate) enum Shape {
 }
 
 impl Shape {
+    pub(crate) fn even_odd(&self) -> bool {
+        matches!(self, Self::Path(path) if path.even_odd)
+    }
     pub(crate) fn bounds(&self) -> WorldRect {
         match self {
             Self::Rect { rect, .. } => *rect,
@@ -394,6 +397,9 @@ impl Painter {
     }
     pub fn path(&mut self, path: &Path, style: &ShapeStyle) {
         self.shape(Shape::Path(Arc::new(path.clone())), style);
+    }
+    pub(crate) fn shared_path(&mut self, path: Arc<Path>, style: &ShapeStyle) {
+        self.shape(Shape::Path(path), style);
     }
     /// `image` stretched over `rect`, its first pixel at `rect.min`.
     pub fn image(

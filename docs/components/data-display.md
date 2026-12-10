@@ -72,3 +72,13 @@ Example: [`gallery/charts.rs`](../../crates/graphite-ui/src/gallery/charts.rs).
 | --- | --- | --- |
 | `Stat` | A headline number under its label, with a unit, a toned change and a note. | [`display.rs`](../../crates/graphite-ui/src/display.rs) |
 | `chart` | Kit's bar, line and other charts, coloured by the theme. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
+
+## Rulers
+
+![Rulers](../images/gallery/rulers-light.png)
+
+Example: [`gallery/rulers.rs`](../../crates/graphite-ui/src/gallery/rulers.rs).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Ruler`, `RulerTick` | Ticks and labels along the top or left edge of a view, the pointer, a shaded extent and the unit; hidden while the view turns. The canvas binds it as `CanvasRuler`. | [`ruler.rs`](../../crates/graphite-ui/src/ruler.rs) |

@@ -180,6 +180,9 @@ pub struct Loading {
     pub failed: usize,
     /// Why the last failure failed.
     pub error: Option<String>,
+    /// When a failed load is next tried, in the seconds of [`LoadCx::now`];
+    /// the view draws the layer again then.
+    pub retry_at: Option<f64>,
 }
 
 /// A layer of a canvas: it draws, answers picks and box selection, and says

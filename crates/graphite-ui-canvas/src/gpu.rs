@@ -343,20 +343,19 @@ impl Target for SceneTarget<'_> {
         };
         self.scene.draw_image(&brush, place);
     }
-    fn fill(&mut self, path: &BezPath, brush: &Brush) {
+    fn fill(&mut self, path: &BezPath, brush: &Brush, even_odd: bool) {
+        let rule = if even_odd {
+            Fill::EvenOdd
+        } else {
+            Fill::NonZero
+        };
         match brush {
             Brush::Solid(color) => {
-                self.scene
-                    .fill(Fill::NonZero, Affine::IDENTITY, *color, None, path);
+                self.scene.fill(rule, Affine::IDENTITY, *color, None, path);
             }
             Brush::Gradient(gradient, place) => {
-                self.scene.fill(
-                    Fill::NonZero,
-                    Affine::IDENTITY,
-                    gradient,
-                    Some(*place),
-                    path,
-                );
+                self.scene
+                    .fill(rule, Affine::IDENTITY, gradient, Some(*place), path);
             }
         }
     }

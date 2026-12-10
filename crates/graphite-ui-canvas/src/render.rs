@@ -26,7 +26,8 @@ pub(crate) enum Brush {
 
 /// What a rasteriser draws into; every path is in output pixels.
 pub(crate) trait Target {
-    fn fill(&mut self, path: &BezPath, brush: &Brush);
+    /// Fills by the even-odd rule when `even_odd`, else non-zero.
+    fn fill(&mut self, path: &BezPath, brush: &Brush, even_odd: bool);
     fn stroke(&mut self, path: &BezPath, style: &kurbo::Stroke, color: Color);
     fn shadow(&mut self, place: Affine, rect: kurbo::Rect, radius: f64, std_dev: f64, color: Color);
     fn push(&mut self, clip: Option<&BezPath>, blend: BlendMode, opacity: f32);
@@ -270,6 +271,7 @@ impl Translate<'_> {
                         target.fill(
                             &path,
                             &Brush::Solid(self.paint(&style.paint, recolor, 0.35)),
+                            false,
                         );
                         continue;
                     }
@@ -384,7 +386,7 @@ impl Translate<'_> {
                 return;
             }
         };
-        target.fill(&path, &brush);
+        target.fill(&path, &brush, shape.even_odd());
     }
 
     fn stroke(
@@ -415,7 +417,7 @@ impl Translate<'_> {
         let style = stroke_style(stroke, width);
         target.stroke(&polylines(&parts.lines), &style, c(parts.opacity));
         for marker in &parts.filled {
-            target.fill(&polylines(marker), &Brush::Solid(c(1.)));
+            target.fill(&polylines(marker), &Brush::Solid(c(1.)), false);
         }
         for marker in &parts.stroked {
             target.stroke(&polylines(marker), &style, c(1.));

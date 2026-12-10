@@ -4,6 +4,7 @@
 //! prints plan, raster and paint times once the tiles are drawn,
 //! `GRAPHITE_CANVAS_GESTURE=select` (or `box`, `move`, `reshape`, `snap`,
 //! `edit`) zooms in and stages that gesture mid-way, for captures,
+//! `GRAPHITE_CANVAS_RULERS=1` adds rulers, a zoom control and a scale bar,
 //! `GRAPHITE_UI_DARK=1` starts dark, `GRAPHITE_UI_SIZE=1280x800` sizes the
 //! window and `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -14,10 +15,10 @@ use graphite_ui::prelude::*;
 use graphite_ui::{Assets, Commands, UndoStack};
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasView, EditKind, Ellipse,
-    GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId, LayerProps,
-    Length, Paint, Placement, Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, WorldRect,
-    commands,
+    Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasRuler, CanvasView, EditKind,
+    Ellipse, GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId,
+    LayerProps, Length, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke, TextStyle,
+    Token, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, SelectOp, View2d, ViewInput};
 use std::sync::Arc;
@@ -86,6 +87,7 @@ fn scene(count: usize) -> (ItemLayer, ItemLayer) {
 
 struct Demo {
     canvas: Entity<CanvasView>,
+    rulers: Option<[Entity<CanvasRuler>; 2]>,
 }
 
 impl Demo {
@@ -102,11 +104,16 @@ impl Demo {
             painter.ellipse(DVec2::ZERO, DVec2::splat(3.), &ShapeStyle::stroked(stroke));
             painter.pop_transform();
         });
+        let ruled = std::env::var_os("GRAPHITE_CANVAS_RULERS").is_some();
+        let mut options = CanvasOptions::default().stats(true).zoom_control(ruled);
+        if ruled {
+            options = options.scale_bar("mm");
+        }
         let history = cx.new(|_| UndoStack::new());
         let canvas = cx.new(|cx| {
             let mut canvas = CanvasView::new(cx)
                 .with_history(history)
-                .with_options(CanvasOptions::default().stats(true))
+                .with_options(options)
                 .with_layer(
                     LayerProps::new("Grid"),
                     GridLayer::new(GridStyle::default()),
@@ -154,7 +161,11 @@ impl Demo {
         if let Ok(gesture) = std::env::var("GRAPHITE_CANVAS_GESTURE") {
             stage(canvas.clone(), gesture, cx);
         }
-        Self { canvas }
+        let rulers = ruled.then(|| {
+            [RulerAxis::X, RulerAxis::Y]
+                .map(|axis| cx.new(|cx| CanvasRuler::new(&canvas, axis, cx).unit("mm")))
+        });
+        Self { canvas, rulers }
     }
 }
 
@@ -295,10 +306,24 @@ impl Render for Demo {
             .left(px(theme::metrics().s8))
             .flex_none()
             .child(graphite_ui::text::small("0, 0"));
-        div()
-            .size_full()
-            .bg(palette().background)
-            .child(CanvasPane::new(&self.canvas).anchor(DVec2::new(2., 2.), note))
+        let pane = CanvasPane::new(&self.canvas).anchor(DVec2::new(2., 2.), note);
+        let root = div().size_full().bg(palette().background);
+        let Some([x, y]) = self.rulers.clone() else {
+            return root.child(pane);
+        };
+        let m = theme::metrics();
+        let corner = div().flex_none().w(px(m.ruler_wide)).h(px(m.ruler));
+        root.flex()
+            .flex_col()
+            .child(div().flex().flex_none().child(corner).child(x))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(y)
+                    .child(div().flex_1().h_full().child(pane)),
+            )
     }
 }
 

@@ -18,6 +18,7 @@ mod overlays;
 mod panes;
 mod picks;
 mod platform;
+mod rulers;
 mod status;
 mod steps;
 mod surfaces;
@@ -93,6 +94,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (TREES, "Trees"),
             (FACTS, "Facts and placeholders"),
             (CHARTS, "Stats and charts"),
+            (RULERS, "Rulers"),
             (MEDIA, "Media"),
             (MORE, "More components"),
             (TOOLS, "Viewers and editors"),
@@ -123,7 +125,8 @@ const PANES: usize = 19;
 const PLATFORM: usize = 20;
 const MORE: usize = 21;
 const TOOLS: usize = 22;
-const PAGES: usize = 23;
+const RULERS: usize = 23;
+const PAGES: usize = 24;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 24] = [
     ("select", 0),
@@ -503,6 +506,7 @@ impl Render for GalleryPage {
             FACTS => columns(self.facts(), window),
             PICKS => columns(self.picks(window, cx), window),
             CHARTS => columns(self.charts(), window),
+            RULERS => columns(self.rulers(), window),
             CHROME => self.chrome(window, cx),
             MEDIA => columns(self.media(cx), window),
             PLATFORM => columns(self.platform(window, cx), window),

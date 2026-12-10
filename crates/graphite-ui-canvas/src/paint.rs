@@ -62,6 +62,14 @@ impl Paint {
             Self::Color(color) => color,
         }
     }
+    /// The same paint at `opacity` times its own.
+    pub(crate) fn faded(&self, opacity: f32) -> Self {
+        match *self {
+            Self::Token(token) => Self::Faded(token, opacity),
+            Self::Faded(token, own) => Self::Faded(token, own * opacity),
+            Self::Color(color) => Self::Color(color.opacity(opacity)),
+        }
+    }
 }
 
 impl From<Token> for Paint {
@@ -503,6 +511,7 @@ pub(crate) enum Seg {
 pub struct Path {
     pub(crate) segs: Vec<Seg>,
     current: DVec2,
+    pub(crate) even_odd: bool,
 }
 
 impl Path {
@@ -554,6 +563,12 @@ impl Path {
     }
     pub fn close(mut self) -> Self {
         self.segs.push(Seg::Close);
+        self
+    }
+    /// Fills by the even-odd rule, so overlaps and inner subpaths are holes
+    /// whatever their direction; the default is non-zero.
+    pub fn fill_even_odd(mut self, even_odd: bool) -> Self {
+        self.even_odd = even_odd;
         self
     }
     pub fn is_empty(&self) -> bool {

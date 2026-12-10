@@ -3042,6 +3042,7 @@ dependencies = [
  "lyon_tessellation",
  "rstar",
  "rustybuzz",
+ "usvg 0.46.0",
  "vello",
  "vello_cpu",
  "wgpu",

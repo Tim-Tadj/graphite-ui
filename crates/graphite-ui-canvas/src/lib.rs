@@ -6,6 +6,7 @@ mod bitmap;
 mod commands;
 mod drawing;
 mod edit;
+mod export;
 mod geom;
 #[cfg(feature = "raster-gpu")]
 mod gpu;
@@ -18,12 +19,14 @@ mod paint;
 mod plan;
 mod raster;
 mod render;
+mod ruler;
 mod scale;
 mod series;
 mod snapping;
 mod source;
 mod state;
 mod style;
+mod svg;
 mod text;
 mod text_edit;
 mod tiles;
@@ -34,6 +37,7 @@ pub use bitmap::{CanvasImage, ImageSampling};
 pub use commands::{commands, ids, presets};
 pub use drawing::{Drawing, Painter, Symbol};
 pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
+pub use export::{SvgOptions, export_svg};
 pub use geom::WorldRect;
 #[cfg(feature = "raster-gpu")]
 pub use gpu::{RASTERIZER_VAR, VelloGpu};
@@ -53,6 +57,7 @@ pub use paint::{
 };
 pub use plan::{CanvasStats, LayerEntry};
 pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
+pub use ruler::{CanvasRuler, RulerAxis, RulerEvent};
 pub use scale::{LinearScale, LogScale, Scale, Scales, Tick, TimeScale};
 pub use series::SampledLine;
 pub use snapping::{
@@ -61,6 +66,7 @@ pub use snapping::{
 };
 pub use source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
 pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
+pub use svg::CanvasSvg;
 pub use text::{FontBytes, ShapedText, SystemText, TextEngine};
 pub use tiles::TileKey;
 pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};

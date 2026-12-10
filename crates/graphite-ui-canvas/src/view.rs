@@ -37,10 +37,10 @@ use graphite_ui::{Badge, Tone};
 use graphite_ui::{CommandState, Commands, Edit, RunCommand, UndoStack};
 use graphite_ui_view::{
     Action, CachePolicy, CameraController, Cancel, CancelStep, Clock, DefaultClassifier,
-    DeviceClassifier, Flow, FrameHook, Inertia, InputPreset, InputRouter, Load, LodPolicy,
-    PanZoom2d, Phase, Quality, RenderBackend, SelectGesture, SelectOp, SnapProvider, SourceCache,
-    Tool, ToolEvent, ToolStack, Transition, View2d, ViewInfo, ViewInput, actions, easing,
-    run_hooks,
+    DeviceClassifier, Flow, FrameHook, Inertia, InputPreset, InputRouter, Job, Load, LodPolicy,
+    PanZoom2d, Phase, Quality, RenderBackend, ScaleBar, SelectGesture, SelectOp, SnapProvider,
+    SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition, View2d, ViewInfo,
+    ViewInput, ZoomControl, actions, easing, run_hooks,
 };
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -73,6 +73,10 @@ pub struct CanvasOptions {
     pub stats: bool,
     /// A warning badge while tiles are rasterised on the CPU.
     pub backend_badge: bool,
+    /// Zoom out, in and fit buttons with the zoom, top right.
+    pub zoom_control: bool,
+    /// A scale bar of world units, bottom left; the string is its unit.
+    pub scale_bar: Option<SharedString>,
     /// Moves, handle drags and resizes change layers that take
     /// transactions; off, they are only reported for the application to make.
     pub apply_edits: bool,
@@ -96,6 +100,8 @@ impl Default for CanvasOptions {
             background: Paint::Token(Token::Background),
             stats: false,
             backend_badge: true,
+            zoom_control: false,
+            scale_bar: None,
             apply_edits: true,
         }
     }
@@ -112,6 +118,15 @@ impl CanvasOptions {
     }
     pub fn stats(mut self, stats: bool) -> Self {
         self.stats = stats;
+        self
+    }
+    pub fn zoom_control(mut self, shown: bool) -> Self {
+        self.zoom_control = shown;
+        self
+    }
+    /// Shows a scale bar labelled with `unit`, such as `mm`.
+    pub fn scale_bar(mut self, unit: impl Into<SharedString>) -> Self {
+        self.scale_bar = Some(unit.into());
         self
     }
     pub fn background(mut self, paint: impl Into<Paint>) -> Self {
@@ -171,6 +186,8 @@ pub struct CanvasView {
     revisions: Revisions,
     raster: RasterPose,
     rest: Option<Task<()>>,
+    /// Draws again when a failed source load is due to be retried.
+    retry: Option<(f64, Task<()>)>,
     previews: HashMap<u32, Preview>,
     previewing: HashSet<u32>,
     sprites: HashMap<SpriteKey, Sprite>,
@@ -195,6 +212,8 @@ pub struct CanvasView {
     quality: Quality,
     raster_times: (f64, usize),
     pointer: Option<DVec2>,
+    /// The canvas's top left in the window when last painted.
+    window_origin: DVec2,
     /// Buttons held down over the canvas, whoever handled the press.
     pressed: usize,
     /// The in-place text editor, made at its first use.
@@ -267,6 +286,7 @@ impl CanvasView {
             revisions: Revisions::default(),
             raster: RasterPose::of(&View2d::default()),
             rest: None,
+            retry: None,
             previews: HashMap::new(),
             previewing: HashSet::new(),
             sprites: HashMap::new(),
@@ -287,6 +307,7 @@ impl CanvasView {
             quality: Quality::default(),
             raster_times: (0., 0),
             pointer: None,
+            window_origin: DVec2::ZERO,
             pressed: 0,
             editor: None,
             editor_fresh: false,
@@ -456,6 +477,86 @@ impl CanvasView {
     }
     pub fn screen_to_world(&self, screen: DVec2) -> DVec2 {
         self.state.to_world(screen)
+    }
+    /// An image of the canvas through its rasteriser, off the UI thread: the
+    /// view, or `options.region` of it, fitted into `options.size` logical
+    /// pixels times `options.scale`. Every visible layer is drawn with its
+    /// text; the selection and tool overlays are not, and content still
+    /// loading is drawn as it stands.
+    pub fn snapshot(&self, options: &SnapshotOptions, cx: &App) -> Job<RgbaImage> {
+        let size = self.state.size;
+        let [left, top, w, h] = options.region.unwrap_or([0., 0., size.x, size.y]);
+        let frame = DVec2::new(w, h).max(DVec2::ONE);
+        let logical = options
+            .size
+            .map_or(frame, |(w, h)| DVec2::new(w.into(), h.into()));
+        let scale = options.scale.max(0.01);
+        let fit = (logical / frame).min_element() * scale;
+        let to_pixels = DAffine2::from_scale(DVec2::splat(fit))
+            * DAffine2::from_translation(-DVec2::new(left, top))
+            * view_transform(&self.state.view, size);
+        let device = (logical * scale).round().max(DVec2::ONE);
+        let to_world = to_pixels.inverse();
+        let corners = [DVec2::ZERO, device.with_y(0.), device, device.with_x(0.)]
+            .map(|c| to_world.transform_point2(c));
+        let region = WorldRect::from_points(corners);
+        let mut layers = Vec::new();
+        if !options.transparent {
+            let mut painter = Painter::new();
+            let fill = crate::paint::ShapeStyle::filled(self.options.background);
+            painter.polygon(&corners, &fill);
+            layers.push(RasterLayer {
+                opacity: 1.,
+                drawings: vec![Arc::new(painter.finish())],
+            });
+        }
+        for entry in self.state.layers.iter().filter(|e| e.props.visible) {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region,
+                pixels_per_unit: fit / scale * self.state.view.scale,
+                lod: &self.options.lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            };
+            entry.layer.draw(&query, &mut sink);
+            layers.push(RasterLayer {
+                opacity: entry.props.opacity,
+                drawings: sink.drawings,
+            });
+        }
+        let job = RasterJob {
+            width: device.x as u32,
+            height: device.y as u32,
+            to_pixels,
+            pixel: scale,
+            turn: self.state.view.screen_turn(),
+            layers,
+            palette: self.palette,
+            family: theme::ui_family(),
+            native_text: false,
+            legibility: self.options.lod.legibility_pixels,
+            min_dash: self.options.lod.min_dash_pixels,
+        };
+        let rasterizer = self.rasterizer.clone();
+        Job::spawn(cx.background_executor(), move |context| {
+            let pixels = rasterizer.rasterize(&job, &context.cancel)?;
+            let mut rgba = pixels.bgra;
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            RgbaImage::from_raw(pixels.width, pixels.height, rgba)
+        })
+    }
+    /// The pointer's last position over the canvas, relative to its top left.
+    pub fn pointer(&self) -> Option<DVec2> {
+        self.pointer
+    }
+    /// The canvas's top left in the window, in logical pixels, as last
+    /// painted, so that controls beside it can map their pointer onto it.
+    pub fn window_origin(&self) -> DVec2 {
+        self.window_origin
     }
     /// The item under a point of the canvas, relative to its top left.
     pub fn pick(&self, screen: DVec2) -> Option<Pick> {
@@ -961,6 +1062,28 @@ impl CanvasView {
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
+    /// Plans again at `at`, so failed source tiles are retried on their
+    /// backoff even while nothing else changes.
+    fn schedule_retry(&mut self, at: Option<f64>, cx: &mut Context<Self>) {
+        let Some(at) = at else {
+            self.retry = None;
+            return;
+        };
+        if self.retry.as_ref().is_some_and(|(due, _)| *due == at) {
+            return;
+        }
+        let delay = Duration::from_secs_f64((at - self.now()).max(0.05));
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| {
+                this.retry = None;
+                this.plan = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.retry = Some((at, task));
+    }
     fn invalidate(&mut self, cx: &mut Context<Self>) {
         self.revisions.all();
         self.plan = None;
@@ -1093,8 +1216,11 @@ impl CanvasView {
             self.glide = None;
             self.inertia.stop();
         }
-        if let Some(at) = input.position() {
-            self.pointer = Some(at);
+        if let Some(at) = input.position()
+            && self.pointer.replace(at) != Some(at)
+        {
+            // Rulers and other observers show the pointer.
+            cx.notify();
         }
         if matches!(input, ViewInput::Down { .. }) {
             // A press on the canvas leaves the text editor, as a loss of focus does.
@@ -1295,8 +1421,13 @@ impl CanvasView {
             stats.tile_labels_thinned = self.stats.tile_labels_thinned;
             stats.raster_ms = self.stats.raster_ms;
             let mut quality = made.quality.clone();
+            let mut retry_at: Option<f64> = None;
             for entry in self.state.layers.iter().filter(|e| e.props.visible) {
                 let loading = entry.layer.loading();
+                retry_at = retry_at
+                    .into_iter()
+                    .chain(loading.retry_at)
+                    .reduce(f64::min);
                 stats.source_pending += loading.pending;
                 stats.source_failed += loading.failed;
                 let name = entry.props.name.to_string();
@@ -1318,6 +1449,7 @@ impl CanvasView {
             self.stats = stats;
             self.quality = quality;
             self.plan = Some(made);
+            self.schedule_retry(retry_at, cx);
         }
         let wanted: Vec<TileKey> = self
             .plan
@@ -1652,6 +1784,10 @@ impl CanvasView {
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let start = Instant::now();
+        self.window_origin = DVec2::new(
+            f32::from(bounds.origin.x).into(),
+            f32::from(bounds.origin.y).into(),
+        );
         for image in self.retired.drain(..) {
             window.drop_image(image).ok();
         }
@@ -2199,6 +2335,34 @@ impl Render for CanvasView {
             }
             _ => None,
         };
+        let zoom = self.options.zoom_control.then(|| {
+            let canvas = cx.entity();
+            let control = ZoomControl::new("canvas-zoom")
+                .zoom(self.state.view.scale)
+                .on_command(move |id, _, cx| {
+                    canvas.update(cx, |canvas, cx| canvas.run_command(id, cx));
+                });
+            div()
+                .absolute()
+                .top(px(metrics.s8))
+                .right(px(metrics.s8))
+                .occlude()
+                .child(control)
+        });
+        let scale_bar = self.options.scale_bar.clone().map(|unit| {
+            let bar = ScaleBar::new(Some(1. / self.state.view.scale)).unit(unit);
+            div()
+                .absolute()
+                .bottom(px(metrics.s8))
+                .left(px(metrics.s8))
+                .px(px(metrics.s8))
+                .py(px(metrics.s4))
+                .rounded(px(metrics.radius))
+                .border_1()
+                .border_color(self.palette.border)
+                .bg(self.palette.surface)
+                .child(bar)
+        });
         div()
             .track_focus(&self.focus)
             // Keys typed into the text editor are not the canvas's.
@@ -2244,6 +2408,8 @@ impl Render for CanvasView {
             .children(editor)
             .children(stats)
             .children(badge)
+            .children(zoom)
+            .children(scale_bar)
     }
 }
 
@@ -2528,6 +2694,39 @@ mod tests {
         });
         settle(cx);
         (canvas, cx)
+    }
+
+    #[gpui::test]
+    fn snapshots_draw_a_region_at_any_size(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        let origin = canvas.read_with(cx, |c, _| c.world_to_screen(DVec2::ZERO));
+        let accent = theme::palette().accent.to_rgb();
+        // (transparent, then the alpha between the items)
+        for (transparent, gap) in [(false, 255), (true, 0)] {
+            let mut options = SnapshotOptions::default();
+            options.region = Some([origin.x, origin.y, 140., 40.]);
+            (options.size, options.scale, options.transparent) = (Some((70, 20)), 4., transparent);
+            let job = cx.update(|_, cx| canvas.read(cx).snapshot(&options, cx));
+            let taken = Rc::new(std::cell::RefCell::new(None));
+            let into = taken.clone();
+            cx.update(|_, cx| {
+                cx.spawn(async move |_| *into.borrow_mut() = job.await)
+                    .detach()
+            });
+            cx.run_until_parked();
+            let image = taken.borrow_mut().take().expect("a snapshot");
+            assert_eq!(image.dimensions(), (280, 80));
+            // World (20, 20) is inside the first item; (70, 20) is between them.
+            let item = image.get_pixel(40, 40).0;
+            let expected = [accent.r, accent.g, accent.b].map(|c| (c * 255.).round() as u8);
+            assert!(
+                item[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 2)
+            );
+            assert_eq!(image.get_pixel(140, 40).0[3], gap, "{transparent}");
+        }
     }
 
     fn at(canvas: &Entity<CanvasView>, world: DVec2, cx: &mut VisualTestContext) -> Point<Pixels> {

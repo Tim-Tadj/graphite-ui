@@ -2,7 +2,7 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md) and [streamed, plotted and live content](../guides/canvas-2d-content.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md) and [streamed, plotted and live content](../guides/canvas-2d-content.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
 the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
 
@@ -10,8 +10,8 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasView` | The entity: layers, view, input, tiles, labels, selection; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, CPU badge. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, CPU badge, zoom control, scale bar. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -74,8 +74,16 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | `TileSource`, `TilePyramid`, `SourceTile`, `TileContent` | A pyramid of image or vector tiles loaded on demand, bounded or wrapping, levels of any ratio. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
 | `TileLayer` | Draws the tiles a view needs, nearest the pointer first, from an ancestor until they load; failures reported. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
 | `CanvasImage`, `ImageSampling` | Shared RGBA pixels for `Painter::image`, linear or nearest. | [`bitmap.rs`](../../crates/graphite-ui-canvas/src/bitmap.rs) |
+| `CanvasSvg` | A monochrome SVG for `Painter::svg`: its paths, tinted by one paint, sharp at any zoom. | [`svg.rs`](../../crates/graphite-ui-canvas/src/svg.rs) |
 | `Scale`, `LinearScale`, `LogScale`, `TimeScale`, `Tick` | Data to axis coordinates, with ticks and labels: nice steps, decades, calendar boundaries. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
 | `Scales` | A scale per axis; maps points and bends polylines where a scale does. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
 | `SampledLine` | A native layer of one sorted series, at most four vertices per pixel column, appendable. | [`series.rs`](../../crates/graphite-ui-canvas/src/series.rs) |
 | `InkStroke`, `InkSample`, `InkSamples` | A stroke built sample by sample with optional widths. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |
 | `InkTool`, `fit_ink`, `widths_by_speed` | Records timed samples and commits on release; smooths them to curves; widths from speed. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |
+
+## Rulers and export
+
+| Component | For | Module |
+| --- | --- | --- |
+| `CanvasRuler`, `RulerAxis`, `RulerEvent` | A `Ruler` bound to a canvas: one axis through a `Scale`, the pointer and the selection; zooms and pans that axis; reports guide drags. | [`ruler.rs`](../../crates/graphite-ui-canvas/src/ruler.rs) |
+| `export_svg`, `SvgOptions` | Visible layers as SVG, text as text, for a world rectangle or everything. | [`export.rs`](../../crates/graphite-ui-canvas/src/export.rs) |

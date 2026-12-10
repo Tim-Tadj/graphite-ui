@@ -175,6 +175,18 @@ impl<K: CacheKey, V> SourceCache<K, V> {
         }
         None
     }
+    /// The earliest time, in the seconds given to [`Self::finish`], at which
+    /// a failed load may be tried again; `None` when none will be.
+    pub fn next_retry(&self) -> Option<f64> {
+        self.entries
+            .values()
+            .filter(|e| e.failures < self.policy.retry.attempts)
+            .filter_map(|e| match e.slot {
+                Slot::Failed { retry_at, .. } => Some(retry_at),
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
+    }
     pub fn status(&self, key: &K) -> Option<LoadStatus> {
         self.entries.get(key).map(|e| match &e.slot {
             Slot::Loaded(..) => LoadStatus::Loaded,
@@ -339,6 +351,7 @@ mod tests {
         cache.finish(&a, Ok(("a", 1)), 0.);
         cache.finish(&c, Err("offline".into()), 0.);
         assert_eq!(cache.status(&c), Some(LoadStatus::Failed("offline".into())));
+        assert_eq!(cache.next_retry(), Some(0.5), "when to plan again");
         assert!(
             cache.plan(&[a, c], 0.2).is_empty(),
             "waits for the back-off"

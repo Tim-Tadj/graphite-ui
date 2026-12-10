@@ -9,7 +9,7 @@ use graphite_ui::theme::Palette;
 use graphite_ui_view::{Cancel, Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::{Arc, Mutex, PoisonError};
 use vello_cpu::kurbo::{self, Affine, BezPath};
-use vello_cpu::peniko::{BlendMode, FontData, ImageQuality, ImageSampler};
+use vello_cpu::peniko::{self, BlendMode, FontData, ImageQuality, ImageSampler};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 /// Drawings of one layer, drawn at its opacity.
@@ -210,8 +210,13 @@ impl Target for CpuTarget<'_> {
         self.ctx.fill_rect(&kurbo::Rect::new(0., 0., w, h));
         self.ctx.set_transform(Affine::IDENTITY);
     }
-    fn fill(&mut self, path: &BezPath, brush: &Brush) {
+    fn fill(&mut self, path: &BezPath, brush: &Brush, even_odd: bool) {
         self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.set_fill_rule(if even_odd {
+            peniko::Fill::EvenOdd
+        } else {
+            peniko::Fill::NonZero
+        });
         match brush {
             Brush::Solid(color) => {
                 self.ctx.reset_paint_transform();
@@ -224,6 +229,7 @@ impl Target for CpuTarget<'_> {
         }
         self.ctx.fill_path(path);
         self.ctx.reset_paint_transform();
+        self.ctx.set_fill_rule(peniko::Fill::NonZero);
     }
     fn stroke(&mut self, path: &BezPath, style: &kurbo::Stroke, color: Color) {
         self.ctx.set_transform(Affine::IDENTITY);

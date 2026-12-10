@@ -397,6 +397,11 @@ impl CanvasLayer for TileLayer {
             } else {
                 None
             },
+            retry_at: if failed > 0 {
+                self.cache.next_retry()
+            } else {
+                None
+            },
         }
     }
 }
@@ -525,14 +530,20 @@ mod tests {
                 work();
             }
             assert_eq!(layer.take_dirty() != Dirty::None, started);
-            (sink.len(), loading.pending, loading.failed, loading.error)
+            (
+                sink.len(),
+                loading.pending,
+                loading.failed,
+                loading.error,
+                loading.retry_at,
+            )
         };
-        // (pixels per unit, then drawn, pending, failed, error)
+        // (pixels per unit, then drawn, pending, failed, error, retry)
         for (ppu, expected) in [
-            (0.25, (0, 1, 0, None)),
-            (0.25, (1, 0, 0, None)),
-            (0.5, (4, 4, 0, None)),
-            (0.5, (4, 0, 1, Some("gone".to_string()))),
+            (0.25, (0, 1, 0, None, None)),
+            (0.25, (1, 0, 0, None, None)),
+            (0.5, (4, 4, 0, None, None)),
+            (0.5, (4, 0, 1, Some("gone".to_string()), Some(0.5))),
         ] {
             assert_eq!(draw(&mut layer, ppu), expected, "{ppu}");
         }

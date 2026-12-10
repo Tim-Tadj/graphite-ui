@@ -538,6 +538,11 @@ metrics! {
         drop_line: 2.,
         task_bar: 64.,
         task_popover: 320.,
+        /// The thickness of a horizontal [`Ruler`](crate::Ruler).
+        ruler: 20.,
+        /// The width of a vertical [`Ruler`](crate::Ruler), whose labels are level.
+        ruler_wide: 44.,
+        ruler_tick: 5.,
     }
 }
 

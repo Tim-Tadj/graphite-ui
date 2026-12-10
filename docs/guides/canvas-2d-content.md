@@ -9,6 +9,7 @@ ordinary layer, item or tool. Catalogue: [2D canvas](../components/canvas-2d.md)
 | --- | --- |
 | Map imagery, vector tiles, a 100 000 pixel image | a `TileSource` in a `TileLayer` |
 | One raster image in a drawing | `Painter::image` with a `CanvasImage` |
+| An icon or symbol from SVG, in one colour | `Painter::svg` with a `CanvasSvg` |
 | Log or time axes | `LogScale`, `TimeScale` in `Scales`; their `ticks` |
 | A series of millions of samples | `SampledLine` |
 | Animation, simulation, playback | a `FrameHook<Space2d>` and the canvas `Clock` |
@@ -43,7 +44,8 @@ nearest loaded ancestor. `CanvasStats::source_pending` and `source_failed`
 count what is missing, and `quality()` names the layer, with the error of a
 failure. Tiles are painted natively while the view is level and through the
 rasteriser when it turns. A world map wraps with `TilePyramid::wrap_x`.
-`TileLayer::cache_policy` sets tile memory, loads at once and retries.
+`TileLayer::cache_policy` sets tile memory, loads at once and retries; a
+failed tile is tried again on that back-off even while nothing moves.
 
 ## Images
 
@@ -53,6 +55,10 @@ stretches one over a world rectangle, its first pixel at `rect.min`, with an
 opacity and `ImageSampling::Linear` or `Nearest`. GPUI samples linearly and
 cannot fade or turn an image, so a native layer draws a magnified nearest,
 faded or turned image as a cached sprite.
+
+`CanvasSvg::parse` reads a monochrome SVG once. `Painter::svg` records its
+paths in one paint, each at its own opacity, so it stays sharp at any zoom
+and angle and draws natively; colours, text and embedded images are ignored.
 
 ## Plots: scales and series
 
@@ -76,7 +82,8 @@ canvas.update_layer::<SampledLine, _>(id, cx, |line| line.extend(new_samples));
 per pixel column from a min-max pyramid, so ten million samples pan and zoom
 smoothly, and appended samples extend the pyramid. Samples must arrive in x
 order; earlier ones are skipped. Pair it with `presets::plot()` and
-`View2d::aspect` to zoom the axes apart.
+`View2d::aspect` to zoom the axes apart, and add a `CanvasRuler` per axis:
+[rulers, controls and export](canvas-2d-output.md).
 
 ## Frame hooks and the clock
 

@@ -102,7 +102,13 @@ impl Batch {
         builder.build()
     }
 
-    fn fill(&mut self, outline: &[(Vec<DVec2>, bool)], color: Hsla, mask: Option<Bounds<Pixels>>) {
+    fn fill(
+        &mut self,
+        outline: &[(Vec<DVec2>, bool)],
+        even_odd: bool,
+        color: Hsla,
+        mask: Option<Bounds<Pixels>>,
+    ) {
         let mut builder = LyonPath::builder();
         for (points, _) in outline {
             let mut points = points.iter().map(|p| lpoint(p.x as f32, p.y as f32));
@@ -117,7 +123,12 @@ impl Batch {
         let path = builder.build();
         self.buffers.vertices.clear();
         self.buffers.indices.clear();
-        let options = FillOptions::tolerance(0.1).with_fill_rule(FillRule::NonZero);
+        let rule = if even_odd {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        };
+        let options = FillOptions::tolerance(0.1).with_fill_rule(rule);
         let made = self.fill.tessellate_path(
             &path,
             &options,
@@ -298,7 +309,7 @@ pub(crate) fn paint_drawing(
                 let screen = DAffine2::from_translation(offset) * full;
                 let outline = output_outline(shape, &screen);
                 if let Some(fill) = fill {
-                    batch.fill(&outline, painting.color(&fill), mask);
+                    batch.fill(&outline, shape.even_odd(), painting.color(&fill), mask);
                 }
                 if let (Some(stroke), Some(width)) = (stroke, width) {
                     let color = painting.color(&stroke.paint);
@@ -315,7 +326,7 @@ pub(crate) fn paint_drawing(
                     let faded = color.opacity(parts.opacity);
                     batch.stroke(&parts.lines, stroke, width, faded, mask);
                     for marker in &parts.filled {
-                        batch.fill(marker, color, mask);
+                        batch.fill(marker, false, color, mask);
                     }
                     for marker in &parts.stroked {
                         batch.stroke(marker, stroke, width, color, mask);
@@ -471,8 +482,16 @@ mod tests {
             draw(&mut painter);
             painter.finish()
         };
+        let ring = br#"<svg viewBox="0 0 4 4" xmlns="http://www.w3.org/2000/svg">
+            <path fill-rule="evenodd" d="M0 0h4v4h-4zM1 1h2v2h-2z"/></svg>"#;
+        let icon = crate::CanvasSvg::parse(ring).expect("parses");
         let cases = [
             ("solid", drawn(&|p| p.rect(unit, &solid)), false),
+            (
+                "svg",
+                drawn(&|p| p.svg(unit, &icon, Token::Accent, 1.)),
+                false,
+            ),
             (
                 "dashed",
                 drawn(&|p| p.line(DVec2::ZERO, DVec2::X, &dashed)),

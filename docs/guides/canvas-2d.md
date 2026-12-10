@@ -79,6 +79,8 @@ legibility size it becomes a bar, and under a pixel it is left out.
 Selecting, dragging, handles, snapping, commands, undo and editing text in
 place: [editing on the 2D canvas](canvas-2d-editing.md). Map tiles, images,
 plots and ink: [streamed, plotted and live content](canvas-2d-content.md).
+Rulers, zoom control, scale bar, snapshots and SVG:
+[rulers, controls and export](canvas-2d-output.md).
 
 `fit`, `fit_items`, `fit_rect` and `zoom_to` ease the view, or jump under
 reduced motion, as a map's glide stops; `set_view` jumps. For plots,

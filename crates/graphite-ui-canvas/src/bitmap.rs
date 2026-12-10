@@ -65,6 +65,37 @@ impl CanvasImage {
     pub fn bytes(&self) -> usize {
         self.0.rgba.len()
     }
+    /// As PNG in base64, for SVG export.
+    pub(crate) fn png_base64(&self) -> String {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        let encoded = image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &self.0.rgba,
+            self.0.width,
+            self.0.height,
+            image::ExtendedColorType::Rgba8,
+        );
+        if encoded.is_err() {
+            return String::new();
+        }
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(png.len().div_ceil(3) * 4);
+        for chunk in png.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
     pub(crate) fn id(&self) -> u64 {
         self.0.id
     }

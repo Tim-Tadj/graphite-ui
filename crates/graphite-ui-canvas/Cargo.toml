@@ -19,13 +19,14 @@ fontdb = "0.23.0"
 glam = { workspace = true, features = ["f64", "i32"] }
 graphite-ui.workspace = true
 graphite-ui-view.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["png"] }
 log.workspace = true
 lyon_tessellation = "1.0.23"
 rstar = "0.12.2"
 rustybuzz = "0.20.1"
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"], optional = true }
 wgpu = { workspace = true, optional = true }
+usvg = { version = "0.46.0", default-features = false }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 
 [dev-dependencies]

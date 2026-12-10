@@ -156,6 +156,8 @@ $shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canva
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_ROTATE = '0.4' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas-rulers'; File = 'canvas-rulers'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_RULERS = '1' }; Settle = $ViewportSettleSeconds }
 foreach ($gesture in 'select', 'box', 'move', 'reshape', 'snap', 'edit') {
     $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
         Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
