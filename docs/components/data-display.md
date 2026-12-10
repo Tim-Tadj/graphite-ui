@@ -1,27 +1,13 @@
 # Data display
 
-Lists, tables, trees, facts, placeholders, stat tiles and charts. Modules are
-under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
+Lists, tables, trees, facts, placeholders, stat tiles and charts; which to
+pick and how to wire them: [data display guide](../guides/data-display.md).
+Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
 
 Lists, tables and trees share one row language and one `Selection`: a click
 selects a row, Ctrl toggles, Shift extends, the keyboard moves a cursor; the
 selected row takes a fill and an accent bar. There are no checkbox columns for
 selection. A `Check` is for data that is itself a set of ticks.
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| Rows with one main text, optional meta and actions | `List` of `ListRow` |
-| Rows compared across columns; sorting, resizing, cell editing | `Table` |
-| Nested rows that expand and collapse | `Tree`; with columns it is a tree table |
-| Pick rows with Ctrl or Shift click | `List` or `Table` with `Selection`; `Tree::multi_select` |
-| Tick a subset of a hierarchy | `Tree::checkable` |
-| Edit properties as name and value rows | `Tree::inspector` |
-| A few groups that open and close | `Accordion`, or a single `Section` |
-| Read-only label and value facts | `KeyValue` |
-| A headline number | `Stat`; a series: `chart` |
-| Content that is still loading | `skeleton`; nothing to show: `EmptyState` |
 
 ## Lists
 
@@ -85,4 +71,14 @@ Example: [`gallery/charts.rs`](../../crates/graphite-ui/src/gallery/charts.rs).
 | Component | For | Module |
 | --- | --- | --- |
 | `Stat` | A headline number under its label, with a unit, a toned change and a note. | [`display.rs`](../../crates/graphite-ui/src/display.rs) |
-| `chart` | Kit's bar, line and other charts, coloured by `theme::apply`. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
+| `chart` | Kit's bar, line and other charts, coloured by the theme. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
+
+## Rulers
+
+![Rulers](../images/gallery/rulers-light.png)
+
+Example: [`gallery/rulers.rs`](../../crates/graphite-ui/src/gallery/rulers.rs).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Ruler`, `RulerTick` | Ticks and labels along the top or left edge of a view, the pointer, a shaded extent and the unit; hidden while the view turns. The canvas binds it as `CanvasRuler`. | [`ruler.rs`](../../crates/graphite-ui/src/ruler.rs) |

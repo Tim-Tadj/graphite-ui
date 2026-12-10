@@ -370,7 +370,7 @@ impl GalleryPage {
         let compact = ui::is_compact(window);
         let side = text::column()
             .flex_none()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .when(!compact, |this| this.w(px(SIDE)))
             .child(self.page_setups())
             .child(self.xrefs());
@@ -378,14 +378,14 @@ impl GalleryPage {
             .sheets(cx)
             .when(!compact, |this| this.flex_1().min_w_0());
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .child(
                 if compact {
                     text::column()
                 } else {
                     div().flex().items_start()
                 }
-                .gap(px(theme::S8))
+                .gap(px(theme::metrics().s8))
                 .child(register)
                 .child(side),
             )
@@ -401,7 +401,7 @@ impl GalleryPage {
             Some(sheet) => format!("Drawing register · opened {}", SHEETS[sheet].0),
             None => "Drawing register · double-click or Enter opens".into(),
         };
-        panel(SETUPS_HEIGHT + theme::S8 + EMPTY_HEIGHT)
+        panel(SETUPS_HEIGHT + theme::metrics().s8 + EMPTY_HEIGHT)
             .child(
                 PanelHeader::new(title)
                     .selected(selected, SHEETS.len())

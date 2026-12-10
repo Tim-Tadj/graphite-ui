@@ -1,7 +1,8 @@
 //! Popovers, confirmations and the side sheet.
+use super::overlays::confirmed_notice;
 use super::{FIELD_WIDTH, GalleryPage, sample, sample_group, wrap};
 use crate::{
-    self as ui, Badge, Button, Confirm, FormRow, Glyph, IconButton, KeyValue, Sheet, Tone, text,
+    self as ui, Badge, Button, FormRow, Glyph, IconButton, KeyValue, MessageBox, Sheet, Tone, text,
 };
 use gpui_kit::{Anchor, AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, px};
 
@@ -68,15 +69,15 @@ pub(super) fn properties(_: &mut Window, _: &mut App) -> Sheet {
         )
 }
 
-pub(super) fn delete_layer() -> Confirm {
-    Confirm::new(
+pub(super) fn delete_layer() -> MessageBox {
+    ui::confirm(
         "Delete layer A-FURN?",
         "37 objects on this layer are deleted with it. This cannot be undone once the drawing is saved.",
     )
     .tone(Tone::Danger)
     .confirm_label("Delete layer")
     .cancel_label("Keep layer")
-    .on_confirm(|window, cx| ui::notify(Tone::Success, "Deleted layer A-FURN.", window, cx))
+    .on_result(confirmed_notice("Deleted layer A-FURN."))
 }
 
 impl GalleryPage {
@@ -107,14 +108,14 @@ impl GalleryPage {
                     )),
                 ),
         );
-        let confirm = |id: &'static str, label: &'static str, dialog: fn() -> Confirm| {
+        let confirm = |id: &'static str, label: &'static str, dialog: fn() -> MessageBox| {
             Button::new(id, label).on_click(move |_, window, cx| dialog().open(window, cx))
         };
         let confirms = sample_group("Title, message, tone and the two labels").child(
             wrap()
                 .child(confirm("confirm-danger", "Delete layer…", delete_layer))
                 .child(confirm("confirm-warning", "Run in place…", || {
-                    Confirm::new(
+                    ui::confirm(
                         "Run on the original drawings?",
                         "In place: changes are saved to the 4 selected drawings, not to copies.",
                     )
@@ -122,7 +123,7 @@ impl GalleryPage {
                     .confirm_label("Run in place")
                 }))
                 .child(confirm("confirm-neutral", "Reset columns…", || {
-                    Confirm::new(
+                    ui::confirm(
                         "Reset column widths?",
                         "Every table returns to its default column widths and order.",
                     )

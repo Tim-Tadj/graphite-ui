@@ -14,12 +14,6 @@ use gpui_kit::{
 
 /// The hover group of a row; descendants reveal themselves with [`revealed`].
 const GROUP: &str = "graphite-row";
-const BAR: f32 = 2.;
-const CHECK_BOX: f32 = 20.;
-const CHECK_MARK: f32 = 12.;
-/// The width a disclosure chevron occupies and can be clicked in.
-pub(crate) const CHEVRON: f32 = 20.;
-const CHEVRON_ICON: f32 = 12.;
 
 #[derive(Clone, Copy)]
 pub(crate) struct RowState {
@@ -163,7 +157,7 @@ impl RenderOnce for RowFrame {
             .w_full()
             .h(px(self.height))
             .bg(state.fill())
-            .text_size(px(theme::BODY))
+            .text_size(px(theme::typography().body))
             .text_color(p.text);
         row.style().refine(&self.style);
         let row = row
@@ -172,7 +166,9 @@ impl RenderOnce for RowFrame {
             .when_some(self.label, |this, label| this.aria_label(label))
             .when_some(self.expanded, |this, open| this.aria_expanded(open))
             .when_some(self.level, |this, level| this.aria_level(level))
-            .when(state.disabled, |this| this.opacity(theme::DISABLED))
+            .when(state.disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .when(clickable && !state.selected, |this| {
                 this.hover(|style| style.bg(p.hover))
             })
@@ -203,7 +199,7 @@ impl RenderOnce for RowFrame {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(BAR))
+                        .w(px(theme::metrics().row_bar))
                         .bg(if state.active { p.accent } else { p.faint }),
                 )
             })
@@ -233,7 +229,13 @@ pub(crate) fn trailing(
     actions: Vec<AnyElement>,
     shown: bool,
 ) -> Option<Div> {
-    let group = || div().flex().flex_none().items_center().gap(px(theme::S4));
+    let group = || {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(theme::metrics().s4))
+    };
     if persistent.is_empty() && actions.is_empty() {
         return None;
     }
@@ -258,10 +260,10 @@ pub(crate) fn chevron(open: bool) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(CHEVRON))
-        .rounded(px(theme::S4))
+        .size(px(theme::metrics().chevron))
+        .rounded(px(theme::metrics().s4))
         .text_color(palette().muted)
-        .child(icon(glyph, CHEVRON_ICON))
+        .child(icon(glyph, theme::metrics().chevron_icon))
 }
 
 type Checked = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -334,14 +336,14 @@ impl RenderOnce for Check {
         let mark = match self.state {
             CheckboxState::Unchecked => None,
             CheckboxState::Checked => Some(
-                icon(Glyph::Check, CHECK_MARK)
+                icon(Glyph::Check, theme::metrics().check_mark)
                     .text_color(p.on_accent)
                     .into_any_element(),
             ),
             CheckboxState::Indeterminate => Some(
                 div()
-                    .w(px(theme::S8))
-                    .h(px(theme::S2))
+                    .w(px(theme::metrics().s8))
+                    .h(px(theme::metrics().s2))
                     .rounded_full()
                     .bg(p.on_accent)
                     .into_any_element(),
@@ -357,11 +359,13 @@ impl RenderOnce for Check {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(CHECK_BOX))
-            .rounded(px(theme::RADIUS))
+            .size(px(theme::metrics().check_box))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(transparent_black())
-            .styles(|styles| styles.disabled(|style| style.opacity(theme::DISABLED)))
+            .styles(|styles| {
+                styles.disabled(|style| style.opacity(theme::palette().alpha.disabled))
+            })
             .focus_visible(focus_ring)
             .when_some(self.on_change, |this, f| {
                 this.on_change(move |_, event, window, cx| {
@@ -376,7 +380,7 @@ impl RenderOnce for Check {
                     .items_center()
                     .justify_center()
                     .size(rems(1.))
-                    .rounded(px(theme::S4))
+                    .rounded(px(theme::metrics().s4))
                     .border_1()
                     .border_color(p.border_strong)
                     .bg(p.surface)

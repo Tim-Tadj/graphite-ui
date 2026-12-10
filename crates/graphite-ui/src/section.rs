@@ -2,6 +2,7 @@
 //! sections that share one [`Expansion`].
 use crate::button::focus_ring;
 use crate::expansion::Expansion;
+use crate::motion;
 use crate::row::chevron;
 use crate::status::count_badge;
 use crate::text;
@@ -13,8 +14,6 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
 };
 use std::rc::Rc;
-
-const BAND: f32 = 24.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -133,7 +132,7 @@ impl RenderOnce for Section {
             Kind::Heading => text::heading(self.title.clone()),
         };
         let caption = text::column()
-            .gap(px(theme::S2))
+            .gap(px(theme::metrics().s2))
             .child(title)
             .children(self.description.map(text::hint));
         let content = |element: Div| {
@@ -141,16 +140,16 @@ impl RenderOnce for Section {
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(theme::S2))
+                .gap(px(theme::metrics().s2))
                 .map(|this| match kind {
-                    Kind::Heading => this.items_start().py(px(theme::S8)),
+                    Kind::Heading => this.items_start().py(px(theme::metrics().s8)),
                     _ => this.items_center().h_full(),
                 })
         };
         let lead = match (kind, collapsible) {
-            (_, true) => theme::S2,
-            (Kind::Heading, false) => theme::S12,
-            (_, false) => theme::S8,
+            (_, true) => theme::metrics().s2,
+            (Kind::Heading, false) => theme::metrics().s12,
+            (_, false) => theme::metrics().s8,
         };
         let on_toggle = self.on_toggle;
         let label = if collapsible {
@@ -159,7 +158,7 @@ impl RenderOnce for Section {
                 .justify_start()
                 .min_w_0()
                 .h_full()
-                .rounded(px(theme::S4))
+                .rounded(px(theme::metrics().s4))
                 .border_1()
                 .border_color(transparent_black())
                 .accessibility_label(self.title)
@@ -185,7 +184,7 @@ impl RenderOnce for Section {
                 .into_any_element()
         } else {
             content(div())
-                .gap(px(theme::S8))
+                .gap(px(theme::metrics().s8))
                 .child(caption)
                 .children(self.count.map(count_badge))
                 .into_any_element()
@@ -201,14 +200,14 @@ impl RenderOnce for Section {
             .w_full()
             .pl(px(lead))
             .pr(px(if kind == Kind::Heading {
-                theme::S12
+                theme::metrics().s12
             } else {
-                theme::S6
+                theme::metrics().s6
             }))
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .map(|this| match kind {
-                Kind::Row => this.h(px(theme::ROW)),
-                Kind::Band => this.h(px(BAND)).bg(p.sunken),
+                Kind::Row => this.h(px(theme::metrics().row)),
+                Kind::Band => this.h(px(theme::metrics().section_band)).bg(p.sunken),
                 Kind::Heading => this,
             })
             .when(divided, |this| this.border_b_1().border_color(p.border))
@@ -218,16 +217,36 @@ impl RenderOnce for Section {
                 this.child(
                     text::row()
                         .flex_none()
-                        .gap(px(theme::S2))
+                        .gap(px(theme::metrics().s2))
                         .children(self.actions),
                 )
             });
+        // Counts openings after the first render, so each plays its entrance
+        // and a section that starts open does not.
+        let opened = window.use_keyed_state((self.id.clone(), "opened"), cx, |_, _| (open, 0usize));
+        let (was_open, count) = *opened.read(cx);
+        let count = if open && !was_open { count + 1 } else { count };
+        if open != was_open {
+            opened.update(cx, |state, _| *state = (open, count));
+        }
+        let body = (open && !self.body.is_empty()).then(|| {
+            let body = text::column().w_full().children(self.body);
+            match count {
+                0 => body.into_any_element(),
+                n => motion::present(
+                    body,
+                    (self.id.clone(), SharedString::from(n.to_string())),
+                    motion::SECTION_RISE,
+                    cx,
+                ),
+            }
+        });
         text::column()
             .id(self.id)
             .flex_none()
             .w_full()
             .child(header)
-            .when(open, |this| this.children(self.body))
+            .children(body)
     }
 }
 

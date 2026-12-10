@@ -10,13 +10,11 @@ use gpui_kit::{
     div, px,
 };
 
-const ERROR_ICON: f32 = 12.;
-
 fn error_ring() -> Div {
     div()
         .absolute()
         .inset_0()
-        .rounded(px(theme::RADIUS))
+        .rounded(px(theme::metrics().radius))
         .border_1()
         .border_color(palette().danger.solid)
 }
@@ -25,9 +23,13 @@ fn error_line(message: SharedString) -> Div {
     let danger = palette().danger;
     text::row()
         .items_start()
-        .gap(px(theme::S4))
+        .gap(px(theme::metrics().s4))
         .text_color(danger.text)
-        .child(icon(Glyph::Alert, ERROR_ICON).flex_none().mt(px(theme::S2)))
+        .child(
+            icon(Glyph::Alert, theme::metrics().error_icon)
+                .flex_none()
+                .mt(px(theme::metrics().s2)),
+        )
         .child(text::hint(message).text_color(danger.text))
 }
 
@@ -37,7 +39,7 @@ pub fn validated(control: impl IntoElement, error: Option<SharedString>) -> Div 
     text::column()
         .flex_none()
         .items_start()
-        .gap(px(theme::S4))
+        .gap(px(theme::metrics().s4))
         .child(
             div()
                 .relative()
@@ -98,8 +100,8 @@ impl RenderOnce for FormSection {
             .child(self.section.when(!rows.is_empty(), |this| {
                 this.child(
                     text::column()
-                        .p(px(theme::S12))
-                        .gap(px(theme::S12))
+                        .p(px(theme::metrics().s12))
+                        .gap(px(theme::metrics().s12))
                         .children(rows),
                 )
             }))
@@ -166,21 +168,23 @@ impl RenderOnce for FormRow {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let label = text::column()
             .flex_none()
-            .when(!self.compact, |this| this.w(px(theme::FORM_LABEL)))
+            .when(!self.compact, |this| {
+                this.w(px(theme::metrics().form_label))
+            })
             .child(
                 text::row()
-                    .when(!self.compact, |this| this.h(px(theme::CONTROL)))
+                    .when(!self.compact, |this| this.h(px(theme::metrics().control)))
                     .child(text::label(self.label)),
             )
             .children(self.hint.map(text::hint));
         let controls = text::column()
             .flex_1()
-            .gap(px(theme::S4))
+            .gap(px(theme::metrics().s4))
             .child(
                 text::row()
                     .relative()
-                    .min_h(px(theme::CONTROL))
-                    .gap(px(theme::S8))
+                    .min_h(px(theme::metrics().control))
+                    .gap(px(theme::metrics().s8))
                     .when(self.fit, |this| this.self_start().max_w_full())
                     .children(self.controls)
                     .when(self.error.is_some(), |this| this.child(error_ring())),
@@ -192,9 +196,9 @@ impl RenderOnce for FormRow {
             .min_w_0()
             .map(|this| {
                 if self.compact {
-                    this.flex_col().gap(px(theme::S4))
+                    this.flex_col().gap(px(theme::metrics().s4))
                 } else {
-                    this.items_start().gap(px(theme::S16))
+                    this.items_start().gap(px(theme::metrics().s16))
                 }
             })
             .child(label)

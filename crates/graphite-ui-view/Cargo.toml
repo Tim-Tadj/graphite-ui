@@ -1,0 +1,28 @@
+[package]
+name = "graphite-ui-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Shared core of graphite-ui's 2D and 3D views: input presets and bindings, navigation, tools, selection, snapping, jobs, caches and pacing"
+
+[features]
+default = []
+# Serialize and deserialize the configuration structs.
+serde = ["dep:serde", "glam/serde"]
+# The shared wgpu device: `GpuContext`.
+wgpu = ["dep:wgpu", "dep:pollster", "dep:log"]
+
+[dependencies]
+glam = { workspace = true, features = ["f64"] }
+graphite-ui.workspace = true
+log = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }

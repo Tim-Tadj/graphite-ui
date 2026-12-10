@@ -1,0 +1,204 @@
+//! The one dockable panel type: a titled view, a document or a side panel.
+use crate::strings::Text;
+use crate::text;
+use gpui_kit::base::dock::{
+    Panel, PanelEvent, PanelInfo, PanelState, PanelView, TabGroup, register_panel,
+};
+use gpui_kit::{
+    AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity,
+    Window, div,
+};
+use serde::{Deserialize, Serialize};
+use std::rc::Rc;
+use std::sync::Arc;
+
+const NAME: &str = "GraphitePanel";
+
+/// Builds the view for a panel `key` when a saved layout is loaded.
+pub(super) type Restore = Rc<dyn Fn(&str, &mut Window, &mut App) -> Option<AnyView>>;
+
+pub(super) struct Restoring(pub Restore);
+impl Global for Restoring {}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    key: String,
+    title: String,
+    closable: bool,
+}
+
+/// A view in the dock. `key` names it in saved layouts, so keep it stable; the
+/// application's `restore` function turns the key back into the view.
+pub struct ShellPanel {
+    key: SharedString,
+    title: SharedString,
+    closable: bool,
+    dirty: bool,
+    content: AnyView,
+    focus: FocusHandle,
+    group: Option<WeakEntity<TabGroup>>,
+}
+
+impl ShellPanel {
+    /// A document: its tab can be closed.
+    pub fn new(
+        key: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        content: impl Into<AnyView>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        Self::build(key.into(), title.into(), true, content.into(), cx)
+    }
+
+    /// A side or bottom panel: it stays until the application removes it.
+    pub fn pinned(
+        key: impl Into<SharedString>,
+        title: impl Into<SharedString>,
+        content: impl Into<AnyView>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        Self::build(key.into(), title.into(), false, content.into(), cx)
+    }
+
+    fn build(
+        key: SharedString,
+        title: SharedString,
+        closable: bool,
+        content: AnyView,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| Self {
+            key,
+            title,
+            closable,
+            dirty: false,
+            content,
+            focus: cx.focus_handle(),
+            group: None,
+        })
+    }
+
+    pub fn key(&self) -> &SharedString {
+        &self.key
+    }
+
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
+    pub fn is_closable(&self) -> bool {
+        self.closable
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn set_title(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.title = title.into();
+        self.changed(cx);
+    }
+
+    /// Shows an unsaved-changes marker on the tab.
+    pub fn set_dirty(&mut self, dirty: bool, cx: &mut Context<Self>) {
+        if self.dirty != dirty {
+            self.dirty = dirty;
+            self.changed(cx);
+        }
+    }
+
+    /// The tab bar is drawn by the group, which only redraws when told.
+    fn changed(&self, cx: &mut Context<Self>) {
+        cx.notify();
+        if let Some(group) = &self.group {
+            group.update(cx, |_, cx| cx.notify()).ok();
+        }
+    }
+}
+
+impl EventEmitter<PanelEvent> for ShellPanel {}
+
+impl Focusable for ShellPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Panel for ShellPanel {
+    fn panel_name(&self) -> &'static str {
+        NAME
+    }
+
+    fn closable(&self, _: &App) -> bool {
+        self.closable
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.group = Some(group);
+    }
+
+    fn dump(&self, _: &App) -> PanelState {
+        let saved = Saved {
+            key: self.key.to_string(),
+            title: self.title.to_string(),
+            closable: self.closable,
+        };
+        PanelState {
+            info: PanelInfo::panel(serde_json::to_value(saved).unwrap_or_default()),
+            ..PanelState::new(NAME)
+        }
+    }
+}
+
+impl Render for ShellPanel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("shell-panel")
+            .size_full()
+            .track_focus(&self.focus)
+            .child(self.content.clone())
+    }
+}
+
+/// Shown where a saved panel's view is no longer provided.
+struct Unavailable;
+
+impl Render for Unavailable {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        text::column()
+            .size_full()
+            .p(gpui_kit::px(crate::theme::metrics().s12))
+            .child(text::hint(Text::ViewUnavailable.get()))
+    }
+}
+
+pub(super) fn register(cx: &mut App) {
+    register_panel(cx, NAME, |context, window, cx| {
+        let saved = match context.info() {
+            PanelInfo::Panel(value) => serde_json::from_value::<Saved>(value.clone()).ok(),
+            _ => None,
+        };
+        let saved = saved.unwrap_or(Saved {
+            key: String::new(),
+            title: String::new(),
+            closable: true,
+        });
+        let restore = cx.try_global::<Restoring>().map(|r| r.0.clone());
+        let content = restore
+            .and_then(|restore| restore(&saved.key, window, cx))
+            .unwrap_or_else(|| cx.new(|_| Unavailable).into());
+        let panel = ShellPanel::build(
+            saved.key.into(),
+            saved.title.into(),
+            saved.closable,
+            content,
+            cx,
+        );
+        Arc::new(panel) as Arc<dyn PanelView>
+    });
+}

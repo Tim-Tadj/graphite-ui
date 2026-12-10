@@ -1,0 +1,80 @@
+//! A 2D canvas for `graphite-ui`: ordered layers of application items, drawn
+//! from cached raster tiles off the UI thread, with GPUI-native layers,
+//! labels and an interactive layer on top. Navigation, tools, selection and
+//! picking come from `graphite-ui-view`; every behaviour is replaceable.
+mod bitmap;
+mod commands;
+mod drawing;
+mod edit;
+mod export;
+mod geom;
+#[cfg(feature = "raster-gpu")]
+mod gpu;
+mod grid;
+mod ink;
+mod item;
+mod layer;
+mod minimap;
+mod native;
+mod paint;
+mod plan;
+mod raster;
+mod render;
+mod ruler;
+mod scale;
+mod series;
+mod snapping;
+mod source;
+mod state;
+mod style;
+mod svg;
+mod text;
+mod text_edit;
+mod tiles;
+mod tools;
+mod view;
+
+pub use bitmap::{CanvasImage, ImageSampling};
+pub use commands::{commands, ids, presets};
+pub use drawing::{Drawing, Painter, Symbol};
+pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
+pub use export::{SvgOptions, export_svg};
+pub use geom::WorldRect;
+#[cfg(feature = "raster-gpu")]
+pub use gpu::{RASTERIZER_VAR, VelloGpu};
+pub use grid::{GridKind, GridLayer, GridStyle};
+pub use ink::{InkSample, InkSamples, InkStroke, InkTool, fit_ink, widths_by_speed};
+pub use item::{
+    EditableText, Ellipse, Handle, HandleCursor, HandleKind, Hit, Item, ItemId, ItemState, Label,
+    PaintCx, Part, PathShape, Polyline, Proposal, Rect, VERTEX_PART,
+};
+pub use layer::{
+    CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
+    LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement,
+};
+pub use minimap::Minimap;
+pub use paint::{
+    Align, Baseline, Blend, Cap, Dash, Fill, Join, Length, Marker, Paint, Path, Shadow, ShapeStyle,
+    Stops, Stroke, TextStyle, Token,
+};
+pub use plan::{CanvasStats, LayerEntry};
+pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
+pub use ruler::{CanvasRuler, RulerAxis, RulerEvent};
+pub use scale::{LinearScale, LogScale, Scale, Scales, Tick, TimeScale};
+pub use series::SampledLine;
+pub use snapping::{
+    ANGLE, AngleSnap, EDGE, EdgeSnap, GridSnap2d, PointSnap, SPACING, SpacingSnap,
+    default_providers,
+};
+pub use source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
+pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
+pub use svg::CanvasSvg;
+pub use text::{FontBytes, ShapedText, SystemText, TextEngine};
+pub use tiles::TileKey;
+pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};
+pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};
+
+pub use glam;
+
+#[cfg(test)]
+mod timings;

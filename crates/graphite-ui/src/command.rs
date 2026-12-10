@@ -2,17 +2,16 @@
 //! filtering and keyboard movement, shown in a modal without chrome.
 use super::display::key_label;
 use super::text::{self, TextExt};
-use crate::icons::icon_at;
+use crate::commands::Commands;
+use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{self, palette};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::{IconNamed, WindowExt};
+use gpui_kit::component::{Disableable, IconNamed, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, AppContext, ParentElement, SharedString, Styled, Window, div, px};
 use std::rc::Rc;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
-
-const WIDTH: f32 = 520.;
-const TOP: f32 = 96.;
 
 /// One entry of a [`CommandPalette`].
 #[derive(Clone)]
@@ -21,6 +20,8 @@ pub struct PaletteCommand {
     glyph: Option<SharedString>,
     shortcut: Option<SharedString>,
     keywords: Vec<SharedString>,
+    checked: bool,
+    disabled: bool,
     run: Option<Run>,
 }
 
@@ -31,6 +32,8 @@ impl PaletteCommand {
             glyph: None,
             shortcut: None,
             keywords: Vec::new(),
+            checked: false,
+            disabled: false,
             run: None,
         }
     }
@@ -39,7 +42,7 @@ impl PaletteCommand {
         self
     }
     /// A hint in keystroke syntax, such as `ctrl-d`; it binds no key.
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
+    pub fn shortcut(mut self, keys: &str) -> Self {
         self.shortcut = Some(key_label(keys));
         self
     }
@@ -52,28 +55,74 @@ impl PaletteCommand {
         self.run = Some(Rc::new(f));
         self
     }
+    /// A check mark at the trailing edge, for a toggle that is on.
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+    /// Shown dimmed; the palette skips it and Enter does not run it.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    /// The registered command `id`, with its state as of now for the element
+    /// focused now; running it sends [`RunCommand`](crate::RunCommand) there.
+    pub fn command(id: &str, window: &Window, cx: &App) -> Self {
+        let target = window.focused(cx);
+        let (Some(command), Some(state)) = (
+            Commands::get(id, window, cx),
+            Commands::state(id, target.as_ref(), window, cx),
+        ) else {
+            return Self::new(SharedString::from(id.to_string())).disabled(true);
+        };
+        let run_id = command.id().clone();
+        let mut entry = Self::new(command.label().clone())
+            .checked(state.checked.unwrap_or(false))
+            .disabled(!state.enabled)
+            .on_run(move |window, cx| {
+                Commands::dispatch_to(run_id.clone(), target.clone(), window, cx)
+            });
+        entry.glyph = command.glyph();
+        let labels: Vec<_> = command
+            .all_shortcut_keys()
+            .iter()
+            .map(|k| key_label(k))
+            .collect();
+        entry.shortcut = (!labels.is_empty()).then(|| labels.join(", ").into());
+        entry
+    }
 
     fn kit(&self) -> CommandItem {
-        let (label, glyph, shortcut) = (
+        let (label, glyph, shortcut, checked, disabled) = (
             self.label.clone(),
             self.glyph.clone(),
             self.shortcut.clone(),
+            self.checked,
+            self.disabled,
         );
         CommandItem::new()
             .label(self.label.clone())
+            .disabled(disabled)
             .keywords(self.keywords.iter().cloned())
             .child(move |_, _| {
                 text::row()
                     .flex_1()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(
                         div()
                             .flex_none()
-                            .w(px(theme::ICON_SM))
+                            .w(px(theme::metrics().icon_sm))
                             .text_color(palette().muted)
-                            .children(glyph.clone().map(|path| icon_at(path, theme::ICON_SM))),
+                            .children(
+                                glyph
+                                    .clone()
+                                    .map(|path| icon_at(path, theme::metrics().icon_sm)),
+                            ),
                     )
-                    .child(text::body(label.clone()).flex_1())
+                    .child(text::body(label.clone()).flex_1().when(disabled, |this| {
+                        this.opacity(theme::palette().alpha.disabled)
+                    }))
+                    .children(checked.then(|| icon(Glyph::Check, theme::metrics().icon_sm).muted()))
                     .children(shortcut.clone().map(|keys| text::small(keys).faint()))
             })
     }
@@ -116,14 +165,14 @@ impl CommandPalette {
                     .items(commands.iter().map(PaletteCommand::kit))
             });
             let p = palette();
-            kit.w(px(WIDTH))
-                .margin_top(px(TOP))
+            kit.w(px(theme::metrics().palette_width))
+                .margin_top(px(theme::metrics().palette_top))
                 .p_0()
                 .bg(p.surface)
                 .border_color(p.border)
-                .rounded(px(theme::PANEL_RADIUS))
+                .rounded(px(theme::metrics().panel_radius))
                 .text_color(p.text)
-                .text_size(px(theme::BODY))
+                .text_size(px(theme::typography().body))
                 .close_button(false)
                 .child(
                     groups
@@ -135,6 +184,7 @@ impl CommandPalette {
                                 .groups
                                 .get(index.section)
                                 .and_then(|(_, commands)| commands.get(index.row))
+                                .filter(|command| !command.disabled)
                                 .and_then(|command| command.run.clone());
                             window.close_dialog(cx);
                             if let Some(run) = run {

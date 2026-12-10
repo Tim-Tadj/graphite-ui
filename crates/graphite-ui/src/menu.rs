@@ -3,7 +3,9 @@
 use super::button::{Button, IconButton, Join, Variant};
 use super::display::key_label;
 use super::text::{self, TextExt};
+use crate::commands::{Commands, RunCommand};
 use crate::icons::{Glyph, icon_at};
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::IconNamed;
@@ -13,12 +15,13 @@ use gpui_kit::component::menu::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Anchor, App, ClickEvent, Context, ElementId, InteractiveElement, Interactivity, IntoElement,
-    ParentElement, RenderOnce, SharedString, StyleRefinement, Styled, Window, px,
+    Menu as OsMenu, MenuItem as OsItem, ParentElement, RenderOnce, SharedString, StyleRefinement,
+    Styled, Window, px,
 };
 use std::rc::Rc;
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
+pub(super) type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
 
 #[derive(Clone)]
 pub struct MenuItem {
@@ -29,6 +32,8 @@ pub struct MenuItem {
     danger: bool,
     disabled: bool,
     on_click: Option<Handler>,
+    /// The command a click runs, which a system menu can run too.
+    command: Option<SharedString>,
 }
 
 impl MenuItem {
@@ -41,6 +46,7 @@ impl MenuItem {
             danger: false,
             disabled: false,
             on_click: None,
+            command: None,
         }
     }
     pub fn icon(mut self, glyph: impl IconNamed) -> Self {
@@ -49,7 +55,7 @@ impl MenuItem {
     }
     /// A hint in keystroke syntax, such as `ctrl-d`, shown at the trailing
     /// edge as the platform writes it; it binds no key.
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
+    pub fn shortcut(mut self, keys: &str) -> Self {
         self.shortcut = Some(key_label(keys));
         self
     }
@@ -70,6 +76,29 @@ impl MenuItem {
         self.on_click = Some(Rc::new(f));
         self
     }
+    /// The registered command `id`, with its state as of now for the element
+    /// focused now; a click sends [`RunCommand`](crate::RunCommand) there.
+    pub fn command(id: &str, window: &Window, cx: &App) -> Self {
+        let target = window.focused(cx);
+        let (Some(command), Some(state)) = (
+            Commands::get(id, window, cx),
+            Commands::state(id, target.as_ref(), window, cx),
+        ) else {
+            return Self::new(SharedString::from(id.to_string())).disabled(true);
+        };
+        let run_id = command.id().clone();
+        let mut item = Self::new(command.label().clone())
+            .checked(state.checked.unwrap_or(false))
+            .disabled(!state.enabled)
+            .on_click(move |_, window, cx| {
+                Commands::dispatch_to(run_id.clone(), target.clone(), window, cx)
+            });
+        // A toggle keeps the icon column for its check mark.
+        item.glyph = command.glyph().filter(|_| state.checked.is_none());
+        item.command = Some(command.id().clone());
+        item.shortcut = command.shortcut_keys().map(key_label);
+        item
+    }
 
     fn into_kit(self) -> PopupMenuItem {
         let p = palette();
@@ -82,7 +111,7 @@ impl MenuItem {
                 text::row()
                     .flex_1()
                     .justify_between()
-                    .gap(px(theme::S16))
+                    .gap(px(theme::metrics().s16))
                     .child(text::body(label.clone()).when_some(color, |this, c| this.text_color(c)))
                     .children(shortcut.clone().map(|keys| text::small(keys).faint()))
             })
@@ -91,7 +120,8 @@ impl MenuItem {
             .disabled(self.disabled)
             .when_some(self.glyph, |item, path| {
                 item.icon(
-                    icon_at(path, theme::ICON_SM).when_some(color, |this, c| this.text_color(c)),
+                    icon_at(path, theme::metrics().icon_sm)
+                        .when_some(color, |this, c| this.text_color(c)),
                 )
             })
             .when_some(self.on_click, |item, f| {
@@ -155,6 +185,44 @@ impl Menu {
             })
     }
 
+    /// The entries as a system menu holds them: [`RunCommand`] items from
+    /// [`MenuItem::command`], separators and submenus. An item that only has a
+    /// click handler, and a quiet label, have no system form and are left out.
+    pub(crate) fn native(&self) -> Vec<OsItem> {
+        let mut items: Vec<OsItem> = Vec::new();
+        for entry in &self.0 {
+            match entry {
+                Entry::Item(item) => {
+                    if let Some(id) = &item.command {
+                        let action = RunCommand::new(id.clone());
+                        items.push(
+                            OsItem::action(item.label.clone(), action)
+                                .checked(item.checked)
+                                .disabled(item.disabled),
+                        );
+                    }
+                }
+                Entry::Separator => {
+                    if !matches!(items.last(), None | Some(OsItem::Separator)) {
+                        items.push(OsItem::separator());
+                    }
+                }
+                Entry::Label(_) => {}
+                Entry::Submenu(head, menu) => {
+                    let inner = menu.native();
+                    if !inner.is_empty() {
+                        let submenu = OsMenu::new(head.label.clone()).items(inner);
+                        items.push(OsItem::submenu(submenu.disabled(head.disabled)));
+                    }
+                }
+            }
+        }
+        if matches!(items.last(), Some(OsItem::Separator)) {
+            items.pop();
+        }
+        items
+    }
+
     /// Adds the entries to a Kit menu, for a Kit hook that hands one over.
     pub fn build(
         self,
@@ -174,7 +242,7 @@ impl Menu {
                     PopupMenuItem::submenu(head.label, submenu)
                         .disabled(head.disabled)
                         .when_some(head.glyph, |item, path| {
-                            item.icon(icon_at(path, theme::ICON_SM))
+                            item.icon(icon_at(path, theme::metrics().icon_sm))
                         }),
                 )
             }
@@ -242,7 +310,7 @@ impl<T: IntoElement> IntoElement for Trigger<T> {
 
 impl<T: Selectable + IntoElement + 'static> DropdownMenu for Trigger<T> {}
 
-fn dropdown<T: Selectable + IntoElement + 'static>(
+pub(super) fn dropdown<T: Selectable + IntoElement + 'static>(
     id: ElementId,
     button: T,
     end: bool,
@@ -372,7 +440,7 @@ impl RenderOnce for MenuButton {
 }
 
 /// An already resolved icon path, passed back through an `IconNamed` parameter.
-struct Path(SharedString);
+pub(super) struct Path(pub(super) SharedString);
 
 impl IconNamed for Path {
     fn path(self) -> SharedString {
@@ -451,7 +519,7 @@ impl RenderOnce for SplitButton {
         let chevron = IconButton::new(
             more.clone(),
             Glyph::ChevronDown,
-            format!("More {} options", self.label),
+            Text::MoreOptions.fill(&[("label", &self.label)]),
         )
         .variant(self.variant)
         .disabled(self.disabled)
@@ -462,5 +530,49 @@ impl RenderOnce for SplitButton {
             .gap(px(0.))
             .child(action)
             .child(dropdown(more, chevron, true, self.build))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(label: &str, id: &str) -> MenuItem {
+        MenuItem {
+            command: Some(id.to_owned().into()),
+            ..MenuItem::new(SharedString::from(label.to_owned()))
+        }
+    }
+
+    #[test]
+    fn a_system_menu_keeps_commands_separators_and_submenus_only() {
+        let menu = Menu::new()
+            .label("Heading")
+            .separator()
+            .item(command("Copy", "edit.copy").checked(true))
+            .item(MenuItem::new("Clicked only"))
+            .separator()
+            .separator()
+            .submenu(
+                MenuItem::new("Recent"),
+                Menu::new().item(command("Open", "file.open")),
+            )
+            .submenu(MenuItem::new("Empty"), Menu::new().label("Nothing"))
+            .separator();
+        let shape: Vec<String> = menu
+            .native()
+            .iter()
+            .map(|item| match item {
+                OsItem::Action {
+                    name,
+                    action,
+                    checked,
+                    ..
+                } => format!("{name} {} {checked}", action.as_any().is::<RunCommand>()),
+                OsItem::Submenu(menu) => format!("submenu {} {}", menu.name, menu.items.len()),
+                _ => "separator".into(),
+            })
+            .collect();
+        assert_eq!(shape, ["Copy true true", "separator", "submenu Recent 1"]);
     }
 }

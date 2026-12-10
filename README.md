@@ -13,35 +13,27 @@ lists, tables, trees, forms and a 3D point-cloud viewport. Its look is dense, fl
 flowchart LR
     app[your application] --> ui[graphite-ui<br/>components, theme, icons, gallery]
     app --> v3d[graphite-ui-3d<br/>Viewport3d, Scene, Renderer]
-    v3d --> ui
+    v3d --> view[graphite-ui-view<br/>bindings, tools, snapping, jobs, cache]
+    app --> c2d[graphite-ui-canvas<br/>CanvasView, layers, tiles]
+    c2d --> view
+    view --> ui
+    app --> media[graphite-ui-media<br/>VideoPlayer, VideoSource]
+    media --> ui
     ui --> kit[gpui-kit<br/>GPUI, base, component, assets]
 ```
 
 `graphite-ui` re-exports the Kit as `graphite_ui::gpui_kit`, so an application
-needs no other UI dependency; `graphite-ui-3d` is optional.
+needs no other UI dependency; the other crates are optional.
 
 ## Use
 
-```toml
-[dependencies]
-graphite-ui = { git = "https://github.com/Tim-Tadj/graphite-ui" }
-graphite-ui-3d = { git = "https://github.com/Tim-Tadj/graphite-ui" } # optional
-```
-
-```rust
-use graphite_ui::{Assets, gpui_kit, theme};
-
-gpui_kit::application().with_assets(Assets::default()).run(|cx| {
-    graphite_ui::init(cx);
-    theme::apply(false, cx);
-    // open a window with gpui_kit::open_window and compose components
-});
-```
+Add the crates, start the application and open a themed window:
+[getting started](docs/guides/getting-started.md).
 
 ## Build, test, run
 
 ```powershell
-# Rust 1.95; developed and tested on Windows. GRAPHITE_UI_DARK=1 starts an example dark.
+# Rust 1.95; developed and tested on Windows, where the scripts also run.
 cargo test --locked --workspace --all-targets --all-features
 cargo run --locked -p graphite-ui --example gallery --features gallery
 cargo run --locked --release -p graphite-ui-3d --example viewport
@@ -51,8 +43,9 @@ cargo run --locked --release -p graphite-ui-3d --example viewport
 
 ## Documentation
 
-- Component catalogue: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [layout](docs/components/layout.md), [3D viewport](docs/components/viewport-3d.md)
-- [Theming and extension points](docs/THEMING.md)
+- Guides, for using the library: [getting started](docs/guides/getting-started.md), [app chrome](docs/guides/app-chrome.md), [app shell](docs/guides/app-shell.md), [overlays](docs/guides/overlays.md), [inputs](docs/guides/inputs.md), [data display](docs/guides/data-display.md), [feedback and layout](docs/guides/feedback-layout.md), [media](docs/guides/media.md), [video](docs/guides/video.md), [icons](docs/guides/icons.md), [theming](docs/guides/theming.md), [theme files](docs/guides/theme-files.md), [3D viewport](docs/guides/viewport-3d.md) ([lines and sections](docs/guides/viewport-3d-lines.md), [navigation](docs/guides/viewport-3d-navigation.md), [output](docs/guides/viewport-3d-output.md)), [2D canvas](docs/guides/canvas-2d.md) ([editing](docs/guides/canvas-2d-editing.md)), [platform](docs/guides/platform.md), [testing](docs/guides/testing.md)
+- Component catalogue, one row per component: [inputs](docs/components/inputs.md), [navigation](docs/components/navigation.md), [overlays](docs/components/overlays.md), [feedback](docs/components/feedback.md), [data display](docs/components/data-display.md), [media](docs/components/media.md), [layout](docs/components/layout.md), [platform](docs/components/platform.md), [3D viewport](docs/components/viewport-3d.md), [2D canvas](docs/components/canvas-2d.md)
+- [Contributing](docs/contributing.md): scripts and the example environment variables
 - [`llms.txt`](llms.txt) for AI models choosing a component, [`AGENTS.md`](AGENTS.md) for coding agents
 
 ## Licence

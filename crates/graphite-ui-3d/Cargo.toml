@@ -7,12 +7,25 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "3D viewport for graphite-ui: CPU-rendered point clouds and lines presented as GPUI images"
+description = "3D viewport for graphite-ui: point clouds and lines rendered with wgpu, or on the CPU as a fallback, and presented as GPUI images"
+
+[features]
+default = []
+# Serialize and deserialize `Camera`, `Bookmark` and sections.
+serde = ["dep:serde", "glam/serde", "graphite-ui-view/serde"]
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 graphite-ui.workspace = true
+graphite-ui-view = { workspace = true, features = ["wgpu"] }
 image.workspace = true
+log.workspace = true
+lyon_tessellation = "1.0.23"
+pollster.workspace = true
+serde = { workspace = true, optional = true }
+wgpu.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 gpui-pre = { workspace = true, features = ["test-support"] }

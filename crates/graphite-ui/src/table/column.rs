@@ -1,10 +1,8 @@
 //! Column definitions, the typed values their editors commit, and the pure
 //! width and cell-stepping maths the table lays out and navigates with.
+use crate::strings::Text;
 use gpui_kit::SharedString;
 use std::rc::Rc;
-
-pub(super) const DEFAULT_WIDTH: f32 = 120.;
-pub(super) const MIN_WIDTH: f32 = 48.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Align {
@@ -65,9 +63,9 @@ impl Column {
         Self {
             id: id.into(),
             label: label.into(),
-            width: DEFAULT_WIDTH,
+            width: crate::theme::metrics().column_width,
             flex: false,
-            min: MIN_WIDTH,
+            min: crate::theme::metrics().column_min,
             align: Align::Start,
             numeric: false,
             sortable: false,
@@ -163,13 +161,10 @@ impl Column {
     /// The value `text` commits as, or why it is rejected.
     pub(crate) fn parse(&self, text: &str) -> Result<CellValue, SharedString> {
         let value = match self.editor {
-            Editor::Number => text
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|number| number.is_finite())
+            Editor::Number => crate::NumberFormat::current()
+                .parse(text)
                 .map(CellValue::Number)
-                .ok_or("Enter a number")?,
+                .ok_or_else(|| Text::EnterNumber.get())?,
             _ => CellValue::Text(text.to_owned().into()),
         };
         if let Some(validator) = &self.validator {
@@ -295,7 +290,10 @@ mod tests {
             (120., -100., 48.),
             (48., -1., 48.),
         ] {
-            assert_eq!(resized_width(start, delta, MIN_WIDTH), expected);
+            assert_eq!(
+                resized_width(start, delta, crate::theme::metrics().column_min),
+                expected
+            );
         }
     }
 

@@ -13,7 +13,7 @@ pub fn panel() -> Div {
     let p = palette();
     text::column()
         .overflow_hidden()
-        .rounded(px(theme::PANEL_RADIUS))
+        .rounded(px(theme::components().panel.radius))
         .border_1()
         .border_color(p.border)
         .bg(p.surface)
@@ -23,15 +23,17 @@ pub fn panel() -> Div {
 pub fn panel_toolbar() -> Div {
     text::row()
         .flex_none()
-        .px(px(theme::S8))
-        .py(px(theme::S6))
+        .px(px(theme::metrics().s8))
+        .py(px(theme::metrics().s6))
         .border_b_1()
         .border_color(palette().border)
 }
 
 /// Padded panel content for anything that is not a list.
 pub fn panel_body() -> Div {
-    text::column().p(px(theme::S12)).gap(px(theme::S8))
+    text::column()
+        .p(px(theme::components().panel.padding))
+        .gap(px(theme::metrics().s8))
 }
 
 #[derive(IntoElement)]
@@ -73,10 +75,10 @@ impl RenderOnce for PanelHeader {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         text::row()
             .flex_none()
-            .h(px(theme::PANEL_HEADER))
-            .pl(px(theme::S12))
-            .pr(px(theme::S6))
-            .gap(px(theme::S8))
+            .h(px(theme::components().panel.header))
+            .pl(px(theme::metrics().s12))
+            .pr(px(theme::metrics().s6))
+            .gap(px(theme::metrics().s8))
             .border_b_1()
             .border_color(palette().border)
             .child(text::heading(self.title))
@@ -85,7 +87,7 @@ impl RenderOnce for PanelHeader {
             .child(
                 text::row()
                     .flex_none()
-                    .gap(px(theme::S2))
+                    .gap(px(theme::metrics().s2))
                     .children(self.actions),
             )
     }
@@ -94,21 +96,21 @@ impl RenderOnce for PanelHeader {
 fn band(leading: Vec<AnyElement>, trailing: Vec<AnyElement>) -> Div {
     text::row()
         .flex_none()
-        .px(px(theme::S12))
-        .gap(px(theme::S16))
+        .px(px(theme::metrics().s12))
+        .gap(px(theme::metrics().s16))
         .bg(palette().surface)
         .border_color(palette().border)
         .child(
             text::row()
                 .flex_1()
                 .h_full()
-                .gap(px(theme::S8))
+                .gap(px(theme::metrics().s8))
                 .children(leading),
         )
         .child(
             text::row()
                 .flex_none()
-                .gap(px(theme::S6))
+                .gap(px(theme::metrics().s6))
                 .children(trailing),
         )
 }
@@ -164,7 +166,7 @@ impl RenderOnce for PageBar {
             self.leading.insert(0, back);
         }
         band(self.leading, self.trailing)
-            .h(px(theme::PAGE_BAR))
+            .h(px(theme::metrics().page_bar))
             .border_b_1()
     }
 }
@@ -193,16 +195,17 @@ impl RenderOnce for ActionBar {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         if !self.stacked {
             return band(self.leading, self.trailing)
-                .min_h(px(theme::PAGE_BAR))
-                .py(px(theme::S8))
+                .min_h(px(theme::metrics().page_bar))
+                .py(px(theme::metrics().s8))
                 .border_t_1();
         }
-        let group = |children: Vec<AnyElement>| text::row().gap(px(theme::S8)).children(children);
+        let group =
+            |children: Vec<AnyElement>| text::row().gap(px(theme::metrics().s8)).children(children);
         text::column()
             .flex_none()
-            .px(px(theme::S12))
-            .py(px(theme::S8))
-            .gap(px(theme::S8))
+            .px(px(theme::metrics().s12))
+            .py(px(theme::metrics().s8))
+            .gap(px(theme::metrics().s8))
             .bg(palette().surface)
             .border_color(palette().border)
             .border_t_1()
@@ -237,8 +240,8 @@ impl RenderOnce for StatusBar {
         let p = palette();
         text::row()
             .flex_none()
-            .h(px(theme::STATUS_BAR))
-            .px(px(theme::S12))
+            .h(px(theme::metrics().status_bar))
+            .px(px(theme::metrics().s12))
             .bg(p.surface)
             .border_t_1()
             .border_color(p.border)
@@ -251,11 +254,9 @@ impl RenderOnce for StatusBar {
     }
 }
 
-const COMPACT_WIDTH: f32 = 720.;
-
 /// Narrow windows stack side-by-side panes and form rows.
 pub fn is_compact(window: &Window) -> bool {
-    window.viewport_size().width < px(COMPACT_WIDTH)
+    crate::Breakpoint::of(window) == crate::Breakpoint::Compact
 }
 
 /// The root of every page: a column filling the space under the top bar.
@@ -269,6 +270,6 @@ pub fn workspace() -> Div {
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .p(px(theme::S12))
+        .p(px(theme::metrics().s12))
         .bg(palette().background)
 }

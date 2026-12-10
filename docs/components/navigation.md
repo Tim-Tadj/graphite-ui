@@ -1,22 +1,11 @@
 # Navigation
 
-Menus, toolbars, breadcrumbs, steps, the command palette and pagination.
-Modules are under [`crates/graphite-ui/src`](../../crates/graphite-ui/src).
-`Tabs` is with the [inputs](inputs.md); a sidebar of pages is a `Tree` with
-caption nodes, see [data display](data-display.md).
-
-## Which one
-
-| Need | Use |
-| --- | --- |
-| Several actions behind one button | `MenuButton` |
-| A default action plus alternatives | `SplitButton` |
-| Actions on the thing under the pointer | `context_menu` |
-| A row of icon commands for a panel or viewport | `Toolbar` |
-| Every command, found by typing | `CommandPalette` |
-| Where this page sits, with links up | `Breadcrumb` |
-| Progress through an ordered task | `Stepper` |
-| Pages of a long result set | `Pagination`; a list that fits in memory scrolls instead |
+Menus, toolbars, breadcrumbs, steps, the command palette, pagination and the
+application chrome: command registry, title bar, menu bar and ribbon. Wiring:
+[app chrome guide](../guides/app-chrome.md). Modules are under
+[`crates/graphite-ui/src`](../../crates/graphite-ui/src). `Tabs` is with the
+[inputs](inputs.md); a sidebar of pages is a `Tree` with caption nodes, see
+[data display](data-display.md).
 
 ## Menus and toolbars
 
@@ -30,6 +19,8 @@ Example: [`gallery/menus.rs`](../../crates/graphite-ui/src/gallery/menus.rs).
 | `MenuButton` | A labelled or icon-only button that opens a `Menu` under itself. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `SplitButton` | A default action joined to a chevron that opens the alternatives. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `context_menu` | Wraps an element so that a right-click on it opens a `Menu`. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
+| `ShortcutSheet` | A cheat sheet of every registered command that has a shortcut, grouped by id prefix and following the keymap. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
+| `HotkeyInput`, `HotkeyState`, `HotkeyChanged` | A field that records the next key combination, with a plus to add bindings and a cross to remove one; for a command it rebinds at once and shows what else uses the keys. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
 | `Toolbar` | Buttons in groups with separators and a trailing slot; arrow keys move along it. It has no surface: put it in a `panel_toolbar`, a header or over a viewport. | [`toolbar.rs`](../../crates/graphite-ui/src/toolbar.rs) |
 
 An open `MenuButton` and a context menu:
@@ -60,3 +51,41 @@ Example: [`gallery/picks.rs`](../../crates/graphite-ui/src/gallery/picks.rs).
 | `Pagination` | Kit's numbered or compact pager; the application shows the range it stands for. | [`lib.rs`](../../crates/graphite-ui/src/lib.rs) (re-export) |
 
 The open palette: ![Command palette](../images/gallery/overlay-command-palette-light.png)
+
+## Application chrome
+
+![Application chrome](../images/gallery/application-chrome-light.png)
+
+Examples: the gallery window itself, [`gallery/frame.rs`](../../crates/graphite-ui/src/gallery/frame.rs), and
+[`gallery/chrome.rs`](../../crates/graphite-ui/src/gallery/chrome.rs). Wrap the window root in
+`command_scope` so shortcuts, F10, Alt and Ctrl+F1 reach their handlers.
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Command`, `Commands`, `CommandState`, `RunCommand`, `command_scope`, `COMMAND_SCOPE` | Each command once: label, icon, shortcut, enabled and checked tests asked at render, fallback handler. A focused view can `provide` its own state. Every opener sends `RunCommand` to the view focused before it opened. Registrations, global or per window, last as long as their `Subscription`; handlers are not tied to a window unless registered with `register_in`. | [`commands.rs`](../../crates/graphite-ui/src/commands.rs) |
+| `Keymap`, `KeymapIssue` | Shortcut overrides by command id, saved as `id = keys` text and applied with `Commands::set_keymap`; invalid and shared keys come back as issues. See the [shortcuts guide](../guides/keymap.md). | [`keymap.rs`](../../crates/graphite-ui/src/keymap.rs) |
+| `TitleBar` | Kit's client-drawn title bar (dragging, snapping, window controls) filled with an app icon, a `MenuBar`, a centred title and a trailing slot. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
+| `MenuBar`, `FocusMenuBar` | Top-level `Menu`s: click to open, hover to switch, arrows to move, F10 or Alt to focus, Escape to close; also works as a strip. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
+| `UndoStack`, `Edit`, `UndoEvent` | An undo stack that only orders and calls the application's closures: push labelled edits, merge by key, group a transaction, cap the depth, mark the saved position. `UndoStack::commands` gives `edit.undo` and `edit.redo` with labels such as "Undo Move"; one stack per document or app-wide. See the [undo guide](../guides/undo.md). | [`undo.rs`](../../crates/graphite-ui/src/undo.rs) |
+| `HistoryList` | The stack's steps under a "Start" row, the position selected and redo steps marked; a click undoes or redoes up to it. | [`history.rs`](../../crates/graphite-ui/src/history.rs) |
+| `Ribbon`, `RibbonTab`, `RibbonGroup`, `ToggleRibbon` | Tabs of labelled groups: large, small, split, icon-toggle and menu buttons from the registry, small controls, launchers, contextual tabs; collapses with Ctrl+F1 or a double-click. | [`ribbon.rs`](../../crates/graphite-ui/src/ribbon.rs) |
+
+An open menu-bar menu and the collapsed ribbon:
+
+![Menu bar](../images/gallery/overlay-menu-bar-light.png)
+![Collapsed ribbon](../images/gallery/overlay-ribbon-collapsed-light.png)
+
+## Application shell
+
+![Dock and documents](../images/gallery/dock-and-documents-light.png)
+
+Wiring: [app shell guide](../guides/app-shell.md). Example:
+[`gallery/docks.rs`](../../crates/graphite-ui/src/gallery/docks.rs). Wraps Kit's dock; panels,
+tabs and layouts are Kit's, the look is Graphite's.
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Shell`, `ShellEvent`, `DockPlacement` | Left, right and bottom panels around tabbed documents, in one entity. Tabs close (an unsaved one asks through `ShellEvent::CloseRequested`), reorder by dragging, show a dirty marker and overflow into a menu. Its commands (`view.next_region`, `window.close_document`, panel toggles) go to the registry. | [`shell/mod.rs`](../../crates/graphite-ui/src/shell/mod.rs) |
+| `ShellPanel` | One titled view in the dock: a document or a pinned panel, with a key that names it in saved layouts. | [`shell/panel.rs`](../../crates/graphite-ui/src/shell/panel.rs) |
+| `AppState`, `WindowState` | One serialisable value: window bounds, maximised flag, display and dock layout. The application stores the JSON; a missing display opens centred on the primary one. | [`shell/state.rs`](../../crates/graphite-ui/src/shell/state.rs) |
+| `Region` | A part of the window F6 and Shift+F6 move focus to, in order: menu bar, ribbon, panels, documents, or your own. | [`shell/regions.rs`](../../crates/graphite-ui/src/shell/regions.rs) |

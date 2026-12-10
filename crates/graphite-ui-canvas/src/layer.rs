@@ -1,0 +1,941 @@
+use crate::drawing::{Drawing, Painter};
+use crate::geom::{WorldRect, linear_scale};
+use crate::item::{Hit, Item, ItemId, PaintCx};
+use crate::paint::ShapeStyle;
+use glam::{DAffine2, DVec2};
+use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::{Containment, LodPolicy};
+use rstar::{AABB, RTree, RTreeObject};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A layer's stable id within its canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerId(pub u32);
+
+/// How a layer reaches the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LayerCache {
+    /// Rasterised into cached tiles, shared with neighbouring raster layers.
+    Raster,
+    /// Painted every frame with GPUI primitives.
+    Native,
+}
+
+/// A layer's settings, kept by the canvas.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LayerProps {
+    pub name: SharedString,
+    pub visible: bool,
+    pub opacity: f32,
+    /// Answers picks and box selection.
+    pub pickable: bool,
+    /// Shown and picked for hover, never selected.
+    pub locked: bool,
+    /// `None` takes the layer's own default.
+    pub cache: Option<LayerCache>,
+}
+
+impl LayerProps {
+    pub fn new(name: impl Into<SharedString>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.,
+            pickable: true,
+            locked: false,
+            cache: None,
+        }
+    }
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+    pub fn pickable(mut self, pickable: bool) -> Self {
+        self.pickable = pickable;
+        self
+    }
+    pub fn locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
+        self
+    }
+    pub fn cache(mut self, cache: LayerCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+}
+
+/// What a layer is asked to draw.
+#[derive(Clone, Debug)]
+pub struct DrawQuery<'a> {
+    pub region: WorldRect,
+    /// Logical pixels per world unit.
+    pub pixels_per_unit: f64,
+    pub lod: &'a LodPolicy,
+    /// Only drawings that hold text are wanted.
+    pub texts_only: bool,
+    /// With `texts_only`, at most this many drawings, higher text priority first.
+    pub max_texts: usize,
+    /// Items left out, sorted: they are lifted out while a gesture edits them.
+    pub hidden: &'a [ItemId],
+}
+
+impl DrawQuery<'_> {
+    pub fn is_hidden(&self, item: ItemId) -> bool {
+        self.hidden.binary_search(&item).is_ok()
+    }
+    /// The detail level at this zoom, by `LodPolicy::zoom_thresholds`.
+    pub fn level(&self) -> usize {
+        let thresholds = &self.lod.zoom_thresholds;
+        thresholds
+            .iter()
+            .take_while(|t| self.pixels_per_unit >= **t)
+            .count()
+    }
+}
+
+/// Where a layer puts its drawings, in draw order, and counts what it left out.
+#[derive(Default)]
+pub struct DrawSink {
+    pub(crate) drawings: Vec<Arc<Drawing>>,
+    /// Items in range that were too small to draw.
+    pub dropped: usize,
+    /// Items drawn as a rectangle of their main paint, being small.
+    pub simplified: usize,
+    /// Items considered, drawn or not.
+    pub considered: usize,
+    /// Drawings with text left out by `DrawQuery::max_texts`, or drawn into
+    /// tiles without their pixel-sized text where too many would crowd.
+    pub over_limit: usize,
+}
+
+impl DrawSink {
+    pub fn push(&mut self, drawing: Arc<Drawing>) {
+        self.drawings.push(drawing);
+    }
+    pub fn len(&self) -> usize {
+        self.drawings.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.drawings.is_empty()
+    }
+}
+
+/// An item under the pointer, from one layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerHit {
+    pub item: ItemId,
+    pub hit: Hit,
+    /// Larger is drawn later, so is on top.
+    pub order: f64,
+}
+
+/// Which part of a layer changed since it was last asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Dirty {
+    #[default]
+    None,
+    Region(WorldRect),
+    All,
+}
+
+impl Dirty {
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Region(a), Self::Region(b)) => Self::Region(a.union(b)),
+        }
+    }
+}
+
+/// Work a layer wants run off the UI thread, such as loading a tile; the
+/// layer reports its result through [`CanvasLayer::take_dirty`].
+pub type LayerLoad = Box<dyn FnOnce() + Send>;
+
+/// What a layer is told when the view starts its loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct LoadCx {
+    /// Seconds since the view was made.
+    pub now: f64,
+    /// The pointer in world coordinates, to load nearest it first.
+    pub pointer: Option<DVec2>,
+}
+
+/// Content a layer's last draw lacked: still loading, or failed.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Loading {
+    pub pending: usize,
+    pub failed: usize,
+    /// Why the last failure failed.
+    pub error: Option<String>,
+    /// When a failed load is next tried, in the seconds of [`LoadCx::now`];
+    /// the view draws the layer again then.
+    pub retry_at: Option<f64>,
+}
+
+/// A layer of a canvas: it draws, answers picks and box selection, and says
+/// what changed. Implement it for content the built-in layers do not suit.
+pub trait CanvasLayer: Any {
+    fn bounds(&self) -> WorldRect;
+    /// How it is drawn when its [`LayerProps`] do not say.
+    fn default_cache(&self) -> LayerCache {
+        LayerCache::Raster
+    }
+    /// Adds the drawings that may touch `query.region`, in draw order.
+    fn draw(&self, query: &DrawQuery, out: &mut DrawSink);
+    /// Items within `tolerance` world units of `at`.
+    fn pick(&self, _at: DVec2, _tolerance: f64, _out: &mut Vec<LayerHit>) {}
+    /// Items in or touching `rect`.
+    fn region(&self, _rect: WorldRect, _containment: Containment, _out: &mut Vec<ItemId>) {}
+    /// An item's world bounds, for selection and hover outlines.
+    fn item_bounds(&self, _item: ItemId) -> Option<WorldRect> {
+        None
+    }
+    /// What changed since the last call; a layer that cannot say returns `All`.
+    fn take_dirty(&mut self) -> Dirty {
+        Dirty::None
+    }
+    /// An item and its placement, for handles, gestures and snapping.
+    fn item(&self, _item: ItemId) -> Option<(Arc<dyn Item>, Placement)> {
+        None
+    }
+    /// An item's drawing for `cx`, drawn natively while it is lifted out of its tiles.
+    fn item_drawing(&self, _item: ItemId, _cx: &PaintCx) -> Option<Arc<Drawing>> {
+        None
+    }
+    /// Applies a transaction and returns its inverse; `None` when the layer
+    /// takes no edits, and then nothing changed.
+    fn apply(&mut self, _ops: &[ItemOp]) -> Option<Vec<ItemOp>> {
+        None
+    }
+    /// Loads to start for what the draws since the last call wanted; once
+    /// one ends, the view asks [`Self::take_dirty`] again.
+    fn loads(&mut self, _cx: &LoadCx) -> Vec<LayerLoad> {
+        Vec::new()
+    }
+    /// What the last draw lacked, for statistics and quality.
+    fn loading(&self) -> Loading {
+        Loading::default()
+    }
+    /// The item after (or before) `from` in draw order, or the first (or
+    /// last) one; for keyboard traversal.
+    fn next_item(&self, _from: Option<ItemId>, _forward: bool) -> Option<ItemId> {
+        None
+    }
+}
+
+/// One step of a transaction: the item to put under `id`, or `None` to remove it.
+#[derive(Clone)]
+pub struct ItemOp {
+    pub id: ItemId,
+    pub item: Option<(Arc<dyn Item>, Placement)>,
+}
+
+impl ItemOp {
+    pub fn set(id: ItemId, item: Arc<dyn Item>, placement: Placement) -> Self {
+        Self {
+            id,
+            item: Some((item, placement)),
+        }
+    }
+    pub fn remove(id: ItemId) -> Self {
+        Self { id, item: None }
+    }
+}
+
+impl std::fmt::Debug for ItemOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemOp")
+            .field("id", &self.id)
+            .field("placement", &self.item.as_ref().map(|(_, p)| p))
+            .finish()
+    }
+}
+
+/// Where an item sits: a transform from item to world, and a z that orders
+/// it within its layer before insertion order does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub transform: DAffine2,
+    pub z: f64,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            transform: DAffine2::IDENTITY,
+            z: 0.,
+        }
+    }
+}
+
+impl Placement {
+    pub fn at(offset: DVec2) -> Self {
+        Self {
+            transform: DAffine2::from_translation(offset),
+            z: 0.,
+        }
+    }
+    pub fn transform(transform: DAffine2) -> Self {
+        Self { transform, z: 0. }
+    }
+    pub fn z(mut self, z: f64) -> Self {
+        self.z = z;
+        self
+    }
+}
+
+/// What a transaction did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Change {
+    pub added: Vec<ItemId>,
+    pub removed: Vec<ItemId>,
+    pub replaced: Vec<ItemId>,
+    /// The world area whose drawing may differ.
+    pub dirty: WorldRect,
+}
+
+struct Entry {
+    item: Arc<dyn Item>,
+    placement: Placement,
+    order: u64,
+    bounds: WorldRect,
+    drawing: RefCell<Option<(usize, Arc<Drawing>)>>,
+    /// The drawing without its text, for tiles where its label is thinned out.
+    bare: RefCell<Option<(usize, Arc<Drawing>)>>,
+    /// A rectangle of its main paint, for when it is drawn small.
+    proxy: RefCell<Option<(usize, Arc<Drawing>)>>,
+    /// The drawing's text scale, once recorded.
+    text_scale: Cell<Option<f64>>,
+    /// The highest priority of its text, once recorded; `None` without text.
+    priority: Cell<Option<i32>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Node {
+    id: ItemId,
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+impl RTreeObject for Node {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_corners(self.min, self.max)
+    }
+}
+
+fn node(id: ItemId, bounds: &WorldRect) -> Node {
+    Node {
+        id,
+        min: bounds.min.to_array(),
+        max: bounds.max.to_array(),
+    }
+}
+
+fn cell_of(at: DVec2, cell: f64) -> [i64; 2] {
+    [(at.x / cell).floor() as i64, (at.y / cell).floor() as i64]
+}
+
+/// Spreads ids evenly so that thinning keeps a scattered sample (splitmix64).
+fn spread(id: u64) -> u64 {
+    let mut z = id.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn envelope(rect: &WorldRect) -> AABB<[f64; 2]> {
+    AABB::from_corners(rect.min.to_array(), rect.max.to_array())
+}
+
+/// The retained layer: [`Item`]s with ids and placements in a spatial index,
+/// each recorded once and cached until it is replaced.
+#[derive(Default)]
+pub struct ItemLayer {
+    entries: HashMap<ItemId, Entry>,
+    tree: RTree<Node>,
+    next_order: u64,
+    change: Change,
+    /// Entries not yet recorded, whose text is unknown.
+    unrecorded: Cell<usize>,
+    /// The largest text scale recorded; it never shrinks, so stays safe.
+    text_scale: Cell<f64>,
+    /// Items with text, highest priority first, built when labels are
+    /// wanted over a large area; cleared by any change.
+    by_priority: RefCell<Option<Vec<(ItemId, WorldRect)>>>,
+}
+
+impl ItemLayer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// A layer of many items at once, much faster than inserting them in turn.
+    pub fn from_items(items: impl IntoIterator<Item = (ItemId, Arc<dyn Item>, Placement)>) -> Self {
+        let mut layer = Self::new();
+        let mut nodes = Vec::new();
+        for (id, item, placement) in items {
+            let entry = layer.entry(item, placement);
+            nodes.push(node(id, &entry.bounds));
+            layer.entries.insert(id, entry);
+        }
+        layer.tree = RTree::bulk_load(nodes);
+        layer
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn get(&self, id: ItemId) -> Option<&Arc<dyn Item>> {
+        self.entries.get(&id).map(|e| &e.item)
+    }
+    pub fn placement(&self, id: ItemId) -> Option<Placement> {
+        self.entries.get(&id).map(|e| e.placement)
+    }
+    /// Adds an item, or replaces the one with the same id.
+    pub fn insert(&mut self, id: ItemId, item: impl Item) {
+        self.insert_placed(id, Arc::new(item), Placement::default());
+    }
+    pub fn insert_placed(&mut self, id: ItemId, item: Arc<dyn Item>, placement: Placement) {
+        self.by_priority.take();
+        let entry = self.entry(item, placement);
+        self.change.dirty = self.change.dirty.union(entry.bounds);
+        self.tree.insert(node(id, &entry.bounds));
+        match self.entries.insert(id, entry) {
+            Some(old) => {
+                self.forget(&old);
+                self.tree.remove(&node(id, &old.bounds));
+                self.change.dirty = self.change.dirty.union(old.bounds);
+                self.change.replaced.push(id);
+            }
+            None => self.change.added.push(id),
+        }
+    }
+    pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
+        let old = self.entries.remove(&id)?;
+        self.by_priority.take();
+        self.forget(&old);
+        self.tree.remove(&node(id, &old.bounds));
+        self.change.dirty = self.change.dirty.union(old.bounds);
+        self.change.removed.push(id);
+        Some(old.item)
+    }
+    /// Runs `edit` and reports what it changed.
+    pub fn transaction(&mut self, edit: impl FnOnce(&mut Self)) -> Change {
+        let before = std::mem::take(&mut self.change);
+        edit(self);
+        let change = std::mem::replace(&mut self.change, before);
+        self.change.added.extend(&change.added);
+        self.change.removed.extend(&change.removed);
+        self.change.replaced.extend(&change.replaced);
+        self.change.dirty = self.change.dirty.union(change.dirty);
+        change
+    }
+    pub fn ids(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.entries.keys().copied()
+    }
+
+    fn draw_order(a: &Entry, b: &Entry) -> Ordering {
+        a.placement
+            .z
+            .total_cmp(&b.placement.z)
+            .then(a.order.cmp(&b.order))
+    }
+
+    fn forget(&self, entry: &Entry) {
+        if entry.text_scale.get().is_none() {
+            self.unrecorded.set(self.unrecorded.get() - 1);
+        }
+    }
+
+    fn entry(&mut self, item: Arc<dyn Item>, placement: Placement) -> Entry {
+        self.next_order += 1;
+        self.unrecorded.set(self.unrecorded.get() + 1);
+        Entry {
+            text_scale: Cell::new(None),
+            priority: Cell::new(None),
+            bounds: item.bounds().transform(&placement.transform),
+            item,
+            placement,
+            order: self.next_order,
+            drawing: RefCell::new(None),
+            bare: RefCell::new(None),
+            proxy: RefCell::new(None),
+        }
+    }
+
+    fn drawing(&self, entry: &Entry, level: usize) -> Arc<Drawing> {
+        if let Some((cached, drawing)) = &*entry.drawing.borrow()
+            && *cached == level
+        {
+            return drawing.clone();
+        }
+        let mut painter = Painter::new();
+        painter.push_transform(entry.placement.transform);
+        entry.item.paint(
+            &mut painter,
+            &PaintCx {
+                lod: level,
+                ..PaintCx::default()
+            },
+        );
+        let drawing = Arc::new(painter.finish());
+        *entry.drawing.borrow_mut() = Some((level, drawing.clone()));
+        entry
+            .priority
+            .set(drawing.texts().map(|(_, _, style, _)| style.priority).max());
+        if entry
+            .text_scale
+            .replace(Some(drawing.text_scale()))
+            .is_none()
+        {
+            self.unrecorded.set(self.unrecorded.get() - 1);
+        }
+        self.text_scale
+            .set(self.text_scale.get().max(drawing.text_scale()));
+        drawing
+    }
+
+    fn bare(&self, entry: &Entry, level: usize) -> Arc<Drawing> {
+        if let Some((cached, drawing)) = &*entry.bare.borrow()
+            && *cached == level
+        {
+            return drawing.clone();
+        }
+        let drawing = Arc::new(self.drawing(entry, level).without_text());
+        *entry.bare.borrow_mut() = Some((level, drawing.clone()));
+        drawing
+    }
+
+    fn proxy(&self, entry: &Entry, level: usize) -> Arc<Drawing> {
+        if let Some((cached, drawing)) = &*entry.proxy.borrow()
+            && *cached == level
+        {
+            return drawing.clone();
+        }
+        let paint = self.drawing(entry, level).main_paint();
+        let mut painter = Painter::new();
+        if let Some(paint) = paint {
+            painter.rect(entry.bounds, &ShapeStyle::filled(paint));
+        }
+        let drawing = Arc::new(painter.finish());
+        *entry.proxy.borrow_mut() = Some((level, drawing.clone()));
+        drawing
+    }
+
+    /// The item that keeps its pixel-sized text in tiles, per cell of a
+    /// world grid sized so that `LodPolicy::max_labels` fill a full-HD view:
+    /// the highest priority, ties spread by a hash of the id. Cells are whole
+    /// in every query, so neighbouring tiles agree.
+    fn text_winners(&self, query: &DrawQuery, level: usize) -> (f64, HashMap<[i64; 2], ItemId>) {
+        const REFERENCE_PIXELS: f64 = 1920. * 1080.;
+        let cell_pixels = (REFERENCE_PIXELS / query.lod.max_labels.max(1) as f64).sqrt();
+        let cell = cell_pixels / query.pixels_per_unit.max(1e-300);
+        let snap = |v: DVec2, f: fn(f64) -> f64| DVec2::new(f(v.x / cell), f(v.y / cell)) * cell;
+        let whole = WorldRect::new(
+            snap(query.region.min, f64::floor),
+            snap(query.region.max, f64::ceil),
+        );
+        let mut best: HashMap<[i64; 2], (i32, u64, ItemId)> = HashMap::new();
+        for (id, entry) in self.sorted(&whole, false) {
+            if query.is_hidden(id) || !self.drawing(entry, level).text_scale().is_infinite() {
+                continue;
+            }
+            let key = cell_of(entry.bounds.center(), cell);
+            let rank = (entry.priority.get().unwrap_or(0), !spread(id.0), id);
+            best.entry(key)
+                .and_modify(|b| *b = (*b).max(rank))
+                .or_insert(rank);
+        }
+        (
+            cell,
+            best.into_iter().map(|(k, (_, _, id))| (k, id)).collect(),
+        )
+    }
+
+    /// Items with text in `region`, highest priority first, at most `max`;
+    /// returns them and how many more there were.
+    fn by_priority(&self, region: &WorldRect, level: usize, max: usize) -> (Vec<ItemId>, usize) {
+        let mut index = self.by_priority.borrow_mut();
+        let index = index.get_or_insert_with(|| {
+            let mut ranked: Vec<(i32, u64, ItemId, WorldRect)> = self
+                .entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    if entry.priority.get().is_none() && entry.text_scale.get().is_none() {
+                        self.drawing(entry, level);
+                    }
+                    let priority = entry.priority.get()?;
+                    Some((priority, entry.order, *id, entry.bounds))
+                })
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            ranked.into_iter().map(|(_, _, id, b)| (id, b)).collect()
+        });
+        let mut found = Vec::new();
+        let mut over = 0;
+        for (id, bounds) in index.iter() {
+            if bounds.intersects(region) {
+                if found.len() < max {
+                    found.push(*id);
+                } else {
+                    over += 1;
+                }
+            }
+        }
+        (found, over)
+    }
+
+    fn sorted<'a>(&'a self, region: &WorldRect, sort: bool) -> Vec<(ItemId, &'a Entry)> {
+        let mut found: Vec<_> = self
+            .tree
+            .locate_in_envelope_intersecting(&envelope(region))
+            .filter_map(|n| Some((n.id, self.entries.get(&n.id)?)))
+            .collect();
+        if !sort {
+            return found;
+        }
+        found.sort_unstable_by(|(_, a), (_, b)| Self::draw_order(a, b));
+        found
+    }
+}
+
+impl CanvasLayer for ItemLayer {
+    fn bounds(&self) -> WorldRect {
+        let envelope = self.tree.root().envelope();
+        if self.tree.size() == 0 {
+            return WorldRect::EMPTY;
+        }
+        WorldRect::new(envelope.lower().into(), envelope.upper().into())
+    }
+    fn draw(&self, query: &DrawQuery, out: &mut DrawSink) {
+        let level = query.level();
+        let drop = query.lod.drop_pixels / query.pixels_per_unit;
+        let proxy = query.lod.proxy_pixels / query.pixels_per_unit;
+        let legible = |scale: f64| scale * query.pixels_per_unit >= query.lod.legibility_pixels;
+        if query.texts_only && self.unrecorded.get() == 0 && !legible(self.text_scale.get()) {
+            return;
+        }
+        // Over a large share of the layer, labels come from the priority
+        // index so the planner never visits every item at an overview.
+        let area = |r: WorldRect| r.size().x * r.size().y;
+        let wide = query.texts_only
+            && query.max_texts < self.entries.len()
+            && area(query.region.intersect(self.bounds())) > area(self.bounds()) / 4.;
+        let found = if wide {
+            let (ids, over) = self.by_priority(&query.region, level, query.max_texts);
+            out.over_limit += over;
+            ids.into_iter()
+                .filter_map(|id| Some((id, self.entries.get(&id)?)))
+                .collect()
+        } else {
+            self.sorted(&query.region, !query.texts_only)
+        };
+        let winners = (!query.texts_only).then(|| self.text_winners(query, level));
+        for (id, entry) in found {
+            if query.is_hidden(id)
+                || query.texts_only && entry.text_scale.get().is_some_and(|s| !legible(s))
+            {
+                continue;
+            }
+            out.considered += 1;
+            let size = entry.bounds.size();
+            let drawing = if size.max_element() < drop {
+                let drawing = self.drawing(entry, level);
+                // Text keeps a point item visible; geometry this small is dropped.
+                if !drawing.has_text() {
+                    out.dropped += 1;
+                    continue;
+                }
+                drawing
+            } else {
+                self.drawing(entry, level)
+            };
+            if !query.texts_only && size.max_element() < proxy && !drawing.has_text() {
+                out.simplified += 1;
+                out.push(self.proxy(entry, level));
+                continue;
+            }
+            let thinned = winners.as_ref().is_some_and(|(cell, winners)| {
+                drawing.text_scale().is_infinite()
+                    && winners.get(&cell_of(entry.bounds.center(), *cell)) != Some(&id)
+            });
+            if thinned {
+                out.over_limit += 1;
+                out.push(self.bare(entry, level));
+            } else if !query.texts_only || drawing.has_text() {
+                out.push(drawing);
+            }
+        }
+    }
+    fn pick(&self, at: DVec2, tolerance: f64, out: &mut Vec<LayerHit>) {
+        let probe = WorldRect::new(at, at).inflate(tolerance);
+        for node in self.tree.locate_in_envelope_intersecting(&envelope(&probe)) {
+            let Some(entry) = self.entries.get(&node.id) else {
+                continue;
+            };
+            let to_item = entry.placement.transform.inverse();
+            let local_tolerance = tolerance * linear_scale(&to_item);
+            if let Some(hit) = entry
+                .item
+                .hit(to_item.transform_point2(at), local_tolerance)
+            {
+                out.push(LayerHit {
+                    item: node.id,
+                    hit: Hit {
+                        distance: hit.distance / linear_scale(&to_item).max(1e-300),
+                        ..hit
+                    },
+                    order: entry.placement.z * 1e12 + entry.order as f64,
+                });
+            }
+        }
+    }
+    fn region(&self, rect: WorldRect, containment: Containment, out: &mut Vec<ItemId>) {
+        for node in self.tree.locate_in_envelope_intersecting(&envelope(&rect)) {
+            let Some(entry) = self.entries.get(&node.id) else {
+                continue;
+            };
+            let inside = rect.contains_rect(&entry.bounds);
+            if inside || containment == Containment::Touching {
+                out.push(node.id);
+            }
+        }
+    }
+    fn item_bounds(&self, item: ItemId) -> Option<WorldRect> {
+        self.entries.get(&item).map(|e| e.bounds)
+    }
+    fn take_dirty(&mut self) -> Dirty {
+        let change = std::mem::take(&mut self.change);
+        if change.dirty.is_empty() {
+            Dirty::None
+        } else {
+            Dirty::Region(change.dirty)
+        }
+    }
+    fn item(&self, item: ItemId) -> Option<(Arc<dyn Item>, Placement)> {
+        self.entries
+            .get(&item)
+            .map(|e| (e.item.clone(), e.placement))
+    }
+    fn item_drawing(&self, item: ItemId, cx: &PaintCx) -> Option<Arc<Drawing>> {
+        let entry = self.entries.get(&item)?;
+        if cx.state.is_plain() || !entry.item.paints_state() {
+            return Some(self.drawing(entry, cx.lod));
+        }
+        let mut painter = Painter::new();
+        painter.push_transform(entry.placement.transform);
+        entry.item.paint(&mut painter, cx);
+        Some(Arc::new(painter.finish()))
+    }
+    fn apply(&mut self, ops: &[ItemOp]) -> Option<Vec<ItemOp>> {
+        let mut inverse = Vec::with_capacity(ops.len());
+        for op in ops {
+            inverse.push(ItemOp {
+                id: op.id,
+                item: self.item(op.id),
+            });
+            match &op.item {
+                Some((item, placement)) => self.insert_placed(op.id, item.clone(), *placement),
+                None => _ = self.remove(op.id),
+            }
+        }
+        inverse.reverse();
+        Some(inverse)
+    }
+    fn next_item(&self, from: Option<ItemId>, forward: bool) -> Option<ItemId> {
+        let current = from.and_then(|id| self.entries.get(&id));
+        let wanted = if forward {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        let candidates = self
+            .entries
+            .iter()
+            .filter(|(_, e)| current.is_none_or(|c| Self::draw_order(e, c) == wanted));
+        if forward {
+            candidates.min_by(|a, b| Self::draw_order(a.1, b.1))
+        } else {
+            candidates.max_by(|a, b| Self::draw_order(a.1, b.1))
+        }
+        .map(|(id, _)| *id)
+    }
+}
+
+type Paint = dyn Fn(&mut Painter, &DrawQuery);
+
+/// Calls a closure with a [`Painter`] every frame, for live data,
+/// simulations and sprites; never cached.
+pub struct ImmediateLayer {
+    paint: Box<Paint>,
+    bounds: WorldRect,
+}
+
+impl ImmediateLayer {
+    pub fn new(paint: impl Fn(&mut Painter, &DrawQuery) + 'static) -> Self {
+        Self {
+            paint: Box::new(paint),
+            bounds: WorldRect::EMPTY,
+        }
+    }
+    /// What fitting the view to everything includes for this layer.
+    pub fn bounds(mut self, bounds: WorldRect) -> Self {
+        self.bounds = bounds;
+        self
+    }
+}
+
+impl CanvasLayer for ImmediateLayer {
+    fn bounds(&self) -> WorldRect {
+        self.bounds
+    }
+    fn default_cache(&self) -> LayerCache {
+        LayerCache::Native
+    }
+    fn draw(&self, query: &DrawQuery, out: &mut DrawSink) {
+        let mut painter = Painter::new();
+        (self.paint)(&mut painter, query);
+        let drawing = painter.finish();
+        if !drawing.is_empty() {
+            out.push(Arc::new(drawing));
+        }
+    }
+    fn take_dirty(&mut self) -> Dirty {
+        Dirty::All
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Rect;
+    use crate::paint::{ShapeStyle, Token};
+
+    fn square(at: f64) -> Arc<dyn Item> {
+        let rect = WorldRect::new(DVec2::splat(at), DVec2::splat(at + 10.));
+        Arc::new(Rect::new(rect, ShapeStyle::filled(Token::Accent)))
+    }
+
+    #[test]
+    fn picks_take_the_topmost_and_transactions_report_the_dirty_area() {
+        let mut layer = ItemLayer::from_items([
+            (ItemId(1), square(0.), Placement::default()),
+            (ItemId(2), square(5.), Placement::default()),
+            (
+                ItemId(3),
+                square(0.),
+                Placement::at(DVec2::new(100., 0.)).z(-1.),
+            ),
+        ]);
+        for (at, expected) in [
+            (DVec2::splat(2.), vec![1]),
+            (DVec2::splat(7.), vec![2, 1]),
+            (DVec2::new(102., 2.), vec![3]),
+            (DVec2::splat(50.), vec![]),
+        ] {
+            let mut hits = Vec::new();
+            layer.pick(at, 0., &mut hits);
+            hits.sort_by(|a, b| b.order.total_cmp(&a.order));
+            let ids: Vec<u64> = hits.iter().map(|h| h.item.0).collect();
+            assert_eq!(ids, expected, "{at}");
+        }
+        let change = layer.transaction(|layer| {
+            layer.insert_placed(ItemId(2), square(20.), Placement::default());
+            layer.remove(ItemId(1));
+        });
+        assert_eq!(
+            (change.replaced, change.removed),
+            (vec![ItemId(2)], vec![ItemId(1)])
+        );
+        assert_eq!(change.dirty, WorldRect::new(DVec2::ZERO, DVec2::splat(30.)));
+        assert_eq!(layer.take_dirty(), Dirty::Region(change.dirty));
+        assert_eq!(layer.take_dirty(), Dirty::None);
+        let mut inside = Vec::new();
+        let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
+        layer.region(big, Containment::Inside, &mut inside);
+        assert_eq!(inside, vec![ItemId(2)]);
+    }
+
+    #[test]
+    fn small_items_draw_as_a_rectangle_then_drop() {
+        let layer = ItemLayer::from_items([(ItemId(1), square(0.), Placement::default())]);
+        let lod = LodPolicy::default();
+        // (pixels per unit, drawn, simplified, dropped): 10 px, 2 px, 0.2 px
+        for (ppu, drawn, simplified, dropped) in [(1., 1, 0, 0), (0.2, 1, 1, 0), (0.02, 0, 0, 1)] {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region: WorldRect::new(DVec2::splat(-50.), DVec2::splat(50.)),
+                pixels_per_unit: ppu,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            };
+            layer.draw(&query, &mut sink);
+            let got = (sink.len(), sink.simplified, sink.dropped);
+            assert_eq!(got, (drawn, simplified, dropped), "{ppu}");
+        }
+    }
+
+    #[test]
+    fn pixel_text_thins_out_alike_in_neighbouring_tiles() {
+        use crate::paint::{Length, TextStyle};
+        // A dense 100 by 100 field of 12 px labels, seen from far out.
+        let layer = ItemLayer::from_items((0..10_000u64).map(|i| {
+            let at = DVec2::new((i % 100) as f64 * 10., (i / 100) as f64 * 10.);
+            let style = TextStyle::default().size(Length::Pixels(12.)).angle(0.5);
+            let item: Arc<dyn Item> = Arc::new(crate::item::Label::new("N", DVec2::ZERO, style));
+            (ItemId(i), item, Placement::at(at))
+        }));
+        let lod = LodPolicy::default();
+        let texts = |region: WorldRect, ppu: f64| {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region,
+                pixels_per_unit: ppu,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            };
+            layer.draw(&query, &mut sink);
+            let kept = sink.drawings.iter().filter(|d| d.has_text()).count();
+            (kept, sink.over_limit)
+        };
+        let (left, right) = (
+            WorldRect::new(DVec2::ZERO, DVec2::new(500., 1000.)),
+            WorldRect::new(DVec2::new(500., 0.), DVec2::new(1000., 1000.)),
+        );
+        let whole = WorldRect::new(DVec2::ZERO, DVec2::splat(1000.));
+        // (pixels per unit, most labels kept over the whole field)
+        for (ppu, most) in [(0.1, lod.max_labels / 10), (10., 10_000)] {
+            let (kept, thinned) = texts(whole, ppu);
+            assert!(
+                kept <= most && kept + thinned == 10_000,
+                "{ppu}: {kept} kept"
+            );
+            let (a, _) = texts(left, ppu);
+            let (b, _) = texts(right, ppu);
+            let (shared, _) = texts(
+                WorldRect::new(DVec2::new(500., 0.), DVec2::new(500., 1000.)),
+                ppu,
+            );
+            assert_eq!(a + b - shared, kept, "{ppu}: the tiles agree");
+        }
+    }
+}

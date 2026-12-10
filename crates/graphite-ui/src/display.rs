@@ -5,38 +5,35 @@ use crate::theme::{self, Tone, palette};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::{
-    AnyElement, App, Div, IntoElement, Keystroke, ParentElement, RenderOnce, SharedString, Styled,
-    Window, px,
+    AnyElement, App, Div, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, px,
 };
-
-const KEY: f32 = 18.;
-const FACT_LABEL: f32 = 96.;
-const SKELETON_LINE: f32 = 10.;
-const STAT_VALUE: f32 = 22.;
-const STAT_LINE: f32 = 28.;
 
 /// `keys` in keystroke syntax (`ctrl-shift-p`) as the platform writes it
 /// (`Ctrl+Shift+P`); anything else is shown as given.
-pub(crate) fn key_label(keys: &'static str) -> SharedString {
-    Keystroke::parse(keys)
-        .map(|stroke| Kbd::format(&stroke).into())
-        .unwrap_or(keys.into())
+pub(crate) fn key_label(keys: &str) -> SharedString {
+    match crate::keymap::strokes(keys) {
+        Some(strokes) => {
+            let labels: Vec<_> = strokes.iter().map(Kbd::format).collect();
+            labels.join(" ").into()
+        }
+        None => keys.to_owned().into(),
+    }
 }
 
 /// A shortcut hint as key caps; separate the strokes of a chord with spaces.
-pub fn kbd(keys: &'static str) -> Div {
+pub fn kbd(keys: &str) -> Div {
     let p = palette();
     text::row()
         .flex_none()
-        .gap(px(theme::S4))
+        .gap(px(theme::metrics().s4))
         .children(keys.split_whitespace().map(|stroke| {
             text::row()
                 .flex_none()
                 .justify_center()
-                .h(px(KEY))
-                .min_w(px(KEY))
-                .px(px(theme::S4))
-                .rounded(px(theme::S4))
+                .h(px(theme::metrics().key))
+                .min_w(px(theme::metrics().key))
+                .px(px(theme::metrics().s4))
+                .rounded(px(theme::metrics().s4))
                 .border_1()
                 .border_color(p.border_strong)
                 .bg(p.sunken)
@@ -60,7 +57,7 @@ impl Default for KeyValue {
 impl KeyValue {
     pub fn new() -> Self {
         Self {
-            label_width: FACT_LABEL,
+            label_width: theme::metrics().fact_label,
             rows: Vec::new(),
         }
     }
@@ -88,16 +85,16 @@ impl RenderOnce for KeyValue {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let width = self.label_width;
         text::column()
-            .gap(px(theme::S8))
+            .gap(px(theme::metrics().s8))
             .children(self.rows.into_iter().map(|(label, value)| {
                 text::row()
                     .items_start()
-                    .gap(px(theme::S12))
+                    .gap(px(theme::metrics().s12))
                     .child(
                         text::small(label)
                             .flex_none()
                             .w(px(width))
-                            .line_height(px(text::BODY_LINE)),
+                            .line_height(px(theme::typography().body_line)),
                     )
                     .child(value)
             }))
@@ -152,16 +149,16 @@ impl RenderOnce for Stat {
         text::column()
             .flex_1()
             .min_w_0()
-            .gap(px(theme::S2))
+            .gap(px(theme::metrics().s2))
             .child(text::small(self.label).truncate())
             .child(
                 text::row()
                     .items_baseline()
-                    .gap(px(theme::S4))
+                    .gap(px(theme::metrics().s4))
                     .child(
                         text::body(self.value)
-                            .text_size(px(STAT_VALUE))
-                            .line_height(px(STAT_LINE))
+                            .text_size(px(theme::typography().stat_value))
+                            .line_height(px(theme::typography().stat_line))
                             .font_weight(text::STRONG)
                             .tabular(),
                     )
@@ -169,7 +166,7 @@ impl RenderOnce for Stat {
             )
             .child(
                 text::row()
-                    .gap(px(theme::S6))
+                    .gap(px(theme::metrics().s6))
                     .children(delta)
                     .children(self.note.map(|note| text::small(note).faint().truncate())),
             )
@@ -179,10 +176,12 @@ impl RenderOnce for Stat {
 /// A pulsing block that stands in for content still loading; size it like
 /// what it replaces.
 pub fn skeleton() -> Skeleton {
-    Skeleton::new().rounded(px(theme::RADIUS))
+    Skeleton::new().rounded(px(theme::metrics().radius))
 }
 
 /// A skeleton the height of a line of text.
 pub fn skeleton_line(width: f32) -> Skeleton {
-    skeleton().w(px(width)).h(px(SKELETON_LINE))
+    skeleton()
+        .w(px(width))
+        .h(px(theme::metrics().skeleton_line))
 }

@@ -10,7 +10,8 @@ pub use row::TreeRow;
 pub use state::{TreeEvent, TreeState};
 
 use crate::menu::Menu;
-use crate::table::{Column, Header, Shell};
+use crate::strings::Text;
+use crate::table::{Column, CopyRows, Header, Shell};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, RenderOnce, Role,
@@ -19,9 +20,6 @@ use gpui_kit::{
 use row::{RenderRow, RowMenu, Rows};
 use state::{Options, TreeDrag};
 use std::rc::Rc;
-
-const INDENT: f32 = 16.;
-const NAME_COLUMN: f32 = 168.;
 
 /// A tree over the nodes held by a [`TreeState`]. Its options cover a plain
 /// outline, a checkbox tree, an explorer with rename and drag, and, with
@@ -57,7 +55,7 @@ impl<K: Ord + Clone + 'static> Tree<K> {
             multi: false,
             checkable: false,
             guides: true,
-            indent: INDENT,
+            indent: crate::theme::metrics().indent,
             movable: false,
             header: true,
             grid: false,
@@ -72,8 +70,9 @@ impl<K: Ord + Clone + 'static> Tree<K> {
     pub fn inspector(id: impl Into<ElementId>, state: &Entity<TreeState<K>>) -> Self {
         Self::new(id, state)
             .columns([
-                Column::new("name", "Property").width(NAME_COLUMN),
-                Column::new("value", "Value").flex().text(),
+                Column::new("name", Text::Property.get())
+                    .width(crate::theme::metrics().name_column),
+                Column::new("value", Text::Value.get()).flex().text(),
             ])
             .header(false)
             .guides(false)
@@ -184,6 +183,21 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
             }
             .render()
         });
+        let copy: CopyRows = {
+            let shown = columns.len() - 1;
+            let (flat, tree, render) =
+                (frame.flat.clone(), self.state.clone(), self.render.clone());
+            Rc::new(move |rows, window, cx| {
+                let row = |at: &usize, window: &mut Window, cx: &mut App| {
+                    let label = tree.read(cx).model.label(flat.rows[*at].node);
+                    let built = render.as_ref().map(|f| f(&flat.keys[*at], window, cx));
+                    let cells = built.iter().flat_map(TreeRow::copy_cells).take(shown);
+                    std::iter::once(label).chain(cells).collect()
+                };
+                rows.iter().map(|at| row(at, window, cx)).collect()
+            })
+        };
+        grid.update(cx, |grid, _| grid.copy = Some(copy));
         let count = frame.flat.rows.len();
         let width = if plain { 0. } else { frame.widths.iter().sum() };
         let rows = Rows {
@@ -416,8 +430,8 @@ mod tests {
         cx.simulate_keystrokes("end enter");
         assert_eq!(reported(), [SelectionChanged, Activated(7)]);
 
-        let at = |x: f32, row: usize| point(px(x), px(theme::ROW * (row as f32 + 0.5)));
-        cx.simulate_click(at(theme::S4 + 10., 0), Modifiers::default());
+        let at = |x: f32, row: usize| point(px(x), px(theme::metrics().row * (row as f32 + 0.5)));
+        cx.simulate_click(at(theme::metrics().s4 + 10., 0), Modifiers::default());
         assert_eq!((cursor(cx), visible(cx)), (Some(7), vec![0, 7]));
         assert_eq!(reported(), [Collapsed(0)], "a chevron leaves the selection");
         cx.simulate_click(at(300., 0), Modifiers::default());

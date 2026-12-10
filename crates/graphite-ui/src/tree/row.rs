@@ -5,7 +5,7 @@ use super::state::{Frame, TreeDrag, TreeState};
 use crate::icons::icon_at;
 use crate::list::DragPreview;
 use crate::menu::{Menu, context_menu};
-use crate::row::{CHEVRON, Check, RowFrame, RowState, chevron, trailing};
+use crate::row::{Check, RowFrame, RowState, chevron, trailing};
 use crate::status::{spinner, tag};
 use crate::table::{Cell, Column, RowCells, Slot, TableState, Target};
 use crate::text::{self, TextExt};
@@ -17,9 +17,6 @@ use gpui_kit::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::rc::Rc;
-
-const DROP_LINE: f32 = 2.;
-const DROP_TINT: f32 = 0.12;
 
 /// What the application adds to one row when it comes on screen.
 #[derive(Default)]
@@ -53,6 +50,9 @@ impl TreeRow {
     pub fn cell(mut self, cell: impl Into<Cell>) -> Self {
         self.cells.push(cell.into());
         self
+    }
+    pub(super) fn copy_cells(&self) -> impl Iterator<Item = String> + '_ {
+        self.cells.iter().map(Cell::copy_text)
     }
 }
 
@@ -126,7 +126,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
     }
 
     fn inset(&self, depth: usize) -> f32 {
-        theme::S4 + depth as f32 * self.indent
+        theme::metrics().s4 + depth as f32 * self.indent
     }
 
     fn chevron(&self, index: usize, row: Row, shown: &Shown<K>) -> impl IntoElement + use<K> {
@@ -136,7 +136,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(CHEVRON))
+            .w(px(crate::theme::metrics().chevron))
             .h_full();
         if shown.loading {
             return slot.child(spinner());
@@ -182,11 +182,11 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .items_center()
             .min_w_0()
             .h_full()
-            .gap(px(theme::S4))
+            .gap(px(theme::metrics().s4))
             .child(line)
             .when(rejected, |this| {
                 this.child(
-                    icon(Glyph::Alert, theme::ICON_SM)
+                    icon(Glyph::Alert, theme::metrics().icon_sm)
                         .flex_none()
                         .text_color(p.danger.solid),
                 )
@@ -205,9 +205,9 @@ impl<K: Ord + Clone + 'static> Rows<K> {
         let line = || {
             div()
                 .absolute()
-                .left(px(self.inset(depth) + CHEVRON))
+                .left(px(self.inset(depth) + crate::theme::metrics().chevron))
                 .right_0()
-                .h(px(DROP_LINE))
+                .h(px(theme::metrics().drop_line))
                 .bg(p.accent)
         };
         match position {
@@ -218,7 +218,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                 .inset_0()
                 .border_1()
                 .border_color(p.accent)
-                .bg(p.accent.opacity(DROP_TINT)),
+                .bg(p.accent.opacity(p.alpha.drop)),
         }
     }
 
@@ -265,13 +265,13 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(self.inset(level) + CHEVRON / 2.))
+                        .left(px(self.inset(level) + crate::theme::metrics().chevron / 2.))
                         .w(px(1.))
                         .bg(if *strong { p.border_strong } else { p.border })
                 });
         let leading = content.leading.or_else(|| {
             shown.icon.clone().map(|path| {
-                icon_at(path, theme::ICON)
+                icon_at(path, theme::metrics().icon)
                     .flex_none()
                     .muted()
                     .into_any_element()
@@ -288,8 +288,8 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .h_full()
             .overflow_hidden()
             .pl(px(self.inset(shown.depth)))
-            .pr(px(theme::S8))
-            .gap(px(theme::S4))
+            .pr(px(theme::metrics().s8))
+            .gap(px(theme::metrics().s4))
             .map(|this| match self.plain {
                 true => this.flex_1().min_w_0(),
                 false => this.flex_none().w(px(self.frame.widths[0])),
@@ -323,7 +323,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .collect();
 
         let (tree, clicked) = (self.tree.clone(), key.clone());
-        let frame = RowFrame::new(("row", index), theme::ROW, Role::TreeItem)
+        let frame = RowFrame::new(("row", index), theme::metrics().row, Role::TreeItem)
             .state(RowState {
                 selected,
                 cursor: cells.row_cursor() && !cells.editing(0),

@@ -1,0 +1,81 @@
+# Styling the 2D canvas
+
+Strokes take dashes and end markers, fills take gradients and hatches,
+rectangles take shadows, and any part of a drawing can be clipped to a path
+or drawn as a group with opacity and a blend mode. Everything here draws the
+same in tiles and in native layers: dashes and markers are geometry, and
+what GPUI cannot draw (gradients, hatches, shadows, path clips, groups) turns
+a native drawing into a cached sprite. Catalogue: [2D canvas](../components/canvas-2d.md).
+
+| Need | Use |
+| --- | --- |
+| Dashed or dotted lines | `Stroke::dash(Dash::pixels(..))` or `Dash::world(..)` |
+| Arrowheads, diamonds, circles, bars at stroke ends | `Stroke::start` and `Stroke::end` with a `Marker` |
+| A gradient or a hatch | `Fill::linear`, `Fill::radial`, `Fill::hatch` in `ShapeStyle::filled` |
+| A drop shadow | `ShapeStyle::shadow` on a rectangle |
+| Clipping to a shape | `Painter::push_clip_path` and `pop_clip` |
+| Faded or multiplied groups | `Painter::push_group` with a `Blend`, then `pop_group` |
+| The same mark many times | a `Symbol` placed with `Painter::symbol` |
+| Less detail when small | `PaintCx::lod`, `LodPolicy::proxy_pixels` |
+
+## Dashes and markers
+
+A `Dash` holds up to four on and off lengths, in pixels (constant at any
+zoom) or world units, continuous along each subpath; `offset` shifts it.
+Dashes shorter than `LodPolicy::min_dash_pixels` draw solid, faded by their
+share of on, so a zoomed-out dashed line keeps its weight. A `Marker` is
+sized by the stroke's width and turned along the last segment; the line
+stops short of filled markers. `Marker::Path` is your own shape in stroke
+widths, pointing along +x with its tip at the origin.
+
+```rust
+let link = Stroke::new(Token::Text, Length::Pixels(1.5))
+    .dash(Dash::pixels(&[6., 3.]))
+    .end(Marker::Arrow);
+painter.polyline(&[from, bend, to], &link);
+```
+
+## Fills, shadows and groups
+
+A `Fill` is a solid `Paint`, a gradient of any number of stops in item
+coordinates, or a hatch of lines anchored at the item's origin, so it lines
+up across tiles. `ShapeStyle::filled` takes a `Paint` or a `Fill`.
+
+```rust
+let stops = [(0., Token::Accent), (1., Token::Info)];
+let style = ShapeStyle::filled(Fill::linear(rect.min, rect.max, stops))
+    .shadow(Shadow::new(Paint::Faded(Token::Text, 0.4), DVec2::new(2., 2.), 3.));
+painter.rect(rect, &style);
+painter.push_group(0.5, Blend::Multiply);
+painter.polygon(&outline, &ShapeStyle::filled(Fill::hatch(Token::Warning, 0.8, Length::Pixels(6.))));
+painter.pop_group();
+```
+
+Shadow offsets and blur are logical pixels on screen, so shadows fall down
+and right in a rotated view.
+
+## Symbols
+
+A `Symbol` records a drawing once in its own coordinates; `Painter::symbol`
+places it with any `DAffine2` and optionally one `Paint` for all of it, such
+as a highlight. Text in a symbol is drawn by the rasteriser.
+
+```rust
+let pin = Symbol::record(|p| {
+    p.polygon(&[DVec2::ZERO, DVec2::new(-6., -14.), DVec2::new(6., -14.)], &style);
+    p.ellipse(DVec2::new(0., -14.), DVec2::splat(6.), &style);
+});
+for (at, hot) in sites {
+    let paint = hot.then_some(Paint::Token(Token::Danger));
+    painter.symbol(&pin, DAffine2::from_translation(at), paint);
+}
+```
+
+## Level of detail
+
+`PaintCx::lod` is the zoom level from `LodPolicy::zoom_thresholds`, so an
+item can paint less when far out. Whatever it paints, an item under
+`LodPolicy::proxy_pixels` (3 by default) draws as a rectangle of its main
+paint, and under `drop_pixels` it is left out; both are counted in
+`CanvasStats` and reported by `quality()`. Set `proxy_pixels` to zero to keep
+full drawings.

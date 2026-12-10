@@ -64,7 +64,7 @@ impl GalleryPage {
             .child(text::paragraph(HINTS[step]))
             .child(
                 text::row()
-                    .gap(px(theme::S8))
+                    .gap(px(theme::metrics().s8))
                     .child(
                         Button::new("step-back", "Back")
                             .icon(Glyph::Back)

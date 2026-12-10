@@ -1,14 +1,14 @@
 //! Menu buttons, split buttons, context menus, menu entries and toolbars.
-use super::{FIELD_WIDTH, GalleryPage, sample, sample_group, wrap};
+use super::{FIELD_WIDTH, GalleryPage, said, sample, sample_group, wrap};
 use crate::theme::{self, palette};
 use crate::{
-    self as ui, Button, Glyph, IconButton, InputState, Menu, MenuButton, MenuItem, PanelHeader,
-    Segmented, SplitButton, TextExt, Tone, Toolbar, text,
+    self as ui, Button, Glyph, HotkeyInput, HotkeyState, IconButton, InputState, Menu, MenuButton,
+    MenuItem, PanelHeader, Segmented, ShortcutSheet, SplitButton, TextExt, Toolbar, text,
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    WeakEntity, Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 const UNITS: [&str; 3] = ["Millimetres", "Metres", "Inches"];
@@ -27,6 +27,7 @@ pub struct Menus {
     tool: usize,
     preview: Option<Entity<PopupMenu>>,
     filter: Entity<InputState>,
+    hotkey: Entity<HotkeyState>,
 }
 
 impl Menus {
@@ -37,6 +38,7 @@ impl Menus {
             tool: 0,
             preview: None,
             filter: ui::input_state("Filter layers", window, cx),
+            hotkey: cx.new(|cx| HotkeyState::for_command("view.grid", cx)),
         };
         menus.preview = Some(menus.build_preview(cx.weak_entity(), window, cx));
         menus
@@ -53,10 +55,6 @@ impl Menus {
             menu.build(popup, window, cx)
         })
     }
-}
-
-fn said(what: &'static str) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) {
-    move |_, window, cx| ui::notify(Tone::Neutral, what, window, cx)
 }
 
 fn update(
@@ -83,13 +81,13 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
             MenuItem::new("New layer")
                 .icon(Glyph::Add)
                 .shortcut("ctrl-n")
-                .on_click(said("New layer")),
+                .on_click(|_, window, cx| said("New layer")(window, cx)),
         )
         .item(
             MenuItem::new("Duplicate")
                 .icon(Glyph::Copy)
                 .shortcut("ctrl-d")
-                .on_click(said("Duplicate")),
+                .on_click(|_, window, cx| said("Duplicate")(window, cx)),
         )
         .item(MenuItem::new("Rename").icon(Glyph::Edit).shortcut("f2"))
         .item(
@@ -115,7 +113,10 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
         .submenu(
             MenuItem::new("Export").icon(Glyph::External),
             Menu::new()
-                .item(MenuItem::new("Layer states (.las)").on_click(said("Layer states")))
+                .item(
+                    MenuItem::new("Layer states (.las)")
+                        .on_click(|_, window, cx| said("Layer states")(window, cx)),
+                )
                 .item(MenuItem::new("Standards file (.dws)"))
                 .separator()
                 .item(MenuItem::new("CSV report").shortcut("ctrl-e")),
@@ -126,7 +127,7 @@ fn layer_menu(page: WeakEntity<GalleryPage>, snap: bool, units: usize) -> Menu {
                 .icon(Glyph::Remove)
                 .shortcut("delete")
                 .danger()
-                .on_click(said("Delete layer")),
+                .on_click(|_, window, cx| said("Delete layer")(window, cx)),
         )
 }
 
@@ -185,13 +186,13 @@ impl GalleryPage {
                         SplitButton::new("split-run", "Run batch")
                             .icon(Glyph::Run)
                             .primary()
-                            .on_click(said("Run batch"))
+                            .on_click(|_, window, cx| said("Run batch")(window, cx))
                             .menu(run_menu),
                     )
                     .child(
                         SplitButton::new("split-save", "Save")
                             .icon(Glyph::Save)
-                            .on_click(said("Save"))
+                            .on_click(|_, window, cx| said("Save")(window, cx))
                             .menu(run_menu),
                     )
                     .child(
@@ -219,11 +220,11 @@ impl GalleryPage {
                 .id("context-target")
                 .justify_center()
                 .h(px(64.))
-                .rounded(px(theme::RADIUS))
+                .rounded(px(theme::metrics().radius))
                 .border_1()
                 .border_color(p.border)
                 .bg(p.sunken)
-                .child(ui::icon(Glyph::File, theme::ICON).faint())
+                .child(ui::icon(Glyph::File, theme::metrics().icon).faint())
                 .child(text::body("Right-click A-101 Ground Floor Plan.dwg").muted()),
             menu(),
         );
@@ -239,7 +240,7 @@ impl GalleryPage {
             )
             .child(
                 ui::panel_toolbar().child(
-                    Toolbar::new("layer-tools")
+                    Toolbar::new("layer-tools", "Layer tools")
                         .child(IconButton::new("tool-add", Glyph::Add, "New layer").small())
                         .child(IconButton::new("tool-copy", Glyph::Copy, "Duplicate").small())
                         .child(
@@ -275,26 +276,26 @@ impl GalleryPage {
         let viewport = div()
             .relative()
             .h(px(VIEWPORT))
-            .rounded(px(theme::RADIUS))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border)
             .bg(p.sunken)
             .child(
                 text::row()
                     .absolute()
-                    .top(px(theme::S8))
-                    .left(px(theme::S8))
-                    .right(px(theme::S8))
+                    .top(px(theme::metrics().s8))
+                    .left(px(theme::metrics().s8))
+                    .right(px(theme::metrics().s8))
                     .child(
                         div()
                             .flex()
-                            .p(px(theme::S2))
-                            .rounded(px(theme::PANEL_RADIUS))
+                            .p(px(theme::metrics().s2))
+                            .rounded(px(theme::metrics().panel_radius))
                             .border_1()
                             .border_color(p.border)
                             .bg(p.surface)
                             .child(
-                                Toolbar::new("viewport-tools")
+                                Toolbar::new("viewport-tools", "Viewport tools")
                                     .children(TOOLS.iter().enumerate().map(
                                         |(index, (glyph, label))| {
                                             let pick = pick.clone();
@@ -326,8 +327,8 @@ impl GalleryPage {
             .child(
                 div()
                     .absolute()
-                    .bottom(px(theme::S8))
-                    .left(px(theme::S12))
+                    .bottom(px(theme::metrics().s8))
+                    .left(px(theme::metrics().s12))
                     .child(text::small(format!("Viewport · {} tool", TOOLS[tool].1))),
             );
         (
@@ -347,6 +348,12 @@ impl GalleryPage {
                         "Icons, shortcut hints, a toggle, disabled, a heading, a radio group, a submenu, danger",
                     )
                     .child(preview),
+                ),
+                sample(
+                    "Shortcuts",
+                    sample_group("Click the field and press keys to rebind Grid; the sheet follows")
+                        .child(HotkeyInput::new(&self.menus.hotkey))
+                        .child(ShortcutSheet::new()),
                 ),
                 sample(
                     "Viewport toolbar",

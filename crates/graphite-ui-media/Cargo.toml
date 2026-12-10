@@ -1,0 +1,20 @@
+[package]
+name = "graphite-ui-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Video player for graphite-ui: a source trait the application implements over its own decoder, pacing, scrubber and controls"
+
+[dependencies]
+# The Kit's `IntoElement` derive finds GPUI through this dependency.
+gpui-pre.workspace = true
+graphite-ui.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+gpui-pre = { workspace = true, features = ["test-support"] }
+graphite-ui = { workspace = true, features = ["test-support"] }

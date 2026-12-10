@@ -28,7 +28,7 @@ impl GalleryPage {
                 ui::panel_body().child(
                     text::row()
                         .items_start()
-                        .gap(px(theme::S16))
+                        .gap(px(theme::metrics().s16))
                         .child(
                             Stat::new("Processed", "983")
                                 .delta("+12%", Tone::Success)

@@ -1,5 +1,6 @@
 # Build output and local cargo settings
 /target/
+/crates/graphite-ui-occt/target/
 /.cargo/
 *.pdb
 
@@ -13,3 +14,6 @@ Desktop.ini
 .env
 .env.*
 *.log
+
+# Local tstack project state (plans and status stay out of the repo)
+.tstack/

@@ -7,14 +7,6 @@ use gpui_kit::{
 use std::ops::Range;
 use std::sync::Arc;
 
-pub(crate) const BODY_LINE: f32 = 18.;
-const SMALL_LINE: f32 = 16.;
-const TITLE_LINE: f32 = 20.;
-// Segoe UI's ink sits below the middle of its line box; single lines are lifted
-// so they read as centred beside icons and inside controls.
-const INK_LIFT: f32 = -1.;
-const MARK_TINT: f32 = 0.16;
-
 pub const MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
 
@@ -31,12 +23,16 @@ fn line(text: impl IntoElement, size: f32, height: f32) -> Div {
         .text_size(px(size))
         .line_height(px(height))
         .relative()
-        .top(px(INK_LIFT))
+        .top(px(theme::typography().ink_lift))
         .child(text)
 }
 
 pub fn body(text: impl Into<SharedString>) -> Div {
-    line(text.into(), theme::BODY, BODY_LINE)
+    line(
+        text.into(),
+        theme::typography().body,
+        theme::typography().body_line,
+    )
 }
 
 /// A body line with the bytes of `mark` tinted, as a filter match is.
@@ -45,11 +41,15 @@ pub fn marked(text: impl Into<SharedString>, mark: Option<Range<usize>>) -> Div 
     let style = HighlightStyle {
         color: Some(p.accent),
         font_weight: Some(STRONG),
-        background_color: Some(p.accent.opacity(MARK_TINT)),
+        background_color: Some(p.accent.opacity(p.alpha.mark)),
         ..HighlightStyle::default()
     };
     let text = StyledText::new(text).with_highlights(mark.map(|mark| (mark, style)));
-    line(text, theme::BODY, BODY_LINE)
+    line(
+        text,
+        theme::typography().body,
+        theme::typography().body_line,
+    )
 }
 
 pub fn label(text: impl Into<SharedString>) -> Div {
@@ -61,15 +61,30 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
 }
 
 pub fn title(text: impl Into<SharedString>) -> Div {
-    line(text.into(), theme::TITLE, TITLE_LINE).font_weight(STRONG)
+    line(
+        text.into(),
+        theme::typography().title,
+        theme::typography().title_line,
+    )
+    .font_weight(STRONG)
 }
 
 pub fn small(text: impl Into<SharedString>) -> Div {
-    line(text.into(), theme::SMALL, SMALL_LINE).text_color(palette().muted)
+    line(
+        text.into(),
+        theme::typography().small,
+        theme::typography().small_line,
+    )
+    .text_color(palette().muted)
 }
 
 pub fn mono(text: impl Into<SharedString>) -> Div {
-    line(text.into(), theme::MONO, SMALL_LINE).font_family(theme::mono_family())
+    line(
+        text.into(),
+        theme::typography().mono,
+        theme::typography().small_line,
+    )
+    .font_family(theme::mono_family())
 }
 
 pub fn section_label(text: impl Into<SharedString>) -> Div {
@@ -80,8 +95,8 @@ pub fn section_label(text: impl Into<SharedString>) -> Div {
 pub fn paragraph(text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
-        .text_size(px(theme::BODY))
-        .line_height(px(BODY_LINE))
+        .text_size(px(theme::typography().body))
+        .line_height(px(theme::typography().body_line))
         .text_color(palette().muted)
         .child(text.into())
 }
@@ -89,8 +104,8 @@ pub fn paragraph(text: impl Into<SharedString>) -> Div {
 pub fn hint(text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
-        .text_size(px(theme::SMALL))
-        .line_height(px(SMALL_LINE))
+        .text_size(px(theme::typography().small))
+        .line_height(px(theme::typography().small_line))
         .text_color(palette().muted)
         .child(text.into())
 }
@@ -109,7 +124,11 @@ pub trait TextExt: Styled + Sized {
 impl<T: Styled> TextExt for T {}
 
 pub fn row() -> Div {
-    div().flex().items_center().min_w_0().gap(px(theme::S6))
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .gap(px(theme::metrics().s6))
 }
 
 pub fn column() -> Div {
@@ -128,8 +147,8 @@ pub fn v_divider() -> Div {
     div()
         .flex_none()
         .w(px(1.))
-        .h(px(theme::ICON))
-        .mx(px(theme::S2))
+        .h(px(theme::metrics().icon))
+        .mx(px(theme::metrics().s2))
         .bg(palette().border)
 }
 
@@ -137,7 +156,7 @@ pub fn v_divider() -> Div {
 pub fn dot(tone: theme::Tone) -> Div {
     div()
         .flex_none()
-        .size(px(theme::S8))
+        .size(px(theme::metrics().s8))
         .rounded_full()
         .bg(palette().tone(tone).solid)
 }

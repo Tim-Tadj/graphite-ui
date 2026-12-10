@@ -15,9 +15,6 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-const TRACK_INSET: f32 = 2.;
-const TAB_BAR: f32 = 2.;
-
 type Change = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
 
 struct Choice {
@@ -159,15 +156,19 @@ fn choice_button(
     let on_change = on_change.clone();
     BaseButton::new((id, index))
         .flex_none()
-        .gap(px(theme::S6))
+        .gap(px(theme::metrics().s6))
         .border_1()
         .border_color(transparent_black())
-        .text_size(px(theme::BODY))
+        .text_size(px(theme::typography().body))
         .accessibility_label(choice.label.clone())
         .selected(Some(index) == selected)
         .disabled(disabled)
         .focus_visible(focus_ring)
-        .children(choice.glyph.map(|path| icon_at(path, theme::ICON)))
+        .children(
+            choice
+                .glyph
+                .map(|path| icon_at(path, theme::metrics().icon)),
+        )
         .child(label(choice.label))
         .on_click(move |_, window, cx| {
             if let (Some(next), Some(on_change)) = (next_choice(index, selected), &on_change) {
@@ -180,7 +181,7 @@ impl RenderOnce for Segmented {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let p = palette();
         let (selected, disabled) = (self.selected, self.disabled);
-        let inner = theme::CONTROL - 2. * (TRACK_INSET + 1.);
+        let inner = theme::metrics().control - 2. * (theme::metrics().segment_inset + 1.);
         div()
             .id(self.id)
             .role(Role::Group)
@@ -188,14 +189,16 @@ impl RenderOnce for Segmented {
             .flex_none()
             .flex()
             .items_center()
-            .h(px(theme::CONTROL))
-            .p(px(TRACK_INSET))
-            .gap(px(TRACK_INSET))
-            .rounded(px(theme::RADIUS))
+            .h(px(theme::metrics().control))
+            .p(px(theme::metrics().segment_inset))
+            .gap(px(theme::metrics().segment_inset))
+            .rounded(px(theme::metrics().radius))
             .border_1()
             .border_color(p.border)
             .bg(p.sunken)
-            .when(disabled, |this| this.opacity(theme::DISABLED))
+            .when(disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .children(self.choices.into_iter().enumerate().map(|(index, choice)| {
                 let on_change = &self.on_change;
                 choice_button(
@@ -208,8 +211,8 @@ impl RenderOnce for Segmented {
                     text::body,
                 )
                 .h(px(inner))
-                .px(px(theme::S8))
-                .rounded(px(theme::RADIUS - TRACK_INSET))
+                .px(px(theme::metrics().s8))
+                .rounded(px(theme::metrics().radius - theme::metrics().segment_inset))
                 .text_color(p.muted)
                 .styles(|styles| {
                     styles.selected(|style| {
@@ -237,8 +240,10 @@ impl RenderOnce for Tabs {
             .flex_none()
             .flex()
             .h_full()
-            .gap(px(theme::S4))
-            .when(disabled, |this| this.opacity(theme::DISABLED))
+            .gap(px(theme::metrics().s4))
+            .when(disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .children(self.choices.into_iter().enumerate().map(|(index, choice)| {
                 let active = Some(index) == selected;
                 let label: fn(SharedString) -> gpui_kit::Div =
@@ -254,8 +259,8 @@ impl RenderOnce for Tabs {
                 )
                 .relative()
                 .h_full()
-                .px(px(theme::S8))
-                .rounded(px(theme::RADIUS))
+                .px(px(theme::metrics().s8))
+                .rounded(px(theme::metrics().radius))
                 .text_color(if active { p.text } else { p.muted })
                 .when(!disabled && !active, |this| {
                     this.hover(|style| style.text_color(p.text))
@@ -265,9 +270,9 @@ impl RenderOnce for Tabs {
                         div()
                             .absolute()
                             .bottom(px(-1.))
-                            .left(px(theme::S8))
-                            .right(px(theme::S8))
-                            .h(px(TAB_BAR))
+                            .left(px(theme::metrics().s8))
+                            .right(px(theme::metrics().s8))
+                            .h(px(theme::metrics().tab_indicator))
                             .bg(p.accent),
                     )
                 })
@@ -288,13 +293,18 @@ impl RenderOnce for RadioGroup {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(theme::ICON))
+                .size(px(theme::metrics().icon))
                 .rounded_full()
                 .border_1()
                 .border_color(if checked { p.accent } else { p.border_strong })
                 .bg(if checked { p.accent } else { p.sunken })
                 .when(checked, |this| {
-                    this.child(div().size(px(theme::S6)).rounded_full().bg(p.on_accent))
+                    this.child(
+                        div()
+                            .size(px(theme::metrics().s6))
+                            .rounded_full()
+                            .bg(p.on_accent),
+                    )
                 });
             BaseRadio::new((self.id, index))
                 .checked(checked)
@@ -304,9 +314,9 @@ impl RenderOnce for RadioGroup {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(theme::S8))
-                .pr(px(theme::S4))
-                .rounded(px(theme::RADIUS))
+                .gap(px(theme::metrics().s8))
+                .pr(px(theme::metrics().s4))
+                .rounded(px(theme::metrics().radius))
                 .border_1()
                 .border_color(transparent_black())
                 .focus_visible(focus_ring)
@@ -327,12 +337,16 @@ impl RenderOnce for RadioGroup {
             .flex_none()
             .map(|this| {
                 if self.horizontal {
-                    this.flex_wrap().gap_x(px(theme::S16)).gap_y(px(theme::S6))
+                    this.flex_wrap()
+                        .gap_x(px(theme::metrics().s16))
+                        .gap_y(px(theme::metrics().s6))
                 } else {
-                    this.flex_col().items_start().gap(px(theme::S6))
+                    this.flex_col().items_start().gap(px(theme::metrics().s6))
                 }
             })
-            .when(disabled, |this| this.opacity(theme::DISABLED))
+            .when(disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .children(radios)
     }
 }
@@ -342,7 +356,7 @@ impl RenderOnce for Stepper {
         let steps = self.choices.into_iter().map(|choice| {
             StepperItem::new()
                 .when_some(choice.glyph, |item, path| {
-                    item.icon(icon_at(path, theme::ICON_SM))
+                    item.icon(icon_at(path, theme::metrics().icon_sm))
                 })
                 .child(choice.label)
         });
@@ -351,8 +365,10 @@ impl RenderOnce for Stepper {
             .role(Role::Group)
             .aria_label(self.name)
             .min_w_0()
-            .text_size(px(theme::BODY))
-            .when(self.disabled, |this| this.opacity(theme::DISABLED))
+            .text_size(px(theme::typography().body))
+            .when(self.disabled, |this| {
+                this.opacity(theme::palette().alpha.disabled)
+            })
             .child(
                 KitStepper::new((self.id, 0usize))
                     .small()

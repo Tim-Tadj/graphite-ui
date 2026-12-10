@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/graphite-ui", "crates/graphite-ui-3d"]
+members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-canvas", "crates/graphite-ui-media", "crates/graphite-ui-view"]
+# Needs a prebuilt Open CASCADE, so it builds on its own: scripts/occt.ps1.
+exclude = ["crates/graphite-ui-occt"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -12,15 +14,42 @@ authors = ["Tim Tadj"]
 publish = false
 
 [workspace.dependencies]
-glam = { version = "0.34.3", default-features = false, features = ["std"] }
+bytemuck = "1.25.2"
+glam = { version = "0.34.3", default-features = false, features = ["std", "bytemuck"] }
 gpui-kit = "=0.9.0"
 gpui-pre = "=0.3.11"
 graphite-ui = { path = "crates/graphite-ui" }
+graphite-ui-view = { path = "crates/graphite-ui-view" }
 image = { version = "0.25.10", default-features = false }
+log = "0.4.29"
+pollster = "0.4.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+# GPUI on Linux already builds wgpu 30; matching it keeps one copy.
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "gles", "wgsl"] }
 
-# The 3D viewport rasterises on the CPU, so it is always built for speed.
+# The 3D viewport's CPU fallback rasterises points, so it is always built for speed.
 [profile.dev.package.graphite-ui-3d]
 opt-level = 3
 
 [profile.release.package.graphite-ui-3d]
+opt-level = 3
+
+# Tiles are rasterised on the CPU, so the canvas and its rasteriser are always built for speed.
+[profile.dev.package.graphite-ui-canvas]
+opt-level = 3
+
+[profile.dev.package.vello_cpu]
+opt-level = 3
+
+[profile.dev.package.vello_common]
+opt-level = 3
+
+[profile.dev.package.fearless_simd]
+opt-level = 3
+
+[profile.dev.package.glifo]
+opt-level = 3
+
+[profile.dev.package.rstar]
 opt-level = 3

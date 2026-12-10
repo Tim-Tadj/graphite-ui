@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-Captures every gallery page, every openable overlay and the 3D example, in the
-light and the dark theme, into docs/images.
+Captures every gallery page, every openable overlay, the 3D example, the 2D
+canvas with its gestures staged and the video player, in the light and the dark theme, into docs/images.
 
 .DESCRIPTION
 Each image is one launch of an example, set up through its environment
@@ -17,13 +17,19 @@ again.
 param(
     # Image names without the theme, such as `tables`, `overlay-menu` or `viewport`.
     [string[]]$Only = @(),
-    [string]$Size = '1280x800',
+    [string]$Size = '1280x960',
     # Pages whose samples need more room than that, by image name.
     [hashtable]$PageSizes = @{
-        'controls'                 = '1280x860'
-        'forms-and-layout'         = '1280x840'
-        'numbers-choices-and-text' = '1280x840'
-        'trees'                    = '1600x800'
+        'controls'                 = '1280x1020'
+        'forms-and-layout'         = '1280x1400'
+        'numbers-choices-and-text' = '1280x1000'
+        'trees'                    = '1600x960'
+        'panes-and-sidebars'       = '1280x1400'
+        'files-and-clipboard'      = '1280x1040'
+        'application-chrome'       = '1280x1120'
+        'more-components'          = '1280x1240'
+        'player'                   = '960x600'
+        'canvas-gesture'           = '720x400'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,
@@ -86,6 +92,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The gallery did not build.' }
     cargo build --locked -p graphite-ui-3d --example viewport
     if ($LASTEXITCODE -ne 0) { throw 'The 3D example did not build.' }
+    cargo build --locked -p graphite-ui-media --example player
+    if ($LASTEXITCODE -ne 0) { throw 'The video example did not build.' }
+    cargo build --locked -p graphite-ui-canvas --example canvas
+    if ($LASTEXITCODE -ne 0) { throw 'The canvas example did not build.' }
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 }
 finally { Pop-Location }
@@ -140,6 +150,24 @@ foreach ($overlay in $gallery.Overlays) {
 }
 $shots += @{ Name = 'viewport'; File = 'viewport'; Exe = 'viewport.exe'; Page = 'viewport'
     Environment = @{}; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-sections'; File = 'viewport-sections'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_SECTION = '1' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-glyphs'; File = 'viewport-glyphs'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_GLYPHS = '1' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-volume'; File = 'viewport-volume'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_VOLUME = '1' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_ROTATE = '0.4' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'canvas-rulers'; File = 'canvas-rulers'; Exe = 'canvas.exe'; Page = 'canvas'
+    Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_RULERS = '1' }; Settle = $ViewportSettleSeconds }
+foreach ($gesture in 'select', 'box', 'move', 'reshape', 'snap', 'edit') {
+    $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
+        Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
+}
+$shots += @{ Name = 'player'; File = 'player'; Exe = 'player.exe'; Page = 'player'
+    Environment = @{ GRAPHITE_VIDEO_AT = '12.3' }; Settle = $SettleSeconds }
 
 $failed = @()
 foreach ($shot in $shots) {

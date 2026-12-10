@@ -2,6 +2,7 @@
 use super::field::frame;
 use super::text;
 use crate::icons::{Glyph, icon};
+use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::input::{Backspace, Input, InputEvent, InputState};
@@ -10,11 +11,6 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Focusable, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, SharedString, Styled, Subscription, Window, div, px,
 };
-
-const CHIP: f32 = 20.;
-const INSET: f32 = 3.;
-const REMOVE: f32 = 10.;
-const ENTRY_MIN: f32 = 96.;
 
 /// `tags` with the comma-separated values of `text` added, skipping blanks and
 /// values already present in any letter case.
@@ -132,10 +128,10 @@ impl RenderOnce for TagInput {
             text::row()
                 .flex_none()
                 .max_w_full()
-                .h(px(CHIP))
-                .my(px(INSET))
-                .pl(px(theme::S6))
-                .rounded(px(theme::S4))
+                .h(px(theme::metrics().tag_chip))
+                .my(px(theme::metrics().tag_inset))
+                .pl(px(theme::metrics().s6))
+                .rounded(px(theme::metrics().s4))
                 .border_1()
                 .border_color(p.border_strong)
                 .bg(p.surface)
@@ -146,11 +142,11 @@ impl RenderOnce for TagInput {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(CHIP - 2.))
-                        .rounded(px(theme::S2))
+                        .size(px(theme::metrics().tag_chip - 2.))
+                        .rounded(px(theme::metrics().s2))
                         .text_color(p.faint)
                         .disabled(disabled)
-                        .accessibility_label(format!("Remove {tag}"))
+                        .accessibility_label(Text::RemoveTag.fill(&[("tag", &tag)]))
                         .when(!disabled, |this| {
                             this.hover(|style| style.text_color(p.text)).on_click(
                                 move |_, _, cx| {
@@ -158,7 +154,7 @@ impl RenderOnce for TagInput {
                                 },
                             )
                         })
-                        .child(icon(Glyph::Close, REMOVE)),
+                        .child(icon(Glyph::Close, theme::metrics().tag_remove)),
                 )
         });
         let state = self.state.clone();
@@ -167,10 +163,10 @@ impl RenderOnce for TagInput {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(theme::S4))
+            .gap_x(px(theme::metrics().s4))
             .w_full()
             .min_w_0()
-            .px(px(INSET))
+            .px(px(theme::metrics().tag_inset))
             .capture_action(move |_: &Backspace, _, cx| {
                 state.update(cx, |state, cx| {
                     if state.input.read(cx).value().is_empty() {
@@ -182,14 +178,14 @@ impl RenderOnce for TagInput {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(ENTRY_MIN))
-                    .h(px(theme::CONTROL - 2.))
+                    .min_w(px(theme::metrics().tag_entry_min))
+                    .h(px(theme::metrics().control - 2.))
                     .child(
                         Input::new(&input)
                             .appearance(false)
                             .disabled(disabled)
                             .h_full()
-                            .px(px(theme::S4)),
+                            .px(px(theme::metrics().s4)),
                     ),
             )
     }
