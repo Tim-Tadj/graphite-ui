@@ -5,6 +5,8 @@
 use crate::cloud::PointCloud;
 use crate::lines::{LineSet, LineStyle};
 use crate::section::Section;
+use crate::selection::SelectionSet;
+use crate::solid::{CapStyle, Solid, SolidStyle};
 use crate::source::{Geometry, GeometrySource};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::borrow::Cow;
@@ -376,6 +378,25 @@ impl Mesh {
             .collect();
         Self::new(positions, triangles).with_origin(origin)
     }
+    /// Several meshes as one, or `None` for none.
+    pub(crate) fn merged(meshes: &[Mesh]) -> Option<Self> {
+        let first = meshes.first()?;
+        let origin = first.origin();
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for mesh in meshes {
+            let base = positions.len() as u32;
+            let shift = (mesh.origin() - origin).as_vec3();
+            positions.extend(mesh.positions().iter().map(|p| *p + shift));
+            triangles.extend(mesh.triangles().iter().map(|t| t.map(|i| i + base)));
+        }
+        let normals = vec![Vec3::Z; positions.len()];
+        Some(
+            Self::new(positions, triangles)
+                .with_origin(origin)
+                .with_normals(normals),
+        )
+    }
     pub fn with_origin(mut self, origin: DVec3) -> Self {
         self.bounds.min += origin - self.origin;
         self.bounds.max += origin - self.origin;
@@ -503,6 +524,8 @@ pub struct SourceStyle {
     pub points: PointStyle,
     pub lines: LineStyle,
     pub mesh: MeshStyle,
+    /// Caps from the exact loops a source's `section` answers.
+    pub cap: CapStyle,
 }
 
 #[derive(Clone, Debug)]
@@ -520,6 +543,11 @@ pub enum Content {
         mesh: Arc<Mesh>,
         style: MeshStyle,
     },
+    /// A closed mesh, capped where sections cut it.
+    Solid {
+        solid: Arc<Solid>,
+        style: SolidStyle,
+    },
     /// Geometry loaded on demand from a tree of nodes.
     Source {
         source: Arc<dyn GeometrySource>,
@@ -533,6 +561,7 @@ impl Content {
         match self {
             Self::Points { style, .. } => Some(&style.color),
             Self::Mesh { style, .. } => Some(&style.color),
+            Self::Solid { style, .. } => Some(&style.mesh.color),
             Self::Source { style, .. } => Some(&style.points.color),
             Self::Lines { .. } => None,
         }
@@ -541,7 +570,15 @@ impl Content {
     fn attribute_range(&self, name: &str) -> Option<[f32; 2]> {
         match self {
             Self::Points { cloud, .. } => cloud.attribute_range(name),
-            Self::Mesh { mesh, .. } => Some(mesh.attribute(name)?.range),
+            Self::Mesh { .. } | Self::Solid { .. } => Some(self.mesh()?.attribute(name)?.range),
+            _ => None,
+        }
+    }
+    /// The surface of a mesh or a solid.
+    pub fn mesh(&self) -> Option<&Arc<Mesh>> {
+        match self {
+            Self::Mesh { mesh, .. } => Some(mesh),
+            Self::Solid { solid, .. } => Some(solid.mesh()),
             _ => None,
         }
     }
@@ -600,6 +637,10 @@ impl Layer {
         let mesh = mesh.into();
         Self::new(name, Content::Mesh { mesh, style })
     }
+    pub fn solid(name: &str, solid: impl Into<Arc<Solid>>, style: SolidStyle) -> Self {
+        let solid = solid.into();
+        Self::new(name, Content::Solid { solid, style })
+    }
     /// A layer whose geometry `source` loads on demand.
     pub fn source(name: &str, source: Arc<dyn GeometrySource>, style: SourceStyle) -> Self {
         Self::new(name, Content::Source { source, style })
@@ -636,6 +677,7 @@ impl Layer {
             Content::Points { cloud, .. } => Some(Geometry::Points(cloud.clone())),
             Content::Lines { lines, .. } => Some(Geometry::Lines(lines.clone())),
             Content::Mesh { mesh, .. } => Some(Geometry::Mesh(mesh.clone())),
+            Content::Solid { solid, .. } => Some(Geometry::Mesh(solid.mesh().clone())),
             Content::Source { .. } => None,
         }
     }
@@ -662,8 +704,8 @@ impl Layer {
                 let [a, b] = lines.segment(index)?;
                 (a + b) * 0.5
             }
-            Content::Mesh { mesh, .. } => {
-                let [a, b, c] = mesh.triangle(index)?;
+            Content::Mesh { .. } | Content::Solid { .. } => {
+                let [a, b, c] = self.content.mesh()?.triangle(index)?;
                 (a + b + c) / 3.
             }
             Content::Source { .. } => return None,
@@ -687,6 +729,7 @@ impl Layer {
     pub fn mesh_style_mut(&mut self) -> Option<&mut MeshStyle> {
         match &mut self.content {
             Content::Mesh { style, .. } => Some(style),
+            Content::Solid { style, .. } => Some(&mut style.mesh),
             Content::Source { style, .. } => Some(&mut style.mesh),
             _ => None,
         }
@@ -699,6 +742,7 @@ pub struct Scene {
     layers: Vec<Layer>,
     next: u64,
     sections: Vec<Section>,
+    selection: Arc<SelectionSet>,
 }
 
 impl Scene {
@@ -725,6 +769,13 @@ impl Scene {
     }
     pub fn set_sections(&mut self, sections: impl Into<Vec<Section>>) {
         self.sections = sections.into();
+    }
+    /// What renderers tint as selected.
+    pub fn selection(&self) -> &SelectionSet {
+        &self.selection
+    }
+    pub fn set_selection(&mut self, selection: impl Into<Arc<SelectionSet>>) {
+        self.selection = selection.into();
     }
     pub fn layers_mut(&mut self) -> &mut [Layer] {
         &mut self.layers
@@ -773,7 +824,7 @@ impl Scene {
     }
     /// The number of triangles in visible layers.
     pub fn triangle_count(&self) -> usize {
-        self.count(|content| matches!(content, Content::Mesh { .. }))
+        self.count(|content| content.mesh().is_some())
     }
     fn count(&self, kind: impl Fn(&Content) -> bool) -> usize {
         self.shown()

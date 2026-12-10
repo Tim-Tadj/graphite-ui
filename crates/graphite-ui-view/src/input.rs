@@ -143,14 +143,23 @@ pub trait DeviceClassifier {
     fn classify(&self, sample: &ScrollSample) -> DeviceClass;
 }
 
-/// Pixel deltas or a touch phase mean a touch surface; line deltas a wheel.
+/// Pixel deltas or a touch phase mean a touch surface; line deltas a wheel,
+/// unless they are fractional or move both ways at once. Windows reports a
+/// precision touchpad as wheel lines in fractions of a notch, which a wheel
+/// with notches never sends; a free-spinning wheel that does is taken for a
+/// touch surface, the lesser mistake.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultClassifier;
 
 impl DeviceClassifier for DefaultClassifier {
     fn classify(&self, sample: &ScrollSample) -> DeviceClass {
+        let notched = |d: f64| (d - d.round()).abs() < 1e-3;
         match (sample.delta, sample.touch_phase) {
-            (ScrollDelta::Lines(_), None) => DeviceClass::Wheel,
+            (ScrollDelta::Lines(d), None)
+                if notched(d.x) && notched(d.y) && (d.x == 0. || d.y == 0.) =>
+            {
+                DeviceClass::Wheel
+            }
             _ => DeviceClass::TouchSurface,
         }
     }
@@ -478,8 +487,16 @@ mod tests {
         };
         let lines = ScrollDelta::Lines(DVec2::Y);
         let pixels = ScrollDelta::Pixels(DVec2::Y);
+        let part = ScrollDelta::Lines(DVec2::new(0., 0.35));
+        let both = ScrollDelta::Lines(DVec2::new(1., 3.));
         for (sample, expected) in [
             (sample(lines, None), DeviceClass::Wheel),
+            (
+                sample(ScrollDelta::Lines(DVec2::X * -3.), None),
+                DeviceClass::Wheel,
+            ),
+            (sample(part, None), DeviceClass::TouchSurface),
+            (sample(both, None), DeviceClass::TouchSurface),
             (sample(pixels, None), DeviceClass::TouchSurface),
             (
                 sample(lines, Some(TouchPhase::Started)),

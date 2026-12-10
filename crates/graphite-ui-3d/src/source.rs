@@ -6,6 +6,7 @@
 use crate::cloud::PointCloud;
 use crate::lines::LineSet;
 use crate::scene::{Aabb, Mesh};
+use glam::{DVec3, DVec4};
 use graphite_ui::gpui_kit::BackgroundExecutor;
 use graphite_ui_view::Job;
 use std::fmt::Debug;
@@ -82,6 +83,17 @@ pub trait GeometrySource: Debug + Send + Sync + 'static {
     /// over nodes that are not loaded.
     fn locate(&self, _id: u64, executor: &BackgroundExecutor) -> Job<Option<Aabb>> {
         Job::spawn(executor, |_| Some(None))
+    }
+    /// The exact closed loops where `plane` cuts the source's solids, in
+    /// the source's coordinates; the plane is `normal·p + d` there, kept
+    /// where positive. `None` when the source cannot section, as by
+    /// default; a job that ends without loops has failed.
+    fn section(
+        &self,
+        _plane: DVec4,
+        _executor: &BackgroundExecutor,
+    ) -> Option<Job<Vec<Vec<DVec3>>>> {
+        None
     }
 }
 

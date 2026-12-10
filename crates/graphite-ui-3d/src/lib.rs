@@ -8,6 +8,7 @@ mod bookmark;
 mod camera;
 mod cloud;
 mod cube;
+mod gizmo;
 mod gpu;
 mod grid;
 mod layers;
@@ -23,6 +24,7 @@ mod selection;
 mod snapping;
 mod snapshot;
 mod software;
+mod solid;
 mod source;
 mod viewport;
 mod walk;
@@ -31,6 +33,7 @@ pub use backend::RENDERER_VAR;
 pub use bookmark::Bookmark;
 pub use camera::{Camera, Projection, Projector, Ray, StandardView, turntable};
 pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
+pub use gizmo::SectionTool;
 pub use gpu::WgpuRenderer;
 pub use graphite_ui_view::{CpuReason, RenderBackend};
 pub use grid::Grid;
@@ -44,7 +47,7 @@ pub use plan::{
     Pass, PlanStats, PlanView, Planner, kind,
 };
 pub use render::{
-    Cancel, EyeDome, Frame, FrameStats, Hit, Pending, PickBuffer, Picks, RenderRequest,
+    Cancel, EyeDome, Frame, FrameStats, Highlight, Hit, Pending, PickBuffer, Picks, RenderRequest,
     RenderSettings, Renderer, Span,
 };
 pub use scene::{
@@ -52,10 +55,13 @@ pub use scene::{
     RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
 };
 pub use section::{Cuts, Keep, MAX_PLANES, Section};
-pub use selection::{Ranges, Region, SelectTool, SelectionSet, select_region};
+pub use selection::{
+    Occlusion, Ranges, Region, SelectGranularity, SelectTool, SelectionSet, select_region,
+};
 pub use snapping::{ElementSnap, PrioritySnap, snap_kinds};
 pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
+pub use solid::{CapStyle, Hatch, Solid, SolidError, SolidStyle};
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};
 pub use viewport::{
     Element, MotionInput, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb,

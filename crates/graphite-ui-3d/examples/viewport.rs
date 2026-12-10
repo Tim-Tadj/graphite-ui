@@ -3,7 +3,8 @@
 //! a hole where the scan is. `GRAPHITE_3D_POINTS=10000000` sizes the cloud, `GRAPHITE_UI_DARK=1`
 //! starts in the dark theme, `GRAPHITE_3D_COLOR=height` in that colour mode,
 //! and `GRAPHITE_3D_ORBIT=300` turns the camera that many steps, one per
-//! frame, then reports. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
+//! frame, then reports. `GRAPHITE_3D_SECTION=1` starts with the building
+//! cut open by a section box and the section tool in charge. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without taking the keyboard focus.
 use graphite_ui::gpui_kit::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, SharedString,
@@ -13,9 +14,10 @@ use graphite_ui::prelude::*;
 use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
 use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
-    Aabb, ColorBy, Dashes, Element, EyeDome, Grid, Layer, LayerPanel, LineSet, LineStyle, LineUnit,
-    MeasureKind, MeasureTool, Measurement, Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle,
-    Polyline, Projection, Ramp, Rgb, Scene, SelectTool, Shading, StandardView, Viewport3d,
+    Aabb, Camera, CapStyle, ColorBy, Dashes, Element, EyeDome, Grid, Hatch, Keep, Layer,
+    LayerPanel, LineSet, LineStyle, LineUnit, MeasureKind, MeasureTool, Measurement, Mesh,
+    MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene,
+    Section, SectionTool, SelectTool, Shading, Solid, SolidStyle, StandardView, Viewport3d,
     ViewportEvent, ViewportPane, axis_colors, presets3d, rgb, turntable,
 };
 use std::f32::consts::TAU;
@@ -36,7 +38,9 @@ const SIDE_PANEL: f32 = 264.;
 const CALLOUT_DOT: f32 = 8.;
 const ORBIT_STEP: f64 = 0.02;
 const PRESETS: [&str; 4] = ["CAD", "Blender", "Map", "Game"];
-const TOOLS: [&str; 5] = ["Navigate", "Distance", "Area", "Angle", "Box"];
+const TOOLS: [&str; 6] = ["Navigate", "Distance", "Area", "Angle", "Box", "Section"];
+/// The building as a closed model, hidden until the section tool cuts it.
+const MODEL: &str = "Building model";
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
 const RAMPS: [(Ramp, &str); 4] = [
     (Ramp::Viridis, "Viridis"),
@@ -303,6 +307,7 @@ fn scan(points: usize) -> Scene {
             vegetation(points * 14 / 100, &mut random),
         ))
         .with(Layer::mesh("Surroundings", surroundings(), surface).group("Scan"))
+        .with(model().visible(false))
         .with(lines("Axes", axes, fallback, 2.))
         .with(lines(
             "Building bounds",
@@ -312,6 +317,51 @@ fn scan(points: usize) -> Scene {
         ))
         .with(Layer::lines("Boundary", boundary(), survey_styles().0).group("Survey"))
         .with(Layer::lines("Set-out", set_out(), survey_styles().1).group("Survey"))
+}
+
+/// The building's walls and gable roof as a solid, a little inside the scan.
+fn model() -> Layer {
+    let (x, y, z, ridge) = (HOUSE.x - 0.2, HOUSE.y - 0.2, HOUSE.z, HOUSE.z + RIDGE - 0.2);
+    let corners = [[-x, -y], [x, -y], [x, y], [-x, y]];
+    let mut positions: Vec<DVec3> = [0., z]
+        .iter()
+        .flat_map(|&h| corners.map(|[a, b]| DVec3::new(a.into(), b.into(), h.into())))
+        .collect();
+    positions.extend([-x, x].map(|a| DVec3::new(a.into(), 0., ridge.into())));
+    let faces: [&[u32]; 7] = [
+        &[0, 3, 2, 1],
+        &[0, 1, 5, 4],
+        &[2, 3, 7, 6],
+        &[1, 2, 6, 9, 5],
+        &[3, 0, 4, 8, 7],
+        &[4, 5, 9, 8],
+        &[6, 7, 8, 9],
+    ];
+    let triangles: Vec<[u32; 3]> = faces
+        .iter()
+        .flat_map(|face| (1..face.len() - 1).map(|i| [face[0], face[i], face[i + 1]]))
+        .collect();
+    let positions: Vec<DVec3> = positions.iter().map(|p| ORIGIN + *p).collect();
+    let solid = Solid::new(Mesh::from_world(&positions, triangles)).expect("the model is closed");
+    let hatch = Hatch {
+        color: [90, 40, 30],
+        spacing: 0.5,
+        angle: 0.8,
+        width: 1.,
+    };
+    let style = SolidStyle::new(
+        MeshStyle::new(ColorBy::Uniform([214, 206, 190]), Shading::Flat),
+        CapStyle::new([226, 120, 96]).hatch(hatch),
+    );
+    Layer::solid(MODEL, solid, style).group("Scan")
+}
+
+/// Half the site, cut through the middle of the building.
+fn section_box(floor: f64) -> Section {
+    let reach = f64::from(SITE) * 0.7;
+    let min = ORIGIN + DVec3::new(-reach, -reach, floor - 1.);
+    let max = ORIGIN + DVec3::new(0., reach, f64::from(HOUSE.z + RIDGE) + 4.);
+    Section::aabb(Aabb { min, max }, Keep::Inside)
 }
 
 /// The boundary in world-unit dashes, and the set-out lines with arrows.
@@ -456,6 +506,14 @@ impl Inspector {
             measurements: Vec::new(),
         };
         inspector.restyle(cx);
+        if std::env::var_os("GRAPHITE_3D_SECTION").is_some() {
+            inspector.set_tool(5, cx);
+            let eye = ORIGIN + DVec3::new(34., -38., 24.);
+            let camera = Camera::look_at(eye, ORIGIN + DVec3::Z * 4., DVec3::Z);
+            inspector
+                .viewport
+                .update(cx, |viewport, cx| viewport.set_camera(camera, cx));
+        }
         inspector
     }
 
@@ -500,11 +558,24 @@ impl Inspector {
     fn set_tool(&mut self, index: usize, cx: &mut Context<Self>) {
         self.tool = index;
         let kind = [MeasureKind::Distance, MeasureKind::Area, MeasureKind::Angle];
-        self.viewport.update(cx, |viewport, _| {
+        self.viewport.update(cx, |viewport, cx| {
+            if index == 5 && viewport.scene().sections().is_empty() {
+                let floor = scene_floor(viewport.scene()).z;
+                viewport.update_scene(cx, |scene| {
+                    scene.set_sections([section_box(floor)]);
+                    if let Some(model) = scene.find(MODEL) {
+                        scene.layers_mut()[model].visible = true;
+                    }
+                });
+            }
             let (tools, tool_cx) = viewport.tools_mut();
             match index {
                 1..=3 => tools.set_tool(Box::new(MeasureTool::new(kind[index - 1])), tool_cx),
                 4 => tools.set_tool(Box::new(SelectTool::new()), tool_cx),
+                5 => tools.set_tool(
+                    Box::new(SectionTool::new(0, rgb(palette().accent))),
+                    tool_cx,
+                ),
                 _ => while tools.pop(tool_cx).is_some() {},
             }
         });
@@ -518,6 +589,7 @@ impl Inspector {
                 for style in scene
                     .layers_mut()
                     .iter_mut()
+                    .filter(|layer| &*layer.name != MODEL)
                     .filter_map(Layer::mesh_style_mut)
                 {
                     style.color = match coloring {

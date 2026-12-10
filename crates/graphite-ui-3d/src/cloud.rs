@@ -119,6 +119,10 @@ impl PointChunk {
     pub fn index(&self, slot: usize) -> usize {
         self.base + self.indices.as_ref().map_or(slot, |i| i[slot] as usize)
     }
+    /// The caller's indices it holds, in some order.
+    pub(crate) fn span(&self) -> std::ops::Range<usize> {
+        self.base..self.base + self.len()
+    }
     pub fn bounds(&self) -> Aabb {
         let [low, high] = self.extent;
         if low.cmpgt(high).any() {

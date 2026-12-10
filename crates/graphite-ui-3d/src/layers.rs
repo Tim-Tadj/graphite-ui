@@ -93,7 +93,7 @@ fn kind(layer: &Layer) -> GeoGlyph {
     match layer.content {
         Content::Points { .. } => GeoGlyph::Crosshair,
         Content::Lines { .. } => GeoGlyph::Polyline,
-        Content::Mesh { .. } => GeoGlyph::Polygon,
+        Content::Mesh { .. } | Content::Solid { .. } => GeoGlyph::Polygon,
         _ => GeoGlyph::Basemap,
     }
 }

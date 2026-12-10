@@ -150,6 +150,8 @@ foreach ($overlay in $gallery.Overlays) {
 }
 $shots += @{ Name = 'viewport'; File = 'viewport'; Exe = 'viewport.exe'; Page = 'viewport'
     Environment = @{}; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-sections'; File = 'viewport-sections'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_SECTION = '1' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canvas'
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'

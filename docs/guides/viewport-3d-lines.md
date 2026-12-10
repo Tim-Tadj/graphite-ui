@@ -1,8 +1,9 @@
-# 3D line work and sections
+# 3D line work, sections and solids
 
 Part of the [3D viewport](viewport-3d.md). Lines draw CAD and survey work:
 boundaries, set-out, centrelines, contours, grids and annotations, the same on
-the GPU and the CPU.
+the GPU and the CPU. Sections cut the scene open, and solids show filled caps
+where they are cut.
 
 ## Polylines and segments
 
@@ -72,3 +73,42 @@ Sections resolve to at most `MAX_PLANES` planes; a box takes six, and only one
 box may keep its outside. Sections beyond that are left out and reported in
 `quality()` under `sections`. Use `clipped(false)` for layers that stay whole,
 such as a reference grid.
+
+## Solids and caps
+
+A `Solid` is a mesh proven closed: `Solid::new` checks that every edge joins
+exactly two faces wound the same way, and otherwise returns a `SolidError`
+naming the edge. A solid layer draws like a mesh, and where a section cuts it
+the viewport draws a cap: the cross-section sliced from its triangles, holes
+and islands included, filled, hatched and outlined by `SolidStyle::cap`.
+
+```rust
+let solid = Solid::new(mesh)?;
+let cap = CapStyle::new(rgb(palette().danger.solid)).hatch(Hatch {
+    color: rgb(palette().border_strong), spacing: 0.25, angle: FRAC_PI_4, width: 1.,
+});
+scene.push(Layer::solid("Wall", solid, SolidStyle::new(MeshStyle::default(), cap)));
+```
+
+Caps are ordinary geometry, so both renderers draw them alike. A pick on one
+reports the solid's layer and `Element::Cap { section, triangle }`, and tools
+snap to its corners and edges. Caps are built off the UI thread; while a
+section moves, the last cap stands in and `quality()` lists the solid as
+pending. `Solid::cap` gives the same layers for export. A streamed source
+that knows exact sections answers `GeometrySource::section` with loops, and
+its layer is capped from those with `SourceStyle::cap`.
+
+## Moving sections
+
+`SectionTool::new(index, colour)` puts handles on one of the scene's
+sections. A plane gets an arrow that slides it and two rings that tilt it; a
+box gets arrows that move it, a handle on each face that resizes it and a
+ring that turns it. Turns snap to the world's axes and to 15° steps, slides
+follow the snapped point, `F` flips the side kept, and Alt with a click on a
+surface lays the plane on that face. Each change arrives as
+`ViewportEvent::SectionsChanged`; bookmarks keep sections.
+
+![A section box cutting a capped, hatched solid](../images/viewport-sections-light.png)
+
+Dark: [`viewport-sections-dark.png`](../images/viewport-sections-dark.png),
+from `GRAPHITE_3D_SECTION=1` with the viewport example.

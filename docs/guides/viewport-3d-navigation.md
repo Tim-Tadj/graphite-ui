@@ -49,7 +49,8 @@ the cursor, slows near the horizon, keeps the tilt between straight down and
 `min_elevation` and the eye above the ground; `Map::flat` with an
 orthographic camera is a 2.5D map. `FirstPerson` looks about the eye with the
 pitch clamped and moves while keys are held, at `speed` or, at 0, half the
-distance to what is ahead per second; `walk(height)` follows the ground.
+distance to what is ahead per second, `fast` times quicker with Shift down;
+`walk(height)` follows the ground.
 
 ```rust
 viewport.update(cx, |viewport, cx| {

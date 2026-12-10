@@ -38,9 +38,12 @@ struct View {
     gain: f32,
     linear: f32,
     linear_on: u32,
-    pad: vec2<u32>,
+    reach: u32,
+    selected_words: u32,
     background: vec4<f32>,
     offsets: array<vec4<i32>, 4>,
+    tint: vec4<f32>,
+    outline: vec4<f32>,
 }
 
 struct Draw {
@@ -85,6 +88,7 @@ struct Draw {
 @group(2) @binding(0) var<storage, read_write> counted: atomic<u32>;
 @group(1) @binding(7) var color_target: texture_2d<f32>;
 @group(1) @binding(8) var pick_target: texture_2d<u32>;
+@group(1) @binding(9) var<storage, read> selected: array<u32>;
 
 struct Splat {
     @builtin(position) clip: vec4<f32>,
@@ -662,10 +666,38 @@ fn term(depth: f32) -> f32 {
     return fast_log2(depth);
 }
 
+// Whether the pixel at `at` shows a selected element.
+fn chosen(at: vec2<i32>) -> bool {
+    if any(at < vec2(0)) || any(at >= vec2<i32>(view.size)) {
+        return false;
+    }
+    let id = textureLoad(pick_target, at, 0).x;
+    if id == EMPTY || (id >> 5u) >= view.selected_words {
+        return false;
+    }
+    return ((selected[id >> 5u] >> (id & 31u)) & 1u) == 1u;
+}
+
+// Whether an unselected pixel lies within the outline's reach of a
+// selected one, along a row or column.
+fn outlined(at: vec2<i32>) -> bool {
+    for (var step = 1; step <= i32(view.reach); step++) {
+        if chosen(at + vec2(step, 0)) || chosen(at - vec2(step, 0)) || chosen(at + vec2(0, step))
+            || chosen(at - vec2(0, step)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 @fragment
 fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<i32>(position.xy);
     let pick = textureLoad(pick_target, at, 0).xy;
+    let own = view.selected_words != 0u && chosen(at);
+    if view.selected_words != 0u && !own && outlined(at) {
+        return view.outline;
+    }
     if pick.x == EMPTY {
         return view.background;
     }
@@ -690,6 +722,9 @@ fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
             }
         }
         color = floor(color * exp(-behind * view.gain) + 0.5);
+    }
+    if own {
+        color = floor((color + round(view.tint.rgb * 255.0) + 1.0) * 0.5);
     }
     return vec4(color / 255.0, 1.0);
 }

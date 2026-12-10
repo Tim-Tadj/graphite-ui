@@ -33,6 +33,46 @@ impl Default for EyeDome {
     }
 }
 
+/// How selected elements look: their pixels mixed half and half with
+/// `tint`, and a band of `outline` around them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Highlight {
+    pub tint: Rgb,
+    pub outline: Rgb,
+    /// The outline's width in logical pixels.
+    pub width: f32,
+}
+
+impl Default for Highlight {
+    fn default() -> Self {
+        Self {
+            tint: [0x3b, 0x82, 0xf6],
+            outline: [0x3b, 0x82, 0xf6],
+            width: 1.5,
+        }
+    }
+}
+
+impl Highlight {
+    /// The outline's reach in frame pixels.
+    pub(crate) fn reach(&self, scale: f32) -> i32 {
+        ((self.width * scale).round() as i32).max(1)
+    }
+    /// A selected pixel's channel: exact in `f32`, so both renderers agree.
+    #[inline(always)]
+    pub(crate) fn mix(channel: u8, tint: u8) -> u8 {
+        (u16::from(channel) + u16::from(tint)).div_ceil(2) as u8
+    }
+}
+
+/// Whether bit `id` is set in a selection bitset.
+#[inline(always)]
+pub(crate) fn chosen(selected: &[u32], id: u32) -> bool {
+    selected
+        .get(id as usize >> 5)
+        .is_some_and(|word| word >> (id & 31) & 1 == 1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
     pub background: Rgb,
@@ -44,6 +84,8 @@ pub struct RenderSettings {
     pub upload_bytes: usize,
     /// Bytes the upload cache keeps; the least recently drawn go first.
     pub memory_bytes: usize,
+    /// How the list's selected ids are drawn.
+    pub highlight: Highlight,
 }
 
 impl RenderSettings {
@@ -54,6 +96,7 @@ impl RenderSettings {
             eye_dome,
             upload_bytes: usize::MAX,
             memory_bytes: usize::MAX,
+            highlight: Highlight::default(),
         }
     }
 }
@@ -197,6 +240,11 @@ pub trait Picks: Any + Send {
     /// The pickable element drawn closest to `x, y` within `radius` frame
     /// pixels; of several equally close, the nearest to the eye.
     fn pick(&self, x: i32, y: i32, radius: i32) -> Option<Hit>;
+    /// The ids drawn in the frame pixels from `origin` over `size`, row by
+    /// row, `u32::MAX` where nothing is; `None` when they cannot be read.
+    fn ids(&self, _origin: [i32; 2], _size: [i32; 2]) -> Option<Vec<u32>> {
+        None
+    }
 }
 
 pub struct Frame {
@@ -338,6 +386,21 @@ impl Picks for PickBuffer {
         nearest(x, y, radius, size, &self.spans, |column, row| {
             self.cell(column as usize + row as usize * self.width)
         })
+    }
+    fn ids(&self, [x, y]: [i32; 2], [width, height]: [i32; 2]) -> Option<Vec<u32>> {
+        let (columns, rows) = (self.width as i32, self.height as i32);
+        let cell = |column: i32, row: i32| {
+            let inside = (0..columns).contains(&column) && (0..rows).contains(&row);
+            inside
+                .then(|| self.cell((column + row * columns) as usize))
+                .flatten()
+                .map_or(u32::MAX, |(_, id)| id)
+        };
+        Some(
+            (y..y + height)
+                .flat_map(|row| (x..x + width).map(move |column| cell(column, row)))
+                .collect(),
+        )
     }
 }
 

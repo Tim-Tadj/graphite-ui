@@ -3,9 +3,9 @@
 //! drags the region.
 use crate::camera::Camera;
 use crate::cloud::PointCloud;
-use crate::lines::{LineSet, LineStyle};
 use crate::nav::{Overlay, Space3d, ToolContext};
-use crate::scene::{ColorBy, Content, Layer, LayerId, PointStyle, Rgb, Scene};
+use crate::scene::{Content, Layer, LayerId, Scene};
+use crate::section::Cuts;
 use crate::viewport::{Element, Pick};
 use glam::{DVec2, DVec3};
 use graphite_ui_view::{
@@ -49,6 +49,11 @@ impl Ranges {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    /// Whether any index in `range` is held.
+    pub fn overlaps(&self, range: Range<usize>) -> bool {
+        let at = self.0.partition_point(|held| held.end <= range.start);
+        self.0.get(at).is_some_and(|held| held.start < range.end)
+    }
     /// The indices `keep` admits from whether each set holds them.
     fn combine(&self, other: &Self, keep: impl Fn(bool, bool) -> bool) -> Self {
         let mut edges: Vec<usize> = (self.0.iter().chain(&other.0))
@@ -70,6 +75,32 @@ impl Ranges {
     }
 }
 
+/// How much of what it hits a click or region selects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum SelectGranularity {
+    /// Points, segments and triangles one by one.
+    #[default]
+    Element,
+    /// A segment's whole polyline; kinds without groups select elements.
+    Group,
+    /// The whole layer.
+    Layer,
+}
+
+/// Whether a region selects what is hidden behind nearer geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum Occlusion {
+    /// Everything the region holds.
+    #[default]
+    All,
+    /// Only elements drawn in the frame on screen inside the region.
+    VisibleOnly,
+}
+
 /// Selected elements per layer, by the index a pick reports, and whole
 /// layers. The viewport holds one; the application may set it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,10 +113,13 @@ impl SelectionSet {
     pub fn new() -> Self {
         Self::default()
     }
-    /// The element a pick found.
+    /// The element a pick found; a cap is not an element of its solid, so
+    /// it selects nothing.
     pub fn from_pick(pick: &Pick) -> Self {
         let mut set = Self::new();
-        set.insert(pick.layer, [index_of(pick.element)]);
+        if !matches!(pick.element, Element::Cap { .. }) {
+            set.insert(pick.layer, [index_of(pick.element)]);
+        }
         set
     }
     pub fn insert(&mut self, layer: LayerId, indices: impl IntoIterator<Item = usize>) {
@@ -105,6 +139,9 @@ impl SelectionSet {
     }
     pub fn element_layers(&self) -> impl Iterator<Item = (LayerId, &Ranges)> {
         self.elements.iter().map(|(id, ranges)| (*id, ranges))
+    }
+    pub fn contains_layer(&self, layer: LayerId) -> bool {
+        self.layers.contains(&layer)
     }
     /// Layers selected whole.
     pub fn layers(&self) -> impl Iterator<Item = LayerId> + '_ {
@@ -151,6 +188,52 @@ impl SelectionSet {
         changed
     }
 
+    /// Only what both sets hold; whole layers in `other` keep all of their
+    /// elements here.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let elements = (self.elements.iter())
+            .filter_map(|(id, ranges)| {
+                if other.layers.contains(id) {
+                    return Some((*id, ranges.clone()));
+                }
+                let kept = ranges.combine(other.elements.get(id)?, |a, b| a && b);
+                (!kept.is_empty()).then_some((*id, kept))
+            })
+            .collect();
+        let layers = self.layers.intersection(&other.layers).copied().collect();
+        Self { elements, layers }
+    }
+
+    /// The set grown to `granularity`: polylines for their segments, or
+    /// whole layers for any of their elements.
+    pub fn widen(&self, scene: &Scene, granularity: SelectGranularity) -> Self {
+        let mut out = self.clone();
+        match granularity {
+            SelectGranularity::Element => {}
+            SelectGranularity::Layer => {
+                out.layers.extend(self.elements.keys().copied());
+                out.elements.clear();
+            }
+            SelectGranularity::Group => {
+                for (id, ranges) in &self.elements {
+                    let Some(Content::Lines { lines, .. }) = scene.get(*id).map(|l| &l.content)
+                    else {
+                        continue;
+                    };
+                    let polylines: BTreeSet<usize> = ranges
+                        .indices()
+                        .filter_map(|i| lines.polyline_of(i))
+                        .collect();
+                    let segments = polylines
+                        .into_iter()
+                        .flat_map(|p| lines.polyline_segments(p));
+                    out.insert(*id, segments);
+                }
+            }
+        }
+        out
+    }
+
     /// Where the selection is: the middle of its elements' bounds.
     pub fn center(&self, scene: &Scene) -> Option<DVec3> {
         let mut bounds = crate::scene::Aabb::EMPTY;
@@ -166,57 +249,6 @@ impl SelectionSet {
         }
         (!bounds.is_empty()).then(|| bounds.center())
     }
-
-    /// Layers that draw the selection over the scene in `color`: selected
-    /// points larger, segments and triangle edges thicker, whole layers
-    /// boxed. They are ordinary geometry, so both renderers draw them alike.
-    pub fn layers_in(&self, scene: &Scene, color: Rgb) -> Vec<Layer> {
-        let mut points = Vec::new();
-        let mut segments = Vec::new();
-        for (id, ranges) in &self.elements {
-            let Some(layer) = scene.get(*id) else {
-                continue;
-            };
-            let at = |p: DVec3| layer.transform.transform_point3(p);
-            match &layer.content {
-                Content::Points { cloud, .. } => {
-                    points.extend(ranges.indices().filter_map(|i| cloud.position(i)).map(at));
-                }
-                Content::Lines { lines, .. } => {
-                    let ends = ranges.indices().filter_map(|i| lines.segment(i));
-                    segments.extend(ends.map(|[a, b]| [at(a), at(b)]));
-                }
-                Content::Mesh { mesh, .. } => {
-                    for [a, b, c] in ranges.indices().filter_map(|i| mesh.triangle(i)) {
-                        let [a, b, c] = [at(a), at(b), at(c)];
-                        segments.extend([[a, b], [b, c], [c, a]]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for id in &self.layers {
-            if let Some(layer) = scene.get(*id).filter(|layer| !layer.bounds().is_empty()) {
-                let boxed = LineSet::bounding_box(layer.bounds());
-                let ends = (0..boxed.segments().len()).filter_map(|i| boxed.segment(i));
-                segments.extend(ends);
-            }
-        }
-        let mut out = Vec::new();
-        if !points.is_empty() {
-            let style = PointStyle {
-                color: ColorBy::Uniform(color),
-                size: 5.,
-            };
-            let cloud = PointCloud::from_world(&points);
-            out.push(Layer::points("selection", cloud, style));
-        }
-        if !segments.is_empty() {
-            let lines = LineSet::from_world(&segments);
-            out.push(Layer::lines("selection", lines, LineStyle::new(color, 3.)));
-        }
-        out.into_iter().map(|layer| layer.reference()).collect()
-    }
 }
 
 /// The index a pick's element has in its layer.
@@ -224,6 +256,7 @@ pub(crate) fn index_of(element: Element) -> usize {
     match element {
         Element::Point(index) | Element::Triangle(index) => index,
         Element::Segment { index, .. } => index,
+        Element::Cap { triangle, .. } => triangle,
     }
 }
 
@@ -263,14 +296,14 @@ impl Region {
 }
 
 /// A closed outline with its bounds, for inside and crossing tests.
-struct Outline {
-    points: Vec<DVec2>,
+pub(crate) struct Outline {
+    pub(crate) points: Vec<DVec2>,
     low: DVec2,
     high: DVec2,
 }
 
 impl Outline {
-    fn new(points: Vec<DVec2>) -> Self {
+    pub(crate) fn new(points: Vec<DVec2>) -> Self {
         let low = points.iter().fold(DVec2::INFINITY, |a, b| a.min(*b));
         let high = points.iter().fold(DVec2::NEG_INFINITY, |a, b| a.max(*b));
         Self { points, low, high }
@@ -280,7 +313,7 @@ impl Outline {
         (0..n).map(move |i| (self.points[i], self.points[(i + 1) % n]))
     }
     /// Even-odd: holds for a point inside the outline.
-    fn holds(&self, p: DVec2) -> bool {
+    pub(crate) fn holds(&self, p: DVec2) -> bool {
         if p.cmplt(self.low).any() || p.cmpgt(self.high).any() {
             return false;
         }
@@ -336,6 +369,7 @@ pub fn select_region(
     if outline.points.len() < 3 {
         return set;
     }
+    let (cuts, _) = Cuts::resolve(scene.sections(), camera.eye);
     let screen = |p: DVec3| camera.project(p, size).map(|p| p.truncate());
     let visible = |bounds: crate::scene::Aabb| {
         let corners: Vec<_> = bounds.corners().into_iter().map(screen).collect();
@@ -352,28 +386,37 @@ pub fn select_region(
         if !layer.visible || !layer.pickable || layer.reference || !visible(layer.bounds()) {
             continue;
         }
-        let at = |p: DVec3| screen(layer.transform.transform_point3(p));
+        let cuts = if layer.clipped { cuts } else { Cuts::default() };
+        let world = |p: DVec3| layer.transform.transform_point3(p);
+        let kept = |corners: &[DVec3]| corners.iter().any(|c| cuts.keeps(world(*c) - camera.eye));
+        let at = |p: DVec3| screen(world(p));
         let hits: Vec<usize> = match &layer.content {
-            Content::Points { cloud, .. } => points_in(cloud, layer, &outline, camera, size),
+            Content::Points { cloud, .. } => points_in(cloud, layer, &outline, camera, size, &cuts),
             Content::Lines { lines, .. } => (0..lines.segments().len())
                 .filter(|i| {
-                    let ends = lines.segment(*i).map(|ends| ends.map(at));
-                    let Some([Some(a), Some(b)]) = ends else {
+                    let Some(ends) = lines.segment(*i).filter(|ends| kept(ends)) else {
+                        return false;
+                    };
+                    let [Some(a), Some(b)] = ends.map(at) else {
                         return false;
                     };
                     outline.selects(&[a, b], false, touching)
                 })
                 .collect(),
-            Content::Mesh { mesh, .. } => (0..mesh.len())
+            content => (0..content.mesh().map_or(0, |mesh| mesh.len()))
                 .filter(|i| {
-                    let corners = mesh.triangle(*i).map(|c| c.map(at));
-                    let Some([Some(a), Some(b), Some(c)]) = corners else {
+                    let Some(mesh) = content.mesh() else {
+                        return false;
+                    };
+                    let Some(corners) = mesh.triangle(*i).filter(|c| kept(c)) else {
+                        return false;
+                    };
+                    let [Some(a), Some(b), Some(c)] = corners.map(at) else {
                         return false;
                     };
                     outline.selects(&[a, b, c], true, touching)
                 })
                 .collect(),
-            _ => Vec::new(),
         };
         set.insert(layer.id, hits);
     }
@@ -387,6 +430,7 @@ fn points_in(
     outline: &Outline,
     camera: &Camera,
     size: DVec2,
+    cuts: &Cuts,
 ) -> Vec<usize> {
     let chunks = cloud.chunks();
     let workers = std::thread::available_parallelism()
@@ -412,9 +456,10 @@ fn points_in(
                 let world = layer
                     .transform
                     .transform_point3(chunk.origin() + offset.as_dvec3());
-                if camera
-                    .project(world, size)
-                    .is_some_and(|p| outline.holds(p.truncate()))
+                if (cuts.is_empty() || cuts.keeps(world - camera.eye))
+                    && camera
+                        .project(world, size)
+                        .is_some_and(|p| outline.holds(p.truncate()))
                 {
                     found.push(chunk.index(slot));
                 }
@@ -556,7 +601,7 @@ impl Tool<Space3d> for SelectTool {
 mod tests {
     use super::*;
     use crate::camera::{Projection, turntable};
-    use crate::scene::{Mesh, MeshStyle};
+    use crate::scene::{Mesh, MeshStyle, PointStyle};
 
     #[test]
     fn ranges_combine_by_the_selection_ops() {
@@ -655,5 +700,61 @@ mod tests {
                 "{region:?} {containment:?}"
             );
         }
+        let mut cut = scene.clone();
+        let origin = DVec3::new(500_000., 6_400_000., 50.);
+        cut.set_sections([crate::section::Section::plane(
+            origin + DVec3::X * 2.5,
+            DVec3::X,
+        )]);
+        let set = select_region(&cut, &camera, size, &wide(-1., 10.), Containment::Inside);
+        assert_eq!(
+            rows(&set),
+            ((3..10).collect(), 2),
+            "a section hides the rest"
+        );
+    }
+
+    #[test]
+    fn granularity_widens_and_what_is_seen_narrows() {
+        use crate::lines::{LineSet, LineStyle, Polyline};
+        let run = |x: f64, n: usize| {
+            Polyline::new(
+                (0..n)
+                    .map(|i| DVec3::new(x, i as f64, 0.))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let lines = LineSet::from_polylines([run(0., 3), run(5., 2)]);
+        let scene = Scene::new()
+            .with(Layer::points(
+                "dots",
+                PointCloud::from_world(&[DVec3::ZERO; 6]),
+                PointStyle::default(),
+            ))
+            .with(Layer::lines("runs", lines, LineStyle::default()));
+        let mut hits = SelectionSet::new();
+        hits.insert(LayerId(1), [3]);
+        hits.insert(LayerId(2), [1]);
+        let listed = |set: &SelectionSet, id| -> Vec<usize> {
+            set.elements(LayerId(id))
+                .map(|r| r.indices().collect())
+                .unwrap_or_default()
+        };
+        for (granularity, dots, runs, layers) in [
+            (SelectGranularity::Element, vec![3], vec![1], 0),
+            (SelectGranularity::Group, vec![3], vec![0, 1], 0),
+            (SelectGranularity::Layer, vec![], vec![], 2),
+        ] {
+            let wide = hits.widen(&scene, granularity);
+            let found = (listed(&wide, 1), listed(&wide, 2), wide.layers().count());
+            assert_eq!(found, (dots, runs, layers), "{granularity:?}");
+        }
+        let mut seen = SelectionSet::new();
+        seen.insert(LayerId(1), [3, 4]);
+        let visible = hits.intersect(&seen);
+        assert_eq!(
+            (listed(&visible, 1), listed(&visible, 2)),
+            (vec![3], vec![])
+        );
     }
 }

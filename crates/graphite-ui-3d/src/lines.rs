@@ -289,6 +289,15 @@ impl LineSet {
         (index < self.segments.len())
             .then(|| self.runs.partition_point(|&first| first as usize <= index) - 1)
     }
+    /// The segments of polyline `index`.
+    pub fn polyline_segments(&self, index: usize) -> std::ops::Range<usize> {
+        let first = self.runs.get(index).map_or(0, |&f| f as usize);
+        let end = self
+            .runs
+            .get(index + 1)
+            .map_or(self.segments.len(), |&e| e as usize);
+        first..end
+    }
     /// The caller's id for polyline `index`.
     pub fn id(&self, polyline: usize) -> Option<u64> {
         self.ids.as_ref()?.get(polyline).copied()

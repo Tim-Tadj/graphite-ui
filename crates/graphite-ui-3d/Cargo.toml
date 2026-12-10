@@ -21,6 +21,7 @@ graphite-ui.workspace = true
 graphite-ui-view = { workspace = true, features = ["wgpu"] }
 image.workspace = true
 log.workspace = true
+lyon_tessellation = "1.0.23"
 pollster.workspace = true
 serde = { workspace = true, optional = true }
 wgpu.workspace = true

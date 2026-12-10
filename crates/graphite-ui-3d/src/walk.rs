@@ -226,8 +226,11 @@ pub struct FirstPerson {
     pub follow_ground: bool,
     /// How far the view pitches up or down from level, in radians.
     pub max_pitch: f64,
+    /// How many times faster it moves while Shift is down.
+    pub fast: f64,
     /// Held moves as view axis and direction.
     held: Vec<(usize, f64)>,
+    hurry: bool,
 }
 
 impl Default for FirstPerson {
@@ -244,7 +247,9 @@ impl FirstPerson {
             eye_height: 1.7,
             follow_ground: false,
             max_pitch: 85_f64.to_radians(),
+            fast: 4.,
             held: Vec::new(),
+            hurry: false,
         }
     }
     /// Keeps the eye `height` above the ground ahead.
@@ -259,14 +264,15 @@ impl FirstPerson {
     }
 
     fn speed_at(&self, camera: &Camera, view: &dyn ViewQueries<Space3d>) -> f64 {
+        let hurry = if self.hurry { self.fast } else { 1. };
         if self.speed > 0. {
-            return self.speed;
+            return self.speed * hurry;
         }
         let ahead = view
             .point_at(view.size() / 2.)
             .or_else(|| view.bounds().map(|[low, high]| (low + high) / 2.))
             .map_or(1., |point| camera.eye.distance(point));
-        (ahead * 0.5).max(self.eye_height)
+        (ahead * 0.5).max(self.eye_height) * hurry
     }
 
     /// Moves the eye by `along` (right, up, forward) for `dt` seconds.
@@ -316,6 +322,7 @@ impl CameraController<Space3d> for FirstPerson {
             actions::MOVE => {
                 let axis = action.params.axis.unwrap_or(2).min(2);
                 let sign = if action.params.invert { -1. } else { 1. };
+                self.hurry = action.modifiers.shift;
                 match action.phase {
                     Phase::Begin => self.held.push((axis, sign)),
                     Phase::End | Phase::Cancel => {
@@ -323,6 +330,8 @@ impl CameraController<Space3d> for FirstPerson {
                             self.held.remove(at);
                         }
                     }
+                    // A held move only learning that Shift changed.
+                    _ if action.amount == 0. => {}
                     _ => {
                         let mut along = DVec3::ZERO;
                         along[axis] = action.amount;
@@ -548,6 +557,14 @@ mod tests {
             walk.navigate(&eye, &key(Phase::End, axis, back), &ground);
         }
         assert_eq!(walk.tick(&eye, 0.1, &ground), None, "released");
+        let mut hurried = key(Phase::Begin, 2, false);
+        hurried.modifiers = Modifiers::SHIFT;
+        walk.navigate(&eye, &hurried, &ground);
+        let step = walk.tick(&eye, 0.5, &ground).unwrap().eye - eye.eye;
+        assert!(
+            (step.truncate().length() - 4.).abs() < 1e-9,
+            "Shift: {step}"
+        );
     }
 
     #[test]

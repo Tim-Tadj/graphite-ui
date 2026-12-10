@@ -291,6 +291,7 @@ impl Pipelines {
                     target(wgpu::TextureSampleType::Float { filterable: false }),
                 ),
                 entry(8, Stage::FRAGMENT, target(wgpu::TextureSampleType::Uint)),
+                entry(9, Stage::FRAGMENT, storage),
             ],
         );
         let counter_layout = layout(
@@ -835,6 +836,7 @@ pub(crate) fn evict() {
 /// and the background.
 fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<u32> {
     let projector = &view.projector;
+    let highlight = request.settings.highlight;
     let dome = request
         .settings
         .eye_dome
@@ -862,8 +864,8 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
             .unwrap_or(0.)
             .to_bits(),
         u32::from(dome.as_ref().is_some_and(|dome| dome.linear.is_some())),
-        0,
-        0,
+        highlight.reach(request.list.view.scale) as u32,
+        request.list.selected.len() as u32,
         red.to_bits(),
         green.to_bits(),
         blue.to_bits(),
@@ -871,6 +873,10 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
     ];
     let offsets = dome.as_ref().map_or([(0, 0); 8], |dome| dome.offsets);
     words.extend(offsets.iter().flat_map(|&(x, y)| [x as u32, y as u32]));
+    for color in [highlight.tint, highlight.outline] {
+        words.extend(color.map(|channel| (f32::from(channel) / 255.).to_bits()));
+        words.push(1_f32.to_bits());
+    }
     words.resize(VIEW_WORDS, 0);
     words
 }
@@ -921,11 +927,18 @@ struct GpuPicks {
 
 impl GpuPicks {
     fn read(&self, x: i32, y: i32, radius: i32) -> Option<Tile> {
+        self.read_area(region(
+            [x, y],
+            self.tile_side.max(2 * radius + 1),
+            self.size,
+        ))
+    }
+    /// Copies back the ids of `area`, origin and size, alone.
+    fn read_area(&self, area: ([i32; 2], [i32; 2])) -> Option<Tile> {
         let (texture, gpu) = (self.texture.as_ref()?, &self.gpu);
-        if gpu.failure().is_some() {
+        if gpu.failure().is_some() || area.1[0] <= 0 || area.1[1] <= 0 {
             return None;
         }
-        let area = region([x, y], self.tile_side.max(2 * radius + 1), self.size);
         let row = padded_row(area.1[0] as u32 * PICK_BYTES);
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pick tile"),
@@ -971,6 +984,27 @@ impl Picks for GpuPicks {
         nearest(x, y, radius, self.size, &self.spans, |column, row| {
             tile.cell(column, row)
         })
+    }
+    fn ids(&self, [x, y]: [i32; 2], [width, height]: [i32; 2]) -> Option<Vec<u32>> {
+        let [columns, rows] = self.size;
+        let low = [x.clamp(0, columns), y.clamp(0, rows)];
+        let high = [(x + width).clamp(0, columns), (y + height).clamp(0, rows)];
+        let size = [high[0] - low[0], high[1] - low[1]];
+        let tile = if size[0] > 0 && size[1] > 0 {
+            Some(self.read_area((low, size))?)
+        } else {
+            None
+        };
+        let cell = |column: i32, row: i32| {
+            let inside = (low[0]..high[0]).contains(&column) && (low[1]..high[1]).contains(&row);
+            let found = inside.then(|| tile.as_ref()?.cell(column, row)).flatten();
+            found.map_or(EMPTY, |(_, id)| id)
+        };
+        Some(
+            (y..y + height)
+                .flat_map(|row| (x..x + width).map(move |column| cell(column, row)))
+                .collect(),
+        )
     }
 }
 
@@ -1051,6 +1085,7 @@ struct Frames {
     view: wgpu::Buffer,
     view_group: wgpu::BindGroup,
     draws: Option<wgpu::Buffer>,
+    selected: Option<wgpu::Buffer>,
     counter: wgpu::Buffer,
     counter_group: wgpu::BindGroup,
     targets: Option<Targets>,
@@ -1096,6 +1131,7 @@ impl Frames {
             view,
             view_group,
             draws: None,
+            selected: None,
             counter,
             counter_group,
             targets: None,
@@ -1179,6 +1215,19 @@ impl Frames {
             let centre = [at.x.floor() as i32, at.y.floor() as i32];
             region(centre, tile_side, frame)
         });
+        let selected = if list.selected.is_empty() {
+            kit.empty.clone()
+        } else {
+            let bytes: &[u8] = bytemuck::cast_slice(&list.selected);
+            let buffer = reserve(
+                device,
+                &mut self.selected,
+                bytes.len(),
+                wgpu::BufferUsages::STORAGE,
+            );
+            gpu.queue.write_buffer(&buffer, 0, bytes);
+            buffer
+        };
         let targets = targets(device, &mut self.targets, bucket);
         let shade_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shade"),
@@ -1191,6 +1240,10 @@ impl Frames {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(&pick_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: selected.as_entire_binding(),
                 },
             ],
         });
@@ -1505,8 +1558,10 @@ mod tests {
     use crate::cloud::PointCloud;
     use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::render::{EyeDome, RenderSettings};
-    use crate::scene::{Aabb, ColorBy, Layer, Mesh, MeshStyle, PointStyle, Ramp, Scene};
+    use crate::scene::{Aabb, ColorBy, Layer, LayerId, Mesh, MeshStyle, PointStyle, Ramp, Scene};
     use crate::section::{Keep, Section};
+    use crate::selection::SelectionSet;
+    use crate::solid::{Cap, CapStyle, Hatch, Solid, SolidStyle};
     use glam::{DVec2, DVec3, Vec2};
 
     const SIZE: u32 = 200;
@@ -1663,6 +1718,35 @@ mod tests {
                 keep: Keep::Outside,
             },
         ]);
+        // A hollow block cut by both sections, its caps holed and hatched.
+        let shell = crate::solid::tests::shell(far + DVec3::new(1.5, -5.5, -1.), 4.);
+        let style = SolidStyle::new(
+            MeshStyle::new(ColorBy::Uniform([150, 150, 160]), Shading::Flat),
+            CapStyle::new([200, 70, 60]).hatch(Hatch {
+                color: [90, 20, 20],
+                spacing: 0.3,
+                angle: 0.7,
+                width: 1.,
+            }),
+        );
+        scene.push(Layer::solid(
+            "shell",
+            Solid::new(shell).expect("closed"),
+            style,
+        ));
+        for cap in crate::solid::wanted(&scene) {
+            for layer in Cap::build(cap).layers {
+                scene.push(layer);
+            }
+        }
+        // Selected sheet points, surface triangles, a dashed stretch and the
+        // whole axes, tinted and outlined.
+        let mut selection = SelectionSet::new();
+        selection.insert(LayerId(3), 20_000..40_000);
+        selection.insert(LayerId(2), 0..600);
+        selection.insert(LayerId(8), 0..40);
+        selection.insert_layer(LayerId(6));
+        scene.set_selection(selection);
         scene
     }
 
@@ -1708,6 +1792,10 @@ mod tests {
                         share * 100.
                     );
                     assert_eq!(drawn.stats.drawn, reference.stats.drawn, "{case}");
+                    let ids = [&reference, &drawn].map(|f| f.picks.ids([50, 60], [40, 30]));
+                    let same = ids[0].iter().flatten().zip(ids[1].iter().flatten());
+                    let differ = same.filter(|(a, b)| a != b).count();
+                    assert!(differ < 12, "{case}: {differ} region ids differ");
                     // The centre is in the tile that came with the frame;
                     // the axis, the surface and the sheet are read on demand.
                     let on_sheet = DVec3::new(-3.5, 4., (-7_f64).sin() * 0.3 - 0.8);

@@ -6,18 +6,23 @@ use crate::bookmark::Bookmark;
 use crate::camera::{Camera, Projection, StandardView, turntable};
 use crate::cube::{self, CubeState};
 use crate::grid::{self, Grid};
-use crate::lines::{CHUNK_SEGMENTS, LineSet};
+use crate::lines::LineSet;
 use crate::measure::Measurement;
 use crate::nav::{MOVES, Overlay, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
 use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, Picks, RenderRequest, RenderSettings, Renderer, elapsed_ms,
+    Cancel, EyeDome, Frame, FrameStats, Highlight, Picks, RenderRequest, RenderSettings, Renderer,
+    elapsed_ms, span_of,
 };
 use crate::scene::{Content, Layer, LayerId, Rgb, Scene};
-use crate::selection::{Region, SelectionSet, select_region};
+use crate::section::Section;
+use crate::selection::{
+    Occlusion, Outline, Region, SelectGranularity, SelectionSet, select_region,
+};
 use crate::snapping::{ElementSnap, PrioritySnap};
 use crate::snapshot::{self, Overlays, Snapshot, SnapshotContent};
+use crate::solid::{self, Cap, CapFrom, Caps, Loops};
 use crate::source::{Geometry, NodeId, SourceNode};
 use glam::{DVec2, DVec3, Vec2};
 use graphite_ui::RunCommand;
@@ -32,12 +37,12 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::strings::Text;
 use graphite_ui::theme::palette;
 use graphite_ui_view::{
-    Action, ActionParams, BudgetPolicy, CameraController, CancelStep, Capabilities, Clock,
-    Containment, DefaultClassifier, DeviceClassifier, Flow, FrameHook, Inertia, InputPreset,
-    InputRouter, Job, ModifierPolicy, PacedBudget, Pacer, Phase, PlanMode, Quality, RenderBackend,
-    ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap, SnapKind, SnapQuery, Snapping,
-    SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition, ViewInfo, ViewInput,
-    ViewQueries, ZoomControl, actions, easing, run_hooks,
+    Action, ActionParams, BudgetPolicy, CameraController, CancelStep, Capabilities, Cause, Clock,
+    Containment, DefaultClassifier, Degraded, DeviceClassifier, Flow, FrameHook, Inertia,
+    InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget, Pacer, Phase, PlanMode,
+    Quality, RenderBackend, ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap, SnapKind,
+    SnapQuery, Snapping, SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition,
+    ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing, run_hooks,
 };
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -86,6 +91,12 @@ pub enum Element {
         polyline: usize,
     },
     Triangle(usize),
+    /// A triangle of the cap a section cuts in a solid, by the section's
+    /// index in the scene.
+    Cap {
+        section: usize,
+        triangle: usize,
+    },
 }
 
 /// An element under the pointer.
@@ -121,6 +132,8 @@ pub enum ViewportEvent {
     /// A measuring tool finished a measurement.
     Measured(Measurement),
     SelectionChanged(SelectionSet),
+    /// A tool moved, turned or flipped the scene's sections.
+    SectionsChanged(Vec<Section>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,6 +165,10 @@ pub struct ViewportOptions {
     pub unit: &'static str,
     /// A warning badge in `ViewportPane` while frames are drawn on the CPU.
     pub backend_badge: bool,
+    /// How much of what it hits a click or region selects.
+    pub granularity: SelectGranularity,
+    /// Whether regions select hidden elements.
+    pub occlusion: Occlusion,
 }
 
 impl Default for ViewportOptions {
@@ -171,7 +188,19 @@ impl Default for ViewportOptions {
             scale_bar: true,
             unit: "",
             backend_badge: true,
+            granularity: SelectGranularity::Element,
+            occlusion: Occlusion::All,
         }
+    }
+}
+
+/// The selection's look in theme tokens.
+fn highlight() -> Highlight {
+    let accent = rgb(palette().accent);
+    Highlight {
+        tint: accent,
+        outline: accent,
+        ..Highlight::default()
     }
 }
 
@@ -288,6 +317,7 @@ struct Queries<'a> {
     extent: Option<Extent>,
     scene: &'a Scene,
     selection_center: Option<DVec3>,
+    caps: &'a [Arc<Cap>],
 }
 
 impl Queries<'_> {
@@ -305,11 +335,26 @@ impl Queries<'_> {
     fn pick(&self, at: DVec2) -> Option<Pick> {
         let (shown, hit, world) = self.hit(at)?;
         let item = shown.list.items.get(hit.item)?;
+        if let Geometry::Mesh(mesh) = &item.geometry
+            && let Some(cap) =
+                (self.caps.iter()).find(|c| c.fill().is_some_and(|f| Arc::ptr_eq(f, mesh)))
+        {
+            return Some(Pick {
+                layer: cap.source.layer,
+                node: None,
+                element: Element::Cap {
+                    section: cap.source.index,
+                    triangle: hit.index,
+                },
+                id: None,
+                position: world,
+            });
+        }
         let layer = shown.scene.layers().get(item.layer)?;
         let mut id = None;
+        let index = item.element(hit.index);
         let (element, position) = match &item.geometry {
             Geometry::Points(cloud) => {
-                let index = cloud.chunks().get(item.chunk)?.index(hit.index);
                 let local = cloud.position(index)?;
                 (
                     Element::Point(index),
@@ -317,12 +362,11 @@ impl Queries<'_> {
                 )
             }
             Geometry::Lines(lines) => {
-                let index = item.chunk * CHUNK_SEGMENTS + hit.index;
                 let polyline = lines.polyline_of(index)?;
                 id = lines.id(polyline);
                 (Element::Segment { index, polyline }, world)
             }
-            Geometry::Mesh(_) => (Element::Triangle(hit.index), world),
+            Geometry::Mesh(_) => (Element::Triangle(index), world),
         };
         Some(Pick {
             layer: layer.id,
@@ -331,6 +375,46 @@ impl Queries<'_> {
             id,
             position,
         })
+    }
+}
+
+impl Queries<'_> {
+    /// The elements drawn inside `region` in the frame on screen, read
+    /// back from the frame's ids over the region's bounds only.
+    fn seen(&self, region: &Region) -> Option<SelectionSet> {
+        let (shown, extent) = (self.shown?, self.extent?);
+        let ratio = f64::from(extent.ratio());
+        let outline = Outline::new(region.outline());
+        let (low, high) = (outline.points.iter())
+            .fold((DVec2::MAX, DVec2::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
+        let frame = DVec2::new(f64::from(extent.width), f64::from(extent.height));
+        let from = (low * ratio).floor().max(DVec2::ZERO);
+        let to = (high * ratio).ceil().min(frame);
+        let size = (to - from).max(DVec2::ZERO);
+        let (origin, size) = (
+            [from.x as i32, from.y as i32],
+            [size.x as i32, size.y as i32],
+        );
+        let ids = shown.picks.ids(origin, size)?;
+        let mut found: HashMap<LayerId, Vec<usize>> = HashMap::new();
+        for (cell, id) in ids.into_iter().enumerate() {
+            let (column, row) = (cell as i32 % size[0], cell as i32 / size[0]);
+            let pixel = DVec2::new(f64::from(origin[0] + column), f64::from(origin[1] + row));
+            let Some(span) = span_of(&shown.list.spans, id).filter(|span| span.pickable) else {
+                continue;
+            };
+            if !outline.holds((pixel + 0.5) / ratio) {
+                continue;
+            }
+            let item = &shown.list.items[span.item];
+            let slot = (id - span.base) as usize;
+            found.entry(item.id).or_default().push(item.element(slot));
+        }
+        let mut set = SelectionSet::new();
+        for (layer, indices) in found {
+            set.insert(layer, indices);
+        }
+        Some(set)
     }
 }
 
@@ -406,14 +490,22 @@ pub struct Viewport3d {
     hooks_seen: u64,
     /// Keys held for move commands, and the command each holds.
     held_moves: Vec<(String, &'static str)>,
+    /// Whether Shift is down, which hurries held moves.
+    shift: bool,
     snapping: Snapping<Space3d>,
     snap_on: bool,
     /// What the active tool draws.
     overlay: Overlay,
     measurements: Vec<Measurement>,
     selection: SelectionSet,
-    /// The selection drawn over the scene, and where its middle is.
-    selected: (Vec<Layer>, Option<DVec3>),
+    /// Where the selection's middle is.
+    selected_center: Option<DVec3>,
+    caps: Caps,
+    capping: Option<Task<()>>,
+    /// The caps the latest frame drew, and the solids whose caps it lacked.
+    drawn_caps: Arc<[Arc<Cap>]>,
+    caps_pending: Vec<Arc<str>>,
+    caps_failed: Vec<Arc<str>>,
     selecting: Option<Task<()>>,
     hover: Option<Pick>,
     /// Where the pointer is over the viewport, in logical pixels.
@@ -499,6 +591,7 @@ impl Viewport3d {
             hooks_more: false,
             hooks_seen: 0,
             held_moves: Vec::new(),
+            shift: false,
             snapping: Snapping {
                 providers: vec![Box::new(ElementSnap::new())],
                 resolver: Box::new(PrioritySnap),
@@ -508,7 +601,12 @@ impl Viewport3d {
             overlay: Overlay::default(),
             measurements: Vec::new(),
             selection: SelectionSet::new(),
-            selected: (Vec::new(), None),
+            selected_center: None,
+            caps: Caps::default(),
+            capping: None,
+            drawn_caps: Arc::new([]),
+            caps_pending: Vec::new(),
+            caps_failed: Vec::new(),
             selecting: None,
             hover: None,
             pointer: None,
@@ -793,14 +891,12 @@ impl Viewport3d {
     pub fn selection(&self) -> &SelectionSet {
         &self.selection
     }
-    /// Replaces the selection, drawn in the accent colour over the scene.
+    /// Replaces the selection, which renderers tint in the accent colour.
     pub fn set_selection(&mut self, selection: SelectionSet, cx: &mut Context<Self>) {
         if selection == self.selection {
             return;
         }
-        let color = rgb(palette().accent);
-        let center = selection.center(&self.scene);
-        self.selected = (selection.layers_in(&self.scene, color), center);
+        self.selected_center = selection.center(&self.scene);
         self.selection = selection.clone();
         cx.emit(ViewportEvent::SelectionChanged(selection));
         self.invalidate(cx);
@@ -819,9 +915,18 @@ impl Viewport3d {
             Containment::Directional => self.preset.containment,
             other => other,
         };
-        let job = cx
-            .background_executor()
-            .spawn(async move { select_region(&scene, &camera, size, &region, containment) });
+        let seen = (self.options.occlusion == Occlusion::VisibleOnly)
+            .then(|| self.queries().seen(&region))
+            .flatten();
+        let granularity = self.options.granularity;
+        let job = cx.background_executor().spawn(async move {
+            let hits = select_region(&scene, &camera, size, &region, containment);
+            let hits = match seen {
+                Some(seen) => hits.intersect(&seen),
+                None => hits,
+            };
+            hits.widen(&scene, granularity)
+        });
         self.selecting = Some(cx.spawn(async move |this, cx| {
             let hits = job.await;
             this.update(cx, |this, cx| {
@@ -868,6 +973,18 @@ impl Viewport3d {
         let (frame_width, frame_height) = (device(width), device(height));
         let view = PlanView::new(self.camera, frame_width, frame_height, scale);
         let mut scene = (*self.scene).clone();
+        scene.set_selection(self.selection.clone());
+        let (caps, missing) = self.caps.lookup(&solid::wanted(&self.scene));
+        let built: Vec<Cap> = missing.into_iter().map(Cap::build).collect();
+        let fresh = built.iter().flat_map(|cap| cap.layers.iter().cloned());
+        let older = caps.iter().filter(|cap| {
+            !built
+                .iter()
+                .any(|b| b.source.layer == cap.source.layer && b.source.index == cap.source.index)
+        });
+        for layer in older.flat_map(|cap| cap.layers.clone()).chain(fresh) {
+            scene.push(layer);
+        }
         if let Some(grid) = self.options.grid {
             let size = DVec2::new(f64::from(width), f64::from(height));
             let ink = rgb(palette().border_strong);
@@ -913,6 +1030,7 @@ impl Viewport3d {
         });
         let settings = RenderSettings {
             transparent: options.transparent,
+            highlight: highlight(),
             ..RenderSettings::new(self.background, self.options.eye_dome)
         };
         let renderer = self.renderer.clone();
@@ -1016,7 +1134,8 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
-            selection_center: self.selected.1,
+            selection_center: self.selected_center,
+            caps: &self.drawn_caps,
         }
     }
 
@@ -1057,7 +1176,10 @@ impl Viewport3d {
             delta: DVec2::ZERO,
             amount: 0.,
             position: self.size() / 2.,
-            modifiers: Default::default(),
+            modifiers: Modifiers {
+                shift: self.shift,
+                ..Modifiers::NONE
+            },
             device: None,
             params: ActionParams::default().axis(Some(axis)).invert(back),
         }
@@ -1086,6 +1208,18 @@ impl Viewport3d {
             _ => {}
         }
         true
+    }
+
+    /// Tells held moves when Shift goes down or up.
+    fn set_shift(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if shift == self.shift {
+            return;
+        }
+        self.shift = shift;
+        let first = self.held_moves.first().map(|(_, id)| *id);
+        if let Some(&(_, axis, back)) = first.and_then(|id| MOVES.iter().find(|(m, ..)| *m == id)) {
+            self.act(self.held_move(axis, back, Phase::Update), cx);
+        }
     }
 
     /// Ends every held move, as when the view loses the keyboard.
@@ -1119,6 +1253,7 @@ impl Viewport3d {
         cx.pointer = self.pointer.map(Vec2::as_dvec2);
         cx.scene = self.scene.clone();
         cx.unit = self.options.unit;
+        cx.caps = self.drawn_caps.clone();
     }
 
     /// Takes back what a tool or hook changed: scene, camera, overlay,
@@ -1196,7 +1331,8 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
-            selection_center: self.selected.1,
+            selection_center: self.selected_center,
+            caps: &self.drawn_caps,
         };
         let from = self
             .transition
@@ -1246,7 +1382,8 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
-            selection_center: self.selected.1,
+            selection_center: self.selected_center,
+            caps: &self.drawn_caps,
         };
         let dt = now - self.ticked.unwrap_or(now);
         match self.controller.tick(&self.camera, dt, &queries) {
@@ -1274,19 +1411,17 @@ impl Viewport3d {
     /// selection, measurements and the active tool's layers on top.
     fn drawn_scene(&mut self, camera: &Camera, size: DVec2) -> Arc<Scene> {
         let unit = self.options.unit;
-        let extra: Vec<Layer> = (self.selected.0.iter().cloned())
-            .chain(
-                self.measurements
-                    .iter()
-                    .flat_map(|m| m.overlay(DVec3::Z, unit).layers),
-            )
+        let extra: Vec<Layer> = (self.drawn_caps.iter())
+            .flat_map(|cap| cap.layers.iter().cloned())
+            .chain((self.measurements.iter()).flat_map(|m| m.overlay(DVec3::Z, unit).layers))
             .chain(self.overlay.layers.iter().cloned())
             .collect();
         let Some(grid) = self.options.grid else {
-            if extra.is_empty() {
+            if extra.is_empty() && self.selection.is_empty() {
                 return self.scene.clone();
             }
             let mut scene = (*self.scene).clone();
+            scene.set_selection(self.selection.clone());
             for layer in extra {
                 scene.push(layer);
             }
@@ -1306,10 +1441,76 @@ impl Viewport3d {
         let ink = rgb(palette().border_strong);
         let layers = grid.layers(camera, size, ink, self.background, lines);
         let mut scene = (*self.scene).clone();
+        scene.set_selection(self.selection.clone());
         for layer in layers.into_iter().chain(extra) {
             scene.push(layer);
         }
         Arc::new(scene)
+    }
+
+    /// Picks the caps the scene's sections cut in its solids from those
+    /// built, and builds the rest off the UI thread; meanwhile an older cap
+    /// of the same solid and section stands in, and the solid is reported
+    /// pending.
+    fn refresh_caps(&mut self, cx: &mut Context<Self>) {
+        let wanted = solid::wanted(&self.scene);
+        let (drawn, missing) = self.caps.lookup(&wanted);
+        self.caps_failed = (drawn.iter())
+            .filter(|cap| cap.failed)
+            .map(|cap| cap.source.name.clone())
+            .collect();
+        self.drawn_caps = drawn.into();
+        self.caps_pending = missing.iter().map(|m| m.name.clone()).collect();
+        if missing.is_empty() || self.capping.is_some() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        let (solids, sourced): (Vec<_>, Vec<_>) =
+            (missing.into_iter()).partition(|m| matches!(m.from, CapFrom::Solid(_)));
+        // A source sections each cut face in its own coordinates.
+        let asked: Vec<_> = (sourced.into_iter())
+            .map(|cap| {
+                let CapFrom::Source(source) = &cap.from else {
+                    unreachable!("partitioned above")
+                };
+                let jobs: Vec<_> = (cap.section.cap_planes().into_iter())
+                    .filter_map(|plane| {
+                        let local = solid::local_plane(plane, cap.place);
+                        Some((local, source.section(local, &executor)?))
+                    })
+                    .collect();
+                (cap, jobs)
+            })
+            .collect();
+        let job =
+            executor.spawn(async move { solids.into_iter().map(Cap::build).collect::<Vec<_>>() });
+        self.capping = Some(cx.spawn(async move |this, cx| {
+            let mut built = job.await;
+            for (cap, jobs) in asked {
+                let (mut loops, mut failed) = (Vec::new(), false);
+                for (plane, job) in jobs {
+                    match job.await {
+                        Some(rings) => loops.push(Loops::exact(rings, plane)),
+                        None => failed = true,
+                    }
+                }
+                let mut cap = Cap::assemble(cap, loops);
+                cap.failed = failed;
+                built.push(cap);
+            }
+            this.update(cx, |this, cx| {
+                for cap in built.iter_mut().filter(|cap| cap.failed) {
+                    let stale = (this.caps.lookup(std::slice::from_ref(&cap.source)).0)
+                        .into_iter()
+                        .next();
+                    cap.layers = stale.map(|s| s.layers.clone()).unwrap_or_default();
+                }
+                this.caps.store(built, &solid::wanted(&this.scene));
+                this.capping = None;
+                this.invalidate(cx);
+            })
+            .ok();
+        }));
     }
 
     /// The frame's logical size.
@@ -1324,6 +1525,17 @@ impl Viewport3d {
         if self.camera != before {
             cx.emit(ViewportEvent::CameraChanged(self.camera));
             self.invalidate(cx);
+            self.view_changed();
+        }
+    }
+
+    /// Lets tools redraw overlays sized on screen; the caller invalidates.
+    fn view_changed(&mut self) {
+        self.prepare_tool_cx();
+        self.tools.view_changed(&mut self.tool_cx);
+        self.tool_cx.scene = Arc::default();
+        if let Some(overlay) = self.tool_cx.take_overlay() {
+            self.overlay = overlay;
         }
     }
 
@@ -1363,6 +1575,7 @@ impl Viewport3d {
             }
         }
         self.invalidate(cx);
+        self.view_changed();
     }
 
     fn start(&mut self, full: bool, cx: &mut Context<Self>) {
@@ -1377,6 +1590,7 @@ impl Viewport3d {
         let target_ms = f64::from(self.options.frame_budget_ms);
         let budgets = self.budget.budgets(&self.pacer, mode, target_ms);
         let view = PlanView::new(self.camera, extent.width, extent.height, extent.ratio());
+        self.refresh_caps(cx);
         let scene = self.drawn_scene(&self.camera.clone(), extent.logical.as_dvec2());
         let planning = Instant::now();
         let mut list = self.planner.plan(
@@ -1388,11 +1602,19 @@ impl Viewport3d {
             &Tree::new(&self.nodes, &self.listed),
         );
         list.stats.plan_ms = elapsed_ms(planning);
+        for name in &self.caps_pending {
+            list.quality.push(
+                name.to_string(),
+                Degraded::Pending,
+                Cause::Other("caps".into()),
+            );
+        }
         self.load(&list.wanted, cx);
         self.list(&list.listing, cx);
         let settings = RenderSettings {
             upload_bytes: budgets.upload_bytes,
             memory_bytes: self.options.gpu_memory_bytes,
+            highlight: highlight(),
             ..RenderSettings::new(self.background, self.options.eye_dome)
         };
         let request = RenderRequest {
@@ -1678,8 +1900,9 @@ impl Viewport3d {
                     cx.emit(ViewportEvent::Picked(pick));
                 }
                 let op = ModifierPolicy::default().op(action.modifiers, &SelectGesture::Click);
-                let hits =
-                    pick.map_or_else(SelectionSet::new, |pick| SelectionSet::from_pick(&pick));
+                let hits = pick.map_or_else(SelectionSet::new, |pick| {
+                    SelectionSet::from_pick(&pick).widen(&self.scene, self.options.granularity)
+                });
                 let mut next = self.selection.clone();
                 if next.apply(op, &hits) {
                     self.set_selection(next, cx);
@@ -1726,9 +1949,15 @@ impl Viewport3d {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_shift(event.keystroke.modifiers.shift, cx);
+        let mut plain = event.keystroke.clone();
+        plain.modifiers.shift = false;
         let command = self.preset.keymap.iter().find_map(|(id, keys)| {
+            let moves = MOVES.iter().any(|(m, ..)| **m == *id);
             keys.iter()
-                .any(|keys| same_stroke(keys, &event.keystroke))
+                .any(|keys| {
+                    same_stroke(keys, &event.keystroke) || (moves && same_stroke(keys, &plain))
+                })
                 .then(|| id.to_owned())
         });
         if let Some(id) = command {
@@ -1957,6 +2186,7 @@ impl Render for Viewport3d {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.set_shift(event.modifiers.shift, cx);
                 this.handle(event.into(), cx)
             }))
             .on_action(cx.listener(|this, action: &RunCommand, _, cx| {
@@ -2475,6 +2705,12 @@ mod tests {
         assert_eq!(measured[0].length(), 5.);
 
         set_tool(Box::new(SelectTool::new()), cx);
+        view.update(cx, |view, cx| {
+            view.update_options(cx, |o| {
+                o.occlusion = crate::selection::Occlusion::VisibleOnly
+            })
+        });
+        settle(cx);
         let (low, high) = (DVec3::new(-2.5, -2.5, 0.), DVec3::new(2.5, 2.5, 0.));
         let (from, to) = (screen(low, 0., cx), screen(high, 0., cx));
         cx.simulate_mouse_down(from, MouseButton::Left, none);
@@ -2489,7 +2725,7 @@ mod tests {
             })
         };
         assert_eq!(selected(cx), (25, 25), "a window holds 5 by 5 points");
-        let corner = view.read_with(cx, |view, _| view.selected.1);
+        let corner = view.read_with(cx, |view, _| view.selected_center);
         assert_eq!(
             corner,
             Some(DVec3::ZERO),
@@ -2511,6 +2747,40 @@ mod tests {
             .filter(|event| matches!(event, ViewportEvent::SelectionChanged(_)))
             .count();
         assert_eq!(changes, 3);
+    }
+
+    #[gpui::test]
+    fn sections_cap_solids_that_picks_name(cx: &mut TestAppContext) {
+        use crate::solid::{CapStyle, Solid, SolidStyle};
+        let (view, _, cx) = open(cx);
+        let block = crate::solid::tests::cube(DVec3::new(-4., -4., 1.), DVec3::new(4., 4., 5.));
+        let id = view.update(cx, |view, cx| {
+            let mut id = LayerId::default();
+            view.update_scene(cx, |scene| {
+                let solid = Solid::new(block).expect("closed");
+                let style = SolidStyle::new(MeshStyle::default(), CapStyle::new([200, 60, 60]));
+                id = scene.push(Layer::solid("block", solid, style));
+                scene.set_sections([Section::plane(DVec3::Z * 3., -DVec3::Z)]);
+            });
+            view.look(StandardView::Top, cx);
+            view.fit(cx);
+            id
+        });
+        for _ in 0..3 {
+            settle(cx);
+        }
+        let pending = view.read_with(cx, |view, _| {
+            let quality = view.quality();
+            quality.0.iter().any(|d| d.layer == "block")
+        });
+        assert!(!pending, "the cap is built");
+        let at = view.read_with(cx, |view, _| view.screen_position(DVec3::new(1., 1., 3.)));
+        let pick = view.read_with(cx, |view, _| view.pick_at(at.expect("in view")));
+        let element = pick.filter(|p| p.layer == id).map(|p| p.element);
+        assert!(
+            matches!(element, Some(Element::Cap { section: 0, .. })),
+            "{pick:?}"
+        );
     }
 
     #[gpui::test]

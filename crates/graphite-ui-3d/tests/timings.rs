@@ -1,13 +1,15 @@
 //! Prints planning, frame and readback times for large clouds on each
-//! backend; the GPU is skipped without a hardware adapter. Run it optimised:
+//! backend, and the time to cap a large solid; the GPU is skipped without a
+//! hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
-use graphite_ui_3d::glam::{DVec2, Vec3};
+use graphite_ui_3d::glam::{DAffine3, DVec2, DVec3, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, ColorBy, EyeDome, FrameStats, Layer, Orbit, PlanView, Planner, PointCloud,
-    PointStyle, Ramp, RenderRequest, RenderSettings, Renderer, Scene, SoftwareRenderer,
-    WgpuRenderer, turntable,
+    Camera, Cancel, CapStyle, ColorBy, EyeDome, FrameStats, Layer, Mesh, Orbit, PlanView, Planner,
+    PointCloud, PointStyle, Ramp, RenderRequest, RenderSettings, Renderer, Scene, Section,
+    SoftwareRenderer, Solid, WgpuRenderer, turntable,
 };
 use graphite_ui_view::{BudgetPolicy, Capabilities, PacedBudget, Pacer, PlanMode};
+use std::f64::consts::TAU;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,6 +29,53 @@ fn terrain(points: usize) -> PointCloud {
         })
         .collect();
     PointCloud::new(positions)
+}
+
+/// A closed torus of `triangles` about +Z: no poles, so every edge joins
+/// two faces.
+fn torus(triangles: usize) -> Mesh {
+    let around = ((triangles / 4) as f64).sqrt() as u32 * 2;
+    let tube = (triangles as u32 / 2 / around).max(3);
+    let positions: Vec<DVec3> = (0..around)
+        .flat_map(|i| (0..tube).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let (a, b) = (
+                f64::from(i) / f64::from(around) * TAU,
+                f64::from(j) / f64::from(tube) * TAU,
+            );
+            let r = 10. + 3. * b.cos();
+            DVec3::new(r * a.cos(), r * a.sin(), 3. * b.sin())
+        })
+        .collect();
+    let at = |i: u32, j: u32| (i % around) * tube + j % tube;
+    let triangles: Vec<[u32; 3]> = (0..around)
+        .flat_map(|i| (0..tube).map(move |j| (i, j)))
+        .flat_map(|(i, j)| {
+            let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            [[a, b, c], [a, c, d]]
+        })
+        .collect();
+    Mesh::from_world(&positions, triangles)
+}
+
+#[test]
+#[ignore = "a measurement, not a check"]
+fn cap_times() {
+    let torus = torus(1_000_000);
+    let solid = Solid::new(torus).expect("a torus is closed");
+    let style = CapStyle::default();
+    let times = (0..5).map(|step| {
+        let section = Section::plane(DVec3::new(0., 0., f64::from(step) * 0.3), DVec3::Y);
+        let started = Instant::now();
+        let layers = solid.cap(&section, DAffine3::IDENTITY, &style);
+        assert!(!layers.is_empty(), "the plane cuts the torus");
+        started.elapsed().as_secs_f32() * 1000.
+    });
+    println!(
+        "cap of {} triangles: {}",
+        solid.mesh().len(),
+        summary(times)
+    );
 }
 
 /// The fastest time is the one other work on the machine disturbed least.

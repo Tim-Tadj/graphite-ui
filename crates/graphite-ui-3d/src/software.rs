@@ -6,8 +6,8 @@ use crate::camera::Projector;
 use crate::lines::{CHUNK_SEGMENTS, ENDS_RUN, STARTS_RUN};
 use crate::plan::{Coloring, DrawItem, LineDraw};
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, FrameView, LINE_BIAS, PickBuffer, Picks, RenderRequest,
-    Renderer, Span, dash_on, dithered, elapsed_ms, item_cuts,
+    Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, PickBuffer, Picks,
+    RenderRequest, Renderer, Span, chosen, dash_on, dithered, elapsed_ms, item_cuts,
 };
 use crate::scene::{Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
@@ -555,6 +555,10 @@ struct Pass<'a> {
     alpha: u8,
     dome: Option<Dome>,
     splats: Vec<Splat>,
+    selected: &'a [u32],
+    tint: Bgr,
+    outline: Bgr,
+    reach: i32,
 }
 
 impl<'a> Pass<'a> {
@@ -636,10 +640,47 @@ impl<'a> Pass<'a> {
                 u8::MAX
             },
             splats: splats(),
+            selected: &list.selected,
+            tint: bgr(request.settings.highlight.tint),
+            outline: bgr(request.settings.highlight.outline),
+            reach: request.settings.highlight.reach(list.view.scale),
             dome: request
                 .settings
                 .eye_dome
                 .map(|settings| Dome::new(settings, list.view.scale, &view, list.lit_below)),
+        }
+    }
+}
+
+impl Pass<'_> {
+    /// A pixel's colour with the selection's tint or outline.
+    #[inline(always)]
+    fn highlighted(&self, picks: &PickBuffer, cell: usize, color: Bgr, alpha: u8) -> (Bgr, u8) {
+        if self.selected.is_empty() {
+            return (color, alpha);
+        }
+        let (width, height) = (picks.width() as i32, picks.height() as i32);
+        let (x, y) = ((cell as i32) % width, (cell as i32) / width);
+        let chosen = |x: i32, y: i32| {
+            (0..width).contains(&x)
+                && (0..height).contains(&y)
+                && picks
+                    .cell((x + y * width) as usize)
+                    .is_some_and(|(_, id)| chosen(self.selected, id))
+        };
+        if chosen(x, y) {
+            let mut mixed = color;
+            for (channel, tint) in mixed.iter_mut().zip(self.tint) {
+                *channel = Highlight::mix(*channel, tint);
+            }
+            return (mixed, alpha);
+        }
+        let near = (1..=self.reach)
+            .any(|d| chosen(x + d, y) || chosen(x - d, y) || chosen(x, y + d) || chosen(x, y - d));
+        if near {
+            (self.outline, u8::MAX)
+        } else {
+            (color, alpha)
         }
     }
 }
@@ -755,6 +796,7 @@ impl Job {
                         _ => color,
                     }
                 });
+                let (color, alpha) = pass.highlighted(picks, cell, color, alpha);
                 pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1204,7 +1246,7 @@ mod tests {
     use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::plan::{CostModel, DrawList, PlanView, Planner, rested};
     use crate::render::RenderSettings;
-    use crate::scene::{ColorBy, Layer, MeshStyle, PointStyle, Ramp, Scene};
+    use crate::scene::{ColorBy, Layer, LayerId, MeshStyle, PointStyle, Ramp, Scene};
     use crate::section::Section;
     use glam::DVec3;
     use graphite_ui_view::{Budgets, Capabilities, LodPolicy, PlanMode};
@@ -1255,6 +1297,44 @@ mod tests {
     fn uniform(name: &str, points: Vec<Vec3>, color: Rgb, size: f32) -> Layer {
         let color = ColorBy::Uniform(color);
         Layer::points(name, PointCloud::new(points), PointStyle { color, size })
+    }
+
+    #[test]
+    fn selected_elements_are_tinted_and_outlined() {
+        let green = [20, 180, 60];
+        let mut scene = Scene::new().with(uniform(
+            "row",
+            vec![Vec3::ZERO, Vec3::new(3., 3., 0.)],
+            green,
+            1.,
+        ));
+        let mut selection = crate::selection::SelectionSet::new();
+        selection.insert(LayerId(1), [0]);
+        scene.set_selection(selection);
+        let (frame, _) = render(scene, top_down(Projection::Orthographic, DVec3::ZERO), None);
+        let [tint, outline] = [Highlight::default().tint, Highlight::default().outline];
+        let mixed: Vec<u8> = (green.iter().zip(tint).rev())
+            .map(|(c, t)| Highlight::mix(*c, t))
+            .collect();
+        let c = SIZE / 2;
+        for (x, y, expected, case) in [
+            (c, c, [mixed[0], mixed[1], mixed[2], 255], "tinted"),
+            (
+                c + 2,
+                c,
+                [outline[2], outline[1], outline[0], 255],
+                "outlined",
+            ),
+            (
+                c,
+                c - 1,
+                [outline[2], outline[1], outline[0], 255],
+                "outlined",
+            ),
+            (c + 3, c, [30, 20, 10, 255], "clear"),
+        ] {
+            assert_eq!(pixel(&frame, x, y), expected, "{case} at {x}, {y}");
+        }
     }
 
     #[test]

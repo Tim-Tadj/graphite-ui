@@ -9,6 +9,7 @@ pans and the wheel still zooms.
 | Measure a distance, path, area, height or angle | `MeasureTool` with a `MeasureKind` |
 | Keep and show measurements | `ViewportEvent::Measured`, `set_measurements` |
 | Select by click, box or lasso | the `view.select` binding, `SelectTool` |
+| Move, tilt, resize or flip a section | `SectionTool`, see [sections](viewport-3d-lines.md#moving-sections) |
 | Read or set the selection | `selection`, `set_selection`, `SelectionChanged` |
 | Snap to points, ends, middles, edges and faces | on by default for tools; `snap_at` |
 | Your own interaction | a `Tool<Space3d>` on `tools_mut()` |
@@ -60,8 +61,12 @@ Regions are computed from the scene's geometry off the UI thread, so both
 renderers select the same set.
 
 A `SelectionSet` holds element indices per layer as ranges, and whole layers.
-The viewport draws it in the accent colour, reports `SelectionChanged`, and
-orbits about its middle when the pointer is over empty space.
+Both renderers tint its pixels with the accent colour and outline them
+(`RenderSettings::highlight`); the viewport reports `SelectionChanged` and
+orbits about its middle when the pointer is over empty space. Regions skip
+what sections cut away. `ViewportOptions::granularity` widens a hit to its
+polyline or layer (`SelectGranularity`), and `occlusion: Occlusion::VisibleOnly`
+keeps only what the frame on screen shows inside the region.
 `select_region` runs a region from code; the free function
 `select_region` does the same on any scene and camera.
 

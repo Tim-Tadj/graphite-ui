@@ -31,6 +31,8 @@ pub trait Tool<S: ViewSpace> {
     }
     fn activate(&mut self, _cx: &mut S::Cx) {}
     fn deactivate(&mut self, _cx: &mut S::Cx) {}
+    /// The camera or the view's size changed; for overlays sized on screen.
+    fn view_changed(&mut self, _cx: &mut S::Cx) {}
 }
 
 /// What one press of `view.cancel` undid.
@@ -97,6 +99,14 @@ impl<S: ViewSpace> ToolStack<S> {
     }
     pub fn always_on(&mut self) -> &mut Vec<Box<dyn Tool<S>>> {
         &mut self.always_on
+    }
+
+    /// Tells the active and always-on tools that the view moved.
+    pub fn view_changed(&mut self, cx: &mut S::Cx) {
+        self.active_mut().view_changed(cx);
+        for tool in &mut self.always_on {
+            tool.view_changed(cx);
+        }
     }
 
     /// Offers `event` to the tools in order; `Pass` means the bindings get it.

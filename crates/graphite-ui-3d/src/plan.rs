@@ -132,6 +132,17 @@ pub struct DrawItem {
     pub clipped: bool,
 }
 
+impl DrawItem {
+    /// The layer's index of the element in `slot` of this item.
+    pub fn element(&self, slot: usize) -> usize {
+        match &self.geometry {
+            Geometry::Points(cloud) => cloud.chunks()[self.chunk].index(slot),
+            Geometry::Lines(_) => self.chunk * CHUNK_SEGMENTS + slot,
+            Geometry::Mesh(_) => slot,
+        }
+    }
+}
+
 /// Elements and chunks of one kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KindStats {
@@ -210,6 +221,9 @@ pub struct DrawList {
     pub listing: Vec<NodeKey>,
     /// The scene's sections, for items marked `clipped`.
     pub cuts: Cuts,
+    /// Selected pick ids, one bit each, 32 to a word; empty when nothing
+    /// is selected.
+    pub selected: Arc<[u32]>,
 }
 
 /// A node of a streamed layer.
@@ -690,6 +704,7 @@ impl Planner {
             }
         }
         stats.share = share.min(1.);
+        let selected = selected_ids(scene, &items);
         DrawList {
             view: fitted(view, &drawn),
             items,
@@ -700,6 +715,7 @@ impl Planner {
             wanted,
             listing,
             cuts,
+            selected,
         }
     }
 
@@ -759,6 +775,7 @@ impl Planner {
             (Geometry::Mesh(mesh), content) => {
                 let style = match content {
                     Content::Mesh { style, .. } => style.clone(),
+                    Content::Solid { style, .. } => style.mesh.clone(),
                     _ => source.map(|s| s.mesh.clone()).unwrap_or_default(),
                 };
                 let range =
@@ -799,6 +816,36 @@ impl Planner {
         };
         (style, size)
     }
+}
+
+/// The bits of the pick ids `scene`'s selection holds among `items`; the
+/// elements of streamed nodes are selected only with their whole layer.
+fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
+    let selection = scene.selection();
+    let Some(last) = items.last().filter(|_| !selection.is_empty()) else {
+        return Arc::new([]);
+    };
+    let total = last.pick_base as usize + last.count;
+    let mut bits = vec![0_u32; total.div_ceil(32)];
+    for item in items {
+        let whole = selection.contains_layer(item.id);
+        let ranges = selection.elements(item.id).filter(|_| item.node.is_none());
+        if !whole && ranges.is_none() {
+            continue;
+        }
+        if let (false, Some(ranges), Geometry::Points(cloud)) = (whole, ranges, &item.geometry)
+            && !ranges.overlaps(cloud.chunks()[item.chunk].span())
+        {
+            continue;
+        }
+        for slot in 0..item.count {
+            if whole || ranges.is_some_and(|r| r.contains(item.element(slot))) {
+                let id = item.pick_base as usize + slot;
+                bits[id >> 5] |= 1 << (id & 31);
+            }
+        }
+    }
+    bits.into()
 }
 
 /// `view` with its near plane and depth range fitted to `drawn`.

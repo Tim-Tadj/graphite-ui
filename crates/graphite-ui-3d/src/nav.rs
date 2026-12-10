@@ -53,6 +53,8 @@ pub struct ToolContext {
     pub unit: &'static str,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) region: Option<RegionRequest>,
+    /// The caps drawn, for snapping to them.
+    pub(crate) caps: Arc<[Arc<crate::solid::Cap>]>,
 }
 
 /// A region a tool asked the viewport to select with.

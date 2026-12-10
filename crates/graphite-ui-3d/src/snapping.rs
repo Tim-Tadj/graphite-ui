@@ -143,6 +143,19 @@ impl SnapProvider<Space3d> for ElementSnap {
                     edge(at(a), at(b), out);
                 }
             }
+            (Element::Cap { section, triangle }, _) => {
+                let cap = (cx.caps.iter()).find(|c| c.source.slot() == (pick.layer, section));
+                if let Some(corners) = cap.and_then(|c| c.fill()?.triangle(triangle)) {
+                    let [a, b, c] = corners.map(at);
+                    for (from, to) in [(a, b), (b, c), (c, a)] {
+                        edge(from, to, out);
+                    }
+                    out.iter_mut()
+                        .filter(|(_, kind, _)| *kind == SnapKind::ENDPOINT)
+                        .for_each(|(_, kind, _)| *kind = SnapKind::VERTEX);
+                    out.push((hit, ON_FACE, 0));
+                }
+            }
             (Element::Triangle(index), Some(Geometry::Mesh(mesh))) => {
                 if let Some(corners) = mesh.triangle(index) {
                     let [a, b, c] = corners.map(at);

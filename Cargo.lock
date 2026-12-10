@@ -3021,6 +3021,7 @@ dependencies = [
  "graphite-ui-view",
  "image",
  "log",
+ "lyon_tessellation",
  "pollster 0.4.0",
  "serde",
  "serde_json",

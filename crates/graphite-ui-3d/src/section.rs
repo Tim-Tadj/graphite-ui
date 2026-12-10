@@ -51,6 +51,24 @@ impl Section {
         }
     }
 
+    /// The planes its cut faces lie on, each positive on the side the cut
+    /// keeps, where a cap is lifted to.
+    pub(crate) fn cap_planes(&self) -> Vec<DVec4> {
+        let flip = matches!(
+            self,
+            Self::Box {
+                keep: Keep::Outside,
+                ..
+            }
+        );
+        let planes = self.planes();
+        if flip {
+            planes.into_iter().map(|plane| -plane).collect()
+        } else {
+            planes
+        }
+    }
+
     /// Its planes as `normal, -normal·point`, each positive on the side it
     /// keeps; a box's face inwards.
     fn planes(&self) -> Vec<DVec4> {
@@ -119,6 +137,20 @@ impl Cuts {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Whether the cuts keep the eye-relative point `at`.
+    pub(crate) fn keeps(&self, at: DVec3) -> bool {
+        let mut inside_box = self.outside != 0;
+        for (index, plane) in self.planes[..self.count].iter().enumerate() {
+            let on = plane.truncate().dot(at) + plane.w >= 0.;
+            if self.outside >> index & 1 == 1 {
+                inside_box &= on;
+            } else if !on {
+                return false;
+            }
+        }
+        !inside_box
     }
 
     /// Whether a box of eye-relative `corners` is removed whole, and
