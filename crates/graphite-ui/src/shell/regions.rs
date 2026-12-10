@@ -2,7 +2,7 @@
 use gpui_kit::{App, FocusHandle, SharedString, Window};
 use std::rc::Rc;
 
-type Focus = Rc<dyn Fn(&App) -> Option<FocusHandle>>;
+type Focus = Rc<dyn Fn(&Window, &App) -> Option<FocusHandle>>;
 
 /// Order of the regions the shell adds itself; give an application region a
 /// smaller one to come before them (a title bar, a ribbon) or a larger one to
@@ -26,7 +26,7 @@ impl Region {
     pub fn new(
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
-        focus: impl Fn(&App) -> Option<FocusHandle> + 'static,
+        focus: impl Fn(&Window, &App) -> Option<FocusHandle> + 'static,
     ) -> Self {
         Self {
             id: id.into(),
@@ -65,7 +65,10 @@ pub(super) fn step(current: Option<usize>, count: usize, forward: bool) -> Optio
 
 /// Moves focus to the next region that is shown; `false` when there is none.
 pub(super) fn cycle(regions: &[Region], forward: bool, window: &mut Window, cx: &mut App) -> bool {
-    let shown: Vec<FocusHandle> = regions.iter().filter_map(|r| (r.focus)(cx)).collect();
+    let shown: Vec<FocusHandle> = regions
+        .iter()
+        .filter_map(|r| (r.focus)(window, cx))
+        .collect();
     let current = shown.iter().position(|h| h.contains_focused(window, cx));
     match step(current, shown.len(), forward) {
         Some(at) => {

@@ -14,7 +14,7 @@ use gpui_kit::base::dock::{
 use gpui_kit::component::dock::{DockSkin, DockToggleEvent};
 use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
-    Render, Result, SharedString, Styled, Subscription, Window, div,
+    Render, Result, SharedString, Styled, Subscription, WeakEntity, Window, div,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,9 +24,14 @@ pub use panel::ShellPanel;
 pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
 
-/// Sent when the layout changed, so the application can save its state.
 pub enum ShellEvent {
+    /// The layout changed, so the application can save its state.
     Changed,
+    /// The user asked to close a document with unsaved changes (its tab's
+    /// close button, `window.close_document`). It is still open: save or
+    /// discard, then call [`Shell::close_document_now`], or do nothing to
+    /// keep it.
+    CloseRequested(Entity<ShellPanel>),
 }
 
 pub struct Shell {
@@ -40,10 +45,12 @@ impl EventEmitter<ShellEvent> for Shell {}
 impl Shell {
     pub fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         panel::register(cx);
+        let shell = cx.weak_entity();
         let area = cx.new(|cx| {
             let renderer = Rc::new(tabs::Skin {
                 inner: DockSkin::new(cx),
                 area: cx.weak_entity(),
+                shell,
             });
             DockArea::new(id, Some(1), window, cx).with_renderer(renderer)
         });
@@ -73,8 +80,9 @@ impl Shell {
         ] {
             let area = shell.area.clone();
             shell.add_region(
-                Region::new(id, label.get(), move |cx| {
-                    shown(area.read(cx), placement, None, cx)?.focus(cx)
+                Region::new(id, label.get(), move |window, cx| {
+                    let panel = shown(area.read(cx), placement, Some(window), cx)?;
+                    Some(panel.focus_handle(cx))
                 })
                 .at(order),
             );
@@ -82,9 +90,23 @@ impl Shell {
         shell
     }
 
-    /// Fills a panel area with `panels`, as tabs of one group. `size` is the
-    /// width of a left or right panel and the height of a bottom one.
-    pub fn set_panels(
+    /// Fills the document area with `panels`, as tabs of one group.
+    pub fn set_documents(
+        &mut self,
+        panels: impl IntoIterator<Item = Entity<ShellPanel>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let layout = tabs_of(panels);
+        self.area.update(cx, |area, cx| {
+            area.set_dock(DockPlacement::Center, layout, window, cx)
+        });
+    }
+
+    /// Fills the left, right or bottom dock with `panels`, as tabs of one
+    /// group, and opens it. `size` is the width of a left or right dock and
+    /// the height of a bottom one. `Center` is [`Self::set_documents`].
+    pub fn set_dock(
         &mut self,
         placement: DockPlacement,
         panels: impl IntoIterator<Item = Entity<ShellPanel>>,
@@ -92,16 +114,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let layout = panels
-            .into_iter()
-            .fold(DockLayout::tabs(), |layout, panel| layout.panel(panel));
+        if placement == DockPlacement::Center {
+            return self.set_documents(panels, window, cx);
+        }
+        let layout = tabs_of(panels);
         self.area.update(cx, |area, cx| {
             area.set_dock(placement, layout, window, cx);
-            if placement != DockPlacement::Center {
-                area.set_dock_size(placement, size, window, cx);
-                if !area.is_dock_open(placement) {
-                    area.toggle_dock(placement, window, cx);
-                }
+            area.set_dock_size(placement, size, window, cx);
+            if !area.is_dock_open(placement) {
+                area.toggle_dock(placement, window, cx);
             }
         });
     }
@@ -120,16 +141,41 @@ impl Shell {
         });
     }
 
-    /// Closes the document that has focus, or else the first one open;
-    /// `false` when there is none or it cannot be closed.
+    /// Closes the document that has focus, or else the first one open; one
+    /// with unsaved changes is only asked about with
+    /// [`ShellEvent::CloseRequested`]. `false` when there is none or it
+    /// cannot be closed.
     pub fn close_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(document) = self.document(window, cx) else {
             return false;
         };
-        self.area.update(cx, |area, cx| {
-            area.remove_panel(document, window, cx);
-        });
+        self.request_close(document, window, cx);
         true
+    }
+
+    /// Closes `document` whether or not it has unsaved changes.
+    pub fn close_document_now(
+        &mut self,
+        document: &Entity<ShellPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.area.update(cx, |area, cx| {
+            area.remove_panel(document.clone(), window, cx);
+        });
+    }
+
+    fn request_close(
+        &mut self,
+        document: Entity<ShellPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if document.read(cx).is_dirty() {
+            cx.emit(ShellEvent::CloseRequested(document));
+        } else {
+            self.close_document_now(&document, window, cx);
+        }
     }
 
     fn document(&self, window: &Window, cx: &App) -> Option<Entity<ShellPanel>> {
@@ -166,7 +212,7 @@ impl Shell {
     /// The region holding focus, if any.
     pub fn focused_region(&self, window: &Window, cx: &App) -> Option<&Region> {
         self.regions.iter().find(|region| {
-            (region.focus)(cx).is_some_and(|focus| focus.contains_focused(window, cx))
+            (region.focus)(window, cx).is_some_and(|focus| focus.contains_focused(window, cx))
         })
     }
 
@@ -212,8 +258,22 @@ impl Shell {
         this: &Entity<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl Fn(&mut Window, &mut App) + 'static {
-        let this = this.clone();
-        move |window, cx| this.update(cx, |shell, cx| act(shell, window, cx))
+        let this = this.downgrade();
+        move |window, cx| {
+            this.update(cx, |shell, cx| act(shell, window, cx)).ok();
+        }
+    }
+
+    /// Asks the shell, if it is still there.
+    fn ask(
+        this: &Entity<Self>,
+        f: impl Fn(&Self, &Window, &App) -> bool + 'static,
+    ) -> impl Fn(&Window, &App) -> bool + 'static {
+        let this: WeakEntity<Self> = this.downgrade();
+        move |window, cx| {
+            this.upgrade()
+                .is_some_and(|shell| f(shell.read(cx), window, cx))
+        }
     }
 
     /// `view.next_region`, `view.previous_region`, `window.close_document` and
@@ -232,11 +292,10 @@ impl Shell {
                     s.previous_region(w, cx);
                 })),
         ];
-        let doc = this.clone();
         commands.push(
             Command::new("window.close_document", Text::CloseDocument.get())
                 .shortcut("ctrl-w")
-                .enabled_when(move |window, cx| doc.read(cx).document(window, cx).is_some())
+                .enabled_when(Self::ask(this, |s, w, cx| s.document(w, cx).is_some()))
                 .on_run(Self::run_on(this, |s, w, cx| {
                     s.close_document(w, cx);
                 })),
@@ -259,10 +318,9 @@ impl Shell {
             ),
         ];
         for (placement, id, label) in toggles {
-            let state = this.clone();
             commands.push(
                 Command::new(id, label.get())
-                    .checked_when(move |_, cx| state.read(cx).is_open(placement, cx))
+                    .checked_when(Self::ask(this, move |s, _, cx| s.is_open(placement, cx)))
                     .on_run(Self::run_on(this, move |s, w, cx| {
                         s.toggle_panels(placement, w, cx)
                     })),
@@ -285,7 +343,7 @@ fn shown(
     placement: DockPlacement,
     window: Option<&Window>,
     cx: &App,
-) -> Option<Shown> {
+) -> Option<Arc<dyn PanelView>> {
     if placement != DockPlacement::Center && !area.is_dock_open(placement) {
         return None;
     }
@@ -300,19 +358,13 @@ fn shown(
             .iter()
             .find(|panel| panel.focus_handle(cx).contains_focused(window, cx))
     });
-    focused.or(panels.first()).cloned().map(Shown)
+    focused.or(panels.first()).cloned()
 }
 
-struct Shown(Arc<dyn PanelView>);
-
-impl Shown {
-    fn focus(&self, cx: &App) -> Option<gpui_kit::FocusHandle> {
-        Some(self.0.focus_handle(cx))
-    }
-
-    fn view(&self) -> AnyView {
-        self.0.view()
-    }
+fn tabs_of(panels: impl IntoIterator<Item = Entity<ShellPanel>>) -> DockLayout {
+    panels
+        .into_iter()
+        .fold(DockLayout::tabs(), |layout, panel| layout.panel(panel))
 }
 
 fn collect(tree: &PaneTree, out: &mut Vec<(Vec<PanelId>, usize)>) {
@@ -323,4 +375,100 @@ fn collect(tree: &PaneTree, out: &mut Vec<(Vec<PanelId>, usize)>) {
         }
     }
     walk(tree.root(), out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{self, TestWindow};
+    use gpui_kit::{Focusable, TestAppContext};
+    use std::cell::RefCell;
+
+    struct Host {
+        shell: Entity<Shell>,
+        docs: Vec<Entity<ShellPanel>>,
+        asked: Rc<RefCell<Vec<SharedString>>>,
+        _asks: Subscription,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.shell.clone())
+        }
+    }
+
+    /// Documents in two groups side by side; the second one is unsaved.
+    fn host(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("test-shell", window, cx));
+        let docs: Vec<_> = ["a", "b", "c"]
+            .map(|key| ShellPanel::new(key, key.to_uppercase(), cx.new(|_| Blank), cx))
+            .into();
+        docs[1].update(cx, |doc, cx| doc.set_dirty(true, cx));
+        let layout = DockLayout::h_split()
+            .child(DockLayout::tabs().panel(docs[0].clone()), None)
+            .child(tabs_of([docs[1].clone(), docs[2].clone()]), None);
+        shell.update(cx, |shell, cx| {
+            shell.area.update(cx, |area, cx| {
+                area.set_dock(DockPlacement::Center, layout, window, cx)
+            })
+        });
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let asks = cx.subscribe(&shell, move |_, _, event: &ShellEvent, cx| {
+            if let ShellEvent::CloseRequested(doc) = event {
+                log.borrow_mut().push(doc.read(cx).title().clone());
+            }
+        });
+        Host {
+            shell,
+            docs,
+            asked,
+            _asks: asks,
+        }
+    }
+
+    struct Blank;
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_later_group_is_a_region_and_unsaved_documents_ask_before_closing(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, host);
+        let (shell, docs, asked) = window
+            .update_view(|host, _, _| (host.shell.clone(), host.docs.clone(), host.asked.clone()));
+        let open = |window: &mut TestWindow<Host>| {
+            window.update(|_, cx| {
+                let json = serde_json::to_string(&shell.read(cx).dump(cx)).unwrap();
+                ["\"a\"", "\"b\"", "\"c\""].map(|key| json.contains(key))
+            })
+        };
+        // (focused document, closed through, asked about, open afterwards)
+        for (focus, now, ask, after) in [
+            (1, false, Some("B"), [true, true, true]),
+            (1, true, None, [true, false, true]),
+            (2, false, None, [true, false, false]),
+        ] {
+            window.update(|window, cx| docs[focus].read(cx).focus_handle(cx).focus(window, cx));
+            window.settle();
+            let region = window.update(|window, cx| {
+                let region = shell.read(cx).focused_region(window, cx);
+                region.map(|region| region.id().to_string())
+            });
+            assert_eq!(region.as_deref(), Some("documents"), "focus in {focus}");
+            asked.borrow_mut().clear();
+            window.update(|window, cx| {
+                shell.update(cx, |shell, cx| match now {
+                    true => shell.close_document_now(&docs[focus], window, cx),
+                    false => assert!(shell.close_document(window, cx)),
+                })
+            });
+            window.settle();
+            let got: Vec<_> = asked.borrow().iter().map(|t| t.to_string()).collect();
+            assert_eq!(got, ask.map(String::from).into_iter().collect::<Vec<_>>());
+            assert_eq!(open(&mut window), after, "closing {focus}");
+        }
+    }
 }

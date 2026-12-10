@@ -43,8 +43,8 @@ the earliest. `conflicts()` lists triggers bound twice, for a settings page.
 ```rust
 let mut preset = presets::cad();
 preset.bindings.unbind(&Trigger::drag(Button::Middle).with(Modifiers::SHIFT));
-preset.bindings.bind(Binding { trigger: Trigger::drag(Button::Right),
-    action: actions::ORBIT.into(), params: ActionParams::default().speed(0.5) });
+preset.bindings.bind(Binding::new(Trigger::drag(Button::Right),
+    actions::ORBIT, ActionParams::default().speed(0.5)));
 Commands::register(view_commands(&preset), cx).detach();
 ```
 

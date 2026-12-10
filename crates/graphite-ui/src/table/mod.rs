@@ -449,7 +449,7 @@ mod tests {
         let expected = "A-WALL-0\tThawed\t0.25\tRed\tfalse\nA-WALL-2\tThawed\t0.25\tRed\tfalse";
         for copy in [
             |cx: &mut VisualTestContext| cx.simulate_keystrokes("ctrl-c"),
-            |cx: &mut VisualTestContext| cx.dispatch_action(RunCommand { id: COPY.into() }),
+            |cx: &mut VisualTestContext| cx.dispatch_action(RunCommand::new(COPY)),
         ] {
             cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
             copy(cx);

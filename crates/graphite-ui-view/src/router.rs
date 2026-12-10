@@ -165,6 +165,7 @@ pub enum Phase {
 
 /// What a binding asks a controller or the view to do.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Action {
     pub id: ActionId,
     pub phase: Phase,
@@ -179,6 +180,42 @@ pub struct Action {
     pub params: ActionParams,
 }
 
+impl Action {
+    /// An action at `position` with no delta, amount, modifiers or device.
+    pub fn new(id: impl Into<ActionId>, phase: Phase, position: DVec2) -> Self {
+        Self {
+            id: id.into(),
+            phase,
+            delta: DVec2::ZERO,
+            amount: 0.,
+            position,
+            modifiers: Modifiers::NONE,
+            device: None,
+            params: ActionParams::default(),
+        }
+    }
+    pub fn delta(mut self, delta: DVec2) -> Self {
+        self.delta = delta;
+        self
+    }
+    pub fn amount(mut self, amount: f64) -> Self {
+        self.amount = amount;
+        self
+    }
+    pub fn modifiers(mut self, modifiers: Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
+    }
+    pub fn device(mut self, device: Option<DeviceClass>) -> Self {
+        self.device = device;
+        self
+    }
+    pub fn params(mut self, params: ActionParams) -> Self {
+        self.params = params;
+        self
+    }
+}
+
 /// How raw input becomes actions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -191,6 +228,21 @@ pub struct InputOptions {
     pub line_pixels: f64,
     /// A press that moves less than this is a click.
     pub drag_threshold: f64,
+}
+
+impl InputOptions {
+    pub fn notch_pixels(mut self, pixels: f64) -> Self {
+        self.notch_pixels = pixels;
+        self
+    }
+    pub fn line_pixels(mut self, pixels: f64) -> Self {
+        self.line_pixels = pixels;
+        self
+    }
+    pub fn drag_threshold(mut self, pixels: f64) -> Self {
+        self.drag_threshold = pixels;
+        self
+    }
 }
 
 impl Default for InputOptions {
@@ -209,6 +261,8 @@ struct Press {
     start: DVec2,
     last: DVec2,
     clicks: usize,
+    /// Past the threshold: a release is no longer a click.
+    moved: bool,
     /// The drag binding, once the press has moved past the threshold.
     dragging: Option<(ActionId, ActionParams)>,
 }
@@ -243,10 +297,9 @@ impl InputRouter {
         classifier: &dyn DeviceClassifier,
         options: &InputOptions,
     ) -> Vec<Action> {
-        let held = self.held.clone();
         let find = |kind: TriggerKind, modifiers| {
             bindings
-                .find(&kind, modifiers, &held)
+                .find(&kind, modifiers, &self.held)
                 .map(|b| (b.action.clone(), b.params))
         };
         let action = |(id, params): (ActionId, ActionParams), phase, delta: DVec2, amount: f64| {
@@ -308,6 +361,7 @@ impl InputRouter {
                     start: *position,
                     last: *position,
                     clicks: *clicks,
+                    moved: false,
                     dragging: None,
                 });
                 out
@@ -317,11 +371,10 @@ impl InputRouter {
                     return Vec::new();
                 };
                 let modifiers = press.modifiers;
+                press.moved |= press.start.distance(*position) >= options.drag_threshold;
                 let (binding, phase, delta) = match press.dragging.clone() {
                     Some(b) => (b, Phase::Update, *position - press.last),
-                    None if press.start.distance(*position) < options.drag_threshold => {
-                        return Vec::new();
-                    }
+                    None if !press.moved => return Vec::new(),
                     None => match find(TriggerKind::Drag(press.button), modifiers) {
                         Some(b) => {
                             press.dragging = Some(b.clone());
@@ -343,6 +396,7 @@ impl InputRouter {
                 };
                 let found = match press.dragging {
                     Some(b) => Some((b, Phase::End, 0.)),
+                    None if press.moved => None,
                     None => (press.clicks >= 2)
                         .then(|| find(TriggerKind::DoubleClick(press.button), press.modifiers))
                         .flatten()
@@ -632,6 +686,15 @@ mod tests {
                 "motion axes go through their params",
                 vec![motion],
                 vec![("view.pan", Phase::Update, 0., -0.5)],
+            ),
+            (
+                "a press moved past the threshold with no drag bound is not a click",
+                vec![
+                    down(Button::Left, 0., 1),
+                    moved(200.),
+                    up(Button::Left, 200.),
+                ],
+                vec![],
             ),
             (
                 "an unbound button does nothing",

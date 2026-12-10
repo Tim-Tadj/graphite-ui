@@ -4,7 +4,7 @@ use super::{GalleryPage, command_items, sample, sample_group};
 use crate::theme::{self, palette};
 use crate::{
     self as ui, AppState, Button, Commands, DockPlacement, Glyph, KeyValue, Menu, MenuBar, Region,
-    Shell, ShellPanel, StatusBar, TextExt, Tone, text,
+    Shell, ShellEvent, ShellPanel, StatusBar, TextExt, Tone, text,
 };
 use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render,
@@ -30,6 +30,7 @@ pub struct Docks {
     shell: Entity<Shell>,
     menu_bar: Entity<MenuBar>,
     _commands: Subscription,
+    _close: Subscription,
 }
 
 /// A document's view: the drawing itself, here only its name.
@@ -141,7 +142,7 @@ impl Docks {
         let bar = menu_bar.clone();
         shell.update(cx, |shell, cx| {
             shell.add_region(
-                Region::new("menu", "Menu bar", move |cx| {
+                Region::new("menu", "Menu bar", move |_, cx| {
                     Some(bar.read(cx).focus_handle(cx))
                 })
                 .at(0),
@@ -157,18 +158,48 @@ impl Docks {
             let left = [pinned("drawings", "Drawings", cx)];
             let right = [pinned("properties", "Properties", cx)];
             let bottom = [pinned("output", "Output", cx)];
-            shell.set_panels(DockPlacement::Left, left, px(190.), window, cx);
-            shell.set_panels(DockPlacement::Right, right, px(200.), window, cx);
-            shell.set_panels(DockPlacement::Bottom, bottom, px(110.), window, cx);
-            shell.set_panels(DockPlacement::Center, documents, px(0.), window, cx);
+            shell.set_dock(DockPlacement::Left, left, px(190.), window, cx);
+            shell.set_dock(DockPlacement::Right, right, px(200.), window, cx);
+            shell.set_dock(DockPlacement::Bottom, bottom, px(110.), window, cx);
+            shell.set_documents(documents, window, cx);
         });
         let commands = Commands::register_in(window, Shell::commands(&shell), cx);
+        let close = cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
+            if let ShellEvent::CloseRequested(document) = event {
+                ask_to_discard(shell, document, window, cx);
+            }
+        });
         Self {
             shell,
             menu_bar,
             _commands: commands,
+            _close: close,
         }
     }
+}
+
+/// A document with unsaved changes closes only once the user agrees.
+fn ask_to_discard(
+    shell: &Entity<Shell>,
+    document: &Entity<ShellPanel>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = document.read(cx).title().clone();
+    let (shell, document) = (shell.downgrade(), document.clone());
+    ui::confirm("Discard changes?", format!("{title} has unsaved changes."))
+        .tone(Tone::Danger)
+        .confirm_label("Discard")
+        .on_result(move |result, window, cx| {
+            if result.confirmed {
+                shell
+                    .update(cx, |shell, cx| {
+                        shell.close_document_now(&document, window, cx)
+                    })
+                    .ok();
+            }
+        })
+        .open(window, cx);
 }
 
 /// Saves the state, reads it back through JSON and rebuilds the layout from it.
@@ -261,7 +292,7 @@ impl GalleryPage {
                     )))
                     .child(div().flex_1().child(sample(
                         "Documents",
-                        sample_group("Tabs close, reorder by dragging and list in the overflow menu; a dot marks unsaved changes")
+                        sample_group("Tabs close, reorder by dragging and list in the overflow menu; a dot marks unsaved changes, and closing one asks first")
                             .child(text::hint("Press Ctrl+W to close the shown document.")),
                     ))),
             )

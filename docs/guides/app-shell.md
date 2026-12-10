@@ -36,17 +36,30 @@ close button, `ShellPanel::new` ones are documents.
 let shell = cx.new(|cx| Shell::new("main", window, cx));
 shell.update(cx, |shell, cx| {
     let files = ShellPanel::pinned("files", "Files", cx.new(|_| FileList), cx);
-    shell.set_panels(DockPlacement::Left, [files], px(220.), window, cx);
+    shell.set_dock(DockPlacement::Left, [files], px(220.), window, cx);
     let plan = ShellPanel::new("doc:plan", "Ground floor", cx.new(|_| Plan), cx);
     shell.open_document(plan, window, cx);
 });
 ```
 
-Fill the other areas the same way with `DockPlacement::Right`, `Bottom` or
-`Center` (the documents). Put the entity below the ribbon in the page, in a
-`flex_1` box. An unsaved document shows a dot in place of its close button:
-`panel.update(cx, |panel, cx| panel.set_dirty(true, cx))`. The tab bar scrolls
-when it overflows and lists every tab in a menu at its end.
+Fill the other docks the same way with `DockPlacement::Right` or `Bottom`,
+and the document area with `set_documents`. Put the entity below the ribbon in
+the page, in a `flex_1` box. An unsaved document shows a dot in place of its
+close button: `panel.update(cx, |panel, cx| panel.set_dirty(true, cx))`. The
+tab bar scrolls when it overflows and lists every tab in a menu at its end.
+
+Closing an unsaved document (its tab's close button or Ctrl+W) only sends
+`ShellEvent::CloseRequested`. Save or discard, then close it; to keep it open,
+do nothing:
+
+```rust
+cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
+    if let ShellEvent::CloseRequested(doc) = event {
+        // after the user agrees:
+        shell.update(cx, |shell, cx| shell.close_document_now(doc, window, cx));
+    }
+}).detach();
+```
 
 ## 2. Register the commands
 
@@ -84,7 +97,8 @@ shell.update(cx, |shell, cx| shell.restore(&state, |key, _, cx| view_for(key, cx
 ```
 
 A display that is gone, or a window that would open off screen, opens centred
-on the primary display at the saved size, never larger than the display.
+on the primary display at the saved size, never larger than the display. State
+saved by another version is an error; start from `AppState::default()` then.
 
 ## 4. Focus regions
 
@@ -96,7 +110,7 @@ status bar, with an order; smaller comes first.
 ```rust
 shell.update(cx, |shell, _| {
     let bar = menu_bar.clone();
-    shell.add_region(Region::new("menu", "Menu bar", move |cx| Some(bar.read(cx).focus_handle(cx))).at(0));
+    shell.add_region(Region::new("menu", "Menu bar", move |_, cx| Some(bar.read(cx).focus_handle(cx))).at(0));
 });
 ```
 

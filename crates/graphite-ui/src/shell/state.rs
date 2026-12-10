@@ -101,8 +101,18 @@ impl AppState {
         serde_json::to_string_pretty(self)
     }
 
+    /// Reads saved state. State saved by another version, whose layout this
+    /// one could misread, is an error that says so; start from
+    /// [`AppState::default`] then.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        let state: Self = serde_json::from_str(json)?;
+        if state.version != VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "state version {} is not {VERSION}; using the defaults",
+                state.version
+            )));
+        }
+        Ok(state)
     }
 }
 
@@ -223,6 +233,19 @@ mod tests {
         };
         let back = AppState::from_json(&state.to_json().unwrap()).unwrap();
         assert_eq!(back, state);
+        for (version, read) in [(VERSION, true), (VERSION + 1, false), (0, false)] {
+            let json = AppState {
+                version,
+                ..AppState::default()
+            }
+            .to_json()
+            .unwrap();
+            assert_eq!(
+                AppState::from_json(&json).is_ok(),
+                read,
+                "version {version}"
+            );
+        }
     }
 
     #[test]

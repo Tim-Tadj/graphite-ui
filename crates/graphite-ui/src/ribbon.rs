@@ -79,42 +79,39 @@ impl RibbonGroup {
         self
     }
     /// A large icon over the label, for the group's main command.
-    pub fn large(mut self, command: &str) -> Self {
-        self.items
-            .push(Item::Large(command.to_string().into(), None));
+    pub fn large(mut self, command: impl Into<SharedString>) -> Self {
+        self.items.push(Item::Large(command.into(), None));
         self
     }
     /// A large button that opens a menu instead of running its command.
     pub fn large_menu(
         mut self,
-        command: &str,
+        command: impl Into<SharedString>,
         build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
     ) -> Self {
         let build: Build = Rc::new(build);
-        self.items
-            .push(Item::Large(command.to_string().into(), Some(build)));
+        self.items.push(Item::Large(command.into(), Some(build)));
         self
     }
     /// An icon and label; small items stack three high. A command with a
     /// checked state shows as a toggle.
-    pub fn small(mut self, command: &str) -> Self {
-        self.items.push(Item::Small(command.to_string().into()));
+    pub fn small(mut self, command: impl Into<SharedString>) -> Self {
+        self.items.push(Item::Small(command.into()));
         self
     }
     /// A small button that runs its command, joined to a chevron that opens
     /// the alternatives.
     pub fn split(
         mut self,
-        command: &str,
+        command: impl Into<SharedString>,
         build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
     ) -> Self {
-        self.items
-            .push(Item::Split(command.to_string().into(), Rc::new(build)));
+        self.items.push(Item::Split(command.into(), Rc::new(build)));
         self
     }
     /// A row of icon-only toggles or actions in one small slot.
-    pub fn icons<'a>(mut self, commands: impl IntoIterator<Item = &'a str>) -> Self {
-        let ids = commands.into_iter().map(|id| id.to_string().into());
+    pub fn icons<S: Into<SharedString>>(mut self, commands: impl IntoIterator<Item = S>) -> Self {
+        let ids = commands.into_iter().map(Into::into);
         self.items.push(Item::Icons(ids.collect()));
         self
     }
@@ -256,16 +253,21 @@ impl Ribbon {
         cx.notify();
     }
     /// Selects tab `id`; while collapsed, shows its groups over the page.
+    /// An id that is not a shown tab is ignored.
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.active = id.to_string().into();
+        let Some(tab) = self.visible().find(|tab| tab.id == id) else {
+            return;
+        };
+        self.active = tab.id.clone();
         self.peeking = self.collapsed;
         cx.notify();
     }
 
     fn close_peek(&mut self, cx: &mut Context<Self>) -> bool {
-        let was = self.peeking;
-        self.peeking = false;
-        cx.notify();
+        let was = std::mem::take(&mut self.peeking);
+        if was {
+            cx.notify();
+        }
         was
     }
 
@@ -364,17 +366,17 @@ impl Ribbon {
         let count = groups.len();
         text::row()
             .items_stretch()
-            .gap(px(0.))
+            .gap_0()
             .px(px(theme::metrics().s4))
             .py(px(theme::metrics().s4))
             .bg(p.surface)
             .children(groups.into_iter().enumerate().flat_map(|(index, group)| {
+                // Full height between groups, not the icon-high default.
                 let divider = (index + 1 < count).then(|| {
-                    div()
-                        .flex_none()
-                        .w(px(1.))
+                    text::v_divider()
+                        .h_auto()
+                        .mx_0()
                         .my(px(theme::metrics().s2))
-                        .bg(p.border)
                         .into_any_element()
                 });
                 [
@@ -397,9 +399,8 @@ impl gpui_kit::Focusable for Ribbon {
 impl Render for Ribbon {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let tabs: Vec<RibbonTab> = self.visible().cloned().collect();
         let focused = self.tabs_focus.is_focused(window);
-        let count = tabs.len();
+        let count = self.visible().count();
         let tab_list = BaseTabs::new("ribbon-tabs")
             .key_context(TABS)
             .track_focus(&self.tabs_focus.clone().tab_stop(true))
@@ -410,9 +411,10 @@ impl Render for Ribbon {
             .on_action(cx.listener(|ribbon, _: &SelectLeft, _, cx| ribbon.step(false, cx)))
             .on_action(cx.listener(|ribbon, _: &SelectRight, _, cx| ribbon.step(true, cx)))
             .children(
-                tabs.iter()
+                self.visible()
                     .enumerate()
-                    .map(|(at, tab)| self.tab_button(tab, (at, count), focused, cx)),
+                    .map(|(at, tab)| self.tab_button(tab, (at, count), focused, cx))
+                    .collect::<Vec<_>>(),
             );
         let (glyph, label) = if self.collapsed {
             (Glyph::ChevronDown, Text::PinRibbon.get())
@@ -607,13 +609,13 @@ fn render_item(
             )
             .disabled(action.disabled);
             text::row()
-                .gap(px(0.))
+                .gap_0()
                 .child(action)
                 .child(dropdown(id("more"), chevron, false, Some(build.clone())))
                 .into_any_element()
         }
         Item::Icons(commands) => text::row()
-            .gap(px(0.))
+            .gap_0()
             .children(
                 commands
                     .iter()
@@ -671,6 +673,8 @@ mod tests {
                 false,
                 false,
             ),
+            (&[Select("table")][..], "home", false, false),
+            (&[Select("missing")][..], "home", false, false),
             (&[Collapse(true), Click("view", 1)][..], "view", true, true),
             (
                 &[Collapse(true), Click("view", 1), Click("view", 1)][..],

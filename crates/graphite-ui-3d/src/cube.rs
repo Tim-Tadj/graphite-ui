@@ -270,16 +270,7 @@ fn listen(
 
 /// An orbit about the middle of the frame, as a drag on the cube.
 fn orbit(size: DVec2, delta: DVec2, phase: Phase) -> Action {
-    Action {
-        id: actions::ORBIT.into(),
-        phase,
-        delta,
-        amount: 0.,
-        position: size / 2. + delta,
-        modifiers: Default::default(),
-        device: None,
-        params: Default::default(),
-    }
+    Action::new(actions::ORBIT, phase, size / 2. + delta).delta(delta)
 }
 
 #[cfg(test)]

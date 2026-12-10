@@ -839,16 +839,7 @@ impl CanvasView {
             | actions::PAN_RIGHT
             | actions::PAN_UP
             | actions::PAN_DOWN => {
-                let action = Action {
-                    id: id.to_owned().into(),
-                    phase: Phase::Once,
-                    delta: DVec2::ZERO,
-                    amount: 0.,
-                    position: size / 2.,
-                    modifiers: Default::default(),
-                    device: None,
-                    params: Default::default(),
-                };
+                let action = Action::new(id.to_owned(), Phase::Once, size / 2.);
                 let before = self.state.view;
                 self.navigate(&action, cx);
                 let after = self.state.view;

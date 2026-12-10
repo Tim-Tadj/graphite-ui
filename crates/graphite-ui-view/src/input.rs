@@ -201,6 +201,7 @@ impl TriggerKind {
 /// optionally a key that must be held, as for Space-drag.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Trigger {
     pub kind: TriggerKind,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -328,6 +329,7 @@ impl ActionParams {
 
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Binding {
     pub trigger: Trigger,
     pub action: ActionId,
@@ -335,8 +337,19 @@ pub struct Binding {
     pub params: ActionParams,
 }
 
+impl Binding {
+    pub fn new(trigger: Trigger, action: impl Into<ActionId>, params: ActionParams) -> Self {
+        Self {
+            trigger,
+            action: action.into(),
+            params,
+        }
+    }
+}
+
 /// Two or more actions on one trigger; the first bound wins.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Conflict {
     pub trigger: Trigger,
     pub actions: Vec<ActionId>,
@@ -363,11 +376,7 @@ impl InputBindings {
         action: impl Into<ActionId>,
         params: ActionParams,
     ) -> Self {
-        self.bind(Binding {
-            trigger,
-            action: action.into(),
-            params,
-        });
+        self.bind(Binding::new(trigger, action, params));
         self
     }
     /// Appends `binding`; the earlier ones keep their precedence.

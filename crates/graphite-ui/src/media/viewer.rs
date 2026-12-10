@@ -4,6 +4,7 @@ use super::paint::{self, CRISP_ZOOM, Crop, Playback};
 use super::source::{ImageSource, Loaded};
 use super::view::{self, Nav, V2, View, ViewerBindings};
 use crate::icons::Glyph;
+use crate::strings::Text;
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use crate::{Button, IconButton};
@@ -11,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Bounds, Context, CursorStyle, Entity, FocusHandle, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, Refineable, RenderOnce, Role,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div, point, px, size,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, canvas, div, point,
+    px, size,
 };
 use std::sync::Arc;
 
@@ -45,7 +47,7 @@ impl ImageViewerState {
             image: (0., 0.),
             shown: None,
             drag: None,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             playback: cx.new(|_| Playback::default()),
             animated: false,
             magnified: None,
@@ -117,7 +119,6 @@ impl ImageViewerState {
         cx.notify();
     }
 
-    /// Draws `data` into `area`.
     fn paint(
         &mut self,
         area: Bounds<Pixels>,
@@ -193,6 +194,7 @@ pub struct ImageViewer {
     state: Entity<ImageViewerState>,
     source: ImageSource,
     bindings: ViewerBindings,
+    label: Option<SharedString>,
     style: StyleRefinement,
 }
 
@@ -207,6 +209,7 @@ impl ImageViewer {
             state: state.clone(),
             source: source.into(),
             bindings: ViewerBindings::DEFAULT,
+            label: None,
             style: StyleRefinement::default(),
         }
     }
@@ -214,6 +217,12 @@ impl ImageViewer {
     /// Replaces the keys and mouse buttons the viewer reacts to.
     pub fn bindings(mut self, bindings: ViewerBindings) -> Self {
         self.bindings = bindings;
+        self
+    }
+
+    /// What assistive technology calls the picture; "Image viewer" by default.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 }
@@ -272,6 +281,7 @@ impl RenderOnce for ImageViewer {
             .overflow_hidden()
             .bg(p.sunken)
             .role(Role::Image)
+            .aria_label(self.label.unwrap_or_else(|| Text::ImageViewer.get()))
             .track_focus(&focus)
             .focus_visible(crate::button::focus_ring)
             .cursor(if dragging {
@@ -337,19 +347,19 @@ impl RenderOnce for ImageViewer {
             let state = state.read(cx);
             (state.zoom(), state.is_fit())
         };
-        let command = |name: &'static str, glyph: Glyph, label: &'static str, nav: Nav| {
+        let command = |name: &'static str, glyph: Glyph, label: Text, nav: Nav| {
             let target = state.clone();
-            IconButton::new((id.clone(), name), glyph, label)
+            IconButton::new((id.clone(), name), glyph, label.get())
                 .small()
                 .selected(nav == Nav::Fit && fit)
                 .on_click(move |_, _, cx| target.update(cx, |state, cx| state.navigate(nav, cx)))
         };
         let target = state.clone();
-        let actual = Button::new((id.clone(), "actual"), "1:1")
+        let actual = Button::new((id.clone(), "actual"), Text::ImageOneToOne.get())
             .ghost()
             .small()
             .selected(zoom == 1.)
-            .tooltip("Actual size")
+            .tooltip(Text::FitActual.get())
             .on_click(move |_, _, cx| {
                 target.update(cx, |state, cx| state.navigate(Nav::Actual, cx))
             });
@@ -371,10 +381,15 @@ impl RenderOnce for ImageViewer {
                 bar.child(play_button((id.clone(), "play").into(), &playback, cx))
             })
             .child(text::spacer())
-            .child(command("fit", Glyph::ZoomFit, "Fit to window", Nav::Fit))
+            .child(command("fit", Glyph::ZoomFit, Text::ImageFit, Nav::Fit))
             .child(actual)
-            .child(command("out", Glyph::ZoomOut, "Zoom out", Nav::ZoomOut))
-            .child(command("in", Glyph::ZoomIn, "Zoom in", Nav::ZoomIn));
+            .child(command(
+                "out",
+                Glyph::ZoomOut,
+                Text::ViewZoomOut,
+                Nav::ZoomOut,
+            ))
+            .child(command("in", Glyph::ZoomIn, Text::ViewZoomIn, Nav::ZoomIn));
 
         let mut root = div().id(id).flex().flex_col().min_h_0();
         root.style().refine(&self.style);
@@ -473,7 +488,12 @@ mod tests {
         );
         assert!(placed(cx).center.0 > zoomed.center.0, "a middle drag pans");
 
-        send(cx, down(MouseButton::Left));
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.focus_next(cx);
+        });
+        let reachable = cx.update(|window, cx| state.read(cx).focus.is_focused(window));
+        assert!(reachable, "Tab reaches the viewer");
         cx.simulate_keystrokes("1");
         assert_eq!(placed(cx).zoom, 1., "1 shows actual size");
         cx.simulate_keystrokes("0");

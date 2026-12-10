@@ -192,7 +192,7 @@ impl MenuBar {
     /// Focuses the bar with its first title lit, or closes it if it is in
     /// use; false when it has no menus.
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.menus.is_empty() {
+        if self.menus.is_empty() || crate::desktop::native_menus_installed(cx) {
             return false;
         }
         if self.open.is_some() || self.highlighted.is_some() {
@@ -304,7 +304,7 @@ impl Render for MenuBar {
             .role(Role::MenuBar)
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .gap(px(0.))
+            .gap_0()
             .capture_action(cx.listener(|bar, _: &Cancel, _, _| {
                 bar.escaping = bar.open.is_some();
             }))
@@ -400,12 +400,18 @@ impl RenderOnce for TitleBar {
     }
 }
 
+/// Kit's leading padding on macOS, the room for the traffic lights.
+const KIT_TRAFFIC_LIGHTS: f32 = 80.;
+
 /// The widths Kit's title bar takes beside our content: its leading padding
-/// (room for the traffic lights on macOS) and its window controls.
+/// and its window controls. Kit exports only the controls' size; its other
+/// paddings are the unscaled `s12` step, so they come from the default
+/// metrics rather than the scaled ones.
 fn kit_insets(window: &Window) -> (Pixels, Pixels) {
-    let fullscreen = if window.is_fullscreen() { 12. } else { 0. };
+    let pad = theme::Metrics::DEFAULT.s12;
+    let fullscreen = if window.is_fullscreen() { pad } else { 0. };
     if cfg!(target_os = "macos") {
-        return (px(80. + fullscreen), px(0.));
+        return (px(KIT_TRAFFIC_LIGHTS + fullscreen), px(0.));
     }
     let drawn = cfg!(target_os = "windows")
         || cfg!(target_os = "linux")
@@ -416,7 +422,7 @@ fn kit_insets(window: &Window) -> (Pixels, Pixels) {
     } else {
         0
     };
-    (px(12. + fullscreen), TITLE_BAR_HEIGHT * count as f32)
+    (px(pad + fullscreen), TITLE_BAR_HEIGHT * count as f32)
 }
 
 #[cfg(test)]
@@ -496,5 +502,11 @@ mod tests {
         }
         let ran = window.update(|_, cx| cx.default_global::<Ran>().0.clone());
         assert_eq!(ran, ["edit.copy", "edit.copy"]);
+
+        window.update(|_, cx| cx.set_global(crate::desktop::NativeMenus));
+        window.simulate_keystrokes("f10");
+        let on_bar =
+            window.update(|window, cx| host.read(cx).bar.read(cx).focus.is_focused(window));
+        assert!(!on_bar, "F10 leaves an undrawn bar alone");
     }
 }

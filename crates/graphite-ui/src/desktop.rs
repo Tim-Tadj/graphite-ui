@@ -6,7 +6,7 @@ use crate::title_bar::MenuBar;
 use gpui_kit::{App, Entity, Global, Menu as OsMenu, Window};
 use std::path::Path;
 
-struct NativeMenus;
+pub(crate) struct NativeMenus;
 impl Global for NativeMenus {}
 
 /// Whether this platform draws the menu bar itself.

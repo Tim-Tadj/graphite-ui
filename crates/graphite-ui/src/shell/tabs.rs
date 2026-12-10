@@ -2,6 +2,7 @@
 //! persistence) with hairlines, a flat tab strip, a dirty marker, a close
 //! button and an overflow menu.
 use super::panel::ShellPanel;
+use super::{Shell, ShellEvent};
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use crate::{Glyph, Menu, MenuButton, MenuItem, icon, text};
@@ -33,6 +34,7 @@ fn preview() -> gpui_kit::Size<Pixels> {
 pub(super) struct Skin {
     pub inner: Rc<DockSkin>,
     pub area: WeakEntity<DockArea>,
+    pub shell: WeakEntity<Shell>,
 }
 
 impl DockAreaRenderer for Skin {
@@ -101,6 +103,7 @@ impl DockAreaRenderer for Skin {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(Tabs {
             area: self.area.clone(),
+            shell: self.shell.clone(),
             scroll: ScrollHandle::default(),
             overflowing: Cell::new(false),
             shown: Cell::new(None),
@@ -110,6 +113,7 @@ impl DockAreaRenderer for Skin {
 
 struct Tabs {
     area: WeakEntity<DockArea>,
+    shell: WeakEntity<Shell>,
     scroll: ScrollHandle,
     overflowing: Cell<bool>,
     /// The displayed tab last frame, so a newly selected one is scrolled in.
@@ -231,6 +235,8 @@ impl Tabs {
             })
             .when(closable, |this| {
                 let group = group.clone();
+                let shell = self.shell.clone();
+                let document = panel.view().downcast::<ShellPanel>().ok();
                 let hidden = !selected && !dirty;
                 this.child(
                     BaseButton::new(("close-tab", ix))
@@ -248,7 +254,13 @@ impl Tabs {
                         .hover(|style| style.bg(p.hover).text_color(p.text))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            group.close(id, window, cx);
+                            match document.clone().filter(|d| d.read(cx).is_dirty()) {
+                                Some(document) => {
+                                    let ask = ShellEvent::CloseRequested(document);
+                                    shell.update(cx, |_, cx| cx.emit(ask)).ok();
+                                }
+                                None => group.close(id, window, cx),
+                            }
                         })
                         .child(icon(Glyph::Close, theme::metrics().icon_sm)),
                 )

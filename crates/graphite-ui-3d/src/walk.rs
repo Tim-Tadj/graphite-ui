@@ -404,16 +404,7 @@ mod tests {
     }
 
     fn act(id: &'static str, phase: Phase, delta: DVec2, position: DVec2) -> Action {
-        Action {
-            id: id.into(),
-            phase,
-            delta,
-            amount: 0.,
-            position,
-            modifiers: Modifiers::NONE,
-            device: None,
-            params: ActionParams::default(),
-        }
+        Action::new(id, phase, position).delta(delta)
     }
 
     fn camera(projection: Projection, origin: DVec3, elevation: f64) -> Camera {
@@ -533,9 +524,9 @@ mod tests {
             "pitch is clamped: {pitch}"
         );
 
-        let key = |phase, axis, back| Action {
-            params: ActionParams::default().axis(Some(axis)).invert(back),
-            ..act(actions::MOVE, phase, DVec2::ZERO, SIZE / 2.)
+        let key = |phase, axis, back| {
+            act(actions::MOVE, phase, DVec2::ZERO, SIZE / 2.)
+                .params(ActionParams::default().axis(Some(axis)).invert(back))
         };
         assert_eq!(walk.tick(&eye, 0.1, &ground), None, "nothing held");
         for (axis, back, along) in [(2, false, 1.), (2, true, -1.), (0, false, 1.)] {

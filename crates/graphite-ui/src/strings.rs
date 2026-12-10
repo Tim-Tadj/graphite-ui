@@ -118,6 +118,9 @@ texts! {
     FitFill, "fit.fill", "Fill";
     FitScaleDown, "fit.scale_down", "Scale down";
     FitActual, "fit.actual", "Actual size";
+    ImageViewer, "image.viewer", "Image viewer";
+    ImageFit, "image.fit", "Fit to window";
+    ImageOneToOne, "image.one_to_one", "1:1";
     RatingValue, "rating.value", "Rating {value} of {max}";
     AvatarMore, "avatar.more", "{count} more";
     SlideOf, "carousel.slide", "Slide {index} of {count}";

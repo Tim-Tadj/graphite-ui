@@ -850,19 +850,7 @@ impl Viewport3d {
             return false;
         }
         let size = self.size();
-        self.navigate(
-            &Action {
-                id: id.to_owned().into(),
-                phase: Phase::Once,
-                delta: DVec2::ZERO,
-                amount: 0.,
-                position: size / 2.,
-                modifiers: Default::default(),
-                device: None,
-                params: Default::default(),
-            },
-            cx,
-        );
+        self.navigate(&Action::new(id.to_owned(), Phase::Once, size / 2.), cx);
         true
     }
     pub fn preset(&self) -> &InputPreset {
@@ -1320,19 +1308,12 @@ impl Viewport3d {
 
     /// The move action of a held key or one step.
     fn held_move(&self, axis: usize, back: bool, phase: Phase) -> Action {
-        Action {
-            id: actions::MOVE.into(),
-            phase,
-            delta: DVec2::ZERO,
-            amount: 0.,
-            position: self.size() / 2.,
-            modifiers: Modifiers {
+        Action::new(actions::MOVE, phase, self.size() / 2.)
+            .modifiers(Modifiers {
                 shift: self.shift,
                 ..Modifiers::NONE
-            },
-            device: None,
-            params: ActionParams::default().axis(Some(axis)).invert(back),
-        }
+            })
+            .params(ActionParams::default().axis(Some(axis)).invert(back))
     }
 
     /// Starts or ends a move command held on `key`; `false` when `id` is
@@ -2225,10 +2206,8 @@ impl Viewport3d {
                 if !graphite_ui::motion::reduced(cx)
                     && self.inertia.release(now, &self.preset.nav) =>
             {
-                let carried = Action {
-                    phase: Phase::Update,
-                    ..action.clone()
-                };
+                let mut carried = action.clone();
+                carried.phase = Phase::Update;
                 self.glide = Some((now, carried));
                 cx.notify();
             }

@@ -725,16 +725,7 @@ mod tests {
     }
 
     fn act(id: &'static str, phase: Phase, delta: DVec2, amount: f64, position: DVec2) -> Action {
-        Action {
-            id: id.into(),
-            phase,
-            delta,
-            amount,
-            position,
-            modifiers: Modifiers::NONE,
-            device: None,
-            params: ActionParams::default(),
-        }
+        Action::new(id, phase, position).delta(delta).amount(amount)
     }
 
     fn camera(projection: Projection, origin: DVec3) -> Camera {

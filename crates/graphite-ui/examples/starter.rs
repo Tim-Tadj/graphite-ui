@@ -73,7 +73,7 @@ impl Starter {
             }
             None => {
                 let notes = ShellPanel::pinned("notes", "Notes", view("notes", cx).unwrap(), cx);
-                shell.set_panels(DockPlacement::Left, [notes], px(220.), window, cx);
+                shell.set_dock(DockPlacement::Left, [notes], px(220.), window, cx);
                 let first = ShellPanel::new("doc:1", "Document 1", view("doc:1", cx).unwrap(), cx);
                 shell.open_document(first, window, cx);
             }

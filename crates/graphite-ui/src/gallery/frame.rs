@@ -162,7 +162,7 @@ fn ribbon(window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
             let group = pages
                 .iter()
                 .fold(RibbonGroup::new(*category), |group, (page, _)| {
-                    group.small(&page_id(*page))
+                    group.small(page_id(*page))
                 });
             tab.group(group)
         },

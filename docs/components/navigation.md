@@ -85,7 +85,7 @@ tabs and layouts are Kit's, the look is Graphite's.
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Shell`, `ShellEvent`, `DockPlacement` | Left, right and bottom panels around tabbed documents, in one entity. Tabs close, reorder by dragging, show a dirty marker and overflow into a menu. Its commands (`view.next_region`, `window.close_document`, panel toggles) go to the registry. | [`shell/mod.rs`](../../crates/graphite-ui/src/shell/mod.rs) |
+| `Shell`, `ShellEvent`, `DockPlacement` | Left, right and bottom panels around tabbed documents, in one entity. Tabs close (an unsaved one asks through `ShellEvent::CloseRequested`), reorder by dragging, show a dirty marker and overflow into a menu. Its commands (`view.next_region`, `window.close_document`, panel toggles) go to the registry. | [`shell/mod.rs`](../../crates/graphite-ui/src/shell/mod.rs) |
 | `ShellPanel` | One titled view in the dock: a document or a pinned panel, with a key that names it in saved layouts. | [`shell/panel.rs`](../../crates/graphite-ui/src/shell/panel.rs) |
 | `AppState`, `WindowState` | One serialisable value: window bounds, maximised flag, display and dock layout. The application stores the JSON; a missing display opens centred on the primary one. | [`shell/state.rs`](../../crates/graphite-ui/src/shell/state.rs) |
 | `Region` | A part of the window F6 and Shift+F6 move focus to, in order: menu bar, ribbon, panels, documents, or your own. | [`shell/regions.rs`](../../crates/graphite-ui/src/shell/regions.rs) |

@@ -194,7 +194,7 @@ impl Menu {
             match entry {
                 Entry::Item(item) => {
                     if let Some(id) = &item.command {
-                        let action = RunCommand { id: id.clone() };
+                        let action = RunCommand::new(id.clone());
                         items.push(
                             OsItem::action(item.label.clone(), action)
                                 .checked(item.checked)

@@ -13,9 +13,9 @@ use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
 use graphite_ui_view::RenderBackend;
 use graphite_ui_view::{
-    Action, ActionParams, Binding, Containment, InputBindings, ModifierPolicy, Modifiers,
-    NearestPick, Nudge, Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy,
-    SnapKind, SnapQuery, Snapped, Snapping, TriggerKind, View2d, ViewQueries, ViewSpace, nice_step,
+    Action, Binding, Containment, InputBindings, ModifierPolicy, Modifiers, NearestPick, Nudge,
+    Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy, SnapKind, SnapQuery,
+    Snapped, Snapping, TriggerKind, View2d, ViewQueries, ViewSpace, nice_step,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -402,16 +402,8 @@ impl CanvasState {
         delta: DVec2,
         amount: f64,
     ) {
-        self.actions.push(Action {
-            id: id.into(),
-            phase,
-            delta,
-            amount,
-            position,
-            modifiers: Modifiers::NONE,
-            device: None,
-            params: ActionParams::default(),
-        });
+        self.actions
+            .push(Action::new(id, phase, position).delta(delta).amount(amount));
         self.dirty = true;
     }
     /// Asks the view to ease to show a world rectangle whole.
