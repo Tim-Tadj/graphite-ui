@@ -54,8 +54,9 @@ pub use render::{
     RenderSettings, Renderer, Span,
 };
 pub use scene::{
-    Aabb, Attribute, ColorBy, Content, Layer, LayerId, Legend, Mesh, MeshStyle, PointStyle,
-    RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
+    Aabb, Attribute, CHUNK_TRIANGLES, ColorBy, Content, Edges, FEATURE_ANGLE, Instance, Layer,
+    LayerId, Legend, Mesh, MeshStyle, PointStyle, RAMP_STEPS, Ramp, Rgb, Scene, Shading,
+    SourceStyle,
 };
 pub use section::{Cuts, Keep, MAX_PLANES, Section};
 pub use selection::{

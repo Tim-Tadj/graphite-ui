@@ -64,10 +64,15 @@ starts at `root`, lists a node's `children` once its error would show as more
 than `LodPolicy::pixel_error` pixels, and `load`s what it wants, nearest and
 largest first. A `Replace` node stays drawn until all its children in view
 have landed; an `Add` node is drawn with them. Until a node lands,
-`quality()` says the layer is pending. Every call returns a `Job`, so a
+`quality()` says the layer is pending, or reduced if a load failed. A
+source told the clock's time by `set_time` returns the nodes that changed,
+and only those load again; `Viewport3d::fit_located` frames what its
+`locate` finds, loaded or not. Every call returns a `Job`, so a
 source may read files or a server off the UI thread; `MemorySource` builds a
 tree from geometry you hold. A node may be a `Geometry::Solid`, capped where
 sections cut it, and a mesh's `with_groups` gives picks your id per face.
+`MeshStyle::edges` draws feature, boundary or all edges over a mesh, and
+`Layer::instances` repeats a layer's geometry, each copy picked by its index.
 
 ```rust
 let mut tiles = MemorySource::new(Geometry::Points(coarse));

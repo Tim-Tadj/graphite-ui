@@ -6,14 +6,14 @@ use crate::camera::{Camera, Projection};
 use crate::glyph::GlyphDraw;
 use crate::lines::{CHUNK_SEGMENTS, LineSet, LineUnit};
 use crate::render::Span;
-use crate::scene::{Aabb, ColorBy, Content, Layer, LayerId, Rgb, Scene, Shading};
+use crate::scene::{Aabb, CHUNK_TRIANGLES, ColorBy, Content, Layer, LayerId, Rgb, Scene, Shading};
 use crate::section::Cuts;
 use crate::source::{Geometry, NodeId, Refine, SourceNode};
 use crate::volume::{LevelView, VolumeDraw, VolumeMode, VolumeStyle, slice_polygon};
-use glam::{DAffine3, DVec2};
+use glam::{DAffine3, DVec2, DVec3};
 use graphite_ui_view::{
-    Budgets, CacheKey, Capabilities, Cause, Degraded, LodPolicy, PlanMode, Quality, SourceCache,
-    Support,
+    Budgets, CacheKey, Capabilities, Cause, Degraded, LoadStatus, LodPolicy, PlanMode, Quality,
+    SourceCache, Support,
 };
 use std::sync::Arc;
 
@@ -134,9 +134,11 @@ pub struct DrawItem {
     pub name: Arc<str>,
     /// The source node it came from, for a streamed layer.
     pub node: Option<NodeId>,
+    /// The layer's instance it draws, if the layer has instances.
+    pub instance: Option<usize>,
     pub geometry: Geometry,
-    /// A point cloud's chunk, or a line set's, whose segments start at
-    /// `chunk * CHUNK_SEGMENTS`; nought for meshes.
+    /// A point cloud's chunk, a line set's, whose segments start at
+    /// `chunk * CHUNK_SEGMENTS`, or a mesh's, at `chunk * CHUNK_TRIANGLES`.
     pub chunk: usize,
     /// How many elements to draw: a prefix of a point chunk, all of others.
     pub count: usize,
@@ -160,7 +162,8 @@ impl DrawItem {
             Geometry::Points(cloud) => cloud.chunks()[self.chunk].index(slot),
             Geometry::Glyphs(glyphs) => glyphs.points().chunks()[self.chunk].index(slot),
             Geometry::Lines(_) => self.chunk * CHUNK_SEGMENTS + slot,
-            Geometry::Mesh(_) | Geometry::Solid(_) | Geometry::Volume(_) => slot,
+            Geometry::Mesh(_) | Geometry::Solid(_) => self.chunk * CHUNK_TRIANGLES + slot,
+            Geometry::Volume(_) => slot,
         }
     }
 }
@@ -267,6 +270,10 @@ pub trait NodeLookup {
     fn children(&self, _key: &NodeKey) -> Option<Arc<[SourceNode]>> {
         None
     }
+    /// Whether the node's last load failed.
+    fn failed(&self, _key: &NodeKey) -> bool {
+        false
+    }
 }
 
 impl NodeLookup for () {
@@ -278,6 +285,9 @@ impl NodeLookup for () {
 impl NodeLookup for SourceCache<NodeKey, Geometry> {
     fn node(&self, key: &NodeKey) -> Option<Geometry> {
         self.get(key).cloned()
+    }
+    fn failed(&self, key: &NodeKey) -> bool {
+        matches!(self.status(key), Some(LoadStatus::Failed(_)))
     }
 }
 
@@ -386,6 +396,8 @@ struct Descent<'a> {
     wanted: Vec<(f64, NodeKey)>,
     listing: Vec<NodeKey>,
     missing: bool,
+    /// A node it needs failed to load.
+    failed: bool,
 }
 
 impl Descent<'_> {
@@ -404,11 +416,19 @@ impl Descent<'_> {
                 true
             }
             None => {
-                self.wanted.push((error, key));
-                self.missing = true;
+                self.wait(error, key);
                 false
             }
         }
+    }
+    /// Asks for a node again, noting whether it is late or has failed.
+    fn wait(&mut self, error: f64, key: NodeKey) {
+        if self.nodes.failed(&key) {
+            self.failed = true;
+        } else {
+            self.missing = true;
+        }
+        self.wanted.push((error, key));
     }
     /// Descends while the error shows; a replaced node stays until all of
     /// its children in view are loaded.
@@ -442,8 +462,9 @@ impl Descent<'_> {
         if waiting.is_empty() {
             children.iter().for_each(|child| self.visit(child));
         } else {
-            self.wanted.extend(waiting);
-            self.missing = true;
+            waiting
+                .into_iter()
+                .for_each(|(error, key)| self.wait(error, key));
             self.take(node, error);
         }
     }
@@ -453,6 +474,8 @@ impl Descent<'_> {
 struct Candidate {
     layer: usize,
     node: Option<NodeId>,
+    instance: Option<usize>,
+    pickable: bool,
     area: f64,
     clipped: bool,
     geometry: Geometry,
@@ -531,10 +554,14 @@ impl Planner {
                         wanted: Vec::new(),
                         listing: Vec::new(),
                         missing: false,
+                        failed: false,
                     };
                     descent.visit(&source.root());
                     if descent.missing {
                         quality.push(layer.name.to_string(), Degraded::Pending, Cause::Source);
+                    }
+                    if descent.failed {
+                        quality.push(layer.name.to_string(), Degraded::Reduced, Cause::Source);
                     }
                     wanted.extend(descent.wanted);
                     listing.extend(descent.listing);
@@ -584,168 +611,215 @@ impl Planner {
                     Support::Full => {}
                 }
                 let style = Arc::new(self.style(layer, &geometry, height, view.scale));
-                let mut add = |chunk: usize,
-                               bounds: Aabb,
-                               len: usize,
-                               origin,
-                               style: &Arc<(DrawStyle, f32)>| {
-                    let counts = kind.stats(&mut stats);
-                    counts.elements += len;
-                    counts.chunks += 1;
-                    let world = bounds.transformed(layer.transform);
-                    let seen = footprint(camera, size, &world).filter(|&(_, extent)| {
-                        len > 0 && (kind != Kind::Lines || extent >= self.lod.drop_pixels)
-                    });
-                    let cut = (layer.clipped && !cuts.is_empty())
-                        .then(|| cuts.classify(&world.corners().map(|c| c - camera.eye)));
-                    let (Some((area, _)), false) = (seen, cut.is_some_and(|(removed, _)| removed))
-                    else {
-                        counts.culled += 1;
-                        return;
-                    };
-                    let thinned = (area * self.lod.density).ceil() as usize;
-                    let spacing = f64::from(style.0.glyph.spacing);
-                    let want = if interactive && kind == Kind::Points {
-                        len.min(thinned.max(1))
-                    } else if kind == Kind::Glyphs && spacing > 0. {
-                        len.min(((area / (spacing * spacing)).ceil() as usize).max(1))
-                    } else {
-                        len
-                    };
-                    candidates.push(Candidate {
-                        layer: index,
-                        node,
-                        area,
-                        clipped: cut.is_some_and(|(_, kept)| !kept),
-                        geometry: geometry.clone(),
-                        chunk,
-                        len,
-                        want,
-                        kind,
-                        bounds: world,
-                        eye_relative: DAffine3::from_translation(-camera.eye)
-                            * layer.transform
-                            * DAffine3::from_translation(origin),
-                        style: style.clone(),
-                    });
-                };
-                match &geometry {
-                    Geometry::Points(cloud) => {
-                        for (chunk, part) in cloud.chunks().iter().enumerate() {
-                            add(chunk, part.bounds(), part.len(), part.origin(), &style);
-                        }
-                    }
-                    Geometry::Lines(lines) => {
-                        let total = lines.segments().len();
-                        for chunk in 0..lines.chunk_count() {
-                            let len = (total - chunk * CHUNK_SEGMENTS).min(CHUNK_SEGMENTS);
-                            add(
-                                chunk,
-                                lines.chunk_bounds(chunk),
-                                len,
-                                lines.origin(),
-                                &style,
-                            );
-                        }
-                    }
-                    Geometry::Mesh(_) | Geometry::Solid(_) => {
-                        let mesh = geometry.surface().expect("a surface");
-                        add(0, mesh.bounds(), mesh.len(), mesh.origin(), &style)
-                    }
-                    Geometry::Volume(volume) => {
-                        let origin = volume.origin();
-                        let place = layer.transform * DAffine3::from_translation(origin);
-                        let slices = match &layer.content {
-                            Content::Volume {
-                                style: VolumeStyle::Slices { slices, .. },
-                                ..
-                            } => slices.as_slice(),
-                            _ => &[],
+                let edges = geometry.surface().and_then(|mesh| {
+                    let own = surface_style(layer);
+                    Some((mesh.edges(own.edges)?, own.edge_width, own.edge_color))
+                });
+                for (instance, place) in layer.placements() {
+                    let mut add = |kind: Kind,
+                                   geometry: &Geometry,
+                                   chunk: usize,
+                                   bounds: Aabb,
+                                   len: usize,
+                                   origin,
+                                   style: &Arc<(DrawStyle, f32)>,
+                                   pickable: bool| {
+                        let counts = kind.stats(&mut stats);
+                        counts.elements += len;
+                        counts.chunks += 1;
+                        let world = bounds.transformed(place);
+                        let seen = footprint(camera, size, &world).filter(|&(_, extent)| {
+                            len > 0 && (kind != Kind::Lines || extent >= self.lod.drop_pixels)
+                        });
+                        let cut = (layer.clipped && !cuts.is_empty())
+                            .then(|| cuts.classify(&world.corners().map(|c| c - camera.eye)));
+                        let (Some((area, _)), false) =
+                            (seen, cut.is_some_and(|(removed, _)| removed))
+                        else {
+                            counts.culled += 1;
+                            return;
                         };
-                        if style.0.volume.mode == VolumeMode::Slice {
-                            for (index, slice) in slices.iter().enumerate() {
-                                let point = place.inverse().transform_point3(slice.point);
-                                let normal = place.matrix3.transpose() * slice.normal;
-                                let polygon = slice_polygon(
-                                    volume.extent(),
-                                    point.as_vec3(),
-                                    normal.as_vec3(),
+                        let thinned = (area * self.lod.density).ceil() as usize;
+                        let spacing = f64::from(style.0.glyph.spacing);
+                        let want = if interactive && kind == Kind::Points {
+                            len.min(thinned.max(1))
+                        } else if kind == Kind::Glyphs && spacing > 0. {
+                            len.min(((area / (spacing * spacing)).ceil() as usize).max(1))
+                        } else {
+                            len
+                        };
+                        candidates.push(Candidate {
+                            layer: index,
+                            node,
+                            instance,
+                            pickable,
+                            area,
+                            clipped: cut.is_some_and(|(_, kept)| !kept),
+                            geometry: geometry.clone(),
+                            chunk,
+                            len,
+                            want,
+                            kind,
+                            bounds: world,
+                            eye_relative: DAffine3::from_translation(-camera.eye)
+                                * place
+                                * DAffine3::from_translation(origin),
+                            style: style.clone(),
+                        });
+                    };
+                    let pickable = layer.pickable;
+                    match &geometry {
+                        Geometry::Points(cloud) => {
+                            for (chunk, part) in cloud.chunks().iter().enumerate() {
+                                let (bounds, len) = (part.bounds(), part.len());
+                                add(
+                                    kind,
+                                    &geometry,
+                                    chunk,
+                                    bounds,
+                                    len,
+                                    part.origin(),
+                                    &style,
+                                    pickable,
                                 );
-                                if polygon.is_empty() {
+                            }
+                        }
+                        Geometry::Lines(lines) => {
+                            add_lines(&mut add, &geometry, lines, &style, pickable);
+                        }
+                        Geometry::Mesh(_) | Geometry::Solid(_) => {
+                            let mesh = geometry.surface().expect("a surface");
+                            for chunk in 0..mesh.chunk_count() {
+                                let len =
+                                    (mesh.len() - chunk * CHUNK_TRIANGLES).min(CHUNK_TRIANGLES);
+                                let bounds = mesh.chunk_bounds(chunk);
+                                add(
+                                    kind,
+                                    &geometry,
+                                    chunk,
+                                    bounds,
+                                    len,
+                                    mesh.origin(),
+                                    &style,
+                                    pickable,
+                                );
+                            }
+                            // Edges are drawn over their faces but picked as them.
+                            if let Some((edges, width, color)) = &edges {
+                                let mut own = (*style).clone();
+                                own.0.color = Coloring::Uniform(*color);
+                                own.0.shading = Shading::Unlit;
+                                own.0.line = LineDraw::default();
+                                (own.0.size, own.1) = (width * view.scale, width * view.scale);
+                                let lines = Geometry::Lines(edges.clone());
+                                add_lines(&mut add, &lines, edges, &Arc::new(own), false);
+                            }
+                        }
+                        Geometry::Volume(volume) => {
+                            let origin = volume.origin();
+                            let placed = place * DAffine3::from_translation(origin);
+                            let slices = match &layer.content {
+                                Content::Volume {
+                                    style: VolumeStyle::Slices { slices, .. },
+                                    ..
+                                } => slices.as_slice(),
+                                _ => &[],
+                            };
+                            if style.0.volume.mode == VolumeMode::Slice {
+                                for (index, slice) in slices.iter().enumerate() {
+                                    let point = placed.inverse().transform_point3(slice.point);
+                                    let normal = placed.matrix3.transpose() * slice.normal;
+                                    let polygon = slice_polygon(
+                                        volume.extent(),
+                                        point.as_vec3(),
+                                        normal.as_vec3(),
+                                    );
+                                    if polygon.is_empty() {
+                                        continue;
+                                    }
+                                    let bounds =
+                                        crate::scene::local_bounds(polygon.iter().copied(), origin);
+                                    let mut own = (*style).clone();
+                                    own.0.volume.polygon = polygon.into();
+                                    add(
+                                        kind,
+                                        &geometry,
+                                        index,
+                                        bounds,
+                                        1,
+                                        origin,
+                                        &Arc::new(own),
+                                        pickable,
+                                    );
+                                }
+                                continue;
+                            }
+                            let mut own = (*style).clone();
+                            let name = layer.name.to_string();
+                            match capabilities.support(RAY_MARCH) {
+                                Support::Unsupported => {
+                                    quality.push(name, Degraded::Unsupported, Cause::Capability);
                                     continue;
                                 }
-                                let bounds =
-                                    crate::scene::local_bounds(polygon.iter().copied(), origin);
-                                let mut own = (*style).clone();
-                                own.0.volume.polygon = polygon.into();
-                                add(index, bounds, 1, origin, &Arc::new(own));
-                            }
-                            continue;
-                        }
-                        let mut own = (*style).clone();
-                        let name = layer.name.to_string();
-                        match capabilities.support(RAY_MARCH) {
-                            Support::Unsupported => {
-                                quality.push(name, Degraded::Unsupported, Cause::Capability);
-                                continue;
-                            }
-                            Support::Reduced if interactive => {
-                                quality.push(name, Degraded::Reduced, Cause::CpuBackend);
-                                let outline = LineSet::bounding_box(volume.bounds());
-                                let color = match &own.0.color {
-                                    Coloring::Attribute { table, .. } => table[table.len() / 2],
-                                    _ => crate::scene::NO_COLOR,
-                                };
-                                own.0.color = Coloring::Uniform(color);
-                                own.0.size = view.scale;
-                                own.0.volume = VolumeDraw::default();
-                                let lines = Geometry::Lines(Arc::new(outline));
-                                let world = volume.bounds().transformed(layer.transform);
-                                if footprint(camera, size, &world).is_some() {
-                                    candidates.push(Candidate {
-                                        layer: index,
-                                        node,
-                                        area: 1.,
-                                        clipped: false,
-                                        geometry: lines,
-                                        chunk: 0,
-                                        len: 12,
-                                        want: 12,
-                                        kind: Kind::Lines,
-                                        bounds: world,
-                                        eye_relative: DAffine3::from_translation(-camera.eye)
-                                            * layer.transform,
-                                        style: Arc::new(own),
-                                    });
+                                Support::Reduced if interactive => {
+                                    quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                                    let outline = LineSet::bounding_box(volume.bounds());
+                                    let color = match &own.0.color {
+                                        Coloring::Attribute { table, .. } => table[table.len() / 2],
+                                        _ => crate::scene::NO_COLOR,
+                                    };
+                                    own.0.color = Coloring::Uniform(color);
+                                    own.0.size = view.scale;
+                                    own.0.volume = VolumeDraw::default();
+                                    let lines = Geometry::Lines(Arc::new(outline.clone()));
+                                    add_lines(&mut add, &lines, &outline, &Arc::new(own), pickable);
+                                    continue;
                                 }
-                                continue;
+                                Support::Reduced => {
+                                    quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                                    own.0.volume.factor = 2;
+                                }
+                                Support::Full => {}
                             }
-                            Support::Reduced => {
-                                quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                            if interactive {
                                 own.0.volume.factor = 2;
+                                own.0.volume.step *= 2.;
                             }
-                            Support::Full => {}
+                            add(
+                                kind,
+                                &geometry,
+                                0,
+                                volume.bounds(),
+                                1,
+                                origin,
+                                &Arc::new(own),
+                                pickable,
+                            );
                         }
-                        if interactive {
-                            own.0.volume.factor = 2;
-                            own.0.volume.step *= 2.;
-                        }
-                        add(0, volume.bounds(), 1, origin, &Arc::new(own));
-                    }
-                    Geometry::Glyphs(glyphs) => {
-                        let glyph = &style.0.glyph;
-                        let reach = if glyph.world {
-                            f64::from(glyph.max.max(glyph.size))
-                        } else {
-                            0.
-                        };
-                        for (chunk, part) in glyphs.points().chunks().iter().enumerate() {
-                            let mut bounds = part.bounds();
-                            if !bounds.is_empty() {
-                                bounds.min -= glam::DVec3::splat(reach);
-                                bounds.max += glam::DVec3::splat(reach);
+                        Geometry::Glyphs(glyphs) => {
+                            let glyph = &style.0.glyph;
+                            let reach = if glyph.world {
+                                f64::from(glyph.max.max(glyph.size))
+                            } else {
+                                0.
+                            };
+                            for (chunk, part) in glyphs.points().chunks().iter().enumerate() {
+                                let mut bounds = part.bounds();
+                                if !bounds.is_empty() {
+                                    bounds.min -= DVec3::splat(reach);
+                                    bounds.max += DVec3::splat(reach);
+                                }
+                                add(
+                                    kind,
+                                    &geometry,
+                                    chunk,
+                                    bounds,
+                                    part.len(),
+                                    part.origin(),
+                                    &style,
+                                    pickable,
+                                );
                             }
-                            add(chunk, bounds, part.len(), part.origin(), &style);
                         }
                     }
                 }
@@ -754,28 +828,26 @@ impl Planner {
         wanted.sort_by(|a: &(f64, NodeKey), b| b.0.total_cmp(&a.0));
         let wanted: Vec<NodeKey> = wanted.into_iter().map(|(_, key)| key).collect();
 
-        // Lines are never thinned: chunks that overspend the budget wait,
-        // the smallest on screen first.
-        let mesh_cost: f64 = candidates
-            .iter()
-            .filter(|c| c.kind == Kind::Meshes)
-            .map(|c| c.len as f64 * self.unit(c.kind))
-            .sum();
-        let mut lines: Vec<usize> = (0..candidates.len())
-            .filter(|&at| candidates[at].kind == Kind::Lines)
-            .collect();
-        lines.sort_by(|&a, &b| candidates[b].area.total_cmp(&candidates[a].area));
-        let mut spare = budgets.draw_units - mesh_cost;
+        // Meshes and lines are never thinned: chunks that overspend the
+        // budget wait. While the view moves the largest mesh chunks on
+        // screen go first; lines take what is left, the smallest waiting.
         let mut deferred = vec![false; candidates.len()];
-        for at in lines {
-            let cost = candidates[at].len as f64 * self.costs.segment;
-            if cost > spare {
-                deferred[at] = true;
-                stats.deferred_cost += cost;
-                let name = scene.layers()[candidates[at].layer].name.to_string();
-                quality.push(name, Degraded::Deferred, Cause::Budget);
-            } else {
-                spare -= cost;
+        let mut spare = budgets.draw_units;
+        for (kind, defers) in [(Kind::Meshes, interactive), (Kind::Lines, true)] {
+            let mut order: Vec<usize> = (0..candidates.len())
+                .filter(|&at| candidates[at].kind == kind)
+                .collect();
+            order.sort_by(|&a, &b| candidates[b].area.total_cmp(&candidates[a].area));
+            for at in order {
+                let cost = candidates[at].len as f64 * self.unit(kind);
+                if defers && cost > spare {
+                    deferred[at] = true;
+                    stats.deferred_cost += cost;
+                    let name = scene.layers()[candidates[at].layer].name.to_string();
+                    quality.push(name, Degraded::Deferred, Cause::Budget);
+                } else {
+                    spare -= cost;
+                }
             }
         }
         let mut kept = deferred.iter();
@@ -848,13 +920,14 @@ impl Planner {
                 item: items.len(),
                 base,
                 len: end - base,
-                pickable: layer.pickable,
+                pickable: candidate.pickable,
             });
             items.push(DrawItem {
                 layer: candidate.layer,
                 id: layer.id,
                 name: layer.name.clone(),
                 node: candidate.node,
+                instance: candidate.instance,
                 geometry: candidate.geometry.clone(),
                 chunk: candidate.chunk,
                 count,
@@ -866,7 +939,7 @@ impl Planner {
                 eye_relative: candidate.eye_relative,
                 style,
                 pick_base: base,
-                pickable: layer.pickable,
+                pickable: candidate.pickable,
                 clipped: candidate.clipped,
             });
             base = end;
@@ -969,17 +1042,9 @@ impl Planner {
                 let color = resolve(&style.color, &index, &range);
                 (color, style.size * scale, Shading::Unlit)
             }
-            (Geometry::Mesh(_) | Geometry::Solid(_), content) => {
+            (Geometry::Mesh(_) | Geometry::Solid(_), _) => {
                 let mesh = geometry.surface().expect("a surface");
-                let style = match content {
-                    Content::Mesh { style, .. } => style.clone(),
-                    Content::Solid { style, .. } => style.mesh.clone(),
-                    Content::Volume {
-                        style: VolumeStyle::Iso { surface, .. },
-                        ..
-                    } => surface.clone(),
-                    _ => source.map(|s| s.mesh.clone()).unwrap_or_default(),
-                };
+                let style = surface_style(layer);
                 let range =
                     |index: usize| mesh.attributes().get(index).map(|a| a.range.map(f64::from));
                 let index = |name: &str| mesh.attributes().iter().position(|a| &*a.name == name);
@@ -1104,6 +1169,49 @@ impl Planner {
     }
 }
 
+/// How a layer draws a surface: its own, a solid's, an isosurface's or a
+/// source's mesh style.
+fn surface_style(layer: &Layer) -> crate::scene::MeshStyle {
+    match &layer.content {
+        Content::Mesh { style, .. } => style.clone(),
+        Content::Solid { style, .. } => style.mesh.clone(),
+        Content::Volume {
+            style: VolumeStyle::Iso { surface, .. },
+            ..
+        } => surface.clone(),
+        Content::Source { style, .. } => style.mesh.clone(),
+        _ => crate::scene::MeshStyle::default(),
+    }
+}
+
+type Add<'a> =
+    dyn FnMut(Kind, &Geometry, usize, Aabb, usize, DVec3, &Arc<(DrawStyle, f32)>, bool) + 'a;
+
+/// Offers each chunk of a line set; `geometry` is the set itself.
+fn add_lines(
+    add: &mut Add,
+    geometry: &Geometry,
+    lines: &LineSet,
+    style: &Arc<(DrawStyle, f32)>,
+    pickable: bool,
+) {
+    let total = lines.segments().len();
+    for chunk in 0..lines.chunk_count() {
+        let len = (total - chunk * CHUNK_SEGMENTS).min(CHUNK_SEGMENTS);
+        let bounds = lines.chunk_bounds(chunk);
+        add(
+            Kind::Lines,
+            geometry,
+            chunk,
+            bounds,
+            len,
+            lines.origin(),
+            style,
+            pickable,
+        );
+    }
+}
+
 /// The bits of the pick ids `scene`'s selection holds among `items`; the
 /// elements of streamed nodes are selected only with their whole layer.
 fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
@@ -1115,7 +1223,9 @@ fn selected_ids(scene: &Scene, items: &[DrawItem]) -> Arc<[u32]> {
     let mut bits = vec![0_u32; total.div_ceil(32)];
     for item in items {
         let whole = selection.contains_layer(item.id);
-        let ranges = selection.elements(item.id).filter(|_| item.node.is_none());
+        let ranges = selection
+            .elements(item.id)
+            .filter(|_| item.node.is_none() && item.pickable);
         if !whole && ranges.is_none() {
             continue;
         }
@@ -1268,6 +1378,7 @@ mod tests {
     struct Tree {
         loaded: Vec<(u64, Geometry)>,
         listed: Vec<(u64, Vec<SourceNode>)>,
+        failed: Vec<u64>,
     }
 
     impl NodeLookup for Tree {
@@ -1278,6 +1389,9 @@ mod tests {
         fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
             let found = self.listed.iter().find(|(id, _)| *id == key.node.0);
             found.map(|(_, children)| children.as_slice().into())
+        }
+        fn failed(&self, key: &NodeKey) -> bool {
+            self.failed.contains(&key.node.0)
         }
     }
 
@@ -1296,8 +1410,9 @@ mod tests {
         let all = [0, 1, 2].map(|id| (id, cloud.clone())).to_vec();
         let (rough, fine, add) = (1., 1e-6, Refine::Add);
         use Degraded::Pending;
-        // Root error, refine, loaded, listed: drawn, wanted, listing, pending.
-        for (error, refine, loaded, listed, drawn, wanted, listing, pending) in [
+        // Root error, refine, loaded, listed: drawn, wanted, listing, and
+        // what is reported, with node 2 failing in the last row.
+        for (error, refine, loaded, listed, drawn, wanted, listing, report) in [
             (
                 rough,
                 Refine::Replace,
@@ -1306,7 +1421,7 @@ mod tests {
                 vec![],
                 vec![0],
                 vec![0],
-                true,
+                Some(Pending),
             ),
             (
                 fine,
@@ -1316,7 +1431,7 @@ mod tests {
                 vec![0],
                 vec![],
                 vec![],
-                false,
+                None,
             ),
             (
                 rough,
@@ -1326,7 +1441,7 @@ mod tests {
                 vec![0],
                 vec![],
                 vec![0],
-                false,
+                None,
             ),
             (
                 rough,
@@ -1336,7 +1451,7 @@ mod tests {
                 vec![0],
                 vec![2],
                 vec![],
-                true,
+                Some(Pending),
             ),
             (
                 rough,
@@ -1346,7 +1461,7 @@ mod tests {
                 vec![1, 2],
                 vec![],
                 vec![],
-                false,
+                None,
             ),
             (
                 rough,
@@ -1356,9 +1471,24 @@ mod tests {
                 vec![0, 1, 2],
                 vec![],
                 vec![],
-                false,
+                None,
+            ),
+            (
+                rough,
+                Refine::Replace,
+                all[..2].to_vec(),
+                true,
+                vec![0],
+                vec![2],
+                vec![],
+                Some(Degraded::Reduced),
             ),
         ] {
+            let failed = if report == Some(Degraded::Reduced) {
+                vec![2]
+            } else {
+                vec![]
+            };
             let mut source = MemorySource::new(cloud.clone());
             let root = node(0, error, refine);
             source.set_root(root);
@@ -1370,6 +1500,7 @@ mod tests {
             ));
             let tree = Tree {
                 loaded,
+                failed,
                 listed: if listed {
                     vec![(0, children.clone())]
                 } else {
@@ -1390,8 +1521,12 @@ mod tests {
             assert_eq!(shown, drawn, "{case}");
             assert_eq!(ids(&list.wanted), wanted, "{case}");
             assert_eq!(ids(&list.listing), listing, "{case}");
-            let waits = list.quality.0.iter().any(|d| d.what == Pending);
-            assert_eq!(waits, pending, "{case}");
+            let found: Vec<_> = list.quality.0.iter().map(|d| (d.what, &d.cause)).collect();
+            let expected: Vec<_> = report
+                .into_iter()
+                .map(|what| (what, &Cause::Source))
+                .collect();
+            assert_eq!(found, expected, "{case}");
         }
         let mut scene = Scene::new();
         scene.push(Layer::source(
@@ -1403,6 +1538,7 @@ mod tests {
         let tree = Tree {
             loaded: all,
             listed: vec![],
+            failed: vec![],
         };
         let refused = planner.plan(
             &scene,
@@ -1443,6 +1579,62 @@ mod tests {
             let waiting = list.quality.0.iter().any(|d| d.what == Degraded::Deferred);
             assert_eq!(waiting, deferred, "{units}");
         }
+    }
+
+    #[test]
+    fn mesh_chunks_wait_largest_first_and_instances_and_edges_add_items() {
+        use crate::scene::{Edges, Instance, Mesh, MeshStyle};
+        let grid = |side: usize, at: DVec3| {
+            Mesh::grid(
+                at,
+                glam::DVec2::splat(0.1),
+                [side, side],
+                &vec![0.; side * side],
+            )
+        };
+        // Two chunks across most of the frame, and a small patch.
+        let (big, small) = (grid(200, DVec3::new(-10., -8., 0.)), grid(10, DVec3::ZERO));
+        let edged = MeshStyle::default().edges(Edges::Boundary, [0, 0, 0], 1.);
+        let copies: Vec<Instance> = (0..3)
+            .map(|at| Instance::new(DAffine3::from_translation(DVec3::X * f64::from(at)), 9))
+            .collect();
+        let scene = Scene::new()
+            .with(Layer::mesh("big", big.clone(), MeshStyle::default()))
+            .with(Layer::mesh("small", small.clone(), edged).instances(copies));
+        let view = looking_down(DVec3::ZERO, 30.);
+        let caps = Capabilities::default();
+        let first = (CHUNK_TRIANGLES as f64 * 2.).ceil();
+        // Mode, budget, then triangles drawn and whether any waited.
+        let all = big.len() + 3 * small.len();
+        for (mode, units, planned, waited) in [
+            (PlanMode::Interactive, f64::INFINITY, all, false),
+            (PlanMode::Interactive, first + 1., CHUNK_TRIANGLES, true),
+            (PlanMode::Rested, first + 1., all, true),
+        ] {
+            let list = Planner::default().plan(&scene, view, &budget(units), &caps, mode, &());
+            assert_eq!(list.stats.meshes.planned, planned, "{mode:?} {units}");
+            let waiting = list.quality.0.iter().any(|d| d.what == Degraded::Deferred);
+            assert_eq!(waiting, waited, "{mode:?} {units}");
+        }
+        let list = Planner::default().plan(
+            &scene,
+            view,
+            &budget(f64::INFINITY),
+            &caps,
+            PlanMode::Rested,
+            &(),
+        );
+        let small_items: Vec<_> = list.items.iter().filter(|i| &*i.name == "small").collect();
+        let kinds: Vec<_> = small_items
+            .iter()
+            .map(|i| (i.instance, kind(&i.geometry), i.pickable))
+            .collect();
+        let expected: Vec<_> = [("meshes", true), ("lines", false)]
+            .into_iter()
+            .flat_map(|(kind, pickable)| (0..3).map(move |at| (Some(at), kind, pickable)))
+            .collect();
+        assert_eq!(kinds, expected);
+        assert_eq!(scene.layers()[1].bounds().max.x, small.bounds().max.x + 2.);
     }
 
     #[test]

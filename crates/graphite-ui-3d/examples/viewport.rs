@@ -4,7 +4,8 @@
 //! starts in the dark theme, `GRAPHITE_3D_COLOR=height` in that colour mode,
 //! and `GRAPHITE_3D_ORBIT=300` turns the camera that many steps, one per
 //! frame, then reports. `GRAPHITE_3D_SECTION=1` starts with the building
-//! cut open by a section box and the section tool in charge. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
+//! cut open by a section box and the section tool in charge. `GRAPHITE_3D_GLYPHS=1` adds wind arrows
+//! over the site and `GRAPHITE_3D_VOLUME=1` a ray-marched exposure field. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without taking the keyboard focus.
 use graphite_ui::gpui_kit::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, SharedString,
@@ -14,11 +15,12 @@ use graphite_ui::prelude::*;
 use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
 use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
-    Aabb, Camera, CapStyle, ColorBy, Dashes, Element, EyeDome, Grid, Hatch, Keep, Layer,
-    LayerPanel, LineSet, LineStyle, LineUnit, MeasureKind, MeasureTool, Measurement, Mesh,
-    MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene,
-    Section, SectionTool, SelectTool, Shading, Solid, SolidStyle, StandardView, Viewport3d,
-    ViewportEvent, ViewportPane, axis_colors, presets3d, rgb, turntable,
+    Aabb, Camera, CapStyle, ColorBy, Dashes, Element, EyeDome, GlyphSet, GlyphShape, GlyphStyle,
+    Grid, Hatch, Keep, Layer, LayerPanel, LineSet, LineStyle, LineUnit, MeasureKind, MeasureTool,
+    Measurement, Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp,
+    Rgb, Scene, Section, SectionTool, SelectTool, Shading, Solid, SolidStyle, StandardView,
+    TransferFunction, Viewport3d, ViewportEvent, ViewportPane, Volume, VolumeData, VolumeStyle,
+    axis_colors, presets3d, rgb, turntable,
 };
 use std::f32::consts::TAU;
 use std::f64::consts::FRAC_PI_2;
@@ -321,6 +323,49 @@ fn scan(points: usize) -> Scene {
         .with(Layer::lines("Set-out", set_out(), survey_styles().1).group("Survey"))
 }
 
+/// Wind on a lattice above the site: a breeze from the west that bends
+/// round the building, coloured by speed.
+fn wind() -> Layer {
+    let (mut at, mut vectors) = (Vec::new(), Vec::new());
+    for x in -8..=8 {
+        for y in -8..=8 {
+            let p = Vec3::new(x as f32 * 6., y as f32 * 6., 16.);
+            let near = (p.x * p.x / 400. + p.y * p.y / 150.).max(0.3);
+            let bend = Vec3::new(-p.y, p.x, 0.) * (0.08 / near);
+            vectors.push(Vec3::new(3., 0.5, 0.2) + bend);
+            at.push(ORIGIN + p.as_dvec3());
+        }
+    }
+    let speed = ColorBy::Magnitude {
+        ramp: Ramp::Turbo,
+        range: None,
+    };
+    let style = GlyphStyle::new(GlyphShape::Arrow, speed)
+        .size(1.2, LineUnit::World)
+        .length(1.4, 2., 7.);
+    Layer::glyphs("Wind", GlyphSet::from_world(&at, vectors), style).group("Analysis")
+}
+
+/// A plume of exposure over the building, fading with height and distance.
+fn exposure() -> Layer {
+    let (dims, spacing) = ([48, 48, 24], 1.5_f32);
+    let centre = Vec3::new(30., 14., 0.) * spacing;
+    let values: Vec<f32> = (0..dims[0] * dims[1] * dims[2])
+        .map(|i| {
+            let grid = [i % dims[0], i / dims[0] % dims[1], i / dims[0] / dims[1]];
+            let p = Vec3::from(grid.map(|v| v as f32)) * spacing - centre;
+            let spread = 40. + p.z * 12.;
+            (-(p.x * p.x + p.y * p.y) / spread - p.z / 24.).exp()
+        })
+        .collect();
+    let origin = ORIGIN - DVec3::new(36., 36., 0.);
+    let volume =
+        Volume::new(dims, Vec3::splat(spacing), VolumeData::F32(values.into())).with_origin(origin);
+    let opacity = [(0., 0.), (0.15, 0.), (0.4, 0.3), (1., 0.85)];
+    let function = TransferFunction::new(Ramp::Turbo, opacity);
+    Layer::volume("Exposure", volume, VolumeStyle::RayMarch(function)).group("Analysis")
+}
+
 /// The building's walls and gable roof as a solid, a little inside the scan.
 fn model() -> Layer {
     let (x, y, z, ridge) = (HOUSE.x - 0.2, HOUSE.y - 0.2, HOUSE.z, HOUSE.z + RIDGE - 0.2);
@@ -478,7 +523,13 @@ impl Inspector {
                 .ok()
                 .and_then(|value| value.parse().ok())
         };
-        let scene = scan(read("GRAPHITE_3D_POINTS").unwrap_or(DEFAULT_POINTS));
+        let mut scene = scan(read("GRAPHITE_3D_POINTS").unwrap_or(DEFAULT_POINTS));
+        if std::env::var_os("GRAPHITE_3D_GLYPHS").is_some() {
+            scene.push(wind());
+        }
+        if std::env::var_os("GRAPHITE_3D_VOLUME").is_some() {
+            scene.push(exposure());
+        }
         let viewport = cx.new(|cx| {
             let mut viewport = Viewport3d::new(scene, cx);
             let floor = scene_floor(viewport.scene());
@@ -508,10 +559,19 @@ impl Inspector {
             measurements: Vec::new(),
         };
         inspector.restyle(cx);
-        if std::env::var_os("GRAPHITE_3D_SECTION").is_some() {
+        let analysis = ["GRAPHITE_3D_GLYPHS", "GRAPHITE_3D_VOLUME"];
+        let analysis = analysis.iter().any(|name| std::env::var_os(name).is_some());
+        let section = std::env::var_os("GRAPHITE_3D_SECTION").is_some();
+        let framed = match (section, analysis) {
+            (true, _) => Some((DVec3::new(34., -38., 24.), 4.)),
+            (_, true) => Some((DVec3::new(62., -70., 48.), 6.)),
+            _ => None,
+        };
+        if section {
             inspector.set_tool(5, cx);
-            let eye = ORIGIN + DVec3::new(34., -38., 24.);
-            let camera = Camera::look_at(eye, ORIGIN + DVec3::Z * 4., DVec3::Z);
+        }
+        if let Some((eye, height)) = framed {
+            let camera = Camera::look_at(ORIGIN + eye, ORIGIN + DVec3::Z * height, DVec3::Z);
             inspector
                 .viewport
                 .update(cx, |viewport, cx| viewport.set_camera(camera, cx));

@@ -17,7 +17,7 @@ use crate::render::{
     Cancel, Frame, FrameStats, FrameView, Hit, Pending, Picks, RenderRequest, Renderer, Span,
     elapsed_ms, item_cuts, march_share, nearest,
 };
-use crate::scene::{Rgb, Shading};
+use crate::scene::{CHUNK_TRIANGLES, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
 use crate::source::Geometry;
@@ -903,7 +903,8 @@ fn item_draws(
                 .map(|a| up.get(&a.values, 4, whole, || floats(&a.values)))
                 .transpose()?;
             let triangles = mesh.shared_triangles();
-            let per_part = (kit.binding / 12).max(1);
+            // Parts hold whole chunks, so a chunk is one draw.
+            let per_part = (kit.binding / 12 / CHUNK_TRIANGLES).max(1) * CHUNK_TRIANGLES;
             let indices = up.get(triangles, 12, per_part, || floats(triangles))?;
             let shading = match item.style.shading {
                 Shading::Flat => 0,
@@ -911,24 +912,22 @@ fn item_draws(
                 Shading::Unlit => 2,
             };
             let axes = normal_axes(item.eye_relative, basis);
-            (0..triangles.len())
-                .step_by(per_part)
-                .enumerate()
-                .map(|(part, start)| Draw {
-                    words: words(start, 0., axes, shading),
-                    reads: [
-                        places.first().cloned(),
-                        first(&colors, 0),
-                        first(&field, 0),
-                        indices.get(part).cloned(),
-                        normals.first().cloned(),
-                    ],
-                    count: ((start + per_part).min(triangles.len()) - start) as u32,
-                    pass: Pass::Meshes,
-                    corners: 0,
-                    march: Vec::new(),
-                })
-                .collect()
+            let start = item.chunk * CHUNK_TRIANGLES;
+            let (part, first_index) = (start / per_part, (start % per_part) as u32);
+            vec![Draw {
+                words: placed([base, first_index, 1], 0., axes, shading),
+                reads: [
+                    places.first().cloned(),
+                    first(&colors, 0),
+                    first(&field, 0),
+                    indices.get(part).cloned(),
+                    normals.first().cloned(),
+                ],
+                count: item.count as u32,
+                pass: Pass::Meshes,
+                corners: 0,
+                march: Vec::new(),
+            }]
         }
         Geometry::Glyphs(set) => {
             let chunk = &set.points().chunks()[item.chunk];
@@ -2192,6 +2191,149 @@ mod tests {
                     let probes = if spacing > 0. { Vec::new() } else { probes };
                     agree(&mut gpu, &mut cpu, list, &probes, &case);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn surfaces_draw_alike_on_both_renderers() {
+        use crate::scene::{CHUNK_TRIANGLES, Edges, Instance, Shading};
+        use glam::DAffine3;
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        let size = DVec2::splat(f64::from(SIZE));
+        let side = 200;
+        let heights: Vec<f32> = (0..side * side)
+            .map(|at| ((at % side) as f32 * 0.11).sin() * ((at / side) as f32 * 0.07).cos())
+            .collect();
+        let height = ColorBy::Height {
+            ramp: Ramp::Terrain,
+            range: None,
+        };
+        let gray = ColorBy::Uniform([170, 170, 180]);
+        // Shading, edges, instances and whether the block is split at its
+        // creases.
+        let rows = [
+            (Shading::Flat, Edges::None, 0, false),
+            (Shading::Smooth, Edges::Feature, 0, true),
+            (Shading::Smooth, Edges::Boundary, 3, false),
+            (Shading::Unlit, Edges::All, 0, false),
+            (Shading::Flat, Edges::Feature, 3, true),
+        ];
+        for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
+            let terrain = Mesh::grid(far, DVec2::splat(0.05), [side, side], &heights);
+            assert!(terrain.len() > CHUNK_TRIANGLES && terrain.chunk_count() == 2);
+            for (shading, edges, copies, creased) in rows {
+                let block = crate::scene::tests::block().with_origin(far + DVec3::new(4., 4., 1.));
+                let block = if creased {
+                    block.with_crease(0.5)
+                } else {
+                    block
+                };
+                let style = MeshStyle::new(gray.clone(), shading).edges(edges, [30, 30, 90], 1.5);
+                let mut solid = Layer::mesh("block", block, style);
+                if copies > 0 {
+                    // Turned about the block's own axis, and spread along X.
+                    let centre = far + DVec3::new(4.5, 4.5, 1.5);
+                    let copy = |at: usize| {
+                        let shift = DVec3::new(at as f64 * 1.6 - 2., 0., 0.);
+                        let place = DAffine3::from_translation(centre + shift)
+                            * DAffine3::from_rotation_z(at as f64 * 0.4)
+                            * DAffine3::from_translation(-centre);
+                        Instance::new(place, at as u64)
+                    };
+                    solid = solid.instances((0..copies).map(copy).collect::<Vec<_>>());
+                }
+                // A wireframe of the terrain would be all lines at this size.
+                let ground = if edges == Edges::All {
+                    Edges::Boundary
+                } else {
+                    edges
+                };
+                let mesh = MeshStyle::new(height.clone(), shading).edges(ground, [20, 20, 20], 1.);
+                let scene = Scene::new()
+                    .with(Layer::mesh("terrain", terrain.clone(), mesh))
+                    .with(solid);
+                for (view, camera) in cameras(&scene) {
+                    let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+                    let case = format!("{shading:?} {edges:?} {copies} {creased} {view} far {far}");
+                    let on_ground = f64::from(heights[60 + 120 * side]);
+                    let probes: Vec<Vec2> =
+                        [DVec3::new(3., 6., on_ground), DVec3::new(4.1, 4.5, 2.)]
+                            .into_iter()
+                            .filter_map(|offset| camera.project(far + offset, size))
+                            .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                            .collect();
+                    agree(&mut gpu, &mut cpu, list, &probes, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn streamed_nodes_draw_alike_on_both_renderers() {
+        use crate::plan::{NodeKey, NodeLookup, Planner};
+        use crate::source::{GeometrySource, MemorySource, NodeId, Refine, SourceNode};
+        use graphite_ui_view::{Budgets, Capabilities, PlanMode};
+        /// Every node of `source` loaded and listed, as a cache would hold them.
+        struct Loaded(MemorySource, Vec<(NodeId, Vec<SourceNode>)>);
+        impl NodeLookup for Loaded {
+            fn node(&self, key: &NodeKey) -> Option<crate::source::Geometry> {
+                self.0.geometry(key.node)
+            }
+            fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
+                let (_, children) = self.1.iter().find(|(id, _)| *id == key.node)?;
+                Some(children.as_slice().into())
+            }
+        }
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
+            let base = scene(far);
+            let geometry = |name: &str| {
+                let at = base.find(name).expect(name);
+                base.layers()[at].geometry().expect("in memory")
+            };
+            // A surface at the root, refined by adding points and lines.
+            let mut source = MemorySource::new(geometry("surface"));
+            let mut root = source.root();
+            (root.error, root.refine) = (1e3, Refine::Add);
+            source.set_root(root);
+            let children: Vec<SourceNode> = ["terrain", "axes"]
+                .map(|at| source.add(NodeId(0), 0., Refine::Add, geometry(at)))
+                .map(|id| SourceNode { id, ..root })
+                .to_vec();
+            let scene = Scene::new().with(Layer::source(
+                "tree",
+                Arc::new(source.clone()),
+                Default::default(),
+            ));
+            let tree = Loaded(source, vec![(NodeId(0), children)]);
+            for (view, camera) in cameras(&scene) {
+                let budgets = Budgets {
+                    draw_units: f64::INFINITY,
+                    upload_bytes: usize::MAX,
+                    loads: 8,
+                };
+                let plan = crate::plan::PlanView::new(camera, SIZE, SIZE, 1.);
+                let caps = Capabilities::default();
+                let list =
+                    Planner::default().plan(&scene, plan, &budgets, &caps, PlanMode::Rested, &tree);
+                let nodes: std::collections::BTreeSet<_> =
+                    list.items.iter().filter_map(|i| i.node).collect();
+                assert_eq!(nodes.len(), 3, "{view}: every node is drawn");
+                let centre = [Vec2::splat(SIZE as f32 / 2.)];
+                agree(
+                    &mut gpu,
+                    &mut cpu,
+                    Arc::new(list),
+                    &centre,
+                    &format!("{view} far {far}"),
+                );
             }
         }
     }

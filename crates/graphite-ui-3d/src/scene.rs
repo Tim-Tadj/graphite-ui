@@ -12,7 +12,13 @@ use crate::source::{Geometry, GeometrySource};
 use crate::volume::{Volume, VolumeStyle};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+/// The most triangles in one chunk of a mesh.
+pub const CHUNK_TRIANGLES: usize = 65_536;
+/// Where `Edges::Feature` draws an edge: faces meeting more steeply.
+pub const FEATURE_ANGLE: f32 = 0.5;
 
 pub type Rgb = [u8; 3];
 
@@ -300,6 +306,10 @@ pub struct Mesh {
     paint: Paint,
     groups: Arc<[(u32, u64)]>,
     bounds: Aabb,
+    /// Offset bounds of each run of `CHUNK_TRIANGLES`.
+    chunks: Arc<[[Vec3; 2]]>,
+    /// Edges derived on first use, one set per `Edges` mode.
+    edges: Arc<[OnceLock<Arc<LineSet>>; 3]>,
 }
 
 impl Mesh {
@@ -331,6 +341,16 @@ impl Mesh {
             triangles.iter().flatten().map(|&i| positions[i as usize]),
             DVec3::ZERO,
         );
+        let chunks: Vec<[Vec3; 2]> = triangles
+            .chunks(CHUNK_TRIANGLES)
+            .map(|part| {
+                let b = local_bounds(
+                    part.iter().flatten().map(|&i| positions[i as usize]),
+                    DVec3::ZERO,
+                );
+                [b.min.as_vec3(), b.max.as_vec3()]
+            })
+            .collect();
         Self {
             origin: DVec3::ZERO,
             positions,
@@ -339,6 +359,8 @@ impl Mesh {
             paint: Paint::default(),
             groups: Arc::new([]),
             bounds,
+            chunks: chunks.into(),
+            edges: Arc::default(),
         }
     }
     /// Vertices in world coordinates, stored as offsets from their centre.
@@ -411,7 +433,132 @@ impl Mesh {
         self.bounds.min += origin - self.origin;
         self.bounds.max += origin - self.origin;
         self.origin = origin;
+        self.edges = Arc::default();
         self
+    }
+    /// Splits vertices where faces meet at more than `angle` radians, so
+    /// each side of a crease takes its own normal; colours, attributes and
+    /// groups follow the split.
+    pub fn with_crease(self, angle: f32) -> Self {
+        let face = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| self.positions[i as usize]);
+            (b - a).cross(c - a)
+        };
+        let limit = angle.cos();
+        // Each vertex's smoothing groups: the first face's direction, the
+        // summed normal and the new vertex.
+        let mut groups: Vec<Vec<(Vec3, Vec3, u32)>> = vec![Vec::new(); self.positions.len()];
+        let (mut from, mut triangles) = (Vec::new(), Vec::with_capacity(self.len()));
+        for triangle in self.triangles.iter() {
+            let normal = face(triangle);
+            let direction = normal.normalize_or_zero();
+            triangles.push(triangle.map(|corner| {
+                let found = groups[corner as usize]
+                    .iter_mut()
+                    .find(|(first, ..)| first.dot(direction) >= limit);
+                match found {
+                    Some((_, sum, vertex)) => {
+                        *sum += normal;
+                        *vertex
+                    }
+                    None => {
+                        from.push(corner);
+                        let vertex = from.len() as u32 - 1;
+                        groups[corner as usize].push((direction, normal, vertex));
+                        vertex
+                    }
+                }
+            }));
+        }
+        let mut normals = vec![Vec3::Z; from.len()];
+        for (_, sum, vertex) in groups.iter().flatten() {
+            normals[*vertex as usize] = sum.normalize_or(Vec3::Z);
+        }
+        let pick =
+            |values: &[Vec3]| -> Vec<Vec3> { from.iter().map(|&i| values[i as usize]).collect() };
+        let mut split = Self::new(pick(&self.positions), triangles)
+            .with_origin(self.origin)
+            .with_normals(normals)
+            .with_groups(self.groups.clone());
+        if let Some(colors) = &self.paint.colors {
+            split = split.with_colors(from.iter().map(|&i| colors[i as usize]).collect::<Vec<_>>());
+        }
+        for attribute in &self.paint.attributes {
+            let values: Vec<f32> = from.iter().map(|&i| attribute.values[i as usize]).collect();
+            split = split.with_scalar(&attribute.name, values);
+        }
+        split
+    }
+    /// The number of chunks of up to `CHUNK_TRIANGLES` triangles.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+    pub fn chunk_bounds(&self, index: usize) -> Aabb {
+        let [min, max] = self.chunks[index];
+        Aabb {
+            min: self.origin + min.as_dvec3(),
+            max: self.origin + max.as_dvec3(),
+        }
+    }
+    /// The unit normal of triangle `index`, in the mesh's axes.
+    pub fn face_normal(&self, index: usize) -> Option<Vec3> {
+        let [a, b, c] = self
+            .triangles
+            .get(index)?
+            .map(|i| self.positions[i as usize]);
+        Some((b - a).cross(c - a).normalize_or_zero())
+    }
+    /// The edges `mode` draws, derived once and shared by every layer
+    /// showing this mesh. Vertices at the same place count as one, so a
+    /// mesh split at its creases still has inner edges.
+    pub fn edges(&self, mode: Edges) -> Option<Arc<LineSet>> {
+        let slot = match mode {
+            Edges::None => return None,
+            Edges::Feature => 0,
+            Edges::Boundary => 1,
+            Edges::All => 2,
+        };
+        Some(
+            self.edges[slot]
+                .get_or_init(|| Arc::new(self.derive_edges(mode)))
+                .clone(),
+        )
+    }
+    fn derive_edges(&self, mode: Edges) -> LineSet {
+        let key = |i: u32| self.positions[i as usize].to_array().map(f32::to_bits);
+        // Each edge once, by its welded ends: the faces that share it.
+        let mut shared: HashMap<[[u32; 3]; 2], (usize, Vec3, bool)> = HashMap::new();
+        let mut order = Vec::new();
+        for (index, triangle) in self.triangles.iter().enumerate() {
+            let normal = self.face_normal(index).unwrap_or(Vec3::ZERO);
+            for k in 0..3 {
+                let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
+                let (ka, kb) = (key(a), key(b));
+                if ka == kb {
+                    continue;
+                }
+                let welded = if ka < kb { [ka, kb] } else { [kb, ka] };
+                let entry = shared.entry(welded).or_insert_with(|| {
+                    order.push((welded, [a, b]));
+                    (0, normal, false)
+                });
+                entry.0 += 1;
+                entry.2 |= entry.1.dot(normal) < FEATURE_ANGLE.cos();
+            }
+        }
+        let segments: Vec<[Vec3; 2]> = order
+            .into_iter()
+            .filter(|(welded, _)| {
+                let (faces, _, creased) = shared[welded];
+                match mode {
+                    Edges::All => true,
+                    Edges::Boundary => faces == 1,
+                    _ => faces == 1 || creased,
+                }
+            })
+            .map(|(_, ends)| ends.map(|i| self.positions[i as usize]))
+            .collect();
+        LineSet::new(segments).with_origin(self.origin)
     }
     /// # Panics
     /// When there is not one normal per vertex.
@@ -531,11 +678,30 @@ pub enum Shading {
     Unlit,
 }
 
+/// Which edges of a surface are drawn as lines over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Edges {
+    #[default]
+    None,
+    /// Boundaries and creases where faces meet more steeply than
+    /// [`FEATURE_ANGLE`].
+    Feature,
+    /// Edges of one face only: outlines and the rims of holes.
+    Boundary,
+    /// Every triangle edge: a wireframe.
+    All,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MeshStyle {
     pub color: ColorBy,
     pub shading: Shading,
+    pub edges: Edges,
+    pub edge_color: Rgb,
+    /// In logical pixels.
+    pub edge_width: f32,
 }
 
 impl Default for MeshStyle {
@@ -543,13 +709,24 @@ impl Default for MeshStyle {
         Self {
             color: ColorBy::Own,
             shading: Shading::Smooth,
+            edges: Edges::None,
+            edge_color: [40, 40, 40],
+            edge_width: 1.,
         }
     }
 }
 
 impl MeshStyle {
     pub fn new(color: ColorBy, shading: Shading) -> Self {
-        Self { color, shading }
+        Self {
+            color,
+            shading,
+            ..Self::default()
+        }
+    }
+    pub fn edges(mut self, edges: Edges, color: Rgb, width: f32) -> Self {
+        (self.edges, self.edge_color, self.edge_width) = (edges, color, width);
+        self
     }
 }
 
@@ -636,6 +813,20 @@ impl Content {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LayerId(pub u64);
 
+/// One copy of a layer's geometry: where it goes, after the layer's own
+/// transform, and the caller's id for it, which picks report.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Instance {
+    pub transform: DAffine3,
+    pub id: u64,
+}
+
+impl Instance {
+    pub fn new(transform: DAffine3, id: u64) -> Self {
+        Self { transform, id }
+    }
+}
+
 /// One geometry, or a source of it, with its style, placement and flags.
 #[derive(Clone, Debug)]
 pub struct Layer {
@@ -654,6 +845,8 @@ pub struct Layer {
     pub clipped: bool,
     /// Moves the geometry in the world; changing it uploads nothing.
     pub transform: DAffine3,
+    /// Copies of the geometry, sharing its upload; `None` draws it once.
+    pub instances: Option<Arc<[Instance]>>,
     pub content: Content,
 }
 
@@ -669,6 +862,7 @@ impl Layer {
             opacity: 1.,
             clipped: true,
             transform: DAffine3::IDENTITY,
+            instances: None,
             content,
         }
     }
@@ -726,6 +920,22 @@ impl Layer {
         self.transform = transform;
         self
     }
+    pub fn instances(mut self, instances: impl Into<Arc<[Instance]>>) -> Self {
+        self.instances = Some(instances.into());
+        self
+    }
+    /// Where instance `instance`, or the geometry itself, is placed.
+    pub fn placement(&self, instance: Option<usize>) -> DAffine3 {
+        let own = instance.and_then(|at| self.instances.as_deref()?.get(at));
+        own.map_or(self.transform, |copy| self.transform * copy.transform)
+    }
+    /// Every placement drawn: one per instance, or the layer's own.
+    pub fn placements(&self) -> impl Iterator<Item = (Option<usize>, DAffine3)> + '_ {
+        let count = self.instances.as_deref().map(<[Instance]>::len);
+        let copies = (0..count.unwrap_or(0)).map(|at| (Some(at), self.placement(Some(at))));
+        let own = count.is_none().then_some((None, self.transform));
+        own.into_iter().chain(copies)
+    }
     /// The geometry it holds, or `None` for a source.
     pub fn geometry(&self) -> Option<Geometry> {
         match &self.content {
@@ -743,7 +953,9 @@ impl Layer {
             Content::Source { source, .. } => source.root().bounds,
             _ => self.geometry().map_or(Aabb::EMPTY, |g| g.bounds()),
         };
-        local.transformed(self.transform)
+        self.placements().fold(Aabb::EMPTY, |bounds, (_, place)| {
+            bounds.union(local.transformed(place))
+        })
     }
     /// The number of points, segments, glyphs or triangles; nought for a
     /// source.
@@ -941,8 +1153,65 @@ impl Scene {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A unit block's eight corners and twelve outward triangles.
+    pub(crate) fn block() -> Mesh {
+        let corners: Vec<Vec3> = (0..8)
+            .map(|i| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32))
+            .collect();
+        let faces = [
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+        ];
+        let triangles: Vec<[u32; 3]> = faces
+            .iter()
+            .flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]])
+            .collect();
+        Mesh::new(corners, triangles)
+    }
+
+    #[test]
+    fn meshes_chunk_split_at_creases_and_derive_their_edges() {
+        let grid = Mesh::grid(DVec3::ZERO, DVec2::ONE, [3, 3], &[0.; 9]);
+        let creased = block().with_scalar("v", (0..8).map(|v| v as f32).collect::<Vec<_>>());
+        let creased = creased.with_crease(0.5);
+        // Mesh, vertices, then edges drawn by Feature, Boundary and All.
+        for (name, mesh, vertices, edges) in [
+            ("grid", grid, 9, [8, 8, 16]),
+            ("block", block(), 8, [12, 0, 18]),
+            ("creased block", creased.clone(), 24, [12, 0, 18]),
+        ] {
+            assert_eq!(mesh.positions().len(), vertices, "{name}");
+            let found = [Edges::Feature, Edges::Boundary, Edges::All]
+                .map(|mode| mesh.edges(mode).map_or(0, |e| e.segments().len()));
+            assert_eq!(found, edges, "{name}");
+            assert!(mesh.edges(Edges::None).is_none());
+        }
+        let face = creased.face_normal(0).unwrap();
+        assert!(
+            creased.triangles()[0]
+                .iter()
+                .all(|&v| creased.normals()[v as usize] == face)
+        );
+        let values = &creased.attribute("v").unwrap().values;
+        assert!((0..24).all(|v| creased.positions()[v] == block().positions()[values[v] as usize]));
+        let side = 182;
+        let big = Mesh::grid(
+            DVec3::new(5., 0., 0.),
+            DVec2::ONE,
+            [side, side],
+            &vec![0.; side * side],
+        );
+        assert_eq!(big.chunk_count(), big.len().div_ceil(CHUNK_TRIANGLES));
+        let joined = (0..big.chunk_count()).fold(Aabb::EMPTY, |b, c| b.union(big.chunk_bounds(c)));
+        assert_eq!(joined, big.bounds());
+    }
 
     #[test]
     fn ramps_interpolate_between_their_stops_and_clamp() {

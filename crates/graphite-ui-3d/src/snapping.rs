@@ -127,7 +127,8 @@ impl SnapProvider<Space3d> for ElementSnap {
         let Some(layer) = cx.scene.get(pick.layer) else {
             return;
         };
-        let at = |p: DVec3| layer.transform.transform_point3(p);
+        let place = layer.placement(pick.instance);
+        let at = |p: DVec3| place.transform_point3(p);
         let hit = pick.position;
         let edge = |a: DVec3, b: DVec3, out: &mut Vec<_>| {
             out.push((a, SnapKind::ENDPOINT, 3));
@@ -330,9 +331,11 @@ mod tests {
                 hover: Some(Pick {
                     layer: LayerId(layer),
                     node: None,
+                    instance: None,
                     element,
                     id: None,
                     position: pointer,
+                    normal: None,
                 }),
                 scene: scene.clone(),
                 ..ToolContext::default()

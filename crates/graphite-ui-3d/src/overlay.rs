@@ -4,16 +4,14 @@
 use crate::render::FrameStats;
 use crate::scene::Legend;
 use glam::DVec2;
-use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
     Div, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, Point, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
+    SharedString, Styled, canvas, div, point, px,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, palette};
-use graphite_ui::{Badge, Tone};
-use graphite_ui_view::{CpuReason, ScaleBar, ZoomControl};
+use graphite_ui_view::{ScaleBar, ZoomControl};
 
 const CARD_FILL: f32 = 0.9;
 const LEGEND_STEPS: usize = 48;
@@ -62,17 +60,6 @@ pub(crate) fn short(value: f64) -> String {
         _ => 2,
     };
     format!("{value:.digits$}")
-}
-
-pub(crate) fn cpu_badge(reason: CpuReason) -> impl IntoElement {
-    let tip = Text::Viewport3dCpuTip.fill(&[("reason", &reason.describe())]);
-    div()
-        .id("viewport-backend")
-        .absolute()
-        .top(px(theme::metrics().s8))
-        .left(px(theme::metrics().s8))
-        .child(Badge::new(Text::Viewport3dCpu.get(), Tone::Warning).dot())
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
 pub(crate) fn legend(legend: &Legend) -> Div {
@@ -124,7 +111,7 @@ fn grouped(count: usize) -> String {
     grouped
 }
 
-fn stats_line(stats: &FrameStats) -> String {
+pub(crate) fn stats_line(stats: &FrameStats) -> String {
     let plan = &stats.plan;
     let mut parts = vec![Text::Viewport3dPoints.fill(&[
         ("drawn", &grouped(stats.drawn)),
@@ -140,13 +127,6 @@ fn stats_line(stats: &FrameStats) -> String {
     }
     parts.push(Text::Viewport3dMillis.fill(&[("ms", &format!("{:.1}", stats.total_ms))]));
     parts.join(" · ")
-}
-
-pub(crate) fn stats(stats: &FrameStats) -> Div {
-    card()
-        .bottom(px(theme::metrics().s8))
-        .right(px(theme::metrics().s8))
-        .child(text::small(stats_line(stats)).tabular())
 }
 
 /// The zoom buttons in the top left corner; they take their own clicks.

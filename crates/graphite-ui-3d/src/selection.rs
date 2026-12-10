@@ -4,10 +4,10 @@
 use crate::camera::Camera;
 use crate::cloud::PointCloud;
 use crate::nav::{Overlay, Space3d, ToolContext};
-use crate::scene::{Content, Layer, LayerId, Scene};
+use crate::scene::{Content, LayerId, Scene};
 use crate::section::Cuts;
 use crate::viewport::{Element, Pick};
-use glam::{DVec2, DVec3};
+use glam::{DAffine3, DVec2, DVec3};
 use graphite_ui_view::{
     Button, Containment, Flow, ModifierPolicy, Modifiers, SelectGesture, SelectOp, SelectionPolicy,
     Tool, ToolEvent, ViewInput,
@@ -390,41 +390,47 @@ pub fn select_region(
             continue;
         }
         let cuts = if layer.clipped { cuts } else { Cuts::default() };
-        let world = |p: DVec3| layer.transform.transform_point3(p);
-        let kept = |corners: &[DVec3]| corners.iter().any(|c| cuts.keeps(world(*c) - camera.eye));
-        let at = |p: DVec3| screen(world(p));
-        let hits: Vec<usize> = match &layer.content {
-            Content::Points { cloud, .. } => points_in(cloud, layer, &outline, camera, size, &cuts),
-            Content::Glyphs { glyphs, .. } => {
-                points_in(glyphs.points(), layer, &outline, camera, size, &cuts)
-            }
-            Content::Lines { lines, .. } => (0..lines.segments().len())
-                .filter(|i| {
-                    let Some(ends) = lines.segment(*i).filter(|ends| kept(ends)) else {
-                        return false;
-                    };
-                    let [Some(a), Some(b)] = ends.map(at) else {
-                        return false;
-                    };
-                    outline.selects(&[a, b], false, touching)
-                })
-                .collect(),
-            content => (0..content.mesh().map_or(0, |mesh| mesh.len()))
-                .filter(|i| {
-                    let Some(mesh) = content.mesh() else {
-                        return false;
-                    };
-                    let Some(corners) = mesh.triangle(*i).filter(|c| kept(c)) else {
-                        return false;
-                    };
-                    let [Some(a), Some(b), Some(c)] = corners.map(at) else {
-                        return false;
-                    };
-                    outline.selects(&[a, b, c], true, touching)
-                })
-                .collect(),
-        };
-        set.insert(layer.id, hits);
+        // Each instance is selected by the same element indices.
+        for (_, place) in layer.placements() {
+            let world = |p: DVec3| place.transform_point3(p);
+            let kept =
+                |corners: &[DVec3]| corners.iter().any(|c| cuts.keeps(world(*c) - camera.eye));
+            let at = |p: DVec3| screen(world(p));
+            let hits: Vec<usize> = match &layer.content {
+                Content::Points { cloud, .. } => {
+                    points_in(cloud, place, &outline, camera, size, &cuts)
+                }
+                Content::Glyphs { glyphs, .. } => {
+                    points_in(glyphs.points(), place, &outline, camera, size, &cuts)
+                }
+                Content::Lines { lines, .. } => (0..lines.segments().len())
+                    .filter(|i| {
+                        let Some(ends) = lines.segment(*i).filter(|ends| kept(ends)) else {
+                            return false;
+                        };
+                        let [Some(a), Some(b)] = ends.map(at) else {
+                            return false;
+                        };
+                        outline.selects(&[a, b], false, touching)
+                    })
+                    .collect(),
+                content => (0..content.mesh().map_or(0, |mesh| mesh.len()))
+                    .filter(|i| {
+                        let Some(mesh) = content.mesh() else {
+                            return false;
+                        };
+                        let Some(corners) = mesh.triangle(*i).filter(|c| kept(c)) else {
+                            return false;
+                        };
+                        let [Some(a), Some(b), Some(c)] = corners.map(at) else {
+                            return false;
+                        };
+                        outline.selects(&[a, b, c], true, touching)
+                    })
+                    .collect(),
+            };
+            set.insert(layer.id, hits);
+        }
     }
     set
 }
@@ -432,7 +438,7 @@ pub fn select_region(
 /// The points of `cloud` inside the outline, chunk by chunk on every core.
 fn points_in(
     cloud: &PointCloud,
-    layer: &Layer,
+    place: DAffine3,
     outline: &Outline,
     camera: &Camera,
     size: DVec2,
@@ -445,7 +451,7 @@ fn points_in(
     let one = |worker: usize| {
         let mut found = Vec::new();
         for chunk in chunks.iter().skip(worker).step_by(workers) {
-            let bounds = chunk.bounds().transformed(layer.transform);
+            let bounds = chunk.bounds().transformed(place);
             let corners = bounds.corners().map(|c| camera.project(c, size));
             if corners.iter().all(Option::is_some) {
                 let (low, high) = corners
@@ -459,9 +465,7 @@ fn points_in(
                 }
             }
             for (slot, offset) in chunk.positions().iter().enumerate() {
-                let world = layer
-                    .transform
-                    .transform_point3(chunk.origin() + offset.as_dvec3());
+                let world = place.transform_point3(chunk.origin() + offset.as_dvec3());
                 if (cuts.is_empty() || cuts.keeps(world - camera.eye))
                     && camera
                         .project(world, size)
@@ -607,7 +611,7 @@ impl Tool<Space3d> for SelectTool {
 mod tests {
     use super::*;
     use crate::camera::{Projection, turntable};
-    use crate::scene::{Mesh, MeshStyle, PointStyle};
+    use crate::scene::{Layer, Mesh, MeshStyle, PointStyle};
 
     #[test]
     fn ranges_combine_by_the_selection_ops() {

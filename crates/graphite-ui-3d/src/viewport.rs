@@ -44,9 +44,10 @@ use graphite_ui_view::{
     Action, ActionParams, BudgetPolicy, CameraController, CancelStep, Capabilities, Cause, Clock,
     Containment, DefaultClassifier, Degraded, DeviceClassifier, Flow, FrameHook, Inertia,
     InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget, Pacer, Phase, PlanMode,
-    Quality, RenderBackend, ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap, SnapKind,
-    SnapQuery, Snapping, SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition,
-    ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing, run_hooks,
+    Quality, QualityBadge, RenderBackend, ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap,
+    SnapKind, SnapQuery, Snapping, SnapshotOptions, SourceCache, StatsOverlay, Tool, ToolEvent,
+    ToolStack, Transition, ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing,
+    run_hooks,
 };
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -114,10 +115,14 @@ pub struct Pick {
     /// The source node it was loaded with, in a streamed layer.
     pub node: Option<NodeId>,
     pub element: Element,
+    /// The layer's instance it is in, if the layer has instances.
+    pub instance: Option<usize>,
     /// The caller's id for what was picked, such as a polyline's.
     pub id: Option<u64>,
     /// The point itself, or where the pointer meets a segment or triangle.
     pub position: DVec3,
+    /// A triangle's unit normal in the world.
+    pub normal: Option<DVec3>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,6 +322,9 @@ impl NodeLookup for Tree<'_> {
     fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
         self.listed.get(key)?.clone()
     }
+    fn failed(&self, key: &NodeKey) -> bool {
+        self.nodes.failed(key)
+    }
 }
 
 /// What the controller may ask of the frame on screen.
@@ -371,9 +379,11 @@ impl Queries<'_> {
         Some(Pick {
             layer: layer.id,
             node: None,
+            instance: None,
             element,
             id: None,
             position,
+            normal: None,
         })
     }
 }
@@ -415,34 +425,32 @@ impl Queries<'_> {
             && let Some(cap) =
                 (self.caps.iter()).find(|c| c.fill().is_some_and(|f| Arc::ptr_eq(f, mesh)))
         {
+            let triangle = item.element(hit.index);
             return Some(Pick {
                 layer: cap.source.layer,
                 node: None,
+                instance: None,
                 element: Element::Cap {
                     section: cap.source.index,
-                    triangle: hit.index,
+                    triangle,
                 },
                 id: None,
                 position: world,
+                normal: world_normal(mesh, triangle, item.eye_relative),
             });
         }
         let layer = shown.scene.layers().get(item.layer)?;
-        let mut id = None;
+        let place = layer.placement(item.instance);
+        let (mut id, mut normal) = (None, None);
         let index = item.element(hit.index);
         let (element, position) = match &item.geometry {
             Geometry::Points(cloud) => {
                 let local = cloud.position(index)?;
-                (
-                    Element::Point(index),
-                    layer.transform.transform_point3(local),
-                )
+                (Element::Point(index), place.transform_point3(local))
             }
             Geometry::Glyphs(glyphs) => {
                 let local = glyphs.position(index)?;
-                (
-                    Element::Glyph(index),
-                    layer.transform.transform_point3(local),
-                )
+                (Element::Glyph(index), place.transform_point3(local))
             }
             Geometry::Lines(lines) => {
                 let polyline = lines.polyline_of(index)?;
@@ -450,19 +458,30 @@ impl Queries<'_> {
                 (Element::Segment { index, polyline }, world)
             }
             Geometry::Mesh(_) | Geometry::Solid(_) => {
-                id = item.geometry.surface().and_then(|mesh| mesh.group(index));
+                let mesh = item.geometry.surface()?;
+                id = mesh.group(index);
+                normal = world_normal(mesh, index, item.eye_relative);
                 (Element::Triangle(index), world)
             }
-            Geometry::Volume(volume) => voxel(volume, layer.transform, world)?,
+            Geometry::Volume(volume) => voxel(volume, place, world)?,
         };
         Some(Pick {
             layer: layer.id,
             node: item.node,
+            instance: item.instance,
             element,
             id,
             position,
+            normal,
         })
     }
+}
+
+/// Triangle `index`'s unit normal in the world, from its item's placement.
+fn world_normal(mesh: &Mesh, index: usize, place: DAffine3) -> Option<DVec3> {
+    let local = mesh.face_normal(index)?.as_dvec3();
+    let normal = place.matrix3.inverse().transpose() * local;
+    (normal.length_squared() > 0.).then(|| normal.normalize())
 }
 
 impl Queries<'_> {
@@ -573,6 +592,8 @@ pub struct Viewport3d {
     hooks: Vec<Box<dyn FrameHook<Space3d>>>,
     /// The hooks asked for another frame, or one was added.
     hooks_more: bool,
+    /// The clock revision streamed layers were last told.
+    sources_seen: u64,
     /// The clock revision the hooks last ran at.
     hooks_seen: u64,
     /// Keys held for move commands, and the command each holds.
@@ -677,6 +698,7 @@ impl Viewport3d {
             hooks: Vec::new(),
             hooks_more: false,
             hooks_seen: 0,
+            sources_seen: 0,
             held_moves: Vec::new(),
             shift: false,
             snapping: Snapping {
@@ -1319,6 +1341,9 @@ impl Viewport3d {
 
     fn change_clock(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Clock)) {
         change(&mut self.clock);
+        if self.tell_sources() {
+            self.invalidate(cx);
+        }
         self.report_time(cx);
         cx.notify();
     }
@@ -1368,6 +1393,57 @@ impl Viewport3d {
         }
     }
 
+    /// Tells streamed layers the clock's time once per change, and forgets
+    /// the nodes they say changed, so only those load again; `true` when
+    /// any did.
+    fn tell_sources(&mut self) -> bool {
+        if self.clock.revision() == self.sources_seen {
+            return false;
+        }
+        let mut changed = false;
+        self.sources_seen = self.clock.revision();
+        let time = self.clock.time();
+        for layer in self.scene.layers() {
+            let Content::Source { source, .. } = &layer.content else {
+                continue;
+            };
+            for node in source.set_time(time) {
+                let key = NodeKey {
+                    layer: layer.id,
+                    node,
+                };
+                self.nodes.invalidate(&key);
+                self.listed.remove(&key);
+                changed = true;
+            }
+        }
+        changed
+    }
+    /// Fits the view to the element a streamed layer's caller id names,
+    /// once its source has located it, loaded or not.
+    pub fn fit_located(&mut self, layer: LayerId, id: u64, cx: &mut Context<Self>) {
+        let Some(found) = self.scene.get(layer) else {
+            return;
+        };
+        let Content::Source { source, .. } = &found.content else {
+            return;
+        };
+        let place = found.transform;
+        let job = source.locate(id, cx.background_executor());
+        cx.spawn(async move |this, cx| {
+            let Some(bounds) = job.await.flatten().filter(|b| !b.is_empty()) else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let world = bounds.transformed(place);
+                let mut next = this.camera;
+                next.fit(world.center(), world.radius(), this.size());
+                this.fly_to(next, this.preset.nav.transition_ms, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
     /// Runs the frame hooks when the clock moved or one asked; `true` when
     /// any wants another frame.
     fn run_frame_hooks(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1486,6 +1562,9 @@ impl Viewport3d {
             let dt = now - self.played.unwrap_or(now);
             self.played = Some(now);
             self.clock.advance(dt);
+            if self.tell_sources() {
+                self.invalidate(cx);
+            }
             self.report_time(cx);
             more = true;
         } else {
@@ -2172,6 +2251,16 @@ impl ViewInfo for Viewport3d {
     fn quality(&self) -> Quality {
         self.quality.clone()
     }
+    /// The last frame's counts and time, as one line.
+    fn stats(&self) -> Vec<(SharedString, SharedString)> {
+        let line = self
+            .shown
+            .as_ref()
+            .map(|shown| overlay::stats_line(&shown.stats));
+        line.map(|line| (SharedString::default(), line.into()))
+            .into_iter()
+            .collect()
+    }
 }
 
 fn listen(view: &Entity<Viewport3d>, hitbox: &Hitbox, window: &mut Window) {
@@ -2354,11 +2443,11 @@ impl Render for Viewport3d {
                     .and_then(|shown| shown.scene.legend())
                     .map(|legend| overlay::legend(&legend)),
             )
-            .children(
-                shown
-                    .filter(|_| self.options.stats)
-                    .map(|shown| overlay::stats(&shown.stats)),
-            )
+            .children(shown.filter(|_| self.options.stats).map(|_| {
+                let margin = px(graphite_ui::theme::metrics().s8);
+                let stats = StatsOverlay::new(ViewInfo::stats(self));
+                div().absolute().bottom(margin).right(margin).child(stats)
+            }))
             .children(scale_bar)
             .children(zoom)
     }
@@ -2406,12 +2495,26 @@ impl ParentElement for ViewportPane {
 impl RenderOnce for ViewportPane {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let view = self.view.read(cx);
-        let badge = match view.backend() {
-            Some(RenderBackend::Cpu(reason)) if view.options.backend_badge => {
-                Some(overlay::cpu_badge(*reason))
+        // Drawing on the CPU is a lasting reduction even where every kind
+        // keeps its features, so the badge shows it.
+        let badge = view.options.backend_badge.then(|| {
+            let mut quality = view.quality().clone();
+            let cpu = match view.backend() {
+                Some(RenderBackend::Cpu(reason)) => Some(*reason),
+                _ => None,
+            };
+            if cpu.is_some() {
+                quality.push("renderer", Degraded::Reduced, Cause::CpuBackend);
             }
-            _ => None,
-        };
+            let mut badge = QualityBadge::new("viewport-quality", quality);
+            if let Some(reason) = cpu {
+                badge = badge
+                    .label(Text::Viewport3dCpu.get())
+                    .tip(Text::Viewport3dCpuTip.fill(&[("reason", &reason.describe())]));
+            }
+            let margin = px(graphite_ui::theme::metrics().s8);
+            div().absolute().top(margin).left(margin).child(badge)
+        });
         let anchored: Vec<_> = self
             .anchored
             .into_iter()
@@ -2769,9 +2872,11 @@ mod tests {
         let pick = Pick {
             layer,
             node: None,
+            instance: None,
             element: Element::Point(14 * 21 + 13),
             id: None,
             position: corner,
+            normal: None,
         };
         let found = |wanted: &ViewportEvent| events.borrow().contains(wanted);
         assert!(
@@ -2890,6 +2995,80 @@ mod tests {
 
     /// A source of one solid whose `section` answers exactly, fails or is
     /// not offered.
+    /// A one-node source that counts its loads, changes from time 5 and
+    /// locates id 7 far from its root.
+    #[derive(Debug, Default)]
+    struct Timed {
+        loads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GeometrySource for Timed {
+        fn root(&self) -> SourceNode {
+            SourceNode {
+                id: NodeId(0),
+                bounds: crate::scene::Aabb::from_points([DVec3::ZERO, DVec3::ONE]),
+                error: 0.,
+                refine: crate::source::Refine::Replace,
+            }
+        }
+        fn children(&self, _: NodeId, executor: &BackgroundExecutor) -> Job<Vec<SourceNode>> {
+            Job::spawn(executor, |_| Some(Vec::new()))
+        }
+        fn load(&self, _: NodeId, executor: &BackgroundExecutor) -> Job<Geometry> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mesh = Mesh::grid(DVec3::ZERO, DVec2::ONE, [2, 2], &[0.; 4]);
+            Job::spawn(executor, move |_| Some(Geometry::Mesh(Arc::new(mesh))))
+        }
+        fn locate(
+            &self,
+            id: u64,
+            executor: &BackgroundExecutor,
+        ) -> Job<Option<crate::scene::Aabb>> {
+            let at = DVec3::new(100., 100., 0.);
+            let found = (id == 7).then(|| crate::scene::Aabb::from_points([at - 1., at + 1.]));
+            Job::spawn(executor, move |_| Some(found))
+        }
+        fn set_time(&self, time: f64) -> Vec<NodeId> {
+            if time >= 5. {
+                vec![NodeId(0)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn sources_reload_what_the_clock_changes_and_fit_what_they_locate(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let (view, _, cx) = open(cx);
+        let source = Arc::new(Timed::default());
+        let id = view.update(cx, |view, cx| {
+            let mut id = LayerId::default();
+            view.update_scene(cx, |scene| {
+                id = scene.push(Layer::source("timed", source.clone(), Default::default()));
+            });
+            id
+        });
+        // Time, then the loads so far.
+        for (time, loads) in [(None, 1), (Some(1.), 1), (Some(5.), 2), (Some(5.), 2)] {
+            if let Some(time) = time {
+                view.update(cx, |view, cx| view.set_time(time, cx));
+            }
+            settle(cx);
+            assert_eq!(source.loads.load(Ordering::SeqCst), loads, "{time:?}");
+        }
+        view.update(cx, |view, cx| view.fit_located(id, 7, cx));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            let at = view
+                .screen_position(DVec3::new(100., 100., 0.))
+                .expect("in view");
+            let at = DVec2::new(f64::from(f32::from(at.x)), f64::from(f32::from(at.y)));
+            let centre = view.size() / 2.;
+            assert!(at.distance(centre) < 1., "{at} is not centred at {centre}");
+        });
+    }
+
     #[derive(Debug)]
     struct Sectioned {
         solid: Arc<crate::solid::Solid>,
@@ -2975,6 +3154,8 @@ mod tests {
                     matches!(element, Some(Element::Cap { section: 0, .. })),
                     "{case}: {pick:?}"
                 );
+                let normal = pick.and_then(|p| p.normal).expect(case);
+                assert!((normal.z.abs() - 1.).abs() < 1e-9, "{case}: {normal}");
             });
         }
     }

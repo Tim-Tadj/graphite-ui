@@ -128,6 +128,11 @@ pub trait GeometrySource: Debug + Send + Sync + 'static {
     ) -> Option<Job<Vec<Vec<DVec3>>>> {
         None
     }
+    /// The viewport's clock moved to `time` seconds: the nodes whose
+    /// content or children changed, to load again. None by default.
+    fn set_time(&self, _time: f64) -> Vec<NodeId> {
+        Vec::new()
+    }
 }
 
 /// A source over geometry already in memory: a root and children added in
@@ -173,7 +178,7 @@ impl MemorySource {
     pub fn set_root(&mut self, root: SourceNode) {
         self.nodes[0].0 = root;
     }
-    fn geometry(&self, node: NodeId) -> Option<Geometry> {
+    pub(crate) fn geometry(&self, node: NodeId) -> Option<Geometry> {
         let (_, _, geometry) = self.nodes.get(node.0 as usize)?;
         Some(geometry.clone())
     }

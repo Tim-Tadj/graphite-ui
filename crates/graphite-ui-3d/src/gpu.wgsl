@@ -612,11 +612,11 @@ fn surface_clip(at: vec3<f32>) -> vec4<f32> {
 fn mesh_vertex(@builtin(vertex_index) vertex: u32) -> Corner {
     var out: Corner;
     let triangle = vertex / 3u;
-    let index = indices[vertex];
+    let first = (draw.first + triangle) * 3u;
+    let index = indices[first + vertex % 3u];
     let local = point_at(index);
     let at = to_camera(local);
     out.clip = surface_clip(at);
-    let first = triangle * 3u;
     let a = point_at(indices[first]);
     out.face = cross(point_at(indices[first + 1u]) - a, point_at(indices[first + 2u]) - a);
     out.local = local;

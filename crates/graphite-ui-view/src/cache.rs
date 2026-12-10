@@ -187,6 +187,15 @@ impl<K: CacheKey, V> SourceCache<K, V> {
             })
             .min_by(f64::total_cmp)
     }
+    /// Forgets `key`'s value or load, so the next plan that wants it loads
+    /// it again; a load on its way is cancelled.
+    pub fn invalidate(&mut self, key: &K) {
+        match self.entries.remove(key).map(|entry| entry.slot) {
+            Some(Slot::Loaded(_, bytes)) => self.bytes -= bytes,
+            Some(Slot::Pending(cancel)) => cancel.cancel(),
+            _ => {}
+        }
+    }
     pub fn status(&self, key: &K) -> Option<LoadStatus> {
         self.entries.get(key).map(|e| match &e.slot {
             Slot::Loaded(..) => LoadStatus::Loaded,

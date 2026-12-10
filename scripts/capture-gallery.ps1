@@ -152,6 +152,10 @@ $shots += @{ Name = 'viewport'; File = 'viewport'; Exe = 'viewport.exe'; Page = 
     Environment = @{}; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'viewport-sections'; File = 'viewport-sections'; Exe = 'viewport.exe'; Page = 'viewport'
     Environment = @{ GRAPHITE_3D_SECTION = '1' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-glyphs'; File = 'viewport-glyphs'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_GLYPHS = '1' }; Settle = $ViewportSettleSeconds }
+$shots += @{ Name = 'viewport-volume'; File = 'viewport-volume'; Exe = 'viewport.exe'; Page = 'viewport'
+    Environment = @{ GRAPHITE_3D_VOLUME = '1' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canvas'
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'

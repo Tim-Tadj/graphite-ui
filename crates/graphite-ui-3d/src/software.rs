@@ -10,7 +10,7 @@ use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, PickBuffer, Picks,
     RenderRequest, Renderer, Span, chosen, dash_on, dithered, elapsed_ms, item_cuts, march_share,
 };
-use crate::scene::{Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
+use crate::scene::{CHUNK_TRIANGLES, Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::source::Geometry;
 use crate::volume::{LevelView, March, Marched, VolumeMode, box_span, jitter, offsets_of};
@@ -222,6 +222,9 @@ struct LineJob<'a> {
 
 struct MeshJob<'a> {
     mesh: &'a Mesh,
+    /// The chunk's triangles.
+    first: usize,
+    count: usize,
     base: u32,
     projector: Projector,
     opacity: f32,
@@ -596,6 +599,8 @@ fn shaded(base: Vec3, lit: f32) -> Bgr {
 
 struct Surface<'a> {
     mesh: &'a Mesh,
+    /// The chunk's first triangle.
+    first: usize,
     projector: Projector,
     axes: [Vec3; 3],
     shading: Shading,
@@ -606,7 +611,7 @@ impl Surface<'_> {
     /// the ray through it meets the triangle.
     fn color(&self, paint: &Paint, triangle: usize, pixel: Vec2) -> Bgr {
         let p = &self.projector;
-        let corners = self.mesh.triangles()[triangle];
+        let corners = self.mesh.triangles()[self.first + triangle];
         let local = corners.map(|corner| self.mesh.positions()[corner as usize]);
         let camera = local.map(|at| to_camera(p, at));
         let weights =
@@ -855,8 +860,11 @@ impl<'a> Pass<'a> {
                 }
                 Geometry::Mesh(_) | Geometry::Solid(_) => {
                     let mesh = item.geometry.surface().expect("a surface");
+                    let first = item.chunk * CHUNK_TRIANGLES;
                     meshes.push(MeshJob {
                         mesh,
+                        first,
+                        count: item.count,
                         base,
                         projector,
                         opacity,
@@ -864,6 +872,7 @@ impl<'a> Pass<'a> {
                     });
                     surface = Some(Surfaced::Mesh(Surface {
                         mesh,
+                        first,
                         projector,
                         axes: normal_axes(item.eye_relative, basis),
                         shading: item.style.shading,
@@ -933,7 +942,7 @@ impl<'a> Pass<'a> {
             starts.map(move |start| Work::Points(job, start))
         });
         let mesh_work = meshes.iter().enumerate().flat_map(|(job, mesh)| {
-            let starts = (0..mesh.mesh.len()).step_by(TRIANGLES);
+            let starts = (0..mesh.count).step_by(TRIANGLES);
             starts.map(move |start| Work::Triangles(job, start))
         });
         let glyph_work = glyphs.iter().enumerate().flat_map(|(job, glyphs)| {
@@ -1325,8 +1334,9 @@ fn fill(
 
 fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
     let (positions, triangles) = (job.mesh.positions(), job.mesh.triangles());
-    let end = (start + TRIANGLES).min(triangles.len());
-    for (index, triangle) in triangles[start..end].iter().enumerate() {
+    let end = (start + TRIANGLES).min(job.count);
+    let chunk = &triangles[job.first..job.first + job.count];
+    for (index, triangle) in chunk[start..end].iter().enumerate() {
         let id = job.base + (start + index) as u32;
         let local = triangle.map(|corner| positions[corner as usize]);
         fill(

@@ -1,13 +1,13 @@
-//! Prints planning, frame and readback times for large clouds and glyph sets on each
+//! Prints planning, frame and readback times for large clouds, meshes and glyph sets on each
 //! backend, and the time to cap a large solid; the GPU is skipped without a
 //! hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
 use graphite_ui_3d::glam::{DAffine3, DVec2, DVec3, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, CapStyle, ColorBy, EyeDome, FrameStats, GlyphSet, GlyphStyle, Layer, Mesh,
-    Orbit, PlanView, Planner, PointCloud, PointStyle, Ramp, RenderRequest, RenderSettings,
-    Renderer, Scene, Section, Slice, SoftwareRenderer, Solid, TransferFunction, Volume, VolumeData,
-    VolumeStyle, WgpuRenderer, turntable,
+    Camera, Cancel, CapStyle, ColorBy, Edges, EyeDome, FrameStats, GlyphSet, GlyphStyle, Instance,
+    Layer, Mesh, MeshStyle, Orbit, PlanView, Planner, PointCloud, PointStyle, Ramp, RenderRequest,
+    RenderSettings, Renderer, Scene, Section, Shading, Slice, SoftwareRenderer, Solid,
+    TransferFunction, Volume, VolumeData, VolumeStyle, WgpuRenderer, turntable,
 };
 use graphite_ui_view::{BudgetPolicy, PacedBudget, Pacer, PlanMode};
 use std::f64::consts::TAU;
@@ -117,6 +117,31 @@ fn frame_times() {
                 &format!("{points:>10} points"),
                 &scene,
             );
+        }
+        // A million triangles in sixteen chunks, edged, then as nine instances.
+        let torus = Arc::new(torus(1_000_000));
+        let edged = MeshStyle::new(ColorBy::Uniform([170, 170, 180]), Shading::Smooth).edges(
+            Edges::Feature,
+            [40, 40, 40],
+            1.,
+        );
+        let copies: Vec<Instance> = (0..9)
+            .map(|at: u32| {
+                let shift = DVec3::new(f64::from(at % 3), f64::from(at / 3), 0.) * 3.;
+                Instance::new(DAffine3::from_translation(shift), at.into())
+            })
+            .collect();
+        for (what, layer) in [
+            (
+                "1000000 triangles",
+                Layer::mesh("torus", torus.clone(), edged.clone()),
+            ),
+            (
+                "9 x 1000000 instanced",
+                Layer::mesh("torus", torus.clone(), edged).instances(copies),
+            ),
+        ] {
+            measure(name, &mut *renderer, what, &Scene::new().with(layer));
         }
         for glyphs in [100_000, 1_000_000] {
             let scene =
