@@ -72,7 +72,7 @@ fn scene(count: usize) -> (ItemLayer, ItemLayer) {
         nodes.push((ItemId(i as u64 * 2 + 1), Arc::new(label), placement.z(1.)));
         for next in [i + 1, i + side] {
             if next < count && (next % side != 0 || next == i + side) {
-                let line = Polyline::new(vec![p, at(next)], link);
+                let line = Polyline::new(vec![p, at(next)], link.clone());
                 links.push((
                     ItemId((i * 2 + usize::from(next != i + 1)) as u64),
                     Arc::new(line),

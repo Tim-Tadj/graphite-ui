@@ -2,8 +2,9 @@
 //! images. `GRAPHITE_GOLDEN_UPDATE=1` rewrites them; a missing one is written.
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Length, Paint, Painter, Path, RasterJob, RasterLayer, Rasterizer, ShapeStyle, Stroke,
-    SystemText, TextStyle, Token, VelloCpu, WorldRect,
+    Align, Blend, Dash, Fill, Length, Marker, Paint, Painter, Path, RasterJob, RasterLayer,
+    Rasterizer, Shadow, ShapeStyle, Stroke, Symbol, SystemText, TextStyle, Token, VelloCpu,
+    WorldRect,
 };
 use graphite_ui_view::Cancel;
 use std::path::PathBuf;
@@ -66,6 +67,125 @@ fn text(angle: f64, turns: bool) -> impl Fn(&mut Painter) {
     }
 }
 
+fn dashes(p: &mut Painter) {
+    let line = |y: f64| {
+        [
+            DVec2::new(10., y),
+            DVec2::new(50., y + 10.),
+            DVec2::new(86., y),
+        ]
+    };
+    let stroke = |dash| Stroke::new(Token::Text, Length::Pixels(2.)).dash(dash);
+    p.polyline(&line(14.), &stroke(Dash::pixels(&[6., 3.])));
+    p.polyline(
+        &line(40.),
+        &stroke(Dash::world(&[8., 4., 2., 4.]).offset(3.)),
+    );
+    p.polyline(&line(66.), &stroke(Dash::pixels(&[0.5, 0.5])));
+}
+
+fn markers_at_ends(p: &mut Painter) {
+    let tick = Path::new()
+        .move_to(DVec2::ZERO)
+        .line_to(DVec2::new(-3., 2.))
+        .line_to(DVec2::new(-3., -2.))
+        .close();
+    let ends = [
+        (Marker::Arrow, Marker::OpenArrow),
+        (Marker::Diamond, Marker::Circle),
+        (Marker::Bar, Marker::Path(Arc::new(tick))),
+    ];
+    for (i, (start, end)) in ends.into_iter().enumerate() {
+        let y = 18. + 30. * i as f64;
+        let stroke = Stroke::new(Token::Accent, Length::Pixels(2.))
+            .start(start)
+            .end(end);
+        p.line(DVec2::new(14., y), DVec2::new(82., y + 6.), &stroke);
+    }
+}
+
+fn fills(p: &mut Painter) {
+    let stops = [
+        (0., Token::Accent),
+        (0.5, Token::Warning),
+        (1., Token::Danger),
+    ];
+    let shadow = Shadow::new(Paint::Faded(Token::Text, 0.5), DVec2::new(3., 3.), 3.);
+    let linear = Fill::linear(DVec2::new(8., 8.), DVec2::new(48., 40.), stops);
+    p.rect(
+        WorldRect::new(DVec2::splat(8.), DVec2::new(48., 40.)),
+        &ShapeStyle::filled(linear).shadow(shadow),
+    );
+    let radial = Fill::radial(DVec2::new(70., 26.), 18., stops);
+    p.ellipse(
+        DVec2::new(70., 26.),
+        DVec2::splat(18.),
+        &ShapeStyle::filled(radial),
+    );
+    let hatch = Fill::hatch(Token::Success, 0.8, Length::Pixels(5.));
+    p.rect(
+        WorldRect::new(DVec2::new(8., 52.), DVec2::new(88., 88.)),
+        &ShapeStyle::filled(hatch).stroke(Stroke::hairline(Token::Success)),
+    );
+}
+
+fn clip_path(p: &mut Painter) {
+    let star = Path::new()
+        .move_to(DVec2::new(48., 6.))
+        .line_to(DVec2::new(88., 80.))
+        .line_to(DVec2::new(8., 36.))
+        .line_to(DVec2::new(88., 36.))
+        .line_to(DVec2::new(8., 80.))
+        .close();
+    p.push_clip_path(&star);
+    for i in 0..6 {
+        let x = 8. + 14. * f64::from(i);
+        let token = if i % 2 == 0 {
+            Token::Accent
+        } else {
+            Token::Info
+        };
+        p.rect(
+            WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 14., 96.)),
+            &ShapeStyle::filled(token),
+        );
+    }
+    p.pop_clip();
+}
+
+fn blends(p: &mut Painter) {
+    let square = |p: &mut Painter, at: DVec2, token| {
+        p.rect(WorldRect::new(at, at + 36.), &ShapeStyle::filled(token));
+    };
+    for (i, blend) in [Blend::Normal, Blend::Multiply].into_iter().enumerate() {
+        let y = 8. + 44. * i as f64;
+        square(p, DVec2::new(8., y), Token::Warning);
+        p.push_group(0.6, blend);
+        square(p, DVec2::new(26., y + 4.), Token::Accent);
+        square(p, DVec2::new(44., y), Token::Danger);
+        p.pop_group();
+    }
+}
+
+fn symbols(p: &mut Painter) {
+    let pin = Symbol::record(|p| {
+        let style = ShapeStyle::filled(Token::Accent).stroke(Stroke::hairline(Token::Text));
+        p.polygon(
+            &[DVec2::ZERO, DVec2::new(-6., -14.), DVec2::new(6., -14.)],
+            &style,
+        );
+        p.ellipse(DVec2::new(0., -14.), DVec2::splat(6.), &style);
+    });
+    for (i, paint) in [None, Some(Paint::Token(Token::Danger)), None]
+        .into_iter()
+        .enumerate()
+    {
+        let at = DVec2::new(20. + 28. * i as f64, 60.);
+        let place = DAffine2::from_translation(at) * DAffine2::from_angle(0.4 * i as f64);
+        p.symbol(&pin, place, paint);
+    }
+}
+
 fn about_center(scale: f64, angle: f64) -> DAffine2 {
     let c = DVec2::splat(f64::from(SIZE) / 2.);
     DAffine2::from_translation(c)
@@ -82,14 +202,14 @@ fn rgba(pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-#[test]
-fn golden_drawings_match() {
-    let fonts = SystemText::new();
-    let has_font = fonts.has_family(FONT);
-    let rasterizer = VelloCpu::new(Arc::new(fonts));
+type Draw = Box<dyn Fn(&mut Painter)>;
+type Row = fn(&mut Painter);
+
+/// Each row: its name, the drawing, world to pixels, the view's turn and
+/// whether it needs [`FONT`].
+fn rows() -> Vec<(String, Draw, DAffine2, f64, bool)> {
     let turn = 0.5;
-    type Row<'a> = (&'a str, Box<dyn Fn(&mut Painter)>, DAffine2, f64, bool);
-    let rows: Vec<Row> = vec![
+    let fixed: Vec<(&str, Draw, DAffine2, f64, bool)> = vec![
         ("shapes", Box::new(shapes), DAffine2::IDENTITY, 0., false),
         (
             "shapes-rotated-view",
@@ -134,52 +254,132 @@ fn golden_drawings_match() {
             true,
         ),
     ];
+    let mut rows: Vec<_> = fixed
+        .into_iter()
+        .map(|(name, draw, to, turn, font)| (name.to_string(), draw, to, turn, font))
+        .collect();
+    let styled: [(&str, Row); 6] = [
+        ("dashes", dashes),
+        ("ends", markers_at_ends),
+        ("fills", fills),
+        ("clip-path", clip_path),
+        ("blends", blends),
+        ("symbols", symbols),
+    ];
+    for (name, draw) in styled {
+        for degrees in [0, 30, 90] {
+            let turn = f64::from(degrees).to_radians();
+            let to = about_center(1., turn);
+            rows.push((format!("{name}-{degrees}"), Box::new(draw), to, turn, false));
+        }
+    }
+    rows
+}
+
+fn job(draw: &Draw, to_pixels: DAffine2, turn: f64) -> RasterJob {
+    let mut painter = Painter::new();
+    draw(&mut painter);
+    RasterJob {
+        width: SIZE,
+        height: SIZE,
+        to_pixels,
+        pixel: 1.,
+        turn,
+        layers: vec![RasterLayer {
+            opacity: 1.,
+            drawings: vec![Arc::new(painter.finish())],
+        }],
+        palette: graphite_ui::theme::palette(),
+        family: FONT.into(),
+        native_text: false,
+        legibility: 4.,
+        min_dash: 1.,
+    }
+}
+
+/// Premultiplied, as the pixels show over a background.
+fn shown(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for p in out.chunks_exact_mut(4) {
+        let alpha = u16::from(p[3]);
+        for c in &mut p[..3] {
+            *c = (u16::from(*c) * alpha / 255) as u8;
+        }
+    }
+    out
+}
+
+/// Renders every row through `rasterizer` and compares it with the stored
+/// image; with `write`, a missing or outdated image is written instead.
+/// Another rasteriser is compared as shown, since the colour of nearly clear
+/// pixels differs between rasterisers and is never seen.
+fn compare(rasterizer: &dyn Rasterizer, write: bool) -> Vec<String> {
+    let has_font = SystemText::new().has_family(FONT);
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
-    let update = std::env::var_os("GRAPHITE_GOLDEN_UPDATE").is_some();
+    let update = write && std::env::var_os("GRAPHITE_GOLDEN_UPDATE").is_some();
     let mut failures = Vec::new();
-    for (name, draw, to_pixels, turn, needs_font) in rows {
+    for (name, draw, to_pixels, turn, needs_font) in rows() {
         if needs_font && !has_font {
             eprintln!("{name}: skipped, {FONT} is not installed");
             continue;
         }
-        let mut painter = Painter::new();
-        draw(&mut painter);
-        let job = RasterJob {
-            width: SIZE,
-            height: SIZE,
-            to_pixels,
-            pixel: 1.,
-            turn,
-            layers: vec![RasterLayer {
-                opacity: 1.,
-                drawings: vec![Arc::new(painter.finish())],
-            }],
-            palette: graphite_ui::theme::palette(),
-            family: FONT.into(),
-            native_text: false,
-            legibility: 4.,
-        };
         let pixels = rasterizer
-            .rasterize(&job, &Cancel::default())
+            .rasterize(&job(&draw, to_pixels, turn), &Cancel::default())
             .expect("not cancelled");
         let actual = rgba(&pixels.bgra);
         let file = dir.join(format!("{name}.png"));
-        if update || !file.exists() {
+        if write && (update || !file.exists()) {
             image::save_buffer(&file, &actual, SIZE, SIZE, image::ColorType::Rgba8)
                 .expect("golden written");
             eprintln!("{name}: written");
             continue;
         }
-        let expected = image::open(&file).expect("golden read").to_rgba8();
+        let mut expected = image::open(&file)
+            .expect("golden read")
+            .into_rgba8()
+            .into_raw();
+        let mut actual = actual;
+        if !write {
+            (actual, expected) = (shown(&actual), shown(&expected));
+        }
         let off = actual
             .iter()
-            .zip(expected.as_raw())
+            .zip(&expected)
             .filter(|(a, b)| a.abs_diff(**b) > 24)
             .count();
-        // Within a tolerance: a few edge pixels may differ between CPUs.
+        // Within a tolerance: a few edge pixels may differ between machines.
         if off * 200 > actual.len() {
-            failures.push(format!("{name}: {off} channels differ"));
+            failures.push(format!(
+                "{} {name}: {off} channels differ",
+                rasterizer.name()
+            ));
         }
     }
+    failures
+}
+
+#[test]
+fn golden_drawings_match() {
+    let rasterizer = VelloCpu::new(Arc::new(SystemText::new()));
+    let failures = compare(&rasterizer, true);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The same table through `VelloGpu`, against the same images. Without a
+/// hardware adapter it is reported as skipped, never as passed.
+#[cfg(feature = "raster-gpu")]
+#[test]
+fn gpu_matches_the_golden_table() {
+    use graphite_ui_canvas::VelloGpu;
+    use graphite_ui_view::{GpuPreference, RenderBackend};
+    let rasterizer = VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
+    match rasterizer.open() {
+        RenderBackend::Gpu { adapter, .. } => eprintln!("parity on {adapter}"),
+        other => {
+            eprintln!("GPU parity SKIPPED: {other}");
+            return;
+        }
+    }
+    let failures = compare(&rasterizer, false);
     assert!(failures.is_empty(), "{failures:#?}");
 }

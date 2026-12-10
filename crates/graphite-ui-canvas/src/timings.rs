@@ -8,6 +8,8 @@ use crate::paint::{Align, Length, Paint, ShapeStyle, Stroke, TextStyle, Token};
 use crate::plan::{Frame, LayerEntry, PlanInput, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, VelloCpu};
 use crate::state::CanvasState;
+#[cfg(feature = "raster-gpu")]
+use crate::text::SystemText;
 use crate::tiles::Revisions;
 use glam::{DAffine2, DVec2};
 use graphite_ui_view::{Cancel, LodPolicy, View2d};
@@ -164,6 +166,7 @@ fn run(pixel_labels: bool) {
                 family: "".into(),
                 native_text: true,
                 legibility: 4.,
+                min_dash: 1.,
             }
         })
         .collect();
@@ -183,6 +186,7 @@ fn run(pixel_labels: bool) {
         }
     });
     let raster = ms(start);
+    let gpu_raster = gpu_raster(&jobs);
 
     let entry = &mut state.layers[0];
     let layer = (entry.layer.as_mut() as &mut dyn std::any::Any)
@@ -206,7 +210,7 @@ fn run(pixel_labels: bool) {
     println!(
         "{N} items, labels in {}: build {build:.0} ms; plan overview {first_plan:.1} ms first, {overview_plan:.2} ms cached; \
          plan close-up {close_plan:.1} ms with {} labels ({} culled), overview {} labels; pick {pick:.3} ms; \
-         raster {} overview tiles of 512 px on {threads} threads {raster:.0} ms; \
+         raster {} overview tiles of 512 px on {threads} threads {raster:.0} ms, through VelloGpu {gpu_raster}; \
          replace 10 000 items {replace:.0} ms then replan {replan:.1} ms",
         if pixel_labels {
             "pixels"
@@ -218,6 +222,39 @@ fn run(pixel_labels: bool) {
         made.labels.len(),
         jobs.len(),
     );
+}
+
+/// The same tiles through `VelloGpu`, once its shaders are compiled.
+fn gpu_raster(jobs: &[RasterJob]) -> String {
+    #[cfg(feature = "raster-gpu")]
+    {
+        use graphite_ui_view::{GpuPreference, RenderBackend};
+        let gpu = crate::gpu::VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
+        let start = Instant::now();
+        if let backend @ RenderBackend::Cpu(_) = gpu.open() {
+            return format!("skipped ({backend})");
+        }
+        let open = ms(start);
+        gpu.rasterize(&jobs[0], &Cancel::default());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for chunk in jobs.chunks(jobs.len().div_ceil(threads)) {
+                let gpu = &gpu;
+                scope.spawn(move || {
+                    for job in chunk {
+                        gpu.rasterize(job, &Cancel::default());
+                    }
+                });
+            }
+        });
+        format!("{:.0} ms (device and shaders {open:.0} ms)", ms(start))
+    }
+    #[cfg(not(feature = "raster-gpu"))]
+    {
+        let _ = jobs;
+        "off (no raster-gpu feature)".into()
+    }
 }
 
 /// GPUI's per-frame cost of painting the same overview natively: the scene
@@ -253,6 +290,8 @@ fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
                         origin: bounds.origin,
                         palette: &palette,
                         opacity: 1.,
+                        min_dash: 1.,
+                        recolor: None,
                     };
                     let start = Instant::now();
                     let mut batch = Batch::new();

@@ -1,5 +1,5 @@
 use crate::geom::{WorldRect, linear_scale};
-use crate::paint::{Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
+use crate::paint::{Blend, Fill, Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
 use std::sync::Arc;
@@ -66,8 +66,7 @@ impl Shape {
 pub(crate) enum Op {
     Shape {
         shape: Shape,
-        fill: Option<Paint>,
-        stroke: Option<Stroke>,
+        style: Arc<ShapeStyle>,
         transform: u32,
     },
     Text {
@@ -77,10 +76,45 @@ pub(crate) enum Op {
         transform: u32,
     },
     Clip {
-        rect: WorldRect,
+        shape: Shape,
         transform: u32,
     },
     PopClip,
+    Group {
+        opacity: f32,
+        blend: Blend,
+    },
+    PopGroup,
+    Symbol {
+        symbol: Symbol,
+        transform: u32,
+        paint: Option<Paint>,
+    },
+}
+
+/// A [`Drawing`] in local coordinates, recorded once and placed many times
+/// with [`Painter::symbol`]. Its text is drawn by the rasteriser.
+#[derive(Clone, Debug)]
+pub struct Symbol(pub(crate) Arc<Drawing>);
+
+impl Symbol {
+    pub fn new(drawing: Drawing) -> Self {
+        Self(Arc::new(drawing))
+    }
+    pub fn record(paint: impl FnOnce(&mut Painter)) -> Self {
+        let mut painter = Painter::new();
+        paint(&mut painter);
+        Self::new(painter.finish())
+    }
+    pub fn bounds(&self) -> WorldRect {
+        self.0.bounds()
+    }
+}
+
+impl PartialEq for Symbol {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The coordinates a run of operations is recorded in: the world through a
@@ -130,6 +164,17 @@ impl Drawing {
     /// when a size is in pixels, zero without text.
     pub fn text_scale(&self) -> f64 {
         self.text_scale
+    }
+    /// The paint of its first fill, else of its first stroke.
+    pub fn main_paint(&self) -> Option<Paint> {
+        let shapes = || {
+            self.ops.iter().filter_map(|op| match op {
+                Op::Shape { style, .. } => Some((&style.fill, &style.stroke)),
+                _ => None,
+            })
+        };
+        let fill = shapes().find_map(|(fill, _)| fill.as_ref().map(Fill::main_paint));
+        fill.or_else(|| shapes().find_map(|(_, stroke)| stroke.as_ref().map(|s| s.paint)))
     }
     /// The same drawing with its text left out.
     pub(crate) fn without_text(&self) -> Self {
@@ -273,10 +318,44 @@ impl Painter {
     /// Clips what follows to `rect` until [`Self::pop_clip`].
     pub fn push_clip(&mut self, rect: WorldRect) {
         let transform = self.current;
-        self.drawing.ops.push(Op::Clip { rect, transform });
+        let shape = Shape::Rect { rect, radius: 0. };
+        self.drawing.ops.push(Op::Clip { shape, transform });
+    }
+    /// Clips what follows to the inside of `path` until [`Self::pop_clip`].
+    /// A native layer draws anything clipped by a path as a sprite.
+    pub fn push_clip_path(&mut self, path: &Path) {
+        let transform = self.current;
+        let shape = Shape::Path(Arc::new(path.clone()));
+        self.drawing.ops.push(Op::Clip { shape, transform });
     }
     pub fn pop_clip(&mut self) {
         self.drawing.ops.push(Op::PopClip);
+    }
+    /// Draws what follows as one group at `opacity`, mixed with what is
+    /// under it by `blend`, until [`Self::pop_group`]. A native layer draws
+    /// it as a sprite.
+    pub fn push_group(&mut self, opacity: f32, blend: Blend) {
+        let opacity = opacity.clamp(0., 1.);
+        self.drawing.ops.push(Op::Group { opacity, blend });
+    }
+    pub fn pop_group(&mut self) {
+        self.drawing.ops.push(Op::PopGroup);
+    }
+    /// Places `symbol` through `place`, after the transform in force, with
+    /// every paint of it replaced by `paint` when given.
+    pub fn symbol(&mut self, symbol: &Symbol, place: DAffine2, paint: Option<Paint>) {
+        if symbol.0.is_empty() {
+            return;
+        }
+        self.push_transform(place);
+        self.grow(symbol.bounds());
+        let transform = self.current;
+        self.drawing.ops.push(Op::Symbol {
+            symbol: symbol.clone(),
+            transform,
+            paint,
+        });
+        self.pop_transform();
     }
 
     pub fn rect(&mut self, rect: WorldRect, style: &ShapeStyle) {
@@ -296,7 +375,7 @@ impl Painter {
             points: points.into(),
             closed: false,
         };
-        self.shape(shape, &ShapeStyle::stroked(*stroke));
+        self.shape(shape, &ShapeStyle::stroked(stroke.clone()));
     }
     pub fn polygon(&mut self, points: &[DVec2], style: &ShapeStyle) {
         let shape = Shape::Polyline {
@@ -341,16 +420,20 @@ impl Painter {
         if style.fill.is_none() && style.stroke.is_none() {
             return;
         }
-        let half = match style.stroke.map(|s| s.width) {
+        let half = match style.stroke.as_ref().map(|s| s.width) {
             Some(Length::World(width)) => width / 2.,
             _ => 0.,
         };
         self.grow(shape.bounds().inflate(half));
         let transform = self.current;
+        let shadow = style.shadow.filter(|_| matches!(shape, Shape::Rect { .. }));
+        let style = Arc::new(ShapeStyle {
+            shadow,
+            ..style.clone()
+        });
         self.drawing.ops.push(Op::Shape {
             shape,
-            fill: style.fill,
-            stroke: style.stroke,
+            style,
             transform,
         });
     }

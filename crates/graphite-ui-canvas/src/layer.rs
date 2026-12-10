@@ -1,6 +1,7 @@
 use crate::drawing::{Drawing, Painter};
 use crate::geom::{WorldRect, linear_scale};
 use crate::item::{Hit, Item, ItemId, PaintCx};
+use crate::paint::ShapeStyle;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
 use graphite_ui_view::{Containment, LodPolicy};
@@ -108,6 +109,8 @@ pub struct DrawSink {
     pub(crate) drawings: Vec<Arc<Drawing>>,
     /// Items in range that were too small to draw.
     pub dropped: usize,
+    /// Items drawn as a rectangle of their main paint, being small.
+    pub simplified: usize,
     /// Items considered, drawn or not.
     pub considered: usize,
     /// Drawings with text left out by `DrawQuery::max_texts`, or drawn into
@@ -276,6 +279,8 @@ struct Entry {
     drawing: RefCell<Option<(usize, Arc<Drawing>)>>,
     /// The drawing without its text, for tiles where its label is thinned out.
     bare: RefCell<Option<(usize, Arc<Drawing>)>>,
+    /// A rectangle of its main paint, for when it is drawn small.
+    proxy: RefCell<Option<(usize, Arc<Drawing>)>>,
     /// The drawing's text scale, once recorded.
     text_scale: Cell<Option<f64>>,
     /// The highest priority of its text, once recorded; `None` without text.
@@ -433,6 +438,7 @@ impl ItemLayer {
             order: self.next_order,
             drawing: RefCell::new(None),
             bare: RefCell::new(None),
+            proxy: RefCell::new(None),
         }
     }
 
@@ -476,6 +482,22 @@ impl ItemLayer {
         }
         let drawing = Arc::new(self.drawing(entry, level).without_text());
         *entry.bare.borrow_mut() = Some((level, drawing.clone()));
+        drawing
+    }
+
+    fn proxy(&self, entry: &Entry, level: usize) -> Arc<Drawing> {
+        if let Some((cached, drawing)) = &*entry.proxy.borrow()
+            && *cached == level
+        {
+            return drawing.clone();
+        }
+        let paint = self.drawing(entry, level).main_paint();
+        let mut painter = Painter::new();
+        if let Some(paint) = paint {
+            painter.rect(entry.bounds, &ShapeStyle::filled(paint));
+        }
+        let drawing = Arc::new(painter.finish());
+        *entry.proxy.borrow_mut() = Some((level, drawing.clone()));
         drawing
     }
 
@@ -567,6 +589,7 @@ impl CanvasLayer for ItemLayer {
     fn draw(&self, query: &DrawQuery, out: &mut DrawSink) {
         let level = query.level();
         let drop = query.lod.drop_pixels / query.pixels_per_unit;
+        let proxy = query.lod.proxy_pixels / query.pixels_per_unit;
         let legible = |scale: f64| scale * query.pixels_per_unit >= query.lod.legibility_pixels;
         if query.texts_only && self.unrecorded.get() == 0 && !legible(self.text_scale.get()) {
             return;
@@ -606,6 +629,11 @@ impl CanvasLayer for ItemLayer {
             } else {
                 self.drawing(entry, level)
             };
+            if !query.texts_only && size.max_element() < proxy && !drawing.has_text() {
+                out.simplified += 1;
+                out.push(self.proxy(entry, level));
+                continue;
+            }
             let thinned = winners.as_ref().is_some_and(|(cell, winners)| {
                 drawing.text_scale().is_infinite()
                     && winners.get(&cell_of(entry.bounds.center(), *cell)) != Some(&id)
@@ -805,6 +833,27 @@ mod tests {
         let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
         layer.region(big, Containment::Inside, &mut inside);
         assert_eq!(inside, vec![ItemId(2)]);
+    }
+
+    #[test]
+    fn small_items_draw_as_a_rectangle_then_drop() {
+        let layer = ItemLayer::from_items([(ItemId(1), square(0.), Placement::default())]);
+        let lod = LodPolicy::default();
+        // (pixels per unit, drawn, simplified, dropped): 10 px, 2 px, 0.2 px
+        for (ppu, drawn, simplified, dropped) in [(1., 1, 0, 0), (0.2, 1, 1, 0), (0.02, 0, 0, 1)] {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region: WorldRect::new(DVec2::splat(-50.), DVec2::splat(50.)),
+                pixels_per_unit: ppu,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            };
+            layer.draw(&query, &mut sink);
+            let got = (sink.len(), sink.simplified, sink.dropped);
+            assert_eq!(got, (drawn, simplified, dropped), "{ppu}");
+        }
     }
 
     #[test]

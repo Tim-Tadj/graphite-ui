@@ -2,7 +2,7 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::{EditKind, EditRequest, HandleSpot, box_scale, constrain_world};
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Proposal};
-use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
+use crate::paint::{Length, Marker, Paint, ShapeStyle, Stroke, Token};
 use crate::snapping::{ANGLE, EDGE, SPACING};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d};
 use glam::{DAffine2, DVec2};
@@ -49,10 +49,12 @@ pub(crate) fn box_overlay(from: DVec2, to: DVec2, dashed: bool, cx: &CanvasState
 
 /// The guides of the snaps used, drawn while they hold.
 fn guides(snapped: &Snapped<DVec2>, painter: &mut Painter) {
-    let stroke = Stroke::new(Paint::Faded(Token::Accent, 0.8), Length::Pixels(1.));
+    // Solid accent at one and a half pixels, with end bars, reads over grids and fills.
+    let stroke = Stroke::new(Token::Accent, Length::Pixels(1.5));
+    let ended = stroke.clone().start(Marker::Bar).end(Marker::Bar);
     for snap in snapped.used.iter().flatten() {
         match snap.guide {
-            Some([a, b]) => painter.line(a, b, &stroke),
+            Some([a, b]) => painter.line(a, b, &ended),
             None => {
                 painter.push_pixels(snap.position);
                 let arm = 5.;

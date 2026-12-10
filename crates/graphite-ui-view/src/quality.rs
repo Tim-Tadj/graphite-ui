@@ -236,6 +236,11 @@ pub struct LodPolicy {
     pub zoom_thresholds: Vec<f64>,
     /// Sizes a symbol or point may take, ascending.
     pub size_steps: Vec<f64>,
+    /// Dashes shorter than this many pixels draw solid, faded by their share of on.
+    pub min_dash_pixels: f64,
+    /// Items smaller than this many pixels draw as a rectangle of their main
+    /// paint; zero turns it off.
+    pub proxy_pixels: f64,
 }
 
 impl Default for LodPolicy {
@@ -248,6 +253,8 @@ impl Default for LodPolicy {
             max_labels: 500,
             zoom_thresholds: Vec::new(),
             size_steps: Vec::new(),
+            min_dash_pixels: 1.,
+            proxy_pixels: 3.,
         }
     }
 }

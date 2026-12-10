@@ -10,6 +10,7 @@ use crate::plan::LayerEntry;
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::RenderBackend;
 use graphite_ui_view::{
     Action, ActionParams, Binding, Containment, InputBindings, ModifierPolicy, Modifiers,
     NearestPick, Nudge, Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy,
@@ -79,6 +80,9 @@ pub enum CanvasEvent {
     /// An action the bindings produced that the canvas does not handle, such
     /// as an application's own.
     Action(Cow<'static, str>),
+    /// What rasterises the tiles changed: decided on the first tile, or
+    /// moved to the CPU, with the reason.
+    BackendChanged(RenderBackend),
 }
 
 /// Corrects a proposed view: zoom limits, an extent, locked or stepped rotation.

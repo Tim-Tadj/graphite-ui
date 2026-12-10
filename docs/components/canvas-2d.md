@@ -2,7 +2,7 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md) and [editing](../guides/canvas-2d-editing.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md) and [styling](../guides/canvas-2d-styling.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
 the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
 
@@ -11,9 +11,9 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | Component | For | Module |
 | --- | --- | --- |
 | `CanvasView` | The entity: layers, view, input, tiles, labels, selection; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, CPU badge. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits and unhandled actions. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -48,8 +48,11 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Painter`, `Drawing` | Records shapes, paths, text, transforms, clips and pixel-sized marks at world points into an immutable drawing. | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) |
-| `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `Painter`, `Drawing` | Records shapes, paths, text, transforms, rectangle and path clips, groups with opacity and blend, and pixel-sized marks into an immutable drawing. |
+| `Symbol` | A drawing recorded once and placed many times with a transform and a paint override. | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) |
+| `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. |
+| `Dash`, `Marker` | Dashes of up to four lengths in pixels or world units; arrows, diamonds, circles, bars or a path at stroke ends. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; group blend modes. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `TextStyle`, `Align`, `Baseline` | Text size, paint, anchor, angle, upright, turning with the view and label priority. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `WorldRect` | An axis-aligned world rectangle in `f64`. | [`geom.rs`](../../crates/graphite-ui-canvas/src/geom.rs) |
 
@@ -58,6 +61,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | Component | For | Module |
 | --- | --- | --- |
 | `Rasterizer`, `RasterJob`, `RasterLayer`, `TilePixels` | Draws layers of drawings into an image off the UI thread. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
-| `VelloCpu` | The default rasteriser: vello_cpu, no GPU, the same pixels everywhere. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
+| `VelloGpu`, `RASTERIZER_VAR` | The default rasteriser (feature `raster-gpu`, on by default): vello on the shared GPU device, falling back to `VelloCpu` with a badge and an event; the variable forces `gpu` or `cpu`. | [`gpu.rs`](../../crates/graphite-ui-canvas/src/gpu.rs) |
+| `VelloCpu` | vello_cpu: no GPU, the same pixels everywhere; the test reference and the fallback. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
 | `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
 | `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |

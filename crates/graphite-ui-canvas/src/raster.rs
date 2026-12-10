@@ -1,16 +1,14 @@
-use crate::drawing::{Drawing, Op, Shape, is_level};
-use crate::geom::linear_scale;
-use crate::paint::{Align, Baseline, Cap, Join, Length, Paint, Path, Seg, Stroke};
-use crate::text::{FontBytes, SystemText, TextEngine};
+use crate::drawing::Drawing;
+use crate::paint::{Align, Baseline};
+use crate::render::{Brush, Color, Fonts, Target, Translate};
+use crate::text::{SystemText, TextEngine};
 use glam::{DAffine2, DVec2};
-use graphite_ui::gpui_kit::{Rgba, SharedString};
+use graphite_ui::gpui_kit::SharedString;
 use graphite_ui::theme::Palette;
-use graphite_ui_view::{Cancel, Capabilities, Support};
-use std::collections::HashMap;
+use graphite_ui_view::{Cancel, Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::{Arc, Mutex, PoisonError};
-use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::kurbo::{self, Affine, BezPath};
-use vello_cpu::peniko::{Blob, FontData};
+use vello_cpu::peniko::{BlendMode, FontData};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 /// Drawings of one layer, drawn at its opacity.
@@ -40,6 +38,8 @@ pub struct RasterJob {
     pub native_text: bool,
     /// Text below this many logical pixels is drawn as a bar; below one pixel, not at all.
     pub legibility: f64,
+    /// Dashes shorter than this many logical pixels draw solid, faded by their share of on.
+    pub min_dash: f64,
 }
 
 /// BGRA pixels with straight alpha, rows top to bottom, as GPUI images take them.
@@ -70,13 +70,17 @@ pub trait Rasterizer: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     /// `None` when cancelled.
     fn rasterize(&self, job: &RasterJob, cancel: &Cancel) -> Option<TilePixels>;
+    /// What draws the tiles; a CPU backend is reported with its reason.
+    fn backend(&self) -> RenderBackend {
+        RenderBackend::Custom
+    }
 }
 
 /// vello_cpu, one tile per thread: no GPU, the same pixels on every machine.
 pub struct VelloCpu {
     text: Arc<dyn TextEngine>,
     contexts: Mutex<Vec<(RenderContext, Resources)>>,
-    fonts: Mutex<HashMap<usize, FontData>>,
+    fonts: Fonts,
 }
 
 impl Default for VelloCpu {
@@ -90,7 +94,7 @@ impl VelloCpu {
         Self {
             text,
             contexts: Mutex::new(Vec::new()),
-            fonts: Mutex::new(HashMap::new()),
+            fonts: Fonts::default(),
         }
     }
 
@@ -104,52 +108,6 @@ impl VelloCpu {
             None => (RenderContext::new(width, height), Resources::new()),
         }
     }
-
-    fn font(&self, bytes: &FontBytes) -> FontData {
-        let key = Arc::as_ptr(&bytes.data) as usize;
-        let mut fonts = self.fonts.lock().unwrap_or_else(PoisonError::into_inner);
-        fonts
-            .entry(key)
-            .or_insert_with(|| FontData::new(Blob::new(bytes.data.clone()), bytes.index))
-            .clone()
-    }
-}
-
-fn color(paint: &Paint, palette: &Palette, opacity: f32) -> AlphaColor<Srgb> {
-    let rgba = Rgba::from(paint.resolve(palette));
-    AlphaColor::new([rgba.r, rgba.g, rgba.b, rgba.a * opacity])
-}
-
-fn bez(path: &Path, to: &DAffine2) -> BezPath {
-    let p = |v: DVec2| {
-        let d = to.transform_point2(v);
-        kurbo::Point::new(d.x, d.y)
-    };
-    let mut out = BezPath::new();
-    for seg in &path.segs {
-        match *seg {
-            Seg::Move(a) => out.move_to(p(a)),
-            Seg::Line(a) => out.line_to(p(a)),
-            Seg::Quad(c, a) => out.quad_to(p(c), p(a)),
-            Seg::Cubic(c1, c2, a) => out.curve_to(p(c1), p(c2), p(a)),
-            Seg::Close => out.close_path(),
-        }
-    }
-    out
-}
-
-fn stroke_style(stroke: &Stroke, width: f64) -> kurbo::Stroke {
-    let join = match stroke.join {
-        Join::Miter => kurbo::Join::Miter,
-        Join::Round => kurbo::Join::Round,
-        Join::Bevel => kurbo::Join::Bevel,
-    };
-    let cap = match stroke.cap {
-        Cap::Butt => kurbo::Cap::Butt,
-        Cap::Round => kurbo::Cap::Round,
-        Cap::Square => kurbo::Cap::Square,
-    };
-    kurbo::Stroke::new(width).with_join(join).with_caps(cap)
 }
 
 /// Where a line of text starts, from its anchor, in pixels along and across it.
@@ -178,11 +136,15 @@ impl Rasterizer for VelloCpu {
     fn name(&self) -> &str {
         "vello_cpu"
     }
+    fn backend(&self) -> RenderBackend {
+        RenderBackend::Cpu(CpuReason::Forced)
+    }
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
             .with("rotated_text", Support::Full)
             .with("clip", Support::Full)
-            .with("gradients", Support::Unsupported)
+            .with("gradients", Support::Full)
+            .with("blend", Support::Full)
     }
 
     fn rasterize(&self, job: &RasterJob, cancel: &Cancel) -> Option<TilePixels> {
@@ -192,154 +154,103 @@ impl Rasterizer for VelloCpu {
         );
         let (mut ctx, mut resources) = self.context(width, height);
         ctx.reset();
-        for layer in &job.layers {
-            if cancel.is_cancelled() {
-                self.contexts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((ctx, resources));
-                return None;
+        let translate = Translate {
+            job,
+            text: &*self.text,
+            fonts: &self.fonts,
+        };
+        let mut target = CpuTarget {
+            ctx: &mut ctx,
+            resources: &mut resources,
+        };
+        let done = translate.layers(&mut target, || cancel.is_cancelled());
+        let pixels = done.then(|| {
+            let mut pixmap = Pixmap::new(width, height);
+            ctx.flush();
+            ctx.render(&mut pixmap, &mut resources);
+            let mut bgra = pixmap.data_as_u8_slice().to_vec();
+            straight_bgra(&mut bgra);
+            TilePixels {
+                width: job.width,
+                height: job.height,
+                bgra,
             }
-            let faded = layer.opacity < 1.;
-            if faded {
-                ctx.push_opacity_layer(layer.opacity);
-            }
-            for drawing in &layer.drawings {
-                self.draw(&mut ctx, &mut resources, drawing, job);
-            }
-            if faded {
-                ctx.pop_layer();
-            }
-        }
-        let mut pixmap = Pixmap::new(width, height);
-        ctx.flush();
-        ctx.render(&mut pixmap, &mut resources);
+        });
         self.contexts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((ctx, resources));
-        let mut bgra = pixmap.data_as_u8_slice().to_vec();
-        straight_bgra(&mut bgra);
-        Some(TilePixels {
-            width: job.width,
-            height: job.height,
-            bgra,
-        })
+        pixels
     }
 }
 
-impl VelloCpu {
-    fn draw(
-        &self,
-        ctx: &mut RenderContext,
-        resources: &mut Resources,
-        drawing: &Drawing,
-        job: &RasterJob,
-    ) {
-        let mut clips = 0usize;
-        for op in &drawing.ops {
-            match op {
-                Op::Shape {
-                    shape,
-                    fill,
-                    stroke,
-                    transform,
-                } => {
-                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
-                    ctx.set_transform(Affine::IDENTITY);
-                    let path = bez(&shape.to_path(), &full);
-                    if let Some(fill) = fill {
-                        ctx.set_paint(color(fill, &job.palette, 1.));
-                        ctx.fill_path(&path);
-                    }
-                    if let Some(stroke) = stroke {
-                        let width = match stroke.width {
-                            Length::Pixels(px) => px * job.pixel,
-                            Length::World(units) => units * linear_scale(&full),
-                        };
-                        ctx.set_stroke(stroke_style(stroke, width));
-                        ctx.set_paint(color(&stroke.paint, &job.palette, 1.));
-                        ctx.stroke_path(&path);
-                    }
-                }
-                Op::Text {
-                    text,
-                    at,
-                    style,
-                    transform,
-                } => {
-                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
-                    let (angle, size) =
-                        drawing.text_on_screen(style, *transform, &full, job.turn, job.pixel);
-                    let logical = size / job.pixel;
-                    if logical < 1.
-                        || (job.native_text && is_level(angle) && logical >= job.legibility)
-                    {
-                        continue;
-                    }
-                    let family = style.family.as_deref().unwrap_or(&job.family);
-                    let Some(shaped) = self.text.shape(text, Some(family), size) else {
-                        continue;
-                    };
-                    let anchor = full.transform_point2(*at);
-                    let place = Affine::translate((anchor.x, anchor.y)) * Affine::rotate(angle);
-                    let origin = text_origin(
-                        style.align,
-                        style.baseline,
-                        shaped.width,
-                        shaped.ascent,
-                        shaped.descent,
-                    );
-                    ctx.set_paint(color(&style.paint, &job.palette, 1.));
-                    if logical < job.legibility {
-                        // Too small to read: a bar of its extent keeps its shape.
-                        let bar = kurbo::Rect::new(
-                            origin.x,
-                            origin.y - shaped.ascent * 0.6,
-                            origin.x + shaped.width,
-                            origin.y,
-                        );
-                        ctx.set_paint(color(&style.paint, &job.palette, 0.35));
-                        ctx.set_transform(place);
-                        ctx.fill_rect(&bar);
-                        continue;
-                    }
-                    ctx.set_transform(place);
-                    let font = self.font(&shaped.font);
-                    let glyphs = shaped.glyphs.iter().map(|&(id, x)| Glyph {
-                        id,
-                        x: (origin.x + x) as f32,
-                        y: origin.y as f32,
-                    });
-                    let _ = ctx
-                        .glyph_run(resources, &font)
-                        .font_size(size as f32)
-                        .hint(false)
-                        .fill_glyphs(glyphs);
-                }
-                Op::Clip { rect, transform } => {
-                    let full = drawing.to_output(*transform, &job.to_pixels, job.pixel);
-                    ctx.set_transform(Affine::IDENTITY);
-                    let outline = Shape::Rect {
-                        rect: *rect,
-                        radius: 0.,
-                    }
-                    .to_path();
-                    ctx.push_clip_layer(&bez(&outline, &full));
-                    clips += 1;
-                }
-                Op::PopClip => {
-                    if clips > 0 {
-                        ctx.pop_layer();
-                        clips -= 1;
-                    }
-                }
+struct CpuTarget<'a> {
+    ctx: &'a mut RenderContext,
+    resources: &'a mut Resources,
+}
+
+impl Target for CpuTarget<'_> {
+    fn fill(&mut self, path: &BezPath, brush: &Brush) {
+        self.ctx.set_transform(Affine::IDENTITY);
+        match brush {
+            Brush::Solid(color) => {
+                self.ctx.reset_paint_transform();
+                self.ctx.set_paint(*color);
+            }
+            Brush::Gradient(gradient, place) => {
+                self.ctx.set_paint_transform(*place);
+                self.ctx.set_paint(gradient.clone());
             }
         }
-        for _ in 0..clips {
-            ctx.pop_layer();
-        }
-        ctx.set_transform(Affine::IDENTITY);
+        self.ctx.fill_path(path);
+        self.ctx.reset_paint_transform();
+    }
+    fn stroke(&mut self, path: &BezPath, style: &kurbo::Stroke, color: Color) {
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.set_stroke(style.clone());
+        self.ctx.set_paint(color);
+        self.ctx.stroke_path(path);
+    }
+    fn shadow(
+        &mut self,
+        place: Affine,
+        rect: kurbo::Rect,
+        radius: f64,
+        std_dev: f64,
+        color: Color,
+    ) {
+        self.ctx.set_transform(place);
+        self.ctx.set_paint(color);
+        self.ctx
+            .fill_blurred_rounded_rect(&rect, radius as f32, std_dev as f32);
+        self.ctx.set_transform(Affine::IDENTITY);
+    }
+    fn push(&mut self, clip: Option<&BezPath>, blend: BlendMode, opacity: f32) {
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx
+            .push_layer(clip, Some(blend), Some(opacity), None, None);
+    }
+    fn pop(&mut self) {
+        self.ctx.pop_layer();
+    }
+    fn glyphs(
+        &mut self,
+        font: &FontData,
+        size: f32,
+        place: Affine,
+        color: Color,
+        run: &[(u32, f32, f32)],
+    ) {
+        self.ctx.set_transform(place);
+        self.ctx.set_paint(color);
+        let glyphs = run.iter().map(|&(id, x, y)| Glyph { id, x, y });
+        let _ = self
+            .ctx
+            .glyph_run(self.resources, font)
+            .font_size(size)
+            .hint(false)
+            .fill_glyphs(glyphs);
+        self.ctx.set_transform(Affine::IDENTITY);
     }
 }
 
@@ -366,6 +277,7 @@ mod tests {
             family: "".into(),
             native_text: true,
             legibility: 4.,
+            min_dash: 1.,
         }
     }
 

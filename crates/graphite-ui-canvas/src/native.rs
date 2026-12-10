@@ -3,8 +3,10 @@
 //! path per paint and clip.
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::{WorldRect, linear_scale};
-use crate::paint::{Cap, Join, Length, Paint, Stroke};
+use crate::paint::{Cap, Fill, Join, Paint, Stroke};
 use crate::plan::{PlacedLabel, level_texts, place_labels};
+use crate::render::{output_outline, stroke_width};
+use crate::style::{Scale, stroke_parts};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, Path, Pixels, Point, SharedString,
@@ -28,6 +30,10 @@ pub(crate) struct Painting<'a> {
     pub origin: Point<Pixels>,
     pub palette: &'a Palette,
     pub opacity: f32,
+    /// Dashes shorter than this many pixels draw solid.
+    pub min_dash: f64,
+    /// Replaces every paint, inside a symbol placed with one.
+    pub recolor: Option<Paint>,
 }
 
 impl Painting<'_> {
@@ -38,6 +44,7 @@ impl Painting<'_> {
         )
     }
     fn color(&self, paint: &Paint) -> Hsla {
+        let paint = self.recolor.as_ref().unwrap_or(paint);
         paint.resolve(self.palette).opacity(self.opacity)
     }
     fn bounds(&self, rect: WorldRect) -> Bounds<Pixels> {
@@ -189,12 +196,18 @@ impl Batch {
     }
 }
 
-/// Whether GPUI cannot draw a drawing as it is: text at an angle on screen,
-/// or a clip that is not an axis-aligned rectangle there.
+/// Whether GPUI cannot draw a drawing as it is: text at an angle on
+/// screen, a clip that is not an axis-aligned rectangle there, gradients,
+/// hatches, shadows, groups, or a symbol with any of them or with text.
 pub(crate) fn needs_sprite(drawing: &Drawing, painting: &Painting) -> bool {
     drawing.ops.iter().any(|op| match op {
-        Op::Clip { transform, .. } => {
-            !axis_aligned(&drawing.to_output(*transform, &painting.to_screen, 1.))
+        Op::Clip {
+            shape: Shape::Rect { radius, .. },
+            transform,
+        } => *radius > 0. || !axis_aligned(&drawing.to_output(*transform, &painting.to_screen, 1.)),
+        Op::Clip { .. } | Op::Group { .. } => true,
+        Op::Shape { style, .. } => {
+            style.shadow.is_some() || style.fill.as_ref().is_some_and(|f| f.solid().is_none())
         }
         Op::Text {
             style, transform, ..
@@ -203,7 +216,16 @@ pub(crate) fn needs_sprite(drawing: &Drawing, painting: &Painting) -> bool {
             let (angle, size) = drawing.text_on_screen(style, *transform, &full, painting.turn, 1.);
             size >= 1. && !is_level(angle)
         }
-        Op::Shape { .. } | Op::PopClip => false,
+        Op::Symbol {
+            symbol, transform, ..
+        } => {
+            let placed = Painting {
+                to_screen: drawing.to_output(*transform, &painting.to_screen, 1.),
+                ..*painting
+            };
+            symbol.0.has_text() || needs_sprite(&symbol.0, &placed)
+        }
+        Op::PopClip | Op::PopGroup => false,
     })
 }
 
@@ -221,16 +243,15 @@ pub(crate) fn paint_drawing(
         match op {
             Op::Shape {
                 shape,
-                fill,
-                stroke,
+                style,
                 transform,
             } => {
+                let (fill, stroke) = (&style.fill, &style.stroke);
                 let full = drawing.to_output(*transform, &painting.to_screen, 1.);
-                let width = stroke.map(|s| match s.width {
-                    Length::Pixels(px) => px,
-                    Length::World(units) => units * linear_scale(&full),
-                });
+                let fill = fill.as_ref().and_then(Fill::solid);
+                let width = stroke.as_ref().map(|s| stroke_width(s, &full, 1.));
                 if axis_aligned(&full)
+                    && !stroke.as_ref().is_some_and(Stroke::is_styled)
                     && let Some(rect) = quad_bounds(shape, &full)
                 {
                     let radius = match shape {
@@ -239,8 +260,9 @@ pub(crate) fn paint_drawing(
                         _ => 0.,
                     };
                     let background = fill.map_or(Hsla::transparent_black(), |f| painting.color(&f));
-                    let border =
-                        stroke.map_or(Hsla::transparent_black(), |s| painting.color(&s.paint));
+                    let border = stroke
+                        .as_ref()
+                        .map_or(Hsla::transparent_black(), |s| painting.color(&s.paint));
                     let quad = quad(
                         painting.bounds(rect),
                         Corners::all(px(radius as f32)),
@@ -254,35 +276,56 @@ pub(crate) fn paint_drawing(
                     });
                     continue;
                 }
-                let outline: Vec<(Vec<DVec2>, bool)> = shape
-                    .to_path()
-                    .flatten(0.25 / linear_scale(&full).max(1e-300))
-                    .into_iter()
-                    .map(|(points, closed)| {
-                        let screen = points
-                            .iter()
-                            .map(|p| full.transform_point2(*p) + painting_offset(painting))
-                            .collect();
-                        (screen, closed)
-                    })
-                    .collect();
+                let offset = painting_offset(painting);
+                let screen = DAffine2::from_translation(offset) * full;
+                let outline = output_outline(shape, &screen);
                 if let Some(fill) = fill {
-                    batch.fill(&outline, painting.color(fill), mask);
+                    batch.fill(&outline, painting.color(&fill), mask);
                 }
                 if let (Some(stroke), Some(width)) = (stroke, width) {
-                    batch.stroke(&outline, stroke, width, painting.color(&stroke.paint), mask);
+                    let color = painting.color(&stroke.paint);
+                    if !stroke.is_styled() {
+                        batch.stroke(&outline, stroke, width, color, mask);
+                        continue;
+                    }
+                    let scale = Scale {
+                        pixel: 1.,
+                        per_unit: linear_scale(&full),
+                        min_dash: painting.min_dash,
+                    };
+                    let parts = stroke_parts(outline, stroke, width, scale);
+                    let faded = color.opacity(parts.opacity);
+                    batch.stroke(&parts.lines, stroke, width, faded, mask);
+                    for marker in &parts.filled {
+                        batch.fill(marker, color, mask);
+                    }
+                    for marker in &parts.stroked {
+                        batch.stroke(marker, stroke, width, color, mask);
+                    }
                 }
             }
-            Op::Text { .. } => {}
-            Op::Clip { rect, transform } => {
+            Op::Text { .. } | Op::Group { .. } | Op::PopGroup => {}
+            Op::Clip { shape, transform } => {
                 let full = drawing.to_output(*transform, &painting.to_screen, 1.);
-                let clip = painting.bounds(rect.transform(&full));
+                let clip = painting.bounds(shape.bounds().transform(&full));
                 masks.push(Some(match mask {
                     Some(outer) => outer.intersect(&clip),
                     None => clip,
                 }));
             }
             Op::PopClip => _ = masks.pop(),
+            Op::Symbol {
+                symbol,
+                transform,
+                paint,
+            } => {
+                let placed = Painting {
+                    to_screen: drawing.to_output(*transform, &painting.to_screen, 1.),
+                    recolor: paint.or(painting.recolor),
+                    ..*painting
+                };
+                paint_drawing(&symbol.0, &placed, batch, window, cx);
+            }
         }
     }
     let mut labels = Vec::new();
@@ -364,4 +407,79 @@ pub(crate) fn paint_label(
         cx,
     )
     .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::{Painter, Symbol};
+    use crate::paint::{Blend, Dash, Length, Path, Shadow, ShapeStyle, Token};
+
+    #[test]
+    fn what_gpui_cannot_draw_goes_to_a_sprite() {
+        let unit = WorldRect::new(DVec2::ZERO, DVec2::splat(10.));
+        let solid = ShapeStyle::filled(Token::Accent);
+        let triangle = Path::new()
+            .move_to(DVec2::ZERO)
+            .line_to(DVec2::X)
+            .line_to(DVec2::Y)
+            .close();
+        let gradient = Fill::linear(
+            DVec2::ZERO,
+            DVec2::X,
+            [(0., Token::Text), (1., Token::Accent)],
+        );
+        let rasterised = Symbol::record(|p| p.rect(unit, &ShapeStyle::filled(gradient.clone())));
+        let plain = Symbol::record(|p| p.rect(unit, &solid));
+        let dashed = Stroke::new(Token::Text, Length::Pixels(1.)).dash(Dash::pixels(&[4., 2.]));
+        let shadow = Shadow::new(Token::Text, DVec2::ONE, 2.);
+        let drawn = |draw: &dyn Fn(&mut Painter)| {
+            let mut painter = Painter::new();
+            draw(&mut painter);
+            painter.finish()
+        };
+        let cases = [
+            ("solid", drawn(&|p| p.rect(unit, &solid)), false),
+            (
+                "dashed",
+                drawn(&|p| p.line(DVec2::ZERO, DVec2::X, &dashed)),
+                false,
+            ),
+            (
+                "gradient",
+                drawn(&|p| p.rect(unit, &ShapeStyle::filled(gradient.clone()))),
+                true,
+            ),
+            (
+                "shadow",
+                drawn(&|p| p.rect(unit, &solid.clone().shadow(shadow))),
+                true,
+            ),
+            ("clip path", drawn(&|p| p.push_clip_path(&triangle)), true),
+            ("group", drawn(&|p| p.push_group(0.5, Blend::Normal)), true),
+            (
+                "plain symbol",
+                drawn(&|p| p.symbol(&plain, DAffine2::IDENTITY, None)),
+                false,
+            ),
+            (
+                "gradient symbol",
+                drawn(&|p| p.symbol(&rasterised, DAffine2::IDENTITY, None)),
+                true,
+            ),
+        ];
+        let palette = graphite_ui::theme::palette();
+        let painting = Painting {
+            to_screen: DAffine2::IDENTITY,
+            turn: 0.,
+            origin: point(px(0.), px(0.)),
+            palette: &palette,
+            opacity: 1.,
+            min_dash: 1.,
+            recolor: None,
+        };
+        for (name, drawing, sprite) in cases {
+            assert_eq!(needs_sprite(&drawing, &painting), sprite, "{name}");
+        }
+    }
 }

@@ -14,7 +14,7 @@ are drawn by GPUI every frame, in the chrome's own text. Catalogue: [2D canvas](
 flowchart LR
     app[your items and layers] --> layers[ItemLayer, ImmediateLayer, GridLayer, CanvasLayer]
     layers --> plan[planner: tiles wanted, native layers, labels]
-    plan -->|tiles off the UI thread| ras[Rasterizer: VelloCpu]
+    plan -->|tiles off the UI thread| ras[Rasterizer: VelloGpu, else VelloCpu]
     ras --> paint[GPUI: tiles, native layers, labels, selection, tool overlay]
     input[GPUI input] --> tools[ToolStack: SelectTool] -->|passed| nav[bindings, PanZoom2d, ViewConstraint]
 ```
@@ -31,6 +31,7 @@ flowchart LR
 | Clicks, hover, context menus, selection, edits | `CanvasEvent`; `commands` and an `UndoStack` |
 | Different mouse, wheel and keys | `CanvasView::set_preset` with one of `presets`, changed as you like |
 | Zoom limits, an extent, locked or stepped rotation | `ViewLimits`, or implement `ViewConstraint` |
+| Dashes, arrows, gradients, hatches, clips, symbols | [styling the 2D canvas](canvas-2d-styling.md) |
 | Another rasteriser or text engine | implement `Rasterizer` or `TextEngine` |
 
 ## Items and layers
@@ -84,7 +85,11 @@ reduced motion, as a map's glide stops; `set_view` jumps. For plots,
 
 ## Rendering and statistics
 
-Tiles are 512 device pixels by default, keyed by scale, rotation and the
+Tiles are rasterised by `VelloGpu` on the device the 3D viewport shares,
+and by `VelloCpu` where there is no compute-capable adapter or the device is
+lost: a warning badge, `CanvasEvent::BackendChanged` and `quality()` say so.
+`GRAPHITE_CANVAS_RASTERIZER=cpu` or `gpu` forces one; `with_rasterizer`
+installs any. Tiles are 512 device pixels by default, keyed by scale, rotation and the
 revision of the newest change that touched them. A pan reuses them; while
 zooming or turning, stretched tiles or a whole-view preview show until the
 view rests. Native layers' angled text and rotated clips become cached

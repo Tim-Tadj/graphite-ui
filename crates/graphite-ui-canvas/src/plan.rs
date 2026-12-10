@@ -36,6 +36,8 @@ pub struct CanvasStats {
     /// item across two tiles counts twice), and items left out as too small.
     pub items_drawn: usize,
     pub items_dropped: usize,
+    /// Items drawn as a rectangle of their main paint, under `LodPolicy::proxy_pixels`.
+    pub items_simplified: usize,
     /// Pixel-sized text left out of the last tiles started, where it would crowd.
     pub tile_labels_thinned: usize,
     pub labels_drawn: usize,

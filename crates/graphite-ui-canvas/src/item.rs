@@ -400,9 +400,9 @@ impl Item for Polyline {
         WorldRect::from_points(self.points.iter().copied())
     }
     fn paint(&self, painter: &mut Painter, _: &PaintCx) {
-        match (self.closed, self.style.stroke) {
+        match (self.closed, &self.style.stroke) {
             (true, _) => painter.polygon(&self.points, &self.style),
-            (false, Some(stroke)) => painter.polyline(&self.points, &stroke),
+            (false, Some(stroke)) => painter.polyline(&self.points, stroke),
             (false, None) => {}
         }
     }
@@ -558,20 +558,20 @@ mod tests {
             vec![DVec2::ZERO, DVec2::new(10., 0.), DVec2::splat(10.)],
             Stroke::hairline(Token::Text),
         );
-        let disc = Ellipse::new(DVec2::splat(5.), DVec2::splat(5.), style);
+        let disc = Ellipse::new(DVec2::splat(5.), DVec2::splat(5.), style.clone());
         let to = DVec2::new(20., -4.);
         // (item, handles, part dragged, bounds after)
         let cases: [(&str, &dyn Item, usize, Part, WorldRect); 4] = [
             (
                 "rect corner",
-                &Rect::new(unit, style),
+                &Rect::new(unit, style.clone()),
                 8,
                 Part(2),
                 WorldRect::new(DVec2::new(0., -4.), DVec2::new(20., 10.)),
             ),
             (
                 "rect edge",
-                &Rect::new(unit, style),
+                &Rect::new(unit, style.clone()),
                 8,
                 Part(6),
                 WorldRect::new(DVec2::ZERO, DVec2::new(20., 10.)),
@@ -614,11 +614,15 @@ mod tests {
         let line = ShapeStyle::stroked(Stroke::new(Token::Text, Length::World(1.)));
         let unit = WorldRect::new(DVec2::ZERO, DVec2::splat(10.));
         let items: Vec<(&str, Box<dyn Item>)> = vec![
-            ("filled rect", Box::new(Rect::new(unit, fill))),
-            ("outlined rect", Box::new(Rect::new(unit, line))),
+            ("filled rect", Box::new(Rect::new(unit, fill.clone()))),
+            ("outlined rect", Box::new(Rect::new(unit, line.clone()))),
             (
                 "disc",
-                Box::new(Ellipse::new(DVec2::splat(5.), DVec2::splat(5.), fill)),
+                Box::new(Ellipse::new(
+                    DVec2::splat(5.),
+                    DVec2::splat(5.),
+                    fill.clone(),
+                )),
             ),
             (
                 "ring",

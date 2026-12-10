@@ -10,14 +10,16 @@ use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Paint, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
-use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
+use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 use crate::text_edit::editor_box;
 use crate::tiles::{Revisions, TileGrid, TileKey};
 use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool, box_overlay};
 use glam::{DAffine2, DVec2, IVec2};
 use graphite_ui::Selection;
+use graphite_ui::gpui_kit::StatefulInteractiveElement as _;
 use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
     DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior,
@@ -29,12 +31,13 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
 use graphite_ui::theme::{self, Palette, palette};
+use graphite_ui::{Badge, Tone};
 use graphite_ui::{CommandState, Commands, Edit, RunCommand, UndoStack};
 use graphite_ui_view::{
     Action, CachePolicy, CameraController, Cancel, CancelStep, DefaultClassifier, DeviceClassifier,
     Flow, Inertia, InputPreset, InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality,
-    SelectGesture, SelectOp, SnapProvider, SourceCache, Tool, ToolEvent, ToolStack, Transition,
-    View2d, ViewInfo, ViewInput, actions, easing,
+    RenderBackend, SelectGesture, SelectOp, SnapProvider, SourceCache, Tool, ToolEvent, ToolStack,
+    Transition, View2d, ViewInfo, ViewInput, actions, easing,
 };
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +68,8 @@ pub struct CanvasOptions {
     pub rest_ms: f64,
     pub background: Paint,
     pub stats: bool,
+    /// A warning badge while tiles are rasterised on the CPU.
+    pub backend_badge: bool,
     /// Moves, handle drags and resizes change layers that take
     /// transactions; off, they are only reported for the application to make.
     pub apply_edits: bool,
@@ -87,6 +92,7 @@ impl Default for CanvasOptions {
             rest_ms: 150.,
             background: Paint::Token(Token::Background),
             stats: false,
+            backend_badge: true,
             apply_edits: true,
         }
     }
@@ -149,6 +155,7 @@ pub struct CanvasView {
     controller: Box<dyn CameraController<Space2d>>,
     constraint: Box<dyn ViewConstraint>,
     rasterizer: Arc<dyn Rasterizer>,
+    backend: Option<RenderBackend>,
     options: CanvasOptions,
     focus: FocusHandle,
     next_layer: u32,
@@ -238,7 +245,8 @@ impl CanvasView {
             router: InputRouter::new(),
             classifier: Box::new(DefaultClassifier),
             constraint: Box::new(ViewLimits::default()),
-            rasterizer: Arc::new(VelloCpu::default()),
+            rasterizer: default_rasterizer(),
+            backend: None,
             tiles: SourceCache::new(options.cache),
             options,
             focus,
@@ -470,6 +478,10 @@ impl CanvasView {
         self.rasterizer = rasterizer;
         self.reset_tiles();
         self.invalidate(cx);
+    }
+    /// What rasterised the last tile; `None` before the first.
+    pub fn backend(&self) -> Option<&RenderBackend> {
+        self.backend.as_ref()
     }
     pub fn rasterizer(&self) -> &Arc<dyn Rasterizer> {
         &self.rasterizer
@@ -1247,6 +1259,7 @@ impl CanvasView {
             stats.tiles_uploaded = self.stats.tiles_uploaded;
             stats.items_drawn = self.stats.items_drawn;
             stats.items_dropped = self.stats.items_dropped;
+            stats.items_simplified = self.stats.items_simplified;
             stats.tile_labels_thinned = self.stats.tile_labels_thinned;
             stats.raster_ms = self.stats.raster_ms;
             self.stats = stats;
@@ -1267,6 +1280,7 @@ impl CanvasView {
         let loads = self.tiles.plan(&wanted, now);
         if !loads.is_empty() {
             (self.stats.items_drawn, self.stats.items_dropped) = (0, 0);
+            self.stats.items_simplified = 0;
             self.stats.tile_labels_thinned = 0;
         }
         for load in loads {
@@ -1322,6 +1336,7 @@ impl CanvasView {
             family: theme::ui_family(),
             native_text: true,
             legibility: self.options.lod.legibility_pixels,
+            min_dash: self.options.lod.min_dash_pixels,
         };
         let rasterizer = self.rasterizer.clone();
         let cancel = load.cancel;
@@ -1355,6 +1370,7 @@ impl CanvasView {
             entry.layer.draw(&query, &mut sink);
             self.stats.items_drawn += sink.len();
             self.stats.items_dropped += sink.dropped;
+            self.stats.items_simplified += sink.simplified;
             self.stats.tile_labels_thinned += sink.over_limit;
             if !sink.is_empty() {
                 raster_layers.push(RasterLayer {
@@ -1378,6 +1394,7 @@ impl CanvasView {
             family: theme::ui_family(),
             native_text: true,
             legibility: self.options.lod.legibility_pixels,
+            min_dash: self.options.lod.min_dash_pixels,
         }
     }
 
@@ -1540,6 +1557,11 @@ impl CanvasView {
         ms: f64,
         cx: &mut Context<Self>,
     ) {
+        let backend = self.rasterizer.backend();
+        if self.backend.as_ref() != Some(&backend) {
+            self.backend = Some(backend.clone());
+            cx.emit(CanvasEvent::BackendChanged(backend));
+        }
         let now = self.now();
         let Some(pixels) = pixels else {
             self.tiles.finish(&key, Err(String::from("cancelled")), now);
@@ -1568,12 +1590,15 @@ impl CanvasView {
             return;
         };
         let palette = self.palette;
+        let min_dash = self.options.lod.min_dash_pixels;
         let painting = |opacity| Painting {
             to_screen: plan.to_screen,
             turn: plan.turn,
             origin: bounds.origin,
             palette: &palette,
             opacity,
+            min_dash,
+            recolor: None,
         };
         let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
         self.stats.sprites = 0;
@@ -1845,6 +1870,14 @@ impl CanvasView {
     }
 }
 
+/// vello on the GPU where the `raster-gpu` feature is on, else on the CPU.
+fn default_rasterizer() -> Arc<dyn Rasterizer> {
+    #[cfg(feature = "raster-gpu")]
+    return Arc::new(crate::gpu::VelloGpu::default());
+    #[cfg(not(feature = "raster-gpu"))]
+    Arc::new(crate::raster::VelloCpu::default())
+}
+
 impl ViewInfo for CanvasView {
     fn zoom(&self) -> f64 {
         self.state.view.scale
@@ -1854,11 +1887,18 @@ impl ViewInfo for CanvasView {
     }
     fn quality(&self) -> Quality {
         let mut quality = self.quality.clone();
-        if self.stats.items_dropped > 0 {
+        if self.stats.items_dropped + self.stats.items_simplified > 0 {
             quality.push(
                 "items",
                 graphite_ui_view::Degraded::Reduced,
                 graphite_ui_view::Cause::Other("lod".into()),
+            );
+        }
+        if let Some(RenderBackend::Cpu(_)) = self.backend {
+            quality.push(
+                "raster",
+                graphite_ui_view::Degraded::Reduced,
+                graphite_ui_view::Cause::CpuBackend,
             );
         }
         if self.stats.tiles_pending > 0 {
@@ -2046,6 +2086,21 @@ impl Render for CanvasView {
                 .bg(self.palette.surface)
                 .child(text::small(self.stats_line()).tabular())
         });
+        let badge = match &self.backend {
+            Some(RenderBackend::Cpu(reason)) if self.options.backend_badge => {
+                let tip = Text::CanvasCpuTip.fill(&[("reason", &reason.describe())]);
+                Some(
+                    div()
+                        .id("canvas-backend")
+                        .absolute()
+                        .top(px(metrics.s8))
+                        .left(px(metrics.s8))
+                        .child(Badge::new(Text::CanvasCpu.get(), Tone::Warning).dot())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+            }
+            _ => None,
+        };
         div()
             .track_focus(&self.focus)
             // Keys typed into the text editor are not the canvas's.
@@ -2090,6 +2145,7 @@ impl Render for CanvasView {
             .child(surface)
             .children(editor)
             .children(stats)
+            .children(badge)
     }
 }
 

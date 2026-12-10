@@ -291,7 +291,7 @@ mod tests {
         let mut layer = ItemLayer::new();
         for (id, x) in [(1, 0.), (2, 100.)] {
             let rect = WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 20., 20.));
-            layer.insert(ItemId(id), Rect::new(rect, style));
+            layer.insert(ItemId(id), Rect::new(rect, style.clone()));
         }
         let mut state = CanvasState {
             layers: vec![LayerEntry {

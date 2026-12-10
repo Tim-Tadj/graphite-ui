@@ -2,6 +2,7 @@ use crate::geom::WorldRect;
 use glam::DVec2;
 use graphite_ui::gpui_kit::{Hsla, SharedString};
 use graphite_ui::theme::Palette;
+use std::sync::Arc;
 
 /// A theme colour, resolved when drawn so that content follows the theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,13 +109,81 @@ pub enum Cap {
     Square,
 }
 
+/// Dashes along a stroke: up to four on and off lengths, repeated and
+/// continuous along each subpath, in pixels or world units.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dash {
+    lengths: [f64; 4],
+    count: u8,
+    world: bool,
+    offset: f64,
+}
+
+impl Dash {
+    /// On and off lengths in logical pixels; an odd count repeats twice.
+    pub fn pixels(pattern: &[f64]) -> Self {
+        Self::make(pattern, false)
+    }
+    pub fn world(pattern: &[f64]) -> Self {
+        Self::make(pattern, true)
+    }
+    fn make(pattern: &[f64], world: bool) -> Self {
+        let mut lengths = [0.; 4];
+        let count = pattern.len().min(4);
+        for (slot, length) in lengths.iter_mut().zip(pattern) {
+            *slot = length.max(0.);
+        }
+        Self {
+            lengths,
+            count: count as u8,
+            world,
+            offset: 0.,
+        }
+    }
+    /// How far into the pattern the stroke starts, in the pattern's units.
+    pub fn offset(mut self, offset: f64) -> Self {
+        self.offset = offset;
+        self
+    }
+    /// The pattern and offset in output pixels, given output pixels per
+    /// logical pixel and per world unit; `None` when it draws nothing dashed.
+    pub(crate) fn output(&self, pixel: f64, per_unit: f64) -> Option<(Vec<f64>, f64)> {
+        let scale = if self.world { per_unit } else { pixel };
+        let mut pattern: Vec<f64> = self.lengths[..usize::from(self.count)]
+            .iter()
+            .map(|l| l * scale)
+            .collect();
+        if pattern.len() % 2 == 1 {
+            pattern.extend_from_within(..);
+        }
+        (pattern.iter().sum::<f64>() > 0.).then_some((pattern, self.offset * scale))
+    }
+}
+
+/// A shape at either end of a stroke, sized by the stroke's width and
+/// turned along its last segment.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Marker {
+    Arrow,
+    OpenArrow,
+    Diamond,
+    Circle,
+    Bar,
+    /// Filled, in stroke widths, pointing along +x with its tip at the origin.
+    Path(Arc<Path>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Stroke {
     pub width: Length,
     pub paint: Paint,
     pub join: Join,
     pub cap: Cap,
+    pub dash: Option<Dash>,
+    pub start: Option<Marker>,
+    pub end: Option<Marker>,
 }
 
 impl Stroke {
@@ -124,6 +193,9 @@ impl Stroke {
             paint: paint.into(),
             join: Join::default(),
             cap: Cap::default(),
+            dash: None,
+            start: None,
+            end: None,
         }
     }
     /// A one pixel hairline.
@@ -138,35 +210,186 @@ impl Stroke {
         self.cap = cap;
         self
     }
+    pub fn dash(mut self, dash: Dash) -> Self {
+        self.dash = Some(dash);
+        self
+    }
+    /// A marker at the first point of an open stroke.
+    pub fn start(mut self, marker: Marker) -> Self {
+        self.start = Some(marker);
+        self
+    }
+    /// A marker at the last point of an open stroke.
+    pub fn end(mut self, marker: Marker) -> Self {
+        self.end = Some(marker);
+        self
+    }
+    /// Whether it draws more than a plain outline.
+    pub(crate) fn is_styled(&self) -> bool {
+        self.dash.is_some() || self.start.is_some() || self.end.is_some()
+    }
 }
 
-/// How a closed shape is drawn: a fill, an outline or both.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Colour stops of a gradient, at offsets from 0 to 1.
+pub type Stops = Arc<[(f32, Paint)]>;
+
+/// What fills a closed shape: a paint, a gradient in item coordinates, or a
+/// hatch of parallel lines.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Fill {
+    Solid(Paint),
+    Linear {
+        from: DVec2,
+        to: DVec2,
+        stops: Stops,
+    },
+    Radial {
+        center: DVec2,
+        radius: f64,
+        stops: Stops,
+    },
+    Hatch {
+        paint: Paint,
+        /// Radians from the item's x axis.
+        angle: f64,
+        spacing: Length,
+        width: Length,
+    },
+}
+
+impl Fill {
+    pub fn linear<P: Into<Paint>>(
+        from: DVec2,
+        to: DVec2,
+        stops: impl IntoIterator<Item = (f32, P)>,
+    ) -> Self {
+        Self::Linear {
+            from,
+            to,
+            stops: collect_stops(stops),
+        }
+    }
+    pub fn radial<P: Into<Paint>>(
+        center: DVec2,
+        radius: f64,
+        stops: impl IntoIterator<Item = (f32, P)>,
+    ) -> Self {
+        Self::Radial {
+            center,
+            radius,
+            stops: collect_stops(stops),
+        }
+    }
+    /// One pixel lines `spacing` apart at `angle`.
+    pub fn hatch(paint: impl Into<Paint>, angle: f64, spacing: Length) -> Self {
+        Self::Hatch {
+            paint: paint.into(),
+            angle,
+            spacing,
+            width: Length::Pixels(1.),
+        }
+    }
+    /// The paint that stands for it when drawn small: the first stop of a
+    /// gradient, the lines of a hatch.
+    pub fn main_paint(&self) -> Paint {
+        match self {
+            Self::Solid(paint) | Self::Hatch { paint, .. } => *paint,
+            Self::Linear { stops, .. } | Self::Radial { stops, .. } => stops
+                .first()
+                .map_or(Paint::Token(Token::Faint), |(_, paint)| *paint),
+        }
+    }
+    pub(crate) fn solid(&self) -> Option<Paint> {
+        match self {
+            Self::Solid(paint) => Some(*paint),
+            _ => None,
+        }
+    }
+}
+
+fn collect_stops<P: Into<Paint>>(stops: impl IntoIterator<Item = (f32, P)>) -> Stops {
+    stops
+        .into_iter()
+        .map(|(offset, paint)| (offset.clamp(0., 1.), paint.into()))
+        .collect()
+}
+
+impl<T: Into<Paint>> From<T> for Fill {
+    fn from(paint: T) -> Self {
+        Self::Solid(paint.into())
+    }
+}
+
+/// A blurred copy under a rectangle, offset on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Shadow {
+    pub paint: Paint,
+    /// Logical pixels on screen, down and right.
+    pub offset: DVec2,
+    /// The blur's standard deviation in logical pixels.
+    pub blur: f64,
+}
+
+impl Shadow {
+    pub fn new(paint: impl Into<Paint>, offset: DVec2, blur: f64) -> Self {
+        Self {
+            paint: paint.into(),
+            offset,
+            blur,
+        }
+    }
+}
+
+/// How a group mixes with what is under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    Difference,
+}
+
+/// How a closed shape is drawn: a fill, an outline or both, and under a
+/// rectangle a shadow.
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ShapeStyle {
-    pub fill: Option<Paint>,
+    pub fill: Option<Fill>,
     pub stroke: Option<Stroke>,
+    pub shadow: Option<Shadow>,
 }
 
 impl ShapeStyle {
-    pub fn filled(paint: impl Into<Paint>) -> Self {
+    pub fn filled(fill: impl Into<Fill>) -> Self {
         Self {
-            fill: Some(paint.into()),
-            stroke: None,
+            fill: Some(fill.into()),
+            ..Self::default()
         }
     }
     pub fn stroked(stroke: Stroke) -> Self {
         Self {
-            fill: None,
             stroke: Some(stroke),
+            ..Self::default()
         }
     }
-    pub fn fill(mut self, paint: impl Into<Paint>) -> Self {
-        self.fill = Some(paint.into());
+    pub fn fill(mut self, fill: impl Into<Fill>) -> Self {
+        self.fill = Some(fill.into());
         self
     }
     pub fn stroke(mut self, stroke: Stroke) -> Self {
         self.stroke = Some(stroke);
+        self
+    }
+    /// Drawn under rectangles only.
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadow = Some(shadow);
         self
     }
 }
