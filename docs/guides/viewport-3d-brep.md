@@ -13,8 +13,10 @@ kind; another kernel can plug in through the same traits.
 | Show it, refining with zoom | `BodySource` for `Part::Faces` and `Part::Edges` |
 | Exact caps where sections cut it | on by default for the faces source |
 | Which face, edge or vertex was clicked | `Body::resolve` on a `Pick`, giving a `TopoId` |
+| Which face a clicked section cap cuts | `Body::resolve_cap` with the pick and its `Section` |
 | Frame or select that face again | `Body::bounds_of`, `TopoId::triangles` |
 | Combine bodies | `union`, `subtract`, `intersect` |
+| Which input faces a result face came from | `Body::origins` |
 
 ## Licence and opting in
 
@@ -46,8 +48,10 @@ Faces and edges are two streamed layers over one body. Level `k` halves the
 chord tolerance of level `k - 1`; `Levels` sets the first tolerance (by
 default a twentieth of the body's size), how many there are and the angle
 between normals. Each level is meshed off the UI thread when the view needs
-it. A closed body loads as a `Geometry::Solid` with one face group per face;
-an open shell loads as a mesh.
+it, and only faces new to that tolerance are meshed: planes bounded by
+straight edges are meshed once, and faces a boolean kept reuse the meshes of
+its inputs. A closed body loads as a `Geometry::Solid` with one face group
+per face; an open shell loads as a mesh.
 
 ```rust
 let body = Body::read_step("bracket.step")?;
@@ -87,14 +91,19 @@ ViewportEvent::Picked(pick) => {
 ```
 
 `TopoId::triangles(mesh)` gives a face's triangle range in a loaded mesh, for
-`SelectionSet::insert`.
+`SelectionSet::insert`. A pick on a section cap names the section, not a
+face: `body.resolve_cap(pick, &section)` gives the face whose exact outline
+passes nearest the point picked.
 
 ## Booleans
 
 `union`, `subtract` and `intersect` run the kernel's booleans
 non-destructively and return a new body or the kernel's reason. They block,
 so run them in a `Job` and show the result as a new source. Face ids of the
-result follow the result's own map, not its inputs'.
+result follow the result's own map; `result.origins(face)` follows the
+kernel's history back to the input faces, each `Kept`, `Modified` with a
+part number per piece of a split face, or `Generated`, so your data for a
+face can move to the faces made from it.
 
 ## Try it
 

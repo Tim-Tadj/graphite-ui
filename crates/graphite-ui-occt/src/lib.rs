@@ -11,5 +11,5 @@ mod body;
 mod ffi;
 mod source;
 
-pub use body::{Body, BodyMesh, OcctError, Outline, TopoId, TopoKind};
+pub use body::{Body, BodyMesh, Change, OcctError, Operand, Origin, Outline, TopoId, TopoKind};
 pub use source::{BodySource, Levels, Part};

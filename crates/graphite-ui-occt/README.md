@@ -28,7 +28,9 @@ flowchart LR
 
 - **`Body`** wraps one shape behind `Arc`; reading, booleans, meshing and
   sections never change it. `TopoId`s are indices in the kernel's map of the
-  shape, so they hold at every tolerance.
+  shape, so they hold at every tolerance. It keeps each face's triangulation
+  per tolerance, which a boolean's result inherits for the faces it kept, and
+  each result face's origins in its inputs.
 - **The shim** (`src/ffi.rs`, `cpp/`) is the only C++: plain arrays cross
   it, and kernel exceptions come back as `OcctError`.
 - **`build.rs`** finds OCCT through `OCCT_ROOT` or `VCPKG_ROOT`, checks the

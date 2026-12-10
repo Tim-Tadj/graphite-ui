@@ -2,11 +2,13 @@
 use crate::ffi::bridge;
 use cxx::UniquePtr;
 use glam::{DVec3, DVec4};
-use graphite_ui_3d::{Aabb, Element, Geometry, LineSet, Mesh, Pick, PointCloud, Polyline, Solid};
+use graphite_ui_3d::{
+    Aabb, Element, Geometry, LineSet, Mesh, Pick, PointCloud, Polyline, Section, Solid,
+};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What the kernel reported when it could not do what was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +102,36 @@ pub struct BodyMesh {
     pub faces: Geometry,
     /// Faces the kernel could not mesh at this tolerance.
     pub missing_faces: u32,
+    /// Faces taken from earlier meshes rather than meshed again.
+    pub reused_faces: u32,
+}
+
+/// Which input of a boolean a face came from: the body it was called on,
+/// or the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Operand {
+    This,
+    Other,
+}
+
+/// How a boolean made a face from an input face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Change {
+    /// Carried over unchanged.
+    Kept,
+    /// Trimmed or split; `part` numbers the pieces of that input face in
+    /// the result's face order.
+    Modified { part: u32 },
+    /// Made by the operation from it.
+    Generated,
+}
+
+/// An input face a face of a boolean's result came from, by kernel history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Origin {
+    pub operand: Operand,
+    pub face: TopoId,
+    pub change: Change,
 }
 
 /// An exact section outline and the face it cuts.
@@ -113,7 +145,16 @@ pub struct Outline {
 /// bodies and never change their inputs.
 #[derive(Clone)]
 pub struct Body {
-    shape: Arc<UniquePtr<bridge::Shape>>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    shape: UniquePtr<bridge::Shape>,
+    /// Shared by every level, and seeded from a boolean's inputs, so only
+    /// faces new to a tolerance are meshed.
+    meshes: Mutex<UniquePtr<bridge::MeshCache>>,
+    /// Per face, where a boolean took it from.
+    origins: Vec<Vec<Origin>>,
 }
 
 impl fmt::Debug for Body {
@@ -143,43 +184,75 @@ fn kind_code(kind: TopoKind) -> u8 {
 }
 
 impl Body {
-    fn wrap(shape: UniquePtr<bridge::Shape>) -> Self {
+    fn assemble(
+        shape: UniquePtr<bridge::Shape>,
+        meshes: UniquePtr<bridge::MeshCache>,
+        origins: Vec<Vec<Origin>>,
+    ) -> Self {
+        let meshes = Mutex::new(meshes);
         Self {
-            shape: Arc::new(shape),
+            inner: Arc::new(Inner {
+                shape,
+                meshes,
+                origins,
+            }),
         }
     }
+    fn wrap(shape: UniquePtr<bridge::Shape>) -> Result<Self, OcctError> {
+        Ok(Self::assemble(shape, bridge::mesh_cache()?, Vec::new()))
+    }
     fn shape(&self) -> &bridge::Shape {
-        (*self.shape).as_ref().expect("made non-null")
+        self.inner.shape.as_ref().expect("made non-null")
     }
     pub fn read_step(path: impl AsRef<Path>) -> Result<Self, OcctError> {
-        Ok(Self::wrap(bridge::read_step(path_str(path.as_ref())?)?))
+        Self::wrap(bridge::read_step(path_str(path.as_ref())?)?)
     }
     pub fn read_brep(path: impl AsRef<Path>) -> Result<Self, OcctError> {
-        Ok(Self::wrap(bridge::read_brep(path_str(path.as_ref())?)?))
+        Self::wrap(bridge::read_brep(path_str(path.as_ref())?)?)
     }
     pub fn write_brep(&self, path: impl AsRef<Path>) -> Result<(), OcctError> {
         Ok(bridge::write_brep(self.shape(), path_str(path.as_ref())?)?)
     }
     /// A box from `low` with sides `size`: a primitive for examples and tests.
     pub fn cuboid(low: DVec3, size: DVec3) -> Result<Self, OcctError> {
-        let shape = bridge::make_box(low.x, low.y, low.z, size.x, size.y, size.z)?;
-        Ok(Self::wrap(shape))
+        Self::wrap(bridge::make_box(
+            low.x, low.y, low.z, size.x, size.y, size.z,
+        )?)
     }
     /// A cylinder standing on `base` along +Z.
     pub fn cylinder(base: DVec3, radius: f64, height: f64) -> Result<Self, OcctError> {
-        let shape = bridge::make_cylinder(base.x, base.y, base.z, radius, height)?;
-        Ok(Self::wrap(shape))
+        Self::wrap(bridge::make_cylinder(
+            base.x, base.y, base.z, radius, height,
+        )?)
     }
     pub fn sphere(center: DVec3, radius: f64) -> Result<Self, OcctError> {
-        let shape = bridge::make_sphere(center.x, center.y, center.z, radius)?;
-        Ok(Self::wrap(shape))
+        Self::wrap(bridge::make_sphere(center.x, center.y, center.z, radius)?)
     }
     fn boolean(&self, other: &Self, op: u8) -> Result<Self, OcctError> {
-        Ok(Self::wrap(bridge::boolean(
-            self.shape(),
-            other.shape(),
-            op,
-        )?))
+        let mut history = Vec::new();
+        let shape = bridge::boolean(self.shape(), other.shape(), op, &mut history)?;
+        let result = shape.as_ref().expect("made non-null");
+        let mut meshes = bridge::mesh_cache()?;
+        for input in [self, other] {
+            bridge::inherit(result, meshes.pin_mut(), &input.meshes())?;
+        }
+        let count = bridge::count(result, 0) as usize;
+        Ok(Self::assemble(shape, meshes, origins(&history, count)))
+    }
+    fn meshes(&self) -> std::sync::MutexGuard<'_, UniquePtr<bridge::MeshCache>> {
+        self.inner
+            .meshes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Where a face of this body came from when a boolean made it: none for
+    /// a body read or built, and none for an edge or vertex.
+    pub fn origins(&self, face: TopoId) -> &[Origin] {
+        match face.kind {
+            TopoKind::Face => self.inner.origins.get(face.index as usize),
+            _ => None,
+        }
+        .map_or(&[], Vec::as_slice)
     }
     /// The kernel's union, run on the calling thread; wrap it in a `Job`
     /// to keep it off the UI thread.
@@ -220,9 +293,23 @@ impl Body {
     /// The faces meshed within `tolerance` of the surface and `angle`
     /// radians between neighbouring normals. Points on edges are shared
     /// by the faces that meet there, so a closed body yields a [`Solid`]
-    /// with one face group per face.
+    /// with one face group per face. Faces already meshed at this
+    /// tolerance, by this body or the inputs of the boolean that made it,
+    /// are reused, as are planes bounded by straight edges at any tolerance.
     pub fn mesh(&self, tolerance: f64, angle: f64) -> Result<BodyMesh, OcctError> {
-        let faces = bridge::tessellate(self.shape(), tolerance, angle)?;
+        let mesh = self.weld(tolerance, angle, true)?;
+        if mesh.reused_faces > 0 && matches!(mesh.faces, Geometry::Mesh(_)) {
+            // Reused faces that do not meet their neighbours: mesh afresh.
+            return self.weld(tolerance, angle, false);
+        }
+        Ok(mesh)
+    }
+
+    fn weld(&self, tolerance: f64, angle: f64, reuse: bool) -> Result<BodyMesh, OcctError> {
+        let faces = {
+            let mut cache = self.meshes();
+            bridge::tessellate(self.shape(), cache.pin_mut(), tolerance, angle, reuse)?
+        };
         let mut welded: Vec<DVec3> = Vec::new();
         let mut seen: HashMap<[u64; 3], u32> = HashMap::new();
         let index: Vec<u32> = points(&faces.positions)
@@ -266,6 +353,7 @@ impl Body {
         Ok(BodyMesh {
             faces: faces_geometry,
             missing_faces: faces.missing,
+            reused_faces: faces.reused,
         })
     }
 
@@ -310,6 +398,31 @@ impl Body {
         ))
     }
 
+    /// The face whose exact outline passes nearest a pick on the cap that
+    /// `section` cuts in this body: the face the cap cuts there.
+    pub fn resolve_cap(&self, pick: &Pick, section: &Section) -> Option<TopoId> {
+        let Element::Cap { .. } = pick.element else {
+            return None;
+        };
+        let at = pick.position;
+        let off = |plane: &DVec4| (plane.truncate().dot(at) + plane.w).abs();
+        let plane = cut_planes(section)
+            .into_iter()
+            .min_by(|a, b| off(a).total_cmp(&off(b)))?;
+        let tolerance = (self.bounds().max - self.bounds().min).length() * 1e-4;
+        let outlines = self.section(plane, tolerance).ok()?;
+        let distance = |points: &[DVec3]| {
+            (points.windows(2))
+                .map(|s| at.distance(closest_on_segment(s[0], s[1], at)))
+                .fold(f64::INFINITY, f64::min)
+        };
+        outlines
+            .iter()
+            .filter_map(|o| Some((distance(&o.points), o.face?)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, face)| face)
+    }
+
     /// The face, edge or vertex a pick on this body's layers names.
     pub fn resolve(&self, pick: &Pick) -> Option<TopoId> {
         match pick.element {
@@ -321,6 +434,71 @@ impl Body {
             _ => None,
         }
     }
+}
+
+/// A boolean's history as per-face origins, numbering each input face's
+/// pieces in result order.
+fn origins(history: &[u32], count: usize) -> Vec<Vec<Origin>> {
+    let mut links: Vec<[u32; 4]> = history
+        .chunks_exact(4)
+        .map(|q| [q[1], q[2], q[0], q[3]])
+        .collect();
+    links.sort_unstable();
+    let mut origins = vec![Vec::new(); count];
+    let (mut parts, mut last) = (0, None);
+    for &[operand, face, result, change] in &links {
+        if last.replace([operand, face]) != Some([operand, face]) {
+            parts = 0;
+        }
+        let change = match change {
+            0 => Change::Kept,
+            1 => {
+                parts += 1;
+                Change::Modified { part: parts - 1 }
+            }
+            _ => Change::Generated,
+        };
+        let operand = if operand == 0 {
+            Operand::This
+        } else {
+            Operand::Other
+        };
+        if let Some(list) = origins.get_mut(result as usize) {
+            list.push(Origin {
+                operand,
+                face: TopoId::face(face),
+                change,
+            });
+        }
+    }
+    origins.iter_mut().for_each(|list| list.sort_unstable());
+    origins
+}
+
+/// The planes a section cuts along, as `normal·p + d`.
+fn cut_planes(section: &Section) -> Vec<DVec4> {
+    let plane = |normal: DVec3, point: DVec3| normal.extend(-normal.dot(point));
+    match *section {
+        Section::Plane { point, normal } => vec![plane(normal, point)],
+        Section::Box {
+            center,
+            half,
+            rotation,
+            ..
+        } => (0..3)
+            .flat_map(|axis| {
+                let normal = rotation * DVec3::AXES[axis];
+                [1., -1.].map(|side| plane(normal, center + normal * half[axis] * side))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn closest_on_segment(a: DVec3, b: DVec3, p: DVec3) -> DVec3 {
+    let along = b - a;
+    let t = (p - a).dot(along) / along.length_squared().max(f64::MIN_POSITIVE);
+    a + along * t.clamp(0., 1.)
 }
 
 fn line_points(lines: &bridge::Polylines, line: usize) -> impl Iterator<Item = DVec3> + '_ {

@@ -28,7 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => ("open mesh", other.len()),
         };
         println!(
-            "level {level}: tolerance {tolerance:.4}, {triangles} triangles, {kind}, {} faces unmeshed, {:?}",
+            "level {level}: tolerance {tolerance:.4}, {triangles} triangles, {kind}, {} faces reused, {} unmeshed, {:?}",
+            mesh.reused_faces,
             mesh.missing_faces,
             started.elapsed()
         );
