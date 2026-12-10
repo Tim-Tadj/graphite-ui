@@ -29,10 +29,22 @@ for front, right, top and isometric, and 5 to switch perspective and
 orthographic at the same scale. A touchpad pans (orbits in Blender) and
 pinches to zoom. While an orbit drag is on, a dot marks the point it turns about.
 
+Keys are commands, so rebinding, the palette and menus cover them, the
+game's W A S D, Q and E and the map's N included; a held move key moves until
+it is released, and run from a menu it steps:
+
+```rust
+let preset = viewport.read(cx).preset().clone();
+Commands::register(presets3d::commands(&preset), cx).detach();
+```
+
 ## Controllers
 
 `Orbit` is a turntable about `up` that keeps the horizon level and turns
-about the point under the press. `Map` slides the grabbed ground point under
+about the point under the press; over empty space it turns about the
+selection's middle, then the last pivot if either is in view, then the depth
+of the scene's middle. Zoom keeps the point under the cursor, holds the last
+zoom's depth over empty space and stops just short of the surface. `Map` slides the grabbed ground point under
 the cursor, slows near the horizon, keeps the tilt between straight down and
 `min_elevation` and the eye above the ground; `Map::flat` with an
 orthographic camera is a 2.5D map. `FirstPerson` looks about the eye with the
@@ -98,10 +110,5 @@ viewport.update(cx, |viewport, cx| {
 });
 ```
 
-## Tools
-
-A `Tool<Space3d>` on `tools_mut()` sees input before the bindings, so a
-measuring, drawing or selection tool can claim the left button while the
-middle button still pans. `view.cancel` cancels the gesture, then the tool,
-and never moves the camera. `ToolContext` gives a tool the camera, the frame
-size and what is under the pointer.
+Tools that measure, select and snap: [measuring, selecting and
+snapping](viewport-3d-tools.md).

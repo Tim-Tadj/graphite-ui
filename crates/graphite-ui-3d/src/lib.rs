@@ -12,12 +12,15 @@ mod gpu;
 mod grid;
 mod layers;
 mod lines;
+mod measure;
 mod nav;
 mod overlay;
 mod plan;
 mod render;
 mod scene;
 mod section;
+mod selection;
+mod snapping;
 mod snapshot;
 mod software;
 mod source;
@@ -33,7 +36,8 @@ pub use graphite_ui_view::{CpuReason, RenderBackend};
 pub use grid::Grid;
 pub use layers::{LayerKey, LayerPanel, LayerPanelEvent};
 pub use lines::{Arrows, CHUNK_SEGMENTS, Dashes, LineSet, LineStyle, LineUnit, Polyline};
-pub use nav::{Orbit, Space3d, ToolContext, actions3d, presets3d};
+pub use measure::{Areas, MeasureKind, MeasureTool, Measurement};
+pub use nav::{Orbit, Overlay, Space3d, ToolContext, actions3d, presets3d};
 pub use overlay::axis_colors;
 pub use plan::{
     Coloring, CostModel, DrawItem, DrawList, DrawStyle, KindStats, LineDraw, NodeKey, NodeLookup,
@@ -48,6 +52,8 @@ pub use scene::{
     RAMP_STEPS, Ramp, Rgb, Scene, Shading, SourceStyle,
 };
 pub use section::{Cuts, Keep, MAX_PLANES, Section};
+pub use selection::{Ranges, Region, SelectTool, SelectionSet, select_region};
+pub use snapping::{ElementSnap, PrioritySnap, snap_kinds};
 pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};

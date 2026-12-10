@@ -9,12 +9,15 @@ A `Pick` has the `LayerId`, the source `node` if streamed, the `Element` (a
 point, a segment with its polyline, or a triangle, by index), your `id` where
 the geometry carries one, and the world `position`. `CameraChanged`,
 `FramePresented(FrameStats)` and `QualityChanged` report the view, each
-frame's cost and what was left out.
+frame's cost and what was left out; `TimeChanged`, `Measured` and
+`SelectionChanged` the clock, tools and selection.
 
 `ViewportOptions` turns the `gizmo`, `legend`, `stats`, `zoom_control` and
 `scale_bar` overlays on or off; `ZoomControl` and `ScaleBar` come from the
-view core for other views. `ViewportPane::anchor` pins any GPUI element to a
-world point, such as a label on a picked corner.
+view core for other views. In perspective the scale bar holds at the depth
+of what is in the middle of the frame and says "at focus".
+`ViewportPane::anchor` pins any GPUI element to a world point, such as a label
+on a picked corner.
 
 ## Snapshots
 
@@ -27,7 +30,7 @@ cx.spawn(async move |_| job.await.map(|shot| shot.image.save("site.png"))).detac
 ```
 
 `SnapshotContent::Frame` is the 3D image alone; `Composited` draws in the
-legend, scale bar and axes. Either is drawn in full, tile by tile, and
+legend, scale bar and view cube. Either is drawn in full, tile by tile, and
 `left_out` names what it could not include. With `transparent` the
 background is left clear, for laying the image over a page or a map.
 

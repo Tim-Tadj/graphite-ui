@@ -14,7 +14,8 @@ lines around it.
 | Cut the scene open with planes or a box | `Scene::set_sections` | [lines and sections](viewport-3d-lines.md) |
 | Data too large to hold, loaded as needed | `Layer::source` with your `GeometrySource` | this one |
 | Different mouse buttons, keys or camera | `set_preset`, `set_controller` | [navigation](viewport-3d-navigation.md) |
-| Measure, draw or select with the mouse | push a `Tool<Space3d>` on `tools_mut()` | [navigation](viewport-3d-navigation.md) |
+| Measure, select or snap with the mouse | `MeasureTool`, `SelectTool` on `tools_mut()` | [tools](viewport-3d-tools.md) |
+| Animate the scene or camera over time | `add_hook` with a `FrameHook`, `play` | this one |
 | Clicks, overlays, labels pinned to world points | `ViewportEvent`, `ViewportPane`, `anchor` | [output](viewport-3d-output.md) |
 | An image to save or print | `snapshot` | [output](viewport-3d-output.md) |
 | Budgets, the GPU and the CPU fallback | `set_budget`, `with_renderer` | [output](viewport-3d-output.md) |
@@ -69,4 +70,24 @@ tree from geometry you hold.
 let mut tiles = MemorySource::new(Geometry::Points(coarse));
 let fine = tiles.add(NodeId(0), 0.0, Refine::Replace, Geometry::Points(detail));
 scene.push(Layer::source("Tiles", Arc::new(tiles), SourceStyle::default()));
+```
+
+## Animate
+
+The viewport has a `Clock`: `set_time`, `play`, `pause` and `set_rate`,
+reported by `ViewportEvent::TimeChanged` and saved in bookmarks. A
+`FrameHook<Space3d>` runs before frames whenever the time moves, or every
+frame while it returns `true`, and changes transforms, visibility, styles or
+the camera through its `ToolContext`; nothing is uploaded again.
+
+```rust
+struct Spin(LayerId);
+impl FrameHook<Space3d> for Spin {
+    fn before_plan(&mut self, clock: &Clock, cx: &mut ToolContext) -> bool {
+        let layer = Arc::make_mut(&mut cx.scene).get_mut(self.0).unwrap();
+        layer.transform = DAffine3::from_rotation_z(clock.time());
+        clock.is_playing()
+    }
+}
+viewport.update(cx, |viewport, cx| viewport.add_hook(Box::new(Spin(id)), cx));
 ```

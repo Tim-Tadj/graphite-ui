@@ -3,10 +3,11 @@
 //! frames are drawn on the CPU.
 use crate::render::FrameStats;
 use crate::scene::Legend;
+use glam::DVec2;
 use graphite_ui::gpui_kit::component::tooltip::Tooltip;
 use graphite_ui::gpui_kit::{
-    Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Rgba,
-    StatefulInteractiveElement, Styled, div, px,
+    Div, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, Point, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
@@ -158,8 +159,11 @@ pub(crate) fn zoom_control(control: ZoomControl) -> Div {
         .child(control)
 }
 
-/// The scale bar on a card at the bottom, in the middle.
-pub(crate) fn scale_bar(bar: ScaleBar) -> Div {
+/// The scale bar on a card at the bottom, in the middle, with what it
+/// holds for, such as the focus depth in perspective, below it so the card
+/// stays narrow beside the statistics.
+pub(crate) fn scale_bar(bar: ScaleBar, note: Option<SharedString>) -> Div {
+    let note = note.map(|note| text::small(note).muted());
     div()
         .absolute()
         .bottom(px(theme::metrics().s8))
@@ -167,7 +171,64 @@ pub(crate) fn scale_bar(bar: ScaleBar) -> Div {
         .right_0()
         .flex()
         .justify_center()
-        .child(card().relative().child(bar))
+        .child(
+            card()
+                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(bar)
+                .children(note),
+        )
+}
+
+/// A readout on a card whose top left is at `at`.
+pub(crate) fn label(at: Point<Pixels>, text: SharedString) -> Div {
+    card()
+        .left(at.x + px(theme::metrics().s4))
+        .top(at.y + px(theme::metrics().s4))
+        .px(px(theme::metrics().s4))
+        .py(px(theme::metrics().s2))
+        .child(text::small(text).tabular())
+}
+
+/// A square on the point the pointer snaps to.
+pub(crate) fn snap_marker(at: Point<Pixels>) -> Div {
+    let size = theme::metrics().s8 + theme::metrics().s2;
+    div()
+        .absolute()
+        .left(at.x - px(size / 2.))
+        .top(at.y - px(size / 2.))
+        .size(px(size))
+        .border_2()
+        .border_color(palette().accent)
+}
+
+/// A region being dragged, in logical pixels from the viewport's corner.
+pub(crate) fn outline(points: Vec<DVec2>) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let p = palette();
+            let at = |v: &DVec2| bounds.origin + point(px(v.x as f32), px(v.y as f32));
+            let fill = p.accent.opacity(0.15);
+            for (mut path, color) in [
+                (PathBuilder::fill(), fill),
+                (PathBuilder::stroke(px(1.)), p.accent),
+            ] {
+                path.move_to(at(&points[0]));
+                for corner in &points[1..] {
+                    path.line_to(at(corner));
+                }
+                path.close();
+                if let Ok(built) = path.build() {
+                    window.paint_path(built, color);
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 #[cfg(test)]

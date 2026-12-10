@@ -12,7 +12,7 @@ use crate::section::Section;
 pub struct Bookmark {
     pub name: String,
     pub camera: Camera,
-    /// For an application that animates its scene; the viewport keeps no time.
+    /// The viewport clock's time, which frame hooks animate by.
     pub time: Option<f64>,
     pub sections: Vec<Section>,
     pub hidden: Vec<LayerId>,

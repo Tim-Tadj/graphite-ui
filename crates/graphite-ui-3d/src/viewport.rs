@@ -7,13 +7,16 @@ use crate::camera::{Camera, Projection, StandardView, turntable};
 use crate::cube::{self, CubeState};
 use crate::grid::{self, Grid};
 use crate::lines::{CHUNK_SEGMENTS, LineSet};
-use crate::nav::{Space3d, ToolContext, actions3d, presets3d};
+use crate::measure::Measurement;
+use crate::nav::{MOVES, Overlay, Space3d, ToolContext, actions3d, presets3d};
 use crate::overlay;
 use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, Picks, RenderRequest, RenderSettings, Renderer, elapsed_ms,
 };
-use crate::scene::{Content, LayerId, Rgb, Scene};
+use crate::scene::{Content, Layer, LayerId, Rgb, Scene};
+use crate::selection::{Region, SelectionSet, select_region};
+use crate::snapping::{ElementSnap, PrioritySnap};
 use crate::snapshot::{self, Overlays, Snapshot, SnapshotContent};
 use crate::source::{Geometry, NodeId, SourceNode};
 use glam::{DVec2, DVec3, Vec2};
@@ -29,10 +32,12 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::strings::Text;
 use graphite_ui::theme::palette;
 use graphite_ui_view::{
-    Action, BudgetPolicy, CameraController, Capabilities, DefaultClassifier, DeviceClassifier,
-    Flow, Inertia, InputPreset, InputRouter, Job, PacedBudget, Pacer, Phase, PlanMode, Quality,
-    RenderBackend, ScaleBar, SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition,
-    ViewInfo, ViewInput, ViewQueries, ZoomControl, actions, easing,
+    Action, ActionParams, BudgetPolicy, CameraController, CancelStep, Capabilities, Clock,
+    Containment, DefaultClassifier, DeviceClassifier, Flow, FrameHook, Inertia, InputPreset,
+    InputRouter, Job, ModifierPolicy, PacedBudget, Pacer, Phase, PlanMode, Quality, RenderBackend,
+    ScaleBar, SelectGesture, SelectOp, SelectionPolicy, Snap, SnapKind, SnapQuery, Snapping,
+    SnapshotOptions, SourceCache, Tool, ToolEvent, ToolStack, Transition, ViewInfo, ViewInput,
+    ViewQueries, ZoomControl, actions, easing, run_hooks,
 };
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -40,6 +45,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const PICK_RADIUS: f32 = 4.;
+/// Pixels within which the pointer snaps.
+const SNAP_RADIUS: f64 = 10.;
+/// What a move command run once moves, in sixtieths of a second of a held key.
+const MOVE_STEP: f64 = 6.;
 /// How long the view rests before a thinned frame is drawn in full.
 const REFINE_DELAY: Duration = Duration::from_millis(120);
 /// Commands that ease to their view rather than jump.
@@ -107,6 +116,11 @@ pub enum ViewportEvent {
     QualityChanged(Quality),
     /// A bound action the view does not handle itself.
     Action(Action),
+    /// The clock moved to this time.
+    TimeChanged(f64),
+    /// A measuring tool finished a measurement.
+    Measured(Measurement),
+    SelectionChanged(SelectionSet),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -273,6 +287,7 @@ struct Queries<'a> {
     shown: Option<&'a Shown>,
     extent: Option<Extent>,
     scene: &'a Scene,
+    selection_center: Option<DVec3>,
 }
 
 impl Queries<'_> {
@@ -331,6 +346,9 @@ impl ViewQueries<Space3d> for Queries<'_> {
         let bounds = self.scene.bounds();
         (!bounds.is_empty()).then_some([bounds.min, bounds.max])
     }
+    fn selection_center(&self) -> Option<DVec3> {
+        self.selection_center
+    }
 }
 
 pub struct Viewport3d {
@@ -375,7 +393,28 @@ pub struct Viewport3d {
     controller: Box<dyn CameraController<Space3d>>,
     tools: ToolStack<Space3d>,
     tool_cx: ToolContext,
-    clock: Instant,
+    started: Instant,
+    clock: Clock,
+    /// When the playing clock last moved on.
+    played: Option<f64>,
+    /// The clock revision last reported.
+    time_seen: u64,
+    hooks: Vec<Box<dyn FrameHook<Space3d>>>,
+    /// The hooks asked for another frame, or one was added.
+    hooks_more: bool,
+    /// The clock revision the hooks last ran at.
+    hooks_seen: u64,
+    /// Keys held for move commands, and the command each holds.
+    held_moves: Vec<(String, &'static str)>,
+    snapping: Snapping<Space3d>,
+    snap_on: bool,
+    /// What the active tool draws.
+    overlay: Overlay,
+    measurements: Vec<Measurement>,
+    selection: SelectionSet,
+    /// The selection drawn over the scene, and where its middle is.
+    selected: (Vec<Layer>, Option<DVec3>),
+    selecting: Option<Task<()>>,
     hover: Option<Pick>,
     /// Where the pointer is over the viewport, in logical pixels.
     pointer: Option<Vec2>,
@@ -452,7 +491,25 @@ impl Viewport3d {
             classifier: Box::new(DefaultClassifier),
             tools: ToolStack::new(Box::new(Navigate)),
             tool_cx: ToolContext::default(),
-            clock: Instant::now(),
+            started: Instant::now(),
+            clock: Clock::default(),
+            played: None,
+            time_seen: 0,
+            hooks: Vec::new(),
+            hooks_more: false,
+            hooks_seen: 0,
+            held_moves: Vec::new(),
+            snapping: Snapping {
+                providers: vec![Box::new(ElementSnap::new())],
+                resolver: Box::new(PrioritySnap),
+                suspended: false,
+            },
+            snap_on: true,
+            overlay: Overlay::default(),
+            measurements: Vec::new(),
+            selection: SelectionSet::new(),
+            selected: (Vec::new(), None),
+            selecting: None,
             hover: None,
             pointer: None,
             ticked: None,
@@ -525,7 +582,25 @@ impl Viewport3d {
     /// has no such command.
     pub fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         if id == actions::CANCEL {
-            self.tools.cancel(&mut self.tool_cx);
+            self.prepare_tool_cx();
+            if self.tools.cancel(&mut self.tool_cx) == CancelStep::Selection {
+                self.set_selection(SelectionSet::new(), cx);
+            }
+            self.finish_tool_cx(cx);
+            return true;
+        }
+        if id == actions::TOGGLE_SNAP {
+            self.snap_on = !self.snap_on;
+            cx.notify();
+            return true;
+        }
+        if let Some(&(_, axis, back)) = MOVES.iter().find(|(m, ..)| *m == id) {
+            if !self.controller.actions().contains(&actions::MOVE) {
+                return false;
+            }
+            let mut action = self.held_move(axis, back, Phase::Update);
+            action.amount = if back { -MOVE_STEP } else { MOVE_STEP };
+            self.act(action, cx);
             return true;
         }
         if !self.controller.actions().contains(&id) {
@@ -633,9 +708,10 @@ impl Viewport3d {
         };
         self.handle(input, cx);
     }
-    /// The view as a bookmark: camera, sections and hidden layers.
+    /// The view as a bookmark: camera, clock time, sections and hidden layers.
     pub fn bookmark(&self, name: impl Into<String>) -> Bookmark {
         Bookmark {
+            time: Some(self.clock.time()),
             sections: self.scene.sections().to_vec(),
             hidden: self
                 .scene
@@ -647,8 +723,12 @@ impl Viewport3d {
             ..Bookmark::new(name, self.camera)
         }
     }
-    /// Shows a bookmark's layers and sections and flies to its camera.
+    /// Shows a bookmark's layers and sections, sets its time and flies to
+    /// its camera.
     pub fn apply_bookmark(&mut self, bookmark: &Bookmark, cx: &mut Context<Self>) {
+        if let Some(time) = bookmark.time {
+            self.set_time(time, cx);
+        }
         self.update_scene(cx, |scene| {
             scene.set_sections(bookmark.sections.clone());
             for layer in scene.layers_mut() {
@@ -659,6 +739,98 @@ impl Viewport3d {
     }
     pub fn set_classifier(&mut self, classifier: Box<dyn DeviceClassifier>) {
         self.classifier = classifier;
+    }
+    /// The playback time frame hooks animate by.
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+    pub fn set_time(&mut self, time: f64, cx: &mut Context<Self>) {
+        self.change_clock(cx, |clock| clock.seek(time));
+    }
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        self.change_clock(cx, Clock::play);
+    }
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        self.change_clock(cx, Clock::pause);
+    }
+    pub fn set_rate(&mut self, rate: f64, cx: &mut Context<Self>) {
+        self.change_clock(cx, |clock| clock.set_rate(rate));
+    }
+    /// Adds a hook that runs before frames with the clock and may change the
+    /// scene and camera through its [`ToolContext`]; frames go on while any
+    /// hook asks for them or the clock plays.
+    pub fn add_hook(&mut self, hook: Box<dyn FrameHook<Space3d>>, cx: &mut Context<Self>) {
+        self.hooks.push(hook);
+        self.hooks_more = true;
+        cx.notify();
+    }
+    pub fn clear_hooks(&mut self) {
+        self.hooks.clear();
+    }
+    /// The snap providers, resolver and suspend switch, to add to or replace.
+    pub fn snapping_mut(&mut self) -> &mut Snapping<Space3d> {
+        &mut self.snapping
+    }
+    /// Whether tools snap; `view.toggle_snap` switches it.
+    pub fn snaps(&self) -> bool {
+        self.snap_on
+    }
+    /// The best snap within a few pixels of `at`, relative to the
+    /// viewport's top left, among `kinds` (all when empty), computed from
+    /// the scene's geometry.
+    pub fn snap_at(&mut self, at: Point<Pixels>, kinds: &[SnapKind]) -> Option<Snap<DVec3>> {
+        let at = DVec2::new(f32::from(at.x).into(), f32::from(at.y).into());
+        self.snap_near(at, kinds)
+    }
+    /// Measurements the application keeps, drawn with their readouts.
+    pub fn set_measurements(&mut self, measurements: Vec<Measurement>, cx: &mut Context<Self>) {
+        self.measurements = measurements;
+        self.invalidate(cx);
+    }
+    pub fn measurements(&self) -> &[Measurement] {
+        &self.measurements
+    }
+    pub fn selection(&self) -> &SelectionSet {
+        &self.selection
+    }
+    /// Replaces the selection, drawn in the accent colour over the scene.
+    pub fn set_selection(&mut self, selection: SelectionSet, cx: &mut Context<Self>) {
+        if selection == self.selection {
+            return;
+        }
+        let color = rgb(palette().accent);
+        let center = selection.center(&self.scene);
+        self.selected = (selection.layers_in(&self.scene, color), center);
+        self.selection = selection.clone();
+        cx.emit(ViewportEvent::SelectionChanged(selection));
+        self.invalidate(cx);
+    }
+    /// Selects what `region` holds, off the UI thread, combined with the
+    /// selection by `op`; a directional `containment` follows the preset's.
+    pub fn select_region(
+        &mut self,
+        region: Region,
+        containment: Containment,
+        op: SelectOp,
+        cx: &mut Context<Self>,
+    ) {
+        let (scene, camera, size) = (self.scene.clone(), self.camera, self.size());
+        let containment = match containment {
+            Containment::Directional => self.preset.containment,
+            other => other,
+        };
+        let job = cx
+            .background_executor()
+            .spawn(async move { select_region(&scene, &camera, size, &region, containment) });
+        self.selecting = Some(cx.spawn(async move |this, cx| {
+            let hits = job.await;
+            this.update(cx, |this, cx| {
+                let mut next = this.selection.clone();
+                next.apply(op, &hits);
+                this.set_selection(next, cx);
+            })
+            .ok();
+        }));
     }
     /// Replaces the planner, which sets what is drawn at each distance and
     /// what each element costs.
@@ -677,7 +849,7 @@ impl Viewport3d {
         &mut self.nodes
     }
     /// An image of the view drawn in full, at any size: the frame alone, or
-    /// with the legend, scale bar and orientation axes drawn in. Elements
+    /// with the legend, scale bar and view cube drawn in. Elements
     /// laid over the viewport by the application are not included.
     pub fn snapshot(
         &self,
@@ -787,13 +959,19 @@ impl Viewport3d {
         let bar = ScaleBar::new(self.units_per_pixel().map(|units| units * taller))
             .unit(self.options.unit);
         let p = palette();
+        let note = self.focus_note();
+        let scale_bar = bar.reading().filter(|_| wanted("scale_bar"));
         Overlays {
             legend: self.scene.legend().filter(|_| wanted("legend")),
-            scale_bar: bar
-                .reading()
-                .filter(|_| wanted("scale_bar"))
-                .map(|(pixels, label)| (pixels, label.to_string())),
-            axes: wanted("gizmo").then(|| (self.camera, overlay::axis_colors().map(rgb))),
+            scale_bar: scale_bar.map(|(pixels, label)| match &note {
+                Some(note) => (pixels, format!("{label} {note}")),
+                None => (pixels, label.to_string()),
+            }),
+            cube: wanted("gizmo").then(|| snapshot::CubeOverlay {
+                camera: self.camera,
+                labels: self.cube_labels().map(|label| label.to_string()),
+                edge: rgb(p.border_strong),
+            }),
             ink: rgb(p.text),
             card: rgb(p.surface),
         }
@@ -838,7 +1016,168 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
+            selection_center: self.selected.1,
         }
+    }
+
+    /// The labels of the view cube's faces.
+    fn cube_labels(&self) -> [SharedString; 6] {
+        let labels = self.options.axis_labels;
+        labels.map_or_else(cube_labels, |l| l.map(SharedString::from))
+    }
+
+    /// The point the scale bar measures at: what is drawn in the middle of
+    /// the frame, else the pivot if in view, else the middle of the scene.
+    fn focus(&self) -> Option<DVec3> {
+        let size = self.size();
+        let queries = self.queries();
+        let in_view = |p: &DVec3| {
+            self.camera.project(*p, size).is_some_and(|p| {
+                let p = p.truncate();
+                p.cmpge(DVec2::ZERO).all() && p.cmple(size).all()
+            })
+        };
+        queries
+            .point_at(size / 2.)
+            .or_else(|| self.controller.pivot().filter(in_view))
+            .or_else(|| queries.bounds().map(|[low, high]| (low + high) / 2.))
+    }
+
+    /// What the scale bar adds in perspective, where its length holds only
+    /// at one depth.
+    fn focus_note(&self) -> Option<SharedString> {
+        (self.camera.projection == Projection::Perspective).then(|| Text::Viewport3dAtFocus.get())
+    }
+
+    /// The move action of a held key or one step.
+    fn held_move(&self, axis: usize, back: bool, phase: Phase) -> Action {
+        Action {
+            id: actions::MOVE.into(),
+            phase,
+            delta: DVec2::ZERO,
+            amount: 0.,
+            position: self.size() / 2.,
+            modifiers: Default::default(),
+            device: None,
+            params: ActionParams::default().axis(Some(axis)).invert(back),
+        }
+    }
+
+    /// Starts or ends a move command held on `key`; `false` when `id` is
+    /// not a move the controller takes.
+    fn hold(&mut self, key: &str, id: &str, down: bool, cx: &mut Context<Self>) -> bool {
+        let Some(&(id, axis, back)) = MOVES.iter().find(|(m, ..)| *m == id) else {
+            return false;
+        };
+        if !self.controller.actions().contains(&actions::MOVE) {
+            return false;
+        }
+        let held = self.held_moves.iter().position(|(k, _)| k == key);
+        match (down, held) {
+            (true, None) => {
+                self.held_moves.push((key.to_owned(), id));
+                self.transition = None;
+                self.act(self.held_move(axis, back, Phase::Begin), cx);
+            }
+            (false, Some(at)) => {
+                self.held_moves.remove(at);
+                self.act(self.held_move(axis, back, Phase::End), cx);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Ends every held move, as when the view loses the keyboard.
+    fn release_moves(&mut self, cx: &mut Context<Self>) {
+        let held: Vec<_> = self.held_moves.clone();
+        for (key, id) in held {
+            self.hold(&key, id, false, cx);
+        }
+    }
+
+    fn change_clock(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Clock)) {
+        change(&mut self.clock);
+        self.report_time(cx);
+        cx.notify();
+    }
+
+    fn report_time(&mut self, cx: &mut Context<Self>) {
+        if self.clock.revision() != self.time_seen {
+            self.time_seen = self.clock.revision();
+            cx.emit(ViewportEvent::TimeChanged(self.clock.time()));
+        }
+    }
+
+    /// Fills the context tools and hooks see.
+    fn prepare_tool_cx(&mut self) {
+        let size = self.size();
+        let cx = &mut self.tool_cx;
+        cx.camera = self.camera;
+        cx.size = size;
+        cx.hover = self.hover;
+        cx.pointer = self.pointer.map(Vec2::as_dvec2);
+        cx.scene = self.scene.clone();
+        cx.unit = self.options.unit;
+    }
+
+    /// Takes back what a tool or hook changed: scene, camera, overlay,
+    /// events and region requests.
+    fn finish_tool_cx(&mut self, cx: &mut Context<Self>) {
+        let scene = std::mem::take(&mut self.tool_cx.scene);
+        if !Arc::ptr_eq(&scene, &self.scene) {
+            self.scene = scene;
+            self.invalidate(cx);
+        }
+        let camera = self.tool_cx.camera;
+        if camera != self.camera {
+            self.transition = None;
+            self.move_camera(cx, |current, _| *current = camera);
+        }
+        if let Some(overlay) = self.tool_cx.take_overlay() {
+            self.overlay = overlay;
+            self.invalidate(cx);
+        }
+        for event in std::mem::take(&mut self.tool_cx.events) {
+            cx.emit(event);
+        }
+        if let Some(request) = self.tool_cx.take_region() {
+            self.select_region(request.region, request.containment, request.op, cx);
+        }
+    }
+
+    /// Runs the frame hooks when the clock moved or one asked; `true` when
+    /// any wants another frame.
+    fn run_frame_hooks(&mut self, cx: &mut Context<Self>) -> bool {
+        let due = self.hooks_more || self.clock.revision() != self.hooks_seen;
+        if self.hooks.is_empty() || !due {
+            return false;
+        }
+        self.hooks_seen = self.clock.revision();
+        self.prepare_tool_cx();
+        self.hooks_more = run_hooks(&mut self.hooks, &self.clock, &mut self.tool_cx);
+        self.finish_tool_cx(cx);
+        self.hooks_more
+    }
+
+    fn snap_near(&mut self, at: DVec2, kinds: &[SnapKind]) -> Option<Snap<DVec3>> {
+        let size = self.size();
+        let (hover, world) = {
+            let queries = self.queries();
+            (queries.pick(at), queries.point_at(at)?)
+        };
+        self.prepare_tool_cx();
+        (self.tool_cx.hover, self.tool_cx.pointer) = (hover, Some(at));
+        self.snapping.prepare(&self.tool_cx);
+        self.tool_cx.scene = Arc::default();
+        let depth = self.camera.depth(world);
+        let query = SnapQuery {
+            points: vec![world],
+            radius: SNAP_RADIUS,
+            units_per_pixel: self.camera.pixels_per_unit(depth, size).recip(),
+            kinds: kinds.to_vec(),
+        };
+        self.snapping.snap(&query).used.into_iter().flatten().next()
     }
 
     fn size(&self) -> DVec2 {
@@ -847,7 +1186,7 @@ impl Viewport3d {
     }
 
     fn now(&self) -> f64 {
-        self.clock.elapsed().as_secs_f64()
+        self.started.elapsed().as_secs_f64()
     }
 
     /// Runs `action` through the controller; a view command eases to its
@@ -857,6 +1196,7 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
+            selection_center: self.selected.1,
         };
         let from = self
             .transition
@@ -906,6 +1246,7 @@ impl Viewport3d {
             shown: self.shown.as_ref(),
             extent: self.extent,
             scene: &self.scene,
+            selection_center: self.selected.1,
         };
         let dt = now - self.ticked.unwrap_or(now);
         match self.controller.tick(&self.camera, dt, &queries) {
@@ -917,13 +1258,39 @@ impl Viewport3d {
             }
             None => self.ticked = None,
         }
-        more
+        if self.clock.is_playing() && !reduced {
+            let dt = now - self.played.unwrap_or(now);
+            self.played = Some(now);
+            self.clock.advance(dt);
+            self.report_time(cx);
+            more = true;
+        } else {
+            self.played = None;
+        }
+        more | self.run_frame_hooks(cx)
     }
 
-    /// The scene a frame draws: the application's, with the grid on top.
+    /// The scene a frame draws: the application's, with the grid, the
+    /// selection, measurements and the active tool's layers on top.
     fn drawn_scene(&mut self, camera: &Camera, size: DVec2) -> Arc<Scene> {
+        let unit = self.options.unit;
+        let extra: Vec<Layer> = (self.selected.0.iter().cloned())
+            .chain(
+                self.measurements
+                    .iter()
+                    .flat_map(|m| m.overlay(DVec3::Z, unit).layers),
+            )
+            .chain(self.overlay.layers.iter().cloned())
+            .collect();
         let Some(grid) = self.options.grid else {
-            return self.scene.clone();
+            if extra.is_empty() {
+                return self.scene.clone();
+            }
+            let mut scene = (*self.scene).clone();
+            for layer in extra {
+                scene.push(layer);
+            }
+            return Arc::new(scene);
         };
         let cache = &mut self.grid_lines;
         let lines = |step: f64| {
@@ -939,7 +1306,7 @@ impl Viewport3d {
         let ink = rgb(palette().border_strong);
         let layers = grid.layers(camera, size, ink, self.background, lines);
         let mut scene = (*self.scene).clone();
-        for layer in layers {
+        for layer in layers.into_iter().chain(extra) {
             scene.push(layer);
         }
         Arc::new(scene)
@@ -1263,15 +1630,24 @@ impl Viewport3d {
         if let Some(at) = input.position() {
             self.pointer = Some(at.as_vec2());
         }
-        self.tool_cx.camera = self.camera;
-        self.tool_cx.size = self.size();
-        self.tool_cx.hover = self.hover;
+        let snapping =
+            self.snap_on && !self.snapping.suspended && self.tools.active().id() != "navigate";
+        let snap = match input.position() {
+            Some(at) if snapping => self.snap_near(at, &[]),
+            _ => None,
+        };
+        if snap != self.tool_cx.snap {
+            cx.notify();
+        }
+        self.prepare_tool_cx();
+        self.tool_cx.snap = snap;
         let event = ToolEvent {
             world: input.position().and_then(|at| self.queries().point_at(at)),
             input: input.clone(),
-            time: self.clock.elapsed().as_secs_f64(),
+            time: self.clock.time(),
         };
         let flow = self.tools.dispatch(&event, &mut self.tool_cx);
+        self.finish_tool_cx(cx);
         let routed = self.router.handle(
             &input,
             &self.preset.bindings,
@@ -1297,9 +1673,20 @@ impl Viewport3d {
     fn act(&mut self, action: Action, cx: &mut Context<Self>) {
         match &*action.id {
             actions::SELECT => {
-                if let Some(pick) = self.queries().pick(action.position) {
+                let pick = self.queries().pick(action.position);
+                if let Some(pick) = pick {
                     cx.emit(ViewportEvent::Picked(pick));
                 }
+                let op = ModifierPolicy::default().op(action.modifiers, &SelectGesture::Click);
+                let hits =
+                    pick.map_or_else(SelectionSet::new, |pick| SelectionSet::from_pick(&pick));
+                let mut next = self.selection.clone();
+                if next.apply(op, &hits) {
+                    self.set_selection(next, cx);
+                }
+            }
+            actions::SNAP_OFF => {
+                self.snapping.suspended = matches!(action.phase, Phase::Begin | Phase::Update);
             }
             id if self.controller.actions().contains(&id) => {
                 if action.params.glide {
@@ -1344,10 +1731,21 @@ impl Viewport3d {
                 .any(|keys| same_stroke(keys, &event.keystroke))
                 .then(|| id.to_owned())
         });
-        if let Some(id) = command
-            && self.run_command(&id, cx)
-        {
-            cx.stop_propagation();
+        if let Some(id) = command {
+            let key = event.keystroke.key.clone();
+            let held = event.is_held && self.held_moves.iter().any(|(k, _)| *k == key);
+            if held || self.hold(&key, &id, true, cx) || self.run_command(&id, cx) {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        self.handle(event.into(), cx);
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.clone();
+        if let Some((_, id)) = self.held_moves.iter().find(|(k, _)| *k == key).cloned() {
+            self.hold(&key, id, false, cx);
             return;
         }
         self.handle(event.into(), cx);
@@ -1399,13 +1797,11 @@ impl ViewInfo for Viewport3d {
     fn zoom(&self) -> f64 {
         self.units_per_pixel().map_or(1., f64::recip)
     }
+    /// World units per pixel at the focus: what is drawn in the middle of
+    /// the frame, else the pivot, else the middle of the scene.
     fn units_per_pixel(&self) -> Option<f64> {
         let size = self.size();
-        let queries = self.queries();
-        let middle = queries
-            .point_at(size / 2.)
-            .or_else(|| queries.bounds().map(|[low, high]| (low + high) / 2.))?;
-        let depth = self.camera.depth(middle);
+        let depth = self.camera.depth(self.focus()?);
         (depth > 0. || self.camera.projection == Projection::Orthographic)
             .then(|| self.camera.pixels_per_unit(depth, size).recip())
     }
@@ -1499,6 +1895,9 @@ impl Render for Viewport3d {
                 self.act(action, cx);
             }
         }
+        if !self.focus.is_focused(window) && !self.held_moves.is_empty() {
+            self.release_moves(cx);
+        }
         let (now, reduced) = (self.now(), graphite_ui::motion::reduced(cx));
         if self.animate(now, reduced, cx) {
             window.request_animation_frame();
@@ -1516,7 +1915,8 @@ impl Render for Viewport3d {
             .as_ref()
             .filter(|_| self.options.scale_bar)
             .map(|_| {
-                overlay::scale_bar(ScaleBar::new(self.units_per_pixel()).unit(self.options.unit))
+                let bar = ScaleBar::new(self.units_per_pixel()).unit(self.options.unit);
+                overlay::scale_bar(bar, self.focus_note())
             });
         let (sized, painted) = (cx.entity(), cx.entity());
         let surface = canvas(
@@ -1541,10 +1941,21 @@ impl Render for Viewport3d {
             .and_then(|pivot| self.screen_position(pivot))
             .map(overlay::pivot_marker);
         let shown = self.shown.as_ref();
+        let labels: Vec<_> = (self.measurements.iter())
+            .flat_map(|m| m.overlay(DVec3::Z, self.options.unit).labels)
+            .chain(self.overlay.labels.iter().cloned())
+            .filter_map(|(world, text)| Some(overlay::label(self.screen_position(world)?, text)))
+            .collect();
+        let marker = (self.tool_cx.snap.as_ref())
+            .filter(|_| self.tools.active().id() != "navigate")
+            .and_then(|snap| self.screen_position(snap.position))
+            .map(overlay::snap_marker);
+        let outline = (self.overlay.outline.len() > 1)
+            .then(|| overlay::outline(self.overlay.outline.clone()));
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| this.handle(event.into(), cx)))
+            .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.handle(event.into(), cx)
             }))
@@ -1563,12 +1974,15 @@ impl Render for Viewport3d {
                 a: 1.,
             })
             .child(surface)
-            .children(shown.filter(|_| self.options.gizmo).map(|_| {
-                let labels = self.options.axis_labels;
-                let labels = labels.map_or_else(cube_labels, |l| l.map(SharedString::from));
-                cube::view_cube(cx.entity(), &self.camera, labels, self.cube)
-            }))
+            .children(
+                shown.filter(|_| self.options.gizmo).map(|_| {
+                    cube::view_cube(cx.entity(), &self.camera, self.cube_labels(), self.cube)
+                }),
+            )
             .children(pivot)
+            .children(outline)
+            .children(labels)
+            .children(marker)
             .children(
                 shown
                     .filter(|_| self.options.legend)
@@ -1781,6 +2195,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_clock_drives_frame_hooks_that_change_the_scene_and_camera(cx: &mut TestAppContext) {
+        /// Hides the floor from time 2 on and lifts the eye with the time.
+        struct Animate(LayerId);
+        impl FrameHook<Space3d> for Animate {
+            fn before_plan(&mut self, clock: &Clock, cx: &mut ToolContext) -> bool {
+                let hide = clock.time() >= 2.;
+                if let Some(layer) = Arc::make_mut(&mut cx.scene).get_mut(self.0) {
+                    layer.visible = !hide;
+                }
+                cx.camera.eye.z = 50. + clock.time();
+                clock.is_playing()
+            }
+        }
+        let (view, events, cx) = open(cx);
+        view.update(cx, |view, cx| {
+            let floor = view.scene().layers()[1].id;
+            view.add_hook(Box::new(Animate(floor)), cx);
+            let now = view.now();
+            assert!(
+                !view.animate(now, false, cx),
+                "a paused clock asks no frames"
+            );
+            assert_eq!(view.camera().eye.z, 50.);
+            for (time, visible) in [(1., true), (3., false)] {
+                view.set_time(time, cx);
+                view.animate(now, false, cx);
+                assert_eq!(view.scene().get(floor).unwrap().visible, visible);
+                assert_eq!(view.camera().eye.z, 50. + time);
+            }
+            view.set_rate(2., cx);
+            view.play(cx);
+            assert!(view.animate(now, false, cx));
+            assert!(
+                view.animate(now + 0.5, false, cx),
+                "frames go on while playing"
+            );
+            assert_eq!(view.clock().time(), 4.);
+            assert_eq!(view.camera().eye.z, 54.);
+            view.pause(cx);
+        });
+        let times: Vec<f64> = (events.borrow().iter())
+            .filter_map(|event| match event {
+                ViewportEvent::TimeChanged(time) => Some(*time),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, [1., 3., 3., 3., 4., 4.]);
+    }
+
+    #[gpui::test]
     fn view_commands_ease_unless_motion_is_reduced(cx: &mut TestAppContext) {
         let (view, _, cx) = open(cx);
         view.update(cx, |view, cx| {
@@ -1968,6 +2432,88 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tools_measure_on_snapped_points_and_select_by_region_and_click(cx: &mut TestAppContext) {
+        use crate::measure::{MeasureKind, MeasureTool};
+        use crate::selection::SelectTool;
+        let (view, events, cx) = open(cx);
+        view.update(cx, |view, cx| {
+            view.look(StandardView::Top, cx);
+            view.fit(cx);
+        });
+        settle(cx);
+        let none = Modifiers::default();
+        let screen = |world: DVec3, nudge: f32, cx: &mut VisualTestContext| {
+            let at = view.read_with(cx, |view, _| view.screen_position(world).expect("in view"));
+            point(at.x + px(nudge), at.y + px(nudge))
+        };
+        let set_tool = |tool: Box<dyn Tool<Space3d>>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let (tools, tool_cx) = view.tools_mut();
+                tools.set_tool(tool, tool_cx);
+            })
+        };
+
+        set_tool(Box::new(MeasureTool::new(MeasureKind::Distance)), cx);
+        let (a, b) = (DVec3::ZERO, DVec3::new(3., 4., 0.));
+        for corner in [a, b] {
+            let near = screen(corner, 2., cx);
+            cx.simulate_mouse_move(near, None, none);
+            cx.simulate_click(near, none);
+        }
+        let measured: Vec<_> = (events.borrow().iter())
+            .filter_map(|event| match event {
+                ViewportEvent::Measured(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(measured.len(), 1, "two clicks measure once");
+        assert_eq!(
+            measured[0].points,
+            [a, b],
+            "the clicks snapped to the points"
+        );
+        assert_eq!(measured[0].length(), 5.);
+
+        set_tool(Box::new(SelectTool::new()), cx);
+        let (low, high) = (DVec3::new(-2.5, -2.5, 0.), DVec3::new(2.5, 2.5, 0.));
+        let (from, to) = (screen(low, 0., cx), screen(high, 0., cx));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        settle(cx);
+        let plate = view.read_with(cx, |view, _| view.scene().layers()[0].id);
+        let selected = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let set = view.selection();
+                (set.elements(plate).map_or(0, |r| r.len()), set.len())
+            })
+        };
+        assert_eq!(selected(cx), (25, 25), "a window holds 5 by 5 points");
+        let corner = view.read_with(cx, |view, _| view.selected.1);
+        assert_eq!(
+            corner,
+            Some(DVec3::ZERO),
+            "the selection's middle is a pivot"
+        );
+
+        for (step, expected) in [(1, (25, 25)), (2, (0, 0))] {
+            view.update(cx, |view, cx| view.run_command(actions::CANCEL, cx));
+            assert_eq!(
+                selected(cx),
+                expected,
+                "cancel {step}: the tool, then the selection"
+            );
+        }
+        let at = screen(DVec3::new(1., 1., 0.), 0., cx);
+        cx.simulate_click(at, none);
+        assert_eq!(selected(cx), (1, 1), "a click selects what it hits");
+        let changes = (events.borrow().iter())
+            .filter(|event| matches!(event, ViewportEvent::SelectionChanged(_)))
+            .count();
+        assert_eq!(changes, 3);
+    }
+
+    #[gpui::test]
     fn keys_motion_bookmarks_and_the_grid_reach_the_camera(cx: &mut TestAppContext) {
         let (view, _, cx) = open(cx);
         view.update(cx, |view, cx| {
@@ -1978,20 +2524,17 @@ mod tests {
             game.nav.transition_ms = 0.;
             view.set_preset(game);
             let before = *view.camera();
-            let key = |down| match down {
-                true => ViewInput::KeyDown {
-                    key: "w".into(),
-                    modifiers: graphite_ui_view::Modifiers::NONE,
-                },
-                false => ViewInput::KeyUp { key: "w".into() },
-            };
-            view.handle(key(true), cx);
+            let forward = actions3d::MOVE_FORWARD;
+            assert!(view.hold("w", forward, true, cx));
             let now = view.now();
             assert!(view.animate(now, false, cx) && view.animate(now + 0.5, false, cx));
-            let ahead = (view.camera().eye - before.eye).dot(before.forward());
-            assert!(ahead > 0., "W walks forward");
-            view.handle(key(false), cx);
+            let ahead = |view: &Viewport3d| (view.camera().eye - before.eye).dot(before.forward());
+            assert!(ahead(view) > 0., "W walks forward");
+            view.hold("w", forward, false, cx);
             assert!(!view.animate(now + 1., false, cx), "and stops on release");
+            let walked = ahead(view);
+            assert!(view.run_command(forward, cx));
+            assert!(ahead(view) > walked, "the command steps once");
 
             view.set_preset(presets3d::cad());
             let turned = *view.camera();
@@ -2003,10 +2546,12 @@ mod tests {
             );
 
             view.update_scene(cx, |scene| scene.get_mut(layer).unwrap().visible = false);
+            view.set_time(30., cx);
             view.apply_bookmark(&saved, cx);
             view.animate(view.now() + 1., false, cx);
             assert_eq!(*view.camera(), saved.camera);
             assert!(view.scene().get(layer).unwrap().visible);
+            assert_eq!(view.clock().time(), 0., "the bookmark's time");
 
             view.look_from(DVec3::Z, cx);
             view.animate(view.now() + 1., false, cx);

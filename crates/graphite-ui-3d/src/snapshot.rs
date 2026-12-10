@@ -2,11 +2,12 @@
 //! hold, and optionally composited with the overlays drawn from their data,
 //! since GPUI cannot render elements into an image.
 use crate::camera::Camera;
+use crate::cube::{self, Turned};
 use crate::overlay::short;
 use crate::plan::DrawList;
 use crate::render::{Cancel, RenderRequest, RenderSettings, Renderer};
 use crate::scene::{Legend, Rgb};
-use glam::Vec3;
+use glam::DVec2;
 use graphite_ui_view::{Quality, RenderBackend};
 use image::{Rgba, RgbaImage};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,7 +23,7 @@ pub enum SnapshotContent {
     /// The 3D frame alone.
     #[default]
     Frame,
-    /// The frame with the legend, scale bar and orientation axes drawn in.
+    /// The frame with the legend, scale bar and view cube drawn in.
     Composited,
 }
 
@@ -42,9 +43,19 @@ pub(crate) struct Overlays {
     pub(crate) legend: Option<Legend>,
     /// The bar's length in world units and pixels, and its label.
     pub(crate) scale_bar: Option<(f64, String)>,
-    pub(crate) axes: Option<(Camera, [Rgb; 3])>,
+    pub(crate) cube: Option<CubeOverlay>,
     pub(crate) ink: Rgb,
     pub(crate) card: Rgb,
+}
+
+/// The view cube as the viewport shows it: turned with the camera, faces
+/// shaded by how far they face the eye, labelled.
+#[derive(Clone, Debug)]
+pub(crate) struct CubeOverlay {
+    pub(crate) camera: Camera,
+    /// For +X, -X, +Y, -Y, +Z and -Z.
+    pub(crate) labels: [String; 6],
+    pub(crate) edge: Rgb,
 }
 
 /// Draws `list` tile by tile into one image.
@@ -122,22 +133,32 @@ pub(crate) fn composite(image: &mut RgbaImage, overlays: &Overlays, scale: f32) 
         let x = card[0] + 8. + (pixels - canvas.text_width(label)) / 2.;
         canvas.text(label, x, card[1] + 6., overlays.ink);
     }
-    if let Some((camera, colors)) = &overlays.axes {
-        let [right, up, _] = camera.basis().map(|axis| axis.as_vec3());
-        let centre = [width - margin - 36., margin + 36.];
-        canvas.disc(centre, 36., overlays.card, 0.9);
-        for (axis, (direction, color)) in [Vec3::X, Vec3::Y, Vec3::Z].iter().zip(colors).enumerate()
-        {
-            let tip = [
-                centre[0] + direction.dot(right) * 23.,
-                centre[1] - direction.dot(up) * 23.,
-            ];
-            canvas.line(centre, tip, 2., *color);
-            canvas.disc(tip, 8., *color, 1.);
-            let label = ["X", "Y", "Z"][axis];
-            canvas.text(label, tip[0] - 2.5, tip[1] - 3.5, overlays.card);
+    if let Some(cube) = &overlays.cube {
+        let turned = Turned::new(&cube.camera);
+        let corner = [width - margin - cube::SIZE, margin];
+        let to = |v: DVec2| [corner[0] + v.x as f32, corner[1] + v.y as f32];
+        for (_, n, a, b) in turned.faces() {
+            let shade = 0.4 + 0.6 * n.dot(turned.toward) as f32;
+            let face = mix(overlays.card, cube.edge, 1. - shade);
+            let whole = turned.quad((n, a, b), [-1., 1.], [-1., 1.]).map(to);
+            canvas.polygon(&whole, cube.edge);
+            let inner = turned.quad((n, a, b), [-0.96, 0.96], [-0.96, 0.96]).map(to);
+            canvas.polygon(&inner, face);
+        }
+        for (i, n, ..) in turned.faces() {
+            if n.dot(turned.toward) > 0.35 {
+                let [x, y] = to(turned.screen(n));
+                let label = &cube.labels[i];
+                let left = x - canvas.text_width(label) / 2.;
+                canvas.text(label, left, y - 3.5, overlays.ink);
+            }
         }
     }
+}
+
+/// `a` with `t` of `b` mixed in.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    std::array::from_fn(|i| (f32::from(a[i]) * (1. - t) + f32::from(b[i]) * t).round() as u8)
 }
 
 /// Drawing in logical pixels onto an image.
@@ -182,32 +203,36 @@ impl Canvas<'_> {
             }
         }
     }
-    fn disc(&mut self, [x, y]: [f32; 2], diameter: f32, color: Rgb, alpha: f32) {
-        let (s, radius) = (self.scale, diameter * 0.5 * self.scale);
-        let (cx, cy) = (x * s, y * s);
-        let reach = radius.ceil() as i64;
-        for dy in -reach..=reach {
-            for dx in -reach..=reach {
-                let (px, py) = (cx.floor() as i64 + dx, cy.floor() as i64 + dy);
-                let away = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
-                let cover = (radius + 0.5 - away).clamp(0., 1.);
-                if cover > 0. {
-                    self.blend(px, py, color, alpha * cover);
-                }
+    /// Fills a convex polygon, sampling each pixel's centre.
+    fn polygon(&mut self, corners: &[[f32; 2]], color: Rgb) {
+        let s = self.scale;
+        let corners: Vec<[f32; 2]> = corners.iter().map(|[x, y]| [x * s, y * s]).collect();
+        let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for c in &corners {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(c[axis]);
+                high[axis] = high[axis].max(c[axis]);
             }
         }
-    }
-    fn line(&mut self, from: [f32; 2], to: [f32; 2], width: f32, color: Rgb) {
-        let steps = ((to[0] - from[0]).hypot(to[1] - from[1]) * self.scale)
-            .ceil()
-            .max(1.);
-        for step in 0..=steps as u32 {
-            let t = step as f32 / steps;
-            let at = [
-                from[0] + (to[0] - from[0]) * t,
-                from[1] + (to[1] - from[1]) * t,
-            ];
-            self.disc(at, width, color, 1.);
+        let n = corners.len();
+        let inside = |x: f32, y: f32| {
+            let sides = (0..n).map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % n]);
+                (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+            });
+            let (mut positive, mut negative) = (false, false);
+            for side in sides {
+                positive |= side > 0.;
+                negative |= side < 0.;
+            }
+            !(positive && negative)
+        };
+        for y in low[1].floor() as i64..high[1].ceil() as i64 {
+            for x in low[0].floor() as i64..high[0].ceil() as i64 {
+                if inside(x as f32 + 0.5, y as f32 + 0.5) {
+                    self.blend(x, y, color, 1.);
+                }
+            }
         }
     }
     fn text_width(&self, text: &str) -> f32 {
@@ -350,7 +375,11 @@ mod tests {
         let overlays = Overlays {
             legend: scene.legend(),
             scale_bar: Some((80., "20 m".into())),
-            axes: Some((camera, [[200, 0, 0], [0, 200, 0], [0, 0, 200]])),
+            cube: Some(CubeOverlay {
+                camera,
+                labels: ["Right", "Left", "Back", "Front", "Top", "Bottom"].map(String::from),
+                edge: [120, 120, 120],
+            }),
             ink: [0, 0, 0],
             card: [255, 255, 255],
         };

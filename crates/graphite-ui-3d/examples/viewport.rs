@@ -14,9 +14,9 @@ use graphite_ui::{Assets, PageBar, StatusBar, panel, switch, tag, workspace};
 use graphite_ui_3d::glam::{DVec2, DVec3, Vec2, Vec3};
 use graphite_ui_3d::{
     Aabb, ColorBy, Dashes, Element, EyeDome, Grid, Layer, LayerPanel, LineSet, LineStyle, LineUnit,
-    Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp, Rgb, Scene,
-    Shading, StandardView, Viewport3d, ViewportEvent, ViewportPane, axis_colors, presets3d, rgb,
-    turntable,
+    MeasureKind, MeasureTool, Measurement, Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle,
+    Polyline, Projection, Ramp, Rgb, Scene, SelectTool, Shading, StandardView, Viewport3d,
+    ViewportEvent, ViewportPane, axis_colors, presets3d, rgb, turntable,
 };
 use std::f32::consts::TAU;
 use std::f64::consts::FRAC_PI_2;
@@ -36,6 +36,7 @@ const SIDE_PANEL: f32 = 264.;
 const CALLOUT_DOT: f32 = 8.;
 const ORBIT_STEP: f64 = 0.02;
 const PRESETS: [&str; 4] = ["CAD", "Blender", "Map", "Game"];
+const TOOLS: [&str; 5] = ["Navigate", "Distance", "Area", "Angle", "Box"];
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
 const RAMPS: [(Ramp, &str); 4] = [
     (Ramp::Viridis, "Viridis"),
@@ -253,7 +254,7 @@ fn vegetation(points: usize, random: &mut Random) -> PointCloud {
 
 /// The line colours of the axes' fallback and the building bounds.
 fn reference_colors() -> [Rgb; 2] {
-    [[0; 3], rgb(palette().accent)]
+    [rgb(palette().text), rgb(palette().accent)]
 }
 
 /// The ground out to the grid's edge, open where the scan covers it.
@@ -293,7 +294,7 @@ fn scan(points: usize) -> Scene {
             .group("Reference")
     };
     let axes = LineSet::axes(datum, 15., axis_colors().map(rgb));
-    let [_, bounds] = reference_colors();
+    let [fallback, bounds] = reference_colors();
     Scene::new()
         .with(cloud("Ground", ground))
         .with(cloud("Building", building(points * 24 / 100, &mut random)))
@@ -302,7 +303,7 @@ fn scan(points: usize) -> Scene {
             vegetation(points * 14 / 100, &mut random),
         ))
         .with(Layer::mesh("Surroundings", surroundings(), surface).group("Scan"))
-        .with(lines("Axes", axes, [0; 3], 2.))
+        .with(lines("Axes", axes, fallback, 2.))
         .with(lines(
             "Building bounds",
             LineSet::bounding_box(house),
@@ -414,6 +415,8 @@ struct Inspector {
     picked: Option<Pick>,
     hover: Option<Pick>,
     orbit: usize,
+    tool: usize,
+    measurements: Vec<Measurement>,
 }
 
 impl Inspector {
@@ -449,6 +452,8 @@ impl Inspector {
             picked: None,
             hover: None,
             orbit: read("GRAPHITE_3D_ORBIT").unwrap_or(0),
+            tool: 0,
+            measurements: Vec::new(),
         };
         inspector.restyle(cx);
         inspector
@@ -481,8 +486,28 @@ impl Inspector {
                 });
             }
             ViewportEvent::BackendChanged(backend) => println!("renderer: {backend}"),
+            ViewportEvent::Measured(measurement) => {
+                self.measurements.push(measurement.clone());
+                let kept = self.measurements.clone();
+                viewport.update(cx, |viewport, cx| viewport.set_measurements(kept, cx));
+            }
             _ => {}
         }
+        cx.notify();
+    }
+
+    /// Puts tool `index` of [`TOOLS`] in charge of the left button.
+    fn set_tool(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.tool = index;
+        let kind = [MeasureKind::Distance, MeasureKind::Area, MeasureKind::Angle];
+        self.viewport.update(cx, |viewport, _| {
+            let (tools, tool_cx) = viewport.tools_mut();
+            match index {
+                1..=3 => tools.set_tool(Box::new(MeasureTool::new(kind[index - 1])), tool_cx),
+                4 => tools.set_tool(Box::new(SelectTool::new()), tool_cx),
+                _ => while tools.pop(tool_cx).is_some() {},
+            }
+        });
         cx.notify();
     }
 
@@ -677,6 +702,24 @@ impl Inspector {
                             .on_click(move |_, _, cx| {
                                 on_fit.update(cx, |viewport, cx| viewport.fit(cx));
                             }),
+                    ),
+            )
+            .child(
+                row("Tool")
+                    .child(segmented("Tool", Some(self.tool), &TOOLS).on_change(
+                        cx.listener(|this, index: &usize, _, cx| this.set_tool(*index, cx)),
+                    ))
+                    .below(
+                        Button::new("clear", "Clear measurements")
+                            .small()
+                            .disabled(self.measurements.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.measurements.clear();
+                                this.viewport.update(cx, |viewport, cx| {
+                                    viewport.set_measurements(Vec::new(), cx)
+                                });
+                                cx.notify();
+                            })),
                     ),
             )
             .child(graphite_ui::divider())

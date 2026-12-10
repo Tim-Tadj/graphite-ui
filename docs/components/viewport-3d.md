@@ -5,7 +5,7 @@ clouds of millions of points, surfaces and CAD line work, cut by sections,
 placed at `f64` origins, in the library's theme tokens. Frames are drawn with wgpu, or on the CPU when no
 GPU can, and the viewport says which. Which parts to use and how to wire them:
 [3D viewport guide](../guides/viewport-3d.md), with [lines and sections](../guides/viewport-3d-lines.md),
-[navigation](../guides/viewport-3d-navigation.md) and [output](../guides/viewport-3d-output.md). Modules are under
+[navigation](../guides/viewport-3d-navigation.md), [tools](../guides/viewport-3d-tools.md) and [output](../guides/viewport-3d-output.md). Modules are under
 [`crates/graphite-ui-3d/src`](../../crates/graphite-ui-3d/src).
 
 ![3D viewport](../images/viewport-light.png)
@@ -34,12 +34,12 @@ flowchart LR
 | --- | --- | --- |
 | `Viewport3d`, `ViewportOptions` | The entity that owns the camera, routes input through tools and bindings to its controller, keeps renders in flight off the UI thread and shows the latest frame with its view cube, legend, scale bar and statistics; `fly_to`, `look_from` and `perform` move it from code. It implements `ViewInfo`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `ViewportPane` | The element that shows a viewport with GPUI children laid over it, and a "CPU rendering" badge, with the reason as a tooltip, unless `ViewportOptions::backend_badge` is off. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
-| `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, point, segment or triangle, world position), presented frames, quality changes, unbound actions, the renderer chosen or lost. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
+| `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, point, segment or triangle, world position), presented frames, quality changes, unbound actions, the renderer chosen or lost, the clock's time, measurements and selection changes. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `rgb` | A palette colour as a layer or background `Rgb`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
-| `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the snapshot's axes. |
+| `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the view cube. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `LayerPanel`, `LayerKey`, `LayerPanelEvent` | A viewport's layers as a tree by group path: visibility toggle, kind icon, legend swatch and a mark with what the frame left out; Ctrl and Shift select, and opacity and colouring change for the selection. | [`layers.rs`](../../crates/graphite-ui-3d/src/layers.rs) |
 | `Grid` | `ViewportOptions::grid`: lines on a plane, a decade apart, the finer fading in from 8 pixels apart; reference geometry, drawn alike by both renderers and never picked or fitted. | [`grid.rs`](../../crates/graphite-ui-3d/src/grid.rs) |
-| `Bookmark` | A named view as plain data: camera, time, sections and hidden layers, captured with `Viewport3d::bookmark` and applied with a flight; serde with the `serde` feature. | [`bookmark.rs`](../../crates/graphite-ui-3d/src/bookmark.rs) | [`overlay.rs`](../../crates/graphite-ui-3d/src/overlay.rs) |
+| `Bookmark` | A named view as plain data: camera, time, sections and hidden layers, captured with `Viewport3d::bookmark` and applied with a flight, setting the clock's time; serde with the `serde` feature. | [`bookmark.rs`](../../crates/graphite-ui-3d/src/bookmark.rs) |
 
 ## Scene
 
@@ -65,12 +65,20 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Orbit` | The default controller: turntable orbit, pan and zoom that keep the point under the cursor, centre, fit, the standard views and the projection switch. |
+| `Orbit` | The default controller: turntable orbit, pan and zoom that keep the point under the cursor, centre, fit, the standard views and the projection switch; a miss turns about the selection, the last pivot or the scene's depth, and zoom stops short of the surface. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
 | `Map` | Ground navigation as map viewers do: the grabbed point slides along the ground, tilt stays between straight down and short of the horizon, N turns north up, and with `flat` and an orthographic camera it is 2.5D. | [`walk.rs`](../../crates/graphite-ui-3d/src/walk.rs) |
 | `FirstPerson` | Walking and flying: held keys move at a set or distance-scaled speed, a drag looks with the pitch clamped, and `walk` follows the ground at eye height. | [`walk.rs`](../../crates/graphite-ui-3d/src/walk.rs) |
-| `MotionInput` | Six axes and buttons of a 3D mouse, fed by the application's driver through `Viewport3d::motion` to the bindings. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
-| `Space3d`, `ToolContext` | The 3D `ViewSpace`, and what a 3D tool reads: camera, frame size and hover. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
-| `presets3d`, `actions3d` | The `cad` (default), `blender`, `map` and `game` presets, each naming its controller, `motion` bindings for a 3D mouse, the 3D view keys, and the ids of the view and projection actions. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
+| `MotionInput` | Six axes and buttons of a 3D mouse, fed by the application's driver through `Viewport3d::motion` to the bindings. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
+| `Space3d`, `ToolContext`, `Overlay` | The 3D `ViewSpace`; what a 3D tool and frame hook read and change: camera, frame size, hover, pointer, snap, scene and events; and the lines, points, labels and outline a tool draws. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
+| `presets3d`, `actions3d` | The `cad` (default), `blender`, `map` and `game` presets, each naming its controller, `motion` bindings for a 3D mouse, the 3D view keys, the ids of the view, projection and move actions, and `commands` for a preset's keys as registered commands. | [`nav.rs`](../../crates/graphite-ui-3d/src/nav.rs) |
+
+## Tools, selection and snapping
+
+| Component | For | Module |
+| --- | --- | --- |
+| `MeasureTool`, `MeasureKind`, `Measurement`, `Areas` | Distance, polyline, area, height and angle from clicked, snapped points, exact in `f64`; the readout, plan and sloped areas, and the overlay that draws one. | [`measure.rs`](../../crates/graphite-ui-3d/src/measure.rs) |
+| `SelectTool`, `SelectionSet`, `Ranges`, `Region`, `select_region` | Box and lasso selection by containment with the view core's `SelectOp`s; a selection as index ranges per layer, drawn as highlight geometry by both renderers; region selection off the UI thread. | [`selection.rs`](../../crates/graphite-ui-3d/src/selection.rs) |
+| `ElementSnap`, `PrioritySnap`, `snap_kinds` | Snaps to cloud points, segment ends and middles, edges, triangle corners and faces within a pixel radius, best kind first; the 3D snap kinds. | [`snapping.rs`](../../crates/graphite-ui-3d/src/snapping.rs) |
 
 ## Planning, streaming and snapshots
 
@@ -81,7 +89,7 @@ flowchart LR
 | `PlanStats`, `KindStats` | Elements, chunks culled and drawn, cost planned and deferred, the share of points drawn and the time planning took. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
 | `GeometrySource`, `SourceNode`, `NodeId`, `Refine`, `MemorySource`, `SourceStyle` | Geometry loaded on demand as a tree of nodes that the planner descends by screen-space error, as jobs on the background executor; an in-memory source; and a streamed layer's styles. | [`source.rs`](../../crates/graphite-ui-3d/src/source.rs) |
 | `Geometry`, `NodeKey`, `NodeLookup`, `kind` | One node's points, lines or mesh; a node of a streamed layer, as the viewport's `SourceCache` keys it; what the planner reads loaded nodes from; and a geometry's capability name. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
-| `Snapshot`, `SnapshotContent` | `Viewport3d::snapshot` draws the view in full at any size, tile by tile, on an opaque or clear background: the frame alone or with the legend, scale bar and axes drawn in, with what it left out. | [`snapshot.rs`](../../crates/graphite-ui-3d/src/snapshot.rs) |
+| `Snapshot`, `SnapshotContent` | `Viewport3d::snapshot` draws the view in full at any size, tile by tile, on an opaque or clear background: the frame alone or with the legend, scale bar and view cube drawn in, with what it left out. | [`snapshot.rs`](../../crates/graphite-ui-3d/src/snapshot.rs) |
 
 ## Renderers
 

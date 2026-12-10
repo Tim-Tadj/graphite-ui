@@ -577,12 +577,6 @@ mod tests {
                 TriggerKind::Drag(Button::Right),
                 actions::LOOK,
             ),
-            (
-                presets3d::game(),
-                "first-person",
-                TriggerKind::Key("w".into()),
-                actions::MOVE,
-            ),
         ] {
             let name = &preset.name;
             assert!(preset.bindings.conflicts().is_empty(), "{name}");

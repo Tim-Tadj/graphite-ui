@@ -1,15 +1,26 @@
 //! Navigation for the 3D viewport: its [`ViewSpace`], the turntable
 //! [`Orbit`] controller and the input preset it starts with.
 use crate::camera::{Camera, Projection, StandardView, turntable};
+use crate::measure::Measurement;
+use crate::scene::{Layer, Scene};
+use crate::selection::Region;
 use crate::viewport::Pick;
+use crate::viewport::ViewportEvent;
 use crate::walk::{FirstPerson, Map};
 use glam::{DQuat, DVec2, DVec3};
-use graphite_ui::Keymap;
+use graphite_ui::gpui_kit::SharedString;
+use graphite_ui::strings::Text;
+use graphite_ui::{Command, Keymap};
 use graphite_ui_view::{
-    Action, ActionParams, Button, CameraController, InputBindings, InputPreset, Modifiers,
-    NavOptions, Phase, Pivot, Trigger, ViewQueries, ViewSpace, actions, presets,
+    Action, ActionParams, Button, CameraController, Containment, InputBindings, InputPreset,
+    Modifiers, NavOptions, Phase, Pivot, SelectOp, Snap, Trigger, ViewQueries, ViewSpace, actions,
+    presets, view_commands,
 };
 use std::f64::consts::FRAC_PI_2;
+use std::sync::Arc;
+
+/// How many fitted near planes a zoom stays from the point it zooms to.
+const MIN_ZOOM_NEARS: f64 = 4.;
 
 /// The 3D view's types: it moves a [`Camera`] over `f64` world points.
 pub struct Space3d;
@@ -21,14 +32,73 @@ impl ViewSpace for Space3d {
     type Cx = ToolContext;
 }
 
-/// What a 3D tool reads: the camera and frame it sees, and what is under
-/// the pointer.
+/// What a 3D tool or frame hook reads and changes: the camera, the scene,
+/// what is under the pointer, and what it draws and reports.
 #[derive(Clone, Debug, Default)]
 pub struct ToolContext {
+    /// Changing it moves the view.
     pub camera: Camera,
     /// The frame size in logical pixels.
     pub size: DVec2,
     pub hover: Option<Pick>,
+    /// Where the pointer is, in logical pixels.
+    pub pointer: Option<DVec2>,
+    /// The best snap near the pointer, while snapping is on.
+    pub snap: Option<Snap<DVec3>>,
+    /// The scene; `Arc::make_mut` changes it.
+    pub scene: Arc<Scene>,
+    /// Emitted by the viewport once the tool or hook returns.
+    pub events: Vec<ViewportEvent>,
+    /// The world unit readouts are written in, from `ViewportOptions::unit`.
+    pub unit: &'static str,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) region: Option<RegionRequest>,
+}
+
+/// A region a tool asked the viewport to select with.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RegionRequest {
+    pub region: Region,
+    pub containment: Containment,
+    pub op: SelectOp,
+}
+
+/// What a tool draws over the scene: layers that are never picked or
+/// fitted, and labels at world points.
+#[derive(Clone, Debug, Default)]
+pub struct Overlay {
+    pub layers: Vec<Layer>,
+    pub labels: Vec<(DVec3, SharedString)>,
+    /// A closed outline in logical pixels, such as a selection box.
+    pub outline: Vec<DVec2>,
+}
+
+impl ToolContext {
+    /// Replaces what the tool draws; the viewport redraws.
+    pub fn set_overlay(&mut self, overlay: Overlay) {
+        self.overlay = Some(overlay);
+    }
+    /// Draws `measurement` with its readout, or nothing.
+    pub fn show_measurement(&mut self, measurement: Option<&Measurement>, up: DVec3) {
+        let unit = self.unit;
+        let overlay = measurement.map_or_else(Overlay::default, |m| m.overlay(up, unit));
+        self.set_overlay(overlay);
+    }
+    /// Asks the viewport to select what `region` holds, off the UI thread;
+    /// the result arrives as `ViewportEvent::SelectionChanged`.
+    pub fn select_region(&mut self, region: Region, containment: Containment, op: SelectOp) {
+        self.region = Some(RegionRequest {
+            region,
+            containment,
+            op,
+        });
+    }
+    pub(crate) fn take_overlay(&mut self) -> Option<Overlay> {
+        self.overlay.take()
+    }
+    pub(crate) fn take_region(&mut self) -> Option<RegionRequest> {
+        self.region.take()
+    }
 }
 
 /// The ids of the 3D view's own actions, beside [`actions`].
@@ -42,7 +112,25 @@ pub mod actions3d {
     pub const VIEW_ISOMETRIC: &str = "view.isometric";
     /// Switches between perspective and orthographic.
     pub const PROJECTION: &str = "view.projection";
+    /// Held to move the eye, as W, A, S, D, Q and E do; run once from a
+    /// menu or palette they step.
+    pub const MOVE_FORWARD: &str = "view.move_forward";
+    pub const MOVE_BACK: &str = "view.move_back";
+    pub const MOVE_LEFT: &str = "view.move_left";
+    pub const MOVE_RIGHT: &str = "view.move_right";
+    pub const MOVE_UP: &str = "view.move_up";
+    pub const MOVE_DOWN: &str = "view.move_down";
 }
+
+/// The move commands as a view axis (right, up, forward) and direction.
+pub(crate) const MOVES: [(&str, usize, bool); 6] = [
+    (actions3d::MOVE_FORWARD, 2, false),
+    (actions3d::MOVE_BACK, 2, true),
+    (actions3d::MOVE_RIGHT, 0, false),
+    (actions3d::MOVE_LEFT, 0, true),
+    (actions3d::MOVE_UP, 1, false),
+    (actions3d::MOVE_DOWN, 1, true),
+];
 
 const VIEWS: [(&str, StandardView); 7] = [
     (actions3d::VIEW_TOP, StandardView::Top),
@@ -154,12 +242,9 @@ pub mod presets3d {
     /// move, Q and E go down and up, middle drag pans, Alt left drag
     /// orbits and the wheel moves toward the cursor.
     pub fn game() -> InputPreset {
+        use actions3d::*;
         let ctrl = Modifiers::SECONDARY;
-        let key = |id: &'static str, axis: usize, back: bool| {
-            let params = ActionParams::default().axis(Some(axis)).invert(back);
-            (Trigger::key(id), params)
-        };
-        let mut bindings = InputBindings::new()
+        let bindings = InputBindings::new()
             .with(Trigger::drag(Button::Right), actions::LOOK)
             .with(Trigger::drag(Button::Middle), actions::PAN)
             .with(
@@ -178,19 +263,16 @@ pub mod presets3d {
             )
             .with(Trigger::click(Button::Right), actions::CONTEXT)
             .with(Trigger::double_click(Button::Left), actions::CENTER);
-        for (trigger, params) in [
-            key("w", 2, false),
-            key("s", 2, true),
-            key("d", 0, false),
-            key("a", 0, true),
-            key("e", 1, false),
-            key("q", 1, true),
-        ] {
-            bindings = bindings.with_params(trigger, actions::MOVE, params);
-        }
+        let keys = view_keys()
+            .bind(MOVE_FORWARD, "w")
+            .bind(MOVE_BACK, "s")
+            .bind(MOVE_LEFT, "a")
+            .bind(MOVE_RIGHT, "d")
+            .bind(MOVE_DOWN, "q")
+            .bind(MOVE_UP, "e");
         let base = presets::cad();
         InputPreset::new("game", motion(bindings, actions::LOOK))
-            .keymap(view_keys())
+            .keymap(keys)
             .nav(base.nav)
             .input(base.input)
             .controller(FIRST_PERSON)
@@ -212,6 +294,46 @@ pub mod presets3d {
             .with_params(Trigger::motion(RotateY), turn, on(0))
             .with_params(Trigger::motion(RotateX), turn, on(1))
             .with(Trigger::click(Button::Device(0)), actions::FIT)
+    }
+
+    /// The view's commands with `preset`'s shortcuts, for `Commands::register`:
+    /// fit, zoom, the standard views, the projection, and the moves and north
+    /// up where the preset's controller has them. Held keys of a move command
+    /// move until released.
+    pub fn commands(preset: &InputPreset) -> Vec<Command> {
+        use actions3d::*;
+        let handled = controller(preset);
+        let handles = |id: &str| handled.actions().contains(&id);
+        let mut commands: Vec<Command> = view_commands(preset)
+            .into_iter()
+            .filter(|command| command.id() != actions::ACTUAL)
+            .collect();
+        let own = [
+            (VIEW_TOP, Text::Viewport3dViewTop),
+            (VIEW_BOTTOM, Text::Viewport3dViewBottom),
+            (VIEW_FRONT, Text::Viewport3dViewFront),
+            (VIEW_BACK, Text::Viewport3dViewBack),
+            (VIEW_LEFT, Text::Viewport3dViewLeft),
+            (VIEW_RIGHT, Text::Viewport3dViewRight),
+            (VIEW_ISOMETRIC, Text::Viewport3dViewIsometric),
+            (PROJECTION, Text::Viewport3dProjection),
+            (actions::ROTATE_RESET, Text::Viewport3dNorthUp),
+            (MOVE_FORWARD, Text::Viewport3dMoveForward),
+            (MOVE_BACK, Text::Viewport3dMoveBack),
+            (MOVE_LEFT, Text::Viewport3dMoveLeft),
+            (MOVE_RIGHT, Text::Viewport3dMoveRight),
+            (MOVE_UP, Text::Viewport3dMoveUp),
+            (MOVE_DOWN, Text::Viewport3dMoveDown),
+        ];
+        for (id, label) in own {
+            let moves = MOVES.iter().any(|(m, ..)| *m == id);
+            if (moves && !handles(actions::MOVE)) || (!moves && !handles(id)) {
+                continue;
+            }
+            let keys = preset.keymap.get(id).unwrap_or_default().to_vec();
+            commands.push(Command::new(id, label.get()).shortcuts(keys));
+        }
+        commands
     }
 
     /// The 3D presets: CAD (the default), Blender, map and game.
@@ -247,6 +369,9 @@ pub struct Orbit {
     pivot: Option<DVec3>,
     /// The depth a pan holds under the cursor.
     grab: Option<f64>,
+    /// What the last zoom moved toward, whose depth a zoom over empty
+    /// space keeps.
+    zoomed: Option<DVec3>,
 }
 
 impl Default for Orbit {
@@ -262,6 +387,7 @@ impl Orbit {
             up: DVec3::Z,
             pivot: None,
             grab: None,
+            zoomed: None,
         }
     }
     pub fn up(mut self, up: DVec3) -> Self {
@@ -289,9 +415,9 @@ impl Orbit {
         turntable(heading, elevation.clamp(-FRAC_PI_2, FRAC_PI_2)).map(|axis| frame * axis)
     }
 
-    /// What an action at `screen` turns or zooms about: the surface there,
-    /// the selection, the last pivot, or the scene's middle depth under the
-    /// cursor.
+    /// What an action at `screen` turns about: the surface there; on a
+    /// miss the selection's centre, then the last pivot, if either is in
+    /// view; else the cursor's ray at the depth of the scene's middle.
     pub(crate) fn anchor(
         &self,
         camera: &Camera,
@@ -303,21 +429,69 @@ impl Orbit {
             Pivot::Center => size / 2.,
             _ => screen,
         };
-        let drawn = || view.point_at(at);
-        let selected = || view.selection_center();
-        let found = match self.options.pivot {
-            Pivot::Selection => selected().or_else(drawn),
-            _ => drawn(),
+        let in_view = |point: &DVec3| {
+            camera.project(*point, size).is_some_and(|p| {
+                let p = p.truncate();
+                p.cmpge(DVec2::ZERO).all() && p.cmple(size).all()
+            })
         };
-        found.unwrap_or_else(|| {
-            let depth = self
-                .pivot
-                .or_else(|| view.bounds().map(|[low, high]| (low + high) / 2.))
-                .map(|point| camera.depth(point))
-                .filter(|depth| *depth > 0.)
-                .unwrap_or(1.);
-            camera.unproject(at, depth, size)
-        })
+        let selected = view.selection_center().filter(in_view);
+        let found = match self.options.pivot {
+            Pivot::Selection => selected.or_else(|| view.point_at(at)),
+            _ => view.point_at(at),
+        };
+        found
+            .or(selected)
+            .or_else(|| self.pivot.filter(in_view))
+            .unwrap_or_else(|| {
+                let depth = view
+                    .bounds()
+                    .map(|[low, high]| camera.depth((low + high) / 2.))
+                    .filter(|depth| *depth > 0.)
+                    .unwrap_or(1.);
+                camera.unproject(at, depth, size)
+            })
+    }
+
+    /// What a zoom at `screen` moves toward: the surface there, else the
+    /// cursor's ray at the last zoom's depth, else [`Self::anchor`].
+    fn zoom_anchor(
+        &mut self,
+        camera: &Camera,
+        screen: DVec2,
+        view: &dyn ViewQueries<Space3d>,
+    ) -> DVec3 {
+        let size = view.size();
+        let at = match self.options.pivot {
+            Pivot::Center => size / 2.,
+            _ => screen,
+        };
+        let orthographic = camera.projection == Projection::Orthographic;
+        let anchor = view
+            .point_at(at)
+            .or_else(|| {
+                let depth = camera.depth(self.zoomed?);
+                (depth > 0. || orthographic).then(|| camera.unproject(at, depth, size))
+            })
+            .unwrap_or_else(|| self.anchor(camera, screen, view));
+        self.zoomed = Some(anchor);
+        anchor
+    }
+
+    /// The least distance a zoom leaves to its anchor: a few of the near
+    /// planes a frame of the scene is fitted with, so it never reaches them.
+    pub(crate) fn min_distance(camera: &Camera, view: &dyn ViewQueries<Space3d>) -> f64 {
+        let farthest = view.bounds().map_or(0., |[low, high]| {
+            crate::scene::Aabb {
+                min: low,
+                max: high,
+            }
+            .corners()
+            .iter()
+            .map(|corner| corner.distance(camera.eye))
+            .fold(0., f64::max)
+        });
+        Camera::fitted_near(0., farthest) * MIN_ZOOM_NEARS
     }
 
     /// The heading and elevation a drag of `delta` pixels turns to.
@@ -342,17 +516,24 @@ impl Orbit {
         next
     }
 
-    /// Moves toward `anchor` by `factor`, keeping it on its pixel.
-    pub(crate) fn zoom(camera: &Camera, anchor: DVec3, factor: f64) -> Camera {
+    /// Moves toward `anchor` by `factor`, keeping it on its pixel, and
+    /// stops `min` from it, or at the height `min` when orthographic.
+    pub(crate) fn zoom(camera: &Camera, anchor: DVec3, factor: f64, min: f64) -> Camera {
         let mut next = *camera;
         let offset = anchor - camera.eye;
+        let limit = |now: f64| (now / factor).max(min.min(now));
         match camera.projection {
-            Projection::Perspective => next.eye = anchor - offset / factor,
+            Projection::Perspective => {
+                let distance = offset.length();
+                if distance > 0. {
+                    next.eye = anchor - offset * (limit(distance) / distance);
+                }
+            }
             Projection::Orthographic => {
                 let forward = camera.forward();
                 let across = offset - forward * offset.dot(forward);
-                next.eye += across * (1. - 1. / factor);
-                next.height /= factor;
+                next.height = limit(camera.height);
+                next.eye += across * (1. - next.height / camera.height);
             }
         }
         next
@@ -453,8 +634,9 @@ impl CameraController<Space3d> for Orbit {
                 Self::pan(camera, drag(action), self.grab?, size)
             }
             actions::ZOOM => {
-                let anchor = self.anchor(camera, action.position, view);
-                Self::zoom(camera, anchor, action.params.step.powf(action.amount))
+                let anchor = self.zoom_anchor(camera, action.position, view);
+                let factor = action.params.step.powf(action.amount);
+                Self::zoom(camera, anchor, factor, Self::min_distance(camera, view))
             }
             actions::ZOOM_IN | actions::ZOOM_OUT => {
                 let step = self.options.zoom_step;
@@ -463,7 +645,8 @@ impl CameraController<Space3d> for Orbit {
                 } else {
                     step.recip()
                 };
-                Self::zoom(camera, self.anchor(camera, size / 2., view), factor)
+                let anchor = self.zoom_anchor(camera, size / 2., view);
+                Self::zoom(camera, anchor, factor, Self::min_distance(camera, view))
             }
             actions::PIVOT => {
                 self.pivot = Some(view.point_at(action.position)?);
@@ -716,6 +899,118 @@ mod tests {
             assert!(
                 (scale(&camera) / scale(&start) - 1.).abs() < 1e-9,
                 "the scale is kept"
+            );
+        }
+    }
+
+    /// Nothing drawn: only bounds and a selection to fall back on.
+    struct Empty {
+        origin: DVec3,
+        selection: Option<DVec3>,
+    }
+
+    impl ViewQueries<Space3d> for Empty {
+        fn size(&self) -> DVec2 {
+            SIZE
+        }
+        fn bounds(&self) -> Option<[DVec3; 2]> {
+            Some([
+                self.origin - DVec3::splat(10.),
+                self.origin + DVec3::splat(10.),
+            ])
+        }
+        fn selection_center(&self) -> Option<DVec3> {
+            self.selection
+        }
+    }
+
+    #[test]
+    fn a_miss_pivots_on_the_selection_then_the_last_pivot_then_the_scene_depth() {
+        let origin = DVec3::new(500_000., 6_400_000., 0.);
+        let start = camera(Projection::Perspective, origin);
+        let cursor = DVec2::new(120., 90.);
+        let seen = origin + DVec3::new(2., 1., 0.);
+        let behind = start.eye - start.forward() * 10.;
+        let ray = start.unproject(cursor, start.depth(origin), SIZE);
+        for (selection, last, expected) in [
+            (Some(seen), Some(origin), seen),
+            (Some(behind), Some(seen), seen),
+            (Some(behind), Some(behind), ray),
+            (None, None, ray),
+        ] {
+            let view = Empty { origin, selection };
+            let orbit = Orbit {
+                pivot: last,
+                ..Orbit::default()
+            };
+            let found = orbit.anchor(&start, cursor, &view);
+            assert!(found.distance(expected) < 1e-6, "{selection:?} {last:?}");
+        }
+    }
+
+    #[test]
+    fn zoom_keeps_the_last_depth_over_empty_space_and_stops_short_of_the_surface() {
+        let origin = DVec3::new(500_000., 6_400_000., 0.);
+        let start = camera(Projection::Perspective, origin);
+        let cursor = DVec2::new(250., 120.);
+        let zoom = act(actions::ZOOM, Phase::Once, DVec2::ZERO, 1., cursor);
+        let mut orbit = Orbit {
+            zoomed: Some(origin + DVec3::new(3., 0., 0.)),
+            ..Orbit::default()
+        };
+        let held = start.unproject(cursor, start.depth(orbit.zoomed.unwrap()), SIZE);
+        let empty = Empty {
+            origin,
+            selection: None,
+        };
+        let next = orbit.navigate(&start, &zoom, &empty).unwrap();
+        let at = next.project(held, SIZE).unwrap();
+        assert!(at.truncate().distance(cursor) < 1e-6, "the point stays put");
+        let factor = zoom.params.step;
+        assert!((next.depth(held) - start.depth(held) / factor).abs() < 1e-6);
+
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let mut camera = camera(projection, origin);
+            let floor = Floor { camera, origin };
+            let surface = floor.point_at(cursor).unwrap();
+            let mut orbit = Orbit::default();
+            for _ in 0..400 {
+                camera = orbit.navigate(&camera, &zoom, &floor).unwrap();
+            }
+            let min = Orbit::min_distance(&camera, &floor);
+            assert!(min > 0. && min < 1e-2, "{min}");
+            let left = match projection {
+                Projection::Perspective => camera.eye.distance(surface),
+                Projection::Orthographic => camera.height,
+            };
+            assert!(
+                left >= min * 0.999 && left < min * 1.5,
+                "{projection:?} {left}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_actions_are_commands_with_the_presets_shortcuts() {
+        use actions3d::*;
+        for (preset, id, keys) in [
+            (presets3d::game(), MOVE_FORWARD, Some("w")),
+            (presets3d::game(), MOVE_DOWN, Some("q")),
+            (presets3d::game(), MOVE_UP, Some("e")),
+            (presets3d::map(), actions::ROTATE_RESET, Some("n")),
+            (presets3d::cad(), VIEW_TOP, Some("7")),
+            (presets3d::cad(), actions::FIT, Some("home")),
+            (presets3d::cad(), MOVE_FORWARD, None),
+            (presets3d::cad(), actions::ROTATE_RESET, None),
+            (presets3d::cad(), actions::ACTUAL, None),
+        ] {
+            let commands = presets3d::commands(&preset);
+            let found = commands.iter().find(|c| c.id() == id);
+            assert_eq!(
+                found.and_then(|c| c.shortcut_keys()),
+                keys,
+                "{} {id}",
+                preset.name
             );
         }
     }

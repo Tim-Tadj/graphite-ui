@@ -42,14 +42,14 @@ pub(crate) struct CubeState {
 
 /// The cube's frame: where a world direction lands, in pixels from the
 /// element's top left.
-struct Turned {
+pub(crate) struct Turned {
     right: DVec3,
     up: DVec3,
-    toward: DVec3,
+    pub(crate) toward: DVec3,
 }
 
 impl Turned {
-    fn new(camera: &Camera) -> Self {
+    pub(crate) fn new(camera: &Camera) -> Self {
         let [right, up, forward] = camera.basis();
         Self {
             right,
@@ -57,11 +57,11 @@ impl Turned {
             toward: -forward,
         }
     }
-    fn screen(&self, p: DVec3) -> DVec2 {
+    pub(crate) fn screen(&self, p: DVec3) -> DVec2 {
         let centre = f64::from(SIZE) / 2.;
         DVec2::splat(centre) + DVec2::new(p.dot(self.right), -p.dot(self.up)) * f64::from(SCALE)
     }
-    fn faces(&self) -> impl Iterator<Item = (usize, DVec3, DVec3, DVec3)> + '_ {
+    pub(crate) fn faces(&self) -> impl Iterator<Item = (usize, DVec3, DVec3, DVec3)> + '_ {
         FACES
             .iter()
             .enumerate()
@@ -69,7 +69,12 @@ impl Turned {
             .map(|(i, &(n, a, b))| (i, n, a, b))
     }
     /// The corners of the part of a face between `u` and `v` limits.
-    fn quad(&self, (n, a, b): (DVec3, DVec3, DVec3), u: [f64; 2], v: [f64; 2]) -> [DVec2; 4] {
+    pub(crate) fn quad(
+        &self,
+        (n, a, b): (DVec3, DVec3, DVec3),
+        u: [f64; 2],
+        v: [f64; 2],
+    ) -> [DVec2; 4] {
         let at = |s: f64, t: f64| self.screen(n + a * s + b * t);
         [
             at(u[0], v[0]),

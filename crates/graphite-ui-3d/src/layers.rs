@@ -110,6 +110,15 @@ fn swatch(layer: &Layer) -> Option<crate::scene::Rgb> {
     }
 }
 
+/// `1234567` as `1.23M`, for a row's element count.
+fn short_count(count: usize) -> String {
+    match count {
+        0..1_000 => count.to_string(),
+        1_000..1_000_000 => format!("{:.0}k", count as f64 / 1e3),
+        _ => format!("{:.2}M", count as f64 / 1e6),
+    }
+}
+
 fn reason(found: &Degradation) -> String {
     format!("{:?}: {:?}", found.what, found.cause)
 }
@@ -243,6 +252,9 @@ impl Render for LayerPanel {
                 let p = palette();
                 let size = theme::metrics().icon_sm;
                 let mut row = TreeRow::new().leading(icon(kind(layer), size).text_color(p.muted));
+                if !layer.is_empty() {
+                    row = row.toggle(text::small(short_count(layer.len())).tabular().muted());
+                }
                 if let Some([r, g, b]) = swatch(layer) {
                     let color = graphite_ui::gpui_kit::rgb(
                         (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
