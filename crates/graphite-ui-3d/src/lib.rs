@@ -27,6 +27,8 @@ mod snapshot;
 mod software;
 mod solid;
 mod source;
+mod terrain;
+mod texture;
 mod viewport;
 mod volume;
 mod walk;
@@ -67,6 +69,8 @@ pub use snapshot::{Snapshot, SnapshotContent};
 pub use software::SoftwareRenderer;
 pub use solid::{CapStyle, Hatch, Solid, SolidError, SolidStyle};
 pub use source::{Geometry, GeometrySource, MemorySource, NodeId, Refine, SourceNode};
+pub use terrain::{HeightGrid, HeightStyle, TILE};
+pub use texture::{Drape, MAX_SLOTS, Texture, TextureData, TextureDraw, TextureSlot};
 pub use viewport::{
     Element, MotionInput, Pick, Viewport3d, ViewportEvent, ViewportOptions, ViewportPane, rgb,
 };

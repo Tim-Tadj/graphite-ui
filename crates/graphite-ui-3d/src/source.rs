@@ -82,7 +82,10 @@ impl Geometry {
         match self {
             Self::Points(cloud) => cloud.len() * 20,
             Self::Lines(lines) => lines.segments().len() * 28,
-            Self::Mesh(mesh) => mesh.positions().len() * 28 + mesh.len() * 12,
+            Self::Mesh(mesh) => {
+                let uvs = mesh.uvs().map_or(0, |uvs| uvs.len() * 8);
+                mesh.positions().len() * 28 + mesh.len() * 12 + uvs
+            }
             Self::Glyphs(glyphs) => glyphs.len() * 32,
             Self::Volume(volume) => volume.level_bytes(0),
             Self::Solid(solid) => Self::Mesh(solid.mesh().clone()).bytes(),

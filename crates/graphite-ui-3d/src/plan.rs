@@ -6,15 +6,19 @@ use crate::camera::{Camera, Projection};
 use crate::glyph::GlyphDraw;
 use crate::lines::{CHUNK_SEGMENTS, LineSet, LineUnit};
 use crate::render::Span;
-use crate::scene::{Aabb, CHUNK_TRIANGLES, ColorBy, Content, Layer, LayerId, Rgb, Scene, Shading};
+use crate::scene::{
+    Aabb, CHUNK_TRIANGLES, ColorBy, Content, Layer, LayerId, Mesh, Rgb, Scene, Shading,
+};
 use crate::section::Cuts;
 use crate::source::{Geometry, NodeId, Refine, SourceNode};
+use crate::texture::{MAX_SLOTS, TextureDraw};
 use crate::volume::{LevelView, VolumeDraw, VolumeMode, VolumeStyle, slice_polygon};
 use glam::{DAffine3, DVec2, DVec3};
 use graphite_ui_view::{
     Budgets, CacheKey, Capabilities, Cause, Degraded, LoadStatus, LodPolicy, PlanMode, Quality,
     SourceCache, Support,
 };
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// Splats of a thinned frame grow by the root of the thinning, to at most
@@ -66,6 +70,9 @@ pub enum Pass {
     /// Points, then surfaces, glyphs and slices.
     Opaque,
     Lines,
+    /// Layers with an opacity below one, blended by weight over what the
+    /// passes before left, in any order.
+    Transparent,
     /// Ray-marched volumes, ending at what the passes before left.
     Volumes,
 }
@@ -123,6 +130,8 @@ pub struct DrawStyle {
     pub line: LineDraw,
     pub glyph: GlyphDraw,
     pub volume: VolumeDraw,
+    /// Textures laid over a surface in order, at most [`MAX_SLOTS`].
+    pub textures: Arc<[TextureDraw]>,
 }
 
 /// One chunk of one layer's geometry, ready to draw.
@@ -153,6 +162,10 @@ pub struct DrawItem {
     /// Whether the list's cuts may remove part of it; chunks they keep
     /// whole are not tested.
     pub clipped: bool,
+    /// Which of a mesh's coarser levels it draws, nought for the mesh.
+    pub lod: usize,
+    /// Its layer's data changes often, so renderers rewrite it in place.
+    pub dynamic: bool,
 }
 
 impl DrawItem {
@@ -375,12 +388,24 @@ fn footprint(camera: &Camera, size: DVec2, bounds: &Aabb) -> Option<(f64, f64)> 
 /// The pixels a node's geometric error spans at its nearest, or `None` when
 /// it is out of view.
 fn error_pixels(camera: &Camera, size: DVec2, node: &SourceNode, place: DAffine3) -> Option<f64> {
-    let world = node.bounds.transformed(place);
+    projected(camera, size, &node.bounds, node.error, place)
+}
+
+/// How many pixels `error` in `bounds` spans at their nearest, or `None`
+/// out of view.
+fn projected(
+    camera: &Camera,
+    size: DVec2,
+    bounds: &Aabb,
+    error: f64,
+    place: DAffine3,
+) -> Option<f64> {
+    let world = bounds.transformed(place);
     footprint(camera, size, &world)?;
     let reach = world.radius();
     let depth = (camera.depth(world.center()) - reach).max(reach * 1e-3);
     let stretch = place.matrix3.x_axis.length().max(1e-12);
-    Some(node.error * stretch * camera.pixels_per_unit(depth.max(1e-9), size))
+    Some(error * stretch * camera.pixels_per_unit(depth.max(1e-9), size))
 }
 
 /// A streamed layer's walk down its tree: what it draws, what it wants
@@ -398,6 +423,11 @@ struct Descent<'a> {
     missing: bool,
     /// A node it needs failed to load.
     failed: bool,
+    /// Draw units it may spend, the cost of a geometry, and whether
+    /// refining stopped short of the error for want of them.
+    budget: f64,
+    cost: &'a dyn Fn(&Geometry) -> f64,
+    over: bool,
 }
 
 impl Descent<'_> {
@@ -430,43 +460,94 @@ impl Descent<'_> {
         }
         self.wanted.push((error, key));
     }
-    /// Descends while the error shows; a replaced node stays until all of
-    /// its children in view are loaded.
-    fn visit(&mut self, node: &SourceNode) {
-        let Some(error) = error_pixels(self.camera, self.size, node, self.place) else {
-            return;
-        };
-        let key = self.key(node);
-        let finer = error > self.threshold;
-        let children = finer.then(|| self.nodes.children(&key)).flatten();
-        if finer && children.is_none() {
-            self.listing.push(key);
+    /// The draw cost of a loaded node, nought while it loads.
+    fn cost(&self, node: &SourceNode) -> f64 {
+        self.nodes
+            .node(&self.key(node))
+            .map_or(0., |g| (self.cost)(&g))
+    }
+    /// Refines the node whose error shows most first, while its error
+    /// shows and its loaded children fit the budget; a replaced node stays
+    /// until all of its children in view are loaded.
+    fn visit(&mut self, root: &SourceNode) {
+        let mut queue = BinaryHeap::new();
+        let mut spent = 0.;
+        if let Some(error) = error_pixels(self.camera, self.size, root, self.place) {
+            spent += self.cost(root);
+            queue.push(Queued(error, *root));
         }
-        let Some(children) = children.filter(|children| !children.is_empty()) else {
-            self.take(node, error);
-            return;
-        };
-        if node.refine == Refine::Add {
-            self.take(node, error);
-            children.iter().for_each(|child| self.visit(child));
-            return;
+        while let Some(Queued(error, node)) = queue.pop() {
+            let key = self.key(&node);
+            let finer = error > self.threshold;
+            let children = finer.then(|| self.nodes.children(&key)).flatten();
+            if finer && children.is_none() {
+                self.listing.push(key);
+            }
+            let Some(children) = children.filter(|children| !children.is_empty()) else {
+                self.take(&node, error);
+                continue;
+            };
+            let seen: Vec<(f64, &SourceNode)> = children
+                .iter()
+                .filter_map(|child| {
+                    Some((
+                        error_pixels(self.camera, self.size, child, self.place)?,
+                        child,
+                    ))
+                })
+                .collect();
+            let added: f64 = seen.iter().map(|(_, child)| self.cost(child)).sum();
+            let own = if node.refine == Refine::Add {
+                0.
+            } else {
+                self.cost(&node)
+            };
+            if spent + added - own > self.budget {
+                self.over = true;
+                self.take(&node, error);
+                continue;
+            }
+            if node.refine == Refine::Add {
+                self.take(&node, error);
+            } else {
+                let waiting: Vec<(f64, NodeKey)> = seen
+                    .iter()
+                    .map(|(error, child)| (*error, self.key(child)))
+                    .filter(|(_, key)| self.nodes.node(key).is_none())
+                    .collect();
+                if !waiting.is_empty() {
+                    waiting
+                        .into_iter()
+                        .for_each(|(error, key)| self.wait(error, key));
+                    self.take(&node, error);
+                    continue;
+                }
+            }
+            spent += added - own;
+            for (error, child) in seen {
+                queue.push(Queued(error, *child));
+            }
         }
-        let waiting: Vec<(f64, NodeKey)> = children
-            .iter()
-            .filter_map(|child| {
-                let error = error_pixels(self.camera, self.size, child, self.place)?;
-                let key = self.key(child);
-                self.nodes.node(&key).is_none().then_some((error, key))
-            })
-            .collect();
-        if waiting.is_empty() {
-            children.iter().for_each(|child| self.visit(child));
-        } else {
-            waiting
-                .into_iter()
-                .for_each(|(error, key)| self.wait(error, key));
-            self.take(node, error);
-        }
+    }
+}
+
+/// A node waiting in the descent, by its error in pixels.
+struct Queued(f64, SourceNode);
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+impl Eq for Queued {}
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
     }
 }
 
@@ -486,6 +567,7 @@ struct Candidate {
     bounds: Aabb,
     eye_relative: DAffine3,
     style: Arc<(DrawStyle, f32)>,
+    lod: usize,
 }
 
 /// Turns scenes into draw lists. Every number it reads is in `lod` and
@@ -555,8 +637,16 @@ impl Planner {
                         listing: Vec::new(),
                         missing: false,
                         failed: false,
+                        budget: budgets.draw_units,
+                        cost: &|geometry: &Geometry| {
+                            geometry.len() as f64 * self.unit(Kind::of(geometry))
+                        },
+                        over: false,
                     };
                     descent.visit(&source.root());
+                    if descent.over {
+                        quality.push(layer.name.to_string(), Degraded::Reduced, Cause::Budget);
+                    }
                     if descent.missing {
                         quality.push(layer.name.to_string(), Degraded::Pending, Cause::Source);
                     }
@@ -566,6 +656,29 @@ impl Planner {
                     wanted.extend(descent.wanted);
                     listing.extend(descent.listing);
                     descent.drawn
+                }
+                (Content::HeightGrid { grid, style }, _) => {
+                    let lift = (style.exaggeration.abs() as f32).max(f32::MIN_POSITIVE);
+                    let places: Vec<DAffine3> = layer
+                        .placements()
+                        .map(|(_, place)| place * stretch(&layer.content))
+                        .collect();
+                    (0..grid.tile_count())
+                        .filter_map(|tile| {
+                            let (bounds, errors) = grid.tile(tile);
+                            let fits = |place: &DAffine3| {
+                                let error = |k: usize| f64::from(errors[k] * lift);
+                                projected(camera, size, &bounds, 0., *place)?;
+                                (0..errors.len()).rev().find(|&k| {
+                                    projected(camera, size, &bounds, error(k), *place)
+                                        .is_some_and(|e| e <= self.lod.pixel_error)
+                                })
+                            };
+                            let level = places.iter().filter_map(fits).min()?;
+                            let node = NodeId(tile as u64 | (level as u64) << 32);
+                            Some((Some(node), Geometry::Mesh(grid.tile_mesh(tile, level))))
+                        })
+                        .collect()
                 }
                 (
                     Content::Volume {
@@ -596,6 +709,8 @@ impl Planner {
                     .into_iter()
                     .collect(),
             };
+            // A terrain's tiles share one style.
+            let mut shared: Option<Arc<(DrawStyle, f32)>> = None;
             for (node, geometry) in geometries {
                 let kind = Kind::of(&geometry);
                 match capabilities.support(kind.name()) {
@@ -610,12 +725,34 @@ impl Planner {
                     }
                     Support::Full => {}
                 }
-                let style = Arc::new(self.style(layer, &geometry, height, view.scale));
-                let edges = geometry.surface().and_then(|mesh| {
-                    let own = surface_style(layer);
-                    Some((mesh.edges(own.edges)?, own.edge_width, own.edge_color))
-                });
+                let style = match (&shared, &layer.content) {
+                    (Some(style), Content::HeightGrid { .. }) => style.clone(),
+                    _ => Arc::new(self.style(layer, &geometry, height, view.scale)),
+                };
+                shared = Some(style.clone());
+                let own = surface_style(layer);
+                let own_edge = (own.edge_width, own.edge_color);
+                let edges = |mesh: &Mesh| match (&layer.content, node) {
+                    (Content::HeightGrid { grid, .. }, Some(NodeId(node))) => {
+                        let (tile, level) =
+                            ((node & u64::from(u32::MAX)) as usize, (node >> 32) as usize);
+                        grid.tile_edges(tile, level, own.edges)
+                    }
+                    _ => mesh.edges(own.edges),
+                };
+                let drapes: Vec<_> = scene
+                    .drapes()
+                    .iter()
+                    .filter(|drape| drape.layers.contains(&layer.id))
+                    .collect();
+                if geometry.surface().is_some() && style.0.textures.len() + drapes.len() > MAX_SLOTS
+                {
+                    let name = layer.name.to_string();
+                    quality.push(name, Degraded::Reduced, Cause::Capability);
+                }
+                let (lod, waiting) = (std::cell::Cell::new(0), std::cell::Cell::new(0.));
                 for (instance, place) in layer.placements() {
+                    let place = place * stretch(&layer.content);
                     let mut add = |kind: Kind,
                                    geometry: &Geometry,
                                    chunk: usize,
@@ -665,6 +802,7 @@ impl Planner {
                                 * place
                                 * DAffine3::from_translation(origin),
                             style: style.clone(),
+                            lod: lod.get(),
                         });
                     };
                     let pickable = layer.pickable;
@@ -688,7 +826,42 @@ impl Planner {
                             add_lines(&mut add, &geometry, lines, &style, pickable);
                         }
                         Geometry::Mesh(_) | Geometry::Solid(_) => {
+                            let full = geometry.surface().expect("a surface");
+                            let coarser =
+                                full.lods()
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|(_, (_, error))| {
+                                        projected(camera, size, &full.bounds(), *error, place)
+                                            .is_some_and(|e| e <= self.lod.pixel_error)
+                                    });
+                            let (level, geometry) = match coarser {
+                                Some((at, (mesh, _))) => (at + 1, Geometry::Mesh(mesh.clone())),
+                                None => (0, geometry.clone()),
+                            };
+                            lod.set(level);
                             let mesh = geometry.surface().expect("a surface");
+                            let style =
+                                if drapes.is_empty() {
+                                    style.clone()
+                                } else {
+                                    let to_eye = DAffine3::from_translation(-camera.eye)
+                                        * place
+                                        * DAffine3::from_translation(mesh.origin());
+                                    let mut own = (*style).clone();
+                                    own.0.textures =
+                                        own.0
+                                            .textures
+                                            .iter()
+                                            .cloned()
+                                            .chain(drapes.iter().map(|d| {
+                                                TextureDraw::of_drape(d, to_eye, camera.eye)
+                                            }))
+                                            .take(MAX_SLOTS)
+                                            .collect();
+                                    Arc::new(own)
+                                };
                             for chunk in 0..mesh.chunk_count() {
                                 let len =
                                     (mesh.len() - chunk * CHUNK_TRIANGLES).min(CHUNK_TRIANGLES);
@@ -705,15 +878,18 @@ impl Planner {
                                 );
                             }
                             // Edges are drawn over their faces but picked as them.
-                            if let Some((edges, width, color)) = &edges {
+                            if let Some(edges) = edges(mesh) {
                                 let mut own = (*style).clone();
-                                own.0.color = Coloring::Uniform(*color);
+                                own.0.color = Coloring::Uniform(own_edge.1);
                                 own.0.shading = Shading::Unlit;
                                 own.0.line = LineDraw::default();
-                                (own.0.size, own.1) = (width * view.scale, width * view.scale);
+                                own.0.textures = Arc::new([]);
+                                let width = own_edge.0 * view.scale;
+                                (own.0.size, own.1) = (width, width);
                                 let lines = Geometry::Lines(edges.clone());
-                                add_lines(&mut add, &lines, edges, &Arc::new(own), false);
+                                add_lines(&mut add, &lines, &edges, &Arc::new(own), false);
                             }
+                            lod.set(0);
                         }
                         Geometry::Volume(volume) => {
                             let origin = volume.origin();
@@ -763,6 +939,8 @@ impl Planner {
                                 }
                                 Support::Reduced if interactive => {
                                     quality.push(name, Degraded::Reduced, Cause::CpuBackend);
+                                    // The march waits for the view to rest.
+                                    waiting.set(waiting.get() + self.unit(Kind::Volumes));
                                     let outline = LineSet::bounding_box(volume.bounds());
                                     let color = match &own.0.color {
                                         Coloring::Attribute { table, .. } => table[table.len() / 2],
@@ -823,6 +1001,7 @@ impl Planner {
                         }
                     }
                 }
+                stats.deferred_cost += waiting.get();
             }
         }
         wanted.sort_by(|a: &(f64, NodeKey), b| b.0.total_cmp(&a.0));
@@ -875,9 +1054,11 @@ impl Planner {
         };
 
         let marched = |c: &Candidate| c.style.0.volume.mode == VolumeMode::March;
+        let see_through = |c: &Candidate| c.style.0.opacity < 1. && !marched(c);
         let order = |c: &Candidate| match c.kind {
+            _ if see_through(c) => 3,
             Kind::Points => 0,
-            Kind::Volumes if marched(c) => 3,
+            Kind::Volumes if marched(c) => 4,
             Kind::Meshes | Kind::Glyphs | Kind::Volumes => 1,
             Kind::Lines => 2,
         };
@@ -932,6 +1113,7 @@ impl Planner {
                 chunk: candidate.chunk,
                 count,
                 pass: match candidate.kind {
+                    _ if see_through(candidate) => Pass::Transparent,
                     Kind::Lines => Pass::Lines,
                     Kind::Volumes if marched(candidate) => Pass::Volumes,
                     _ => Pass::Opaque,
@@ -941,9 +1123,11 @@ impl Planner {
                 pick_base: base,
                 pickable: candidate.pickable,
                 clipped: candidate.clipped,
+                lod: candidate.lod,
+                dynamic: layer.dynamic,
             });
             base = end;
-            if candidate.kind == Kind::Points {
+            if candidate.kind == Kind::Points && !see_through(candidate) {
                 lit_below = end;
             }
         }
@@ -1016,6 +1200,7 @@ impl Planner {
                     },
                     None => Coloring::Uniform(crate::scene::NO_COLOR),
                 },
+                ColorBy::Texture(_) => Coloring::Uniform(crate::scene::NO_COLOR),
                 ColorBy::Magnitude { ramp, range } => match magnitudes {
                     Some(own) => Coloring::Magnitude {
                         table: table(ramp),
@@ -1028,6 +1213,7 @@ impl Planner {
         let mut line = LineDraw::default();
         let mut glyph = GlyphDraw::default();
         let mut volume_draw = VolumeDraw::default();
+        let mut textures: Arc<[TextureDraw]> = Arc::new([]);
         let (color, size, shading) = match (geometry, &layer.content) {
             (Geometry::Points(cloud), content) => {
                 let style = points(match content {
@@ -1048,6 +1234,13 @@ impl Planner {
                 let range =
                     |index: usize| mesh.attributes().get(index).map(|a| a.range.map(f64::from));
                 let index = |name: &str| mesh.attributes().iter().position(|a| &*a.name == name);
+                if let ColorBy::Texture(slots) = &style.color {
+                    textures = slots
+                        .iter()
+                        .take(MAX_SLOTS)
+                        .map(TextureDraw::of_mesh)
+                        .collect();
+                }
                 (resolve(&style.color, &index, &range), 0., style.shading)
             }
             (Geometry::Lines(lines), content) => {
@@ -1164,6 +1357,7 @@ impl Planner {
             line,
             glyph,
             volume: volume_draw,
+            textures,
         };
         (style, size)
     }
@@ -1180,7 +1374,18 @@ fn surface_style(layer: &Layer) -> crate::scene::MeshStyle {
             ..
         } => surface.clone(),
         Content::Source { style, .. } => style.mesh.clone(),
+        Content::HeightGrid { style, .. } => style.mesh(),
         _ => crate::scene::MeshStyle::default(),
+    }
+}
+
+/// A height grid's exaggeration, about world zero.
+fn stretch(content: &Content) -> DAffine3 {
+    match content {
+        Content::HeightGrid { style, .. } => {
+            DAffine3::from_scale(DVec3::new(1., 1., style.exaggeration))
+        }
+        _ => DAffine3::IDENTITY,
     }
 }
 
@@ -1274,7 +1479,7 @@ pub(crate) fn rested(scene: &Scene, camera: Camera, (width, height): (u32, u32))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cloud::PointCloud;
     use crate::lines::{LineSet, LineStyle};
@@ -1283,7 +1488,7 @@ mod tests {
     use glam::{DVec3, Vec3};
     use std::time::Instant;
 
-    fn lattice(side: usize, at: DVec3) -> PointCloud {
+    pub(crate) fn lattice(side: usize, at: DVec3) -> PointCloud {
         let positions: Vec<Vec3> = (0..side * side)
             .map(|i| Vec3::new((i % side) as f32 * 0.01, (i / side) as f32 * 0.01, 0.))
             .collect();
@@ -1528,6 +1733,32 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "{case}");
         }
+        // A budget short of both children keeps the root and says why.
+        let mut source = MemorySource::new(cloud.clone());
+        source.set_root(node(0, rough, Refine::Replace));
+        let scene = Scene::new().with(Layer::source(
+            "streamed",
+            Arc::new(source),
+            Default::default(),
+        ));
+        let tree = Tree {
+            loaded: all.clone(),
+            listed: vec![(0, children.clone())],
+            failed: vec![],
+        };
+        let root = cloud.len() as f64 * planner.costs.point;
+        let caps = Capabilities::default();
+        let list = planner.plan(
+            &scene,
+            view,
+            &budget(root * 1.5),
+            &caps,
+            PlanMode::Rested,
+            &tree,
+        );
+        let shown: Vec<_> = list.items.iter().filter_map(|i| i.node).collect();
+        assert_eq!(shown, [NodeId(0)]);
+        assert_eq!(list.quality.0[0].cause, Cause::Budget);
         let mut scene = Scene::new();
         scene.push(Layer::source(
             "streamed",

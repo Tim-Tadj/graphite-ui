@@ -9,6 +9,8 @@ use crate::section::Section;
 use crate::selection::SelectionSet;
 use crate::solid::{CapStyle, Solid, SolidStyle};
 use crate::source::{Geometry, GeometrySource};
+use crate::terrain::{HeightGrid, HeightStyle};
+use crate::texture::{Drape, TextureSlot};
 use crate::volume::{Volume, VolumeStyle};
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use std::borrow::Cow;
@@ -256,6 +258,9 @@ pub enum ColorBy {
         ramp: Ramp,
         range: Option<[f64; 2]>,
     },
+    /// Up to [`MAX_SLOTS`](crate::MAX_SLOTS) textures through a surface's
+    /// UVs, laid over mid grey in order; other kinds draw mid grey.
+    Texture(Arc<[TextureSlot]>),
 }
 
 /// Colours and named attributes shared by every kind of geometry.
@@ -304,7 +309,10 @@ pub struct Mesh {
     normals: Arc<[Vec3]>,
     triangles: Arc<[[u32; 3]]>,
     paint: Paint,
+    uvs: Option<Arc<[glam::Vec2]>>,
     groups: Arc<[(u32, u64)]>,
+    /// Coarser levels from the caller, each with its error in world units.
+    lods: Arc<[(Arc<Mesh>, f64)]>,
     bounds: Aabb,
     /// Offset bounds of each run of `CHUNK_TRIANGLES`.
     chunks: Arc<[[Vec3; 2]]>,
@@ -357,7 +365,9 @@ impl Mesh {
             normals: normals.into(),
             triangles,
             paint: Paint::default(),
+            uvs: None,
             groups: Arc::new([]),
+            lods: Arc::new([]),
             bounds,
             chunks: chunks.into(),
             edges: Arc::default(),
@@ -408,7 +418,16 @@ impl Mesh {
                 [[a, b, d], [a, d, c]]
             })
             .collect();
-        Self::new(positions, triangles).with_origin(origin)
+        let span = |n: usize| (n.saturating_sub(1)).max(1) as f32;
+        let uvs: Vec<glam::Vec2> = (0..columns * rows)
+            .map(|at| {
+                let (x, y) = ((at % columns) as f32, (at / columns) as f32);
+                glam::Vec2::new(x / span(columns), 1. - y / span(rows))
+            })
+            .collect();
+        Self::new(positions, triangles)
+            .with_origin(origin)
+            .with_uvs(uvs)
     }
     /// Several meshes as one, or `None` for none.
     pub(crate) fn merged(meshes: &[Mesh]) -> Option<Self> {
@@ -483,6 +502,10 @@ impl Mesh {
         if let Some(colors) = &self.paint.colors {
             split = split.with_colors(from.iter().map(|&i| colors[i as usize]).collect::<Vec<_>>());
         }
+        if let Some(uvs) = &self.uvs {
+            split = split.with_uvs(from.iter().map(|&i| uvs[i as usize]).collect::<Vec<_>>());
+        }
+        split.lods = self.lods.clone();
         for attribute in &self.paint.attributes {
             let values: Vec<f32> = from.iter().map(|&i| attribute.values[i as usize]).collect();
             split = split.with_scalar(&attribute.name, values);
@@ -587,6 +610,40 @@ impl Mesh {
         );
         self.paint.attributes.push(attribute);
         self
+    }
+    /// Texture coordinates, one per vertex, for `ColorBy::Texture`; a
+    /// height grid has them from its corners.
+    ///
+    /// # Panics
+    /// When there is not one per vertex.
+    pub fn with_uvs(mut self, uvs: impl Into<Arc<[glam::Vec2]>>) -> Self {
+        let uvs = uvs.into();
+        assert_eq!(uvs.len(), self.positions.len(), "one UV per vertex");
+        self.uvs = Some(uvs);
+        self
+    }
+    pub fn uvs(&self) -> Option<&[glam::Vec2]> {
+        self.uvs.as_deref()
+    }
+    pub(crate) fn shared_uvs(&self) -> Option<&Arc<[glam::Vec2]>> {
+        self.uvs.as_ref()
+    }
+    /// Coarser versions of this mesh, each with how far, in world units, it
+    /// may stray from this one; a frame draws the coarsest whose error shows
+    /// as no more than the planner's pixel error. The library does not
+    /// simplify meshes itself, and picks report the level drawn.
+    pub fn with_lods(mut self, lods: impl IntoIterator<Item = (Mesh, f64)>) -> Self {
+        let mut lods: Vec<(Arc<Mesh>, f64)> = lods
+            .into_iter()
+            .map(|(mesh, error)| (Arc::new(mesh), error))
+            .collect();
+        lods.sort_by(|a, b| a.1.total_cmp(&b.1));
+        self.lods = lods.into();
+        self
+    }
+    /// The coarser levels, finest first.
+    pub fn lods(&self) -> &[(Arc<Mesh>, f64)] {
+        &self.lods
     }
     /// Face groups: runs of triangles, each starting at its first triangle
     /// and named by a caller id that picks report, such as a model's face.
@@ -775,6 +832,11 @@ pub enum Content {
         source: Arc<dyn GeometrySource>,
         style: SourceStyle,
     },
+    /// Terrain heights, drawn in tiles whose detail follows the view.
+    HeightGrid {
+        grid: Arc<HeightGrid>,
+        style: HeightStyle,
+    },
 }
 
 impl Content {
@@ -786,6 +848,7 @@ impl Content {
             Self::Solid { style, .. } => Some(&style.mesh.color),
             Self::Glyphs { style, .. } => Some(&style.color),
             Self::Source { style, .. } => Some(&style.points.color),
+            Self::HeightGrid { style, .. } => Some(&style.color),
             Self::Lines { .. } | Self::Volume { .. } => None,
         }
     }
@@ -839,8 +902,12 @@ pub struct Layer {
     /// Reference geometry, such as a grid: left out of fitting and picking.
     pub reference: bool,
     pub pickable: bool,
-    /// From 0, not drawn, to 1, opaque; between, it is drawn as a fine dither.
+    /// From 0, not drawn, to 1, opaque; between, it is blended with what is
+    /// behind it, in any order.
     pub opacity: f32,
+    /// Geometry replaced often, such as a simulation's: chunks it replaces
+    /// are rewritten in place on the GPU rather than uploaded anew.
+    pub dynamic: bool,
     /// Whether the scene's sections cut it.
     pub clipped: bool,
     /// Moves the geometry in the world; changing it uploads nothing.
@@ -860,6 +927,7 @@ impl Layer {
             reference: false,
             pickable: true,
             opacity: 1.,
+            dynamic: false,
             clipped: true,
             transform: DAffine3::IDENTITY,
             instances: None,
@@ -894,6 +962,10 @@ impl Layer {
     pub fn source(name: &str, source: Arc<dyn GeometrySource>, style: SourceStyle) -> Self {
         Self::new(name, Content::Source { source, style })
     }
+    pub fn height_grid(name: &str, grid: impl Into<Arc<HeightGrid>>, style: HeightStyle) -> Self {
+        let grid = grid.into();
+        Self::new(name, Content::HeightGrid { grid, style })
+    }
     /// Reference geometry: not fitted to and not picked.
     pub fn reference(mut self) -> Self {
         self.reference = true;
@@ -910,6 +982,10 @@ impl Layer {
     }
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity.clamp(0., 1.);
+        self
+    }
+    pub fn dynamic(mut self, dynamic: bool) -> Self {
+        self.dynamic = dynamic;
         self
     }
     pub fn clipped(mut self, clipped: bool) -> Self {
@@ -945,12 +1021,15 @@ impl Layer {
             Content::Glyphs { glyphs, .. } => Some(Geometry::Glyphs(glyphs.clone())),
             Content::Volume { volume, .. } => Some(Geometry::Volume(volume.clone())),
             Content::Solid { solid, .. } => Some(Geometry::Mesh(solid.mesh().clone())),
-            Content::Source { .. } => None,
+            Content::Source { .. } | Content::HeightGrid { .. } => None,
         }
     }
     pub fn bounds(&self) -> Aabb {
         let local = match &self.content {
             Content::Source { source, .. } => source.root().bounds,
+            Content::HeightGrid { grid, style } => grid
+                .bounds()
+                .transformed(DAffine3::from_scale(DVec3::new(1., 1., style.exaggeration))),
             _ => self.geometry().map_or(Aabb::EMPTY, |g| g.bounds()),
         };
         self.placements().fold(Aabb::EMPTY, |bounds, (_, place)| {
@@ -960,10 +1039,17 @@ impl Layer {
     /// The number of points, segments, glyphs or triangles; nought for a
     /// source.
     pub fn len(&self) -> usize {
-        self.geometry().map_or(0, |geometry| geometry.len())
+        match &self.content {
+            Content::HeightGrid { grid, .. } => grid.len(),
+            _ => self.geometry().map_or(0, |geometry| geometry.len()),
+        }
     }
     pub fn is_empty(&self) -> bool {
-        self.len() == 0 && !matches!(self.content, Content::Source { .. })
+        match &self.content {
+            Content::Source { .. } => false,
+            Content::HeightGrid { grid, .. } => grid.is_empty(),
+            _ => self.len() == 0,
+        }
     }
     /// Where element `index` is in the world: a point, the middle of a
     /// segment or of a triangle.
@@ -983,6 +1069,18 @@ impl Layer {
             Content::Mesh { .. } | Content::Solid { .. } => {
                 let [a, b, c] = self.content.mesh()?.triangle(index)?;
                 (a + b + c) / 3.
+            }
+            Content::HeightGrid { grid, style } => {
+                let [columns, _] = grid.dims();
+                let (x, y) = (index % (columns - 1), index / (columns - 1));
+                let centre = grid.origin()
+                    + DVec3::new(
+                        (x as f64 + 0.5) * grid.spacing().x,
+                        (y as f64 + 0.5) * grid.spacing().y,
+                        0.,
+                    );
+                let (_, at) = grid.cell_at(centre)?;
+                DVec3::new(at.x, at.y, at.z * style.exaggeration)
             }
             Content::Source { .. } => return None,
         };
@@ -1025,6 +1123,7 @@ pub struct Scene {
     next: u64,
     sections: Vec<Section>,
     selection: Arc<SelectionSet>,
+    drapes: Vec<Drape>,
 }
 
 impl Scene {
@@ -1051,6 +1150,13 @@ impl Scene {
     }
     pub fn set_sections(&mut self, sections: impl Into<Vec<Section>>) {
         self.sections = sections.into();
+    }
+    /// Textures projected onto chosen surface layers.
+    pub fn drapes(&self) -> &[Drape] {
+        &self.drapes
+    }
+    pub fn set_drapes(&mut self, drapes: impl Into<Vec<Drape>>) {
+        self.drapes = drapes.into();
     }
     /// What renderers tint as selected.
     pub fn selection(&self) -> &SelectionSet {

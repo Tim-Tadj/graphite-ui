@@ -18,11 +18,10 @@ const LEGEND_STEPS: usize = 48;
 const LEGEND_STEP: f32 = 3.;
 const LEGEND_BAR: f32 = 8.;
 
-/// A floating card in a corner of the viewport.
+/// A floating card over the viewport.
 fn card() -> Div {
     let p = palette();
     div()
-        .absolute()
         .px(px(theme::metrics().s8))
         .py(px(theme::metrics().s4))
         .rounded(px(theme::metrics().radius))
@@ -75,8 +74,6 @@ pub(crate) fn legend(legend: &Legend) -> Div {
     });
     let [low, high] = legend.range;
     card()
-        .bottom(px(theme::metrics().s8))
-        .left(px(theme::metrics().s8))
         .pb(px(theme::metrics().s6))
         .flex()
         .flex_col()
@@ -129,42 +126,73 @@ pub(crate) fn stats_line(stats: &FrameStats) -> String {
     parts.join(" · ")
 }
 
-/// The zoom buttons in the top left corner; they take their own clicks.
+/// The zoom buttons; they take their own clicks.
 pub(crate) fn zoom_control(control: ZoomControl) -> Div {
-    div()
-        .absolute()
-        .top(px(theme::metrics().s8))
-        .left(px(theme::metrics().s8))
-        .occlude()
-        .child(control)
+    div().occlude().child(control)
 }
 
-/// The scale bar on a card at the bottom, in the middle, with what it
-/// holds for, such as the focus depth in perspective, below it so the card
-/// stays narrow beside the statistics.
+/// The scale bar on a card, with what it holds for, such as the focus depth
+/// in perspective, below it so the card stays narrow.
 pub(crate) fn scale_bar(bar: ScaleBar, note: Option<SharedString>) -> Div {
     let note = note.map(|note| text::small(note).muted());
+    card()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(bar)
+        .children(note)
+}
+
+/// The viewport's own overlays in its corners, in rows and columns so that
+/// none covers another at any size: the statistics line shrinks and wraps
+/// first, and the scale bar stands above the legend.
+pub(crate) fn corners(
+    top_left: Option<impl IntoElement>,
+    legend: Option<impl IntoElement>,
+    scale_bar: Option<impl IntoElement>,
+    stats: Option<impl IntoElement>,
+) -> Div {
+    fn slot(name: &'static str, element: Option<impl IntoElement>) -> Option<Div> {
+        element.map(|element| div().debug_selector(|| name.into()).child(element))
+    }
+    let gap = px(theme::metrics().s8);
+    let row = || div().flex().flex_none().gap(gap);
     div()
         .absolute()
-        .bottom(px(theme::metrics().s8))
-        .left_0()
-        .right_0()
+        .size_full()
+        .p(gap)
         .flex()
-        .justify_center()
+        .flex_col()
+        .justify_between()
         .child(
-            card()
-                .relative()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(bar)
-                .children(note),
+            row()
+                .items_start()
+                .children(slot("viewport-zoom", top_left)),
+        )
+        .child(
+            row()
+                .items_end()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(theme::metrics().s4))
+                        .children(slot("viewport-scale-bar", scale_bar))
+                        .children(slot("viewport-legend", legend)),
+                )
+                .child(div().flex_1())
+                .children(
+                    slot("viewport-stats", stats).map(|stats| stats.flex_shrink(1.).min_w_0()),
+                ),
         )
 }
 
 /// A readout on a card whose top left is at `at`.
 pub(crate) fn label(at: Point<Pixels>, text: SharedString) -> Div {
     card()
+        .absolute()
         .left(at.x + px(theme::metrics().s4))
         .top(at.y + px(theme::metrics().s4))
         .px(px(theme::metrics().s4))

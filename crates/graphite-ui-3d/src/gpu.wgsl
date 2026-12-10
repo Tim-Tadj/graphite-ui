@@ -106,11 +106,18 @@ struct Draw {
 @group(1) @binding(3) var<storage, read> values: array<f32>;
 @group(1) @binding(4) var<storage, read> indices: array<u32>;
 @group(1) @binding(5) var<storage, read> normals: array<f32>;
+@group(1) @binding(6) var<storage, read> uvs: array<f32>;
 @group(2) @binding(0) var<storage, read_write> counted: atomic<u32>;
 @group(1) @binding(7) var color_target: texture_2d<f32>;
 @group(1) @binding(8) var pick_target: texture_2d<u32>;
 @group(1) @binding(9) var<storage, read> selected: array<u32>;
 @group(1) @binding(10) var<storage, read> march: array<u32>;
+@group(1) @binding(11) var accum_target: texture_2d<f32>;
+@group(1) @binding(12) var reveal_target: texture_2d<f32>;
+
+// Which pass a pipeline draws: 0 opaque or picks, 1 see-through colour by
+// weight, 2 what shows through see-through layers.
+override MODE: u32 = 0u;
 
 struct Splat {
     @builtin(position) clip: vec4<f32>,
@@ -149,7 +156,33 @@ struct Corner {
     @location(4) @interpolate(flat) face: vec3<f32>,
     @location(5) depth: f32,
     @location(6) @interpolate(flat) id: u32,
+    @location(7) uv: vec2<f32>,
 }
+
+// The CPU's texture::TextureDraw: UV rows over the mesh's UV and the
+// local position, flags (wrap, one channel, levels), size, opacity, then
+// the ramp's low end, scale and table.
+struct Slot {
+    rows: array<vec4<f32>, 3>,
+    info: vec4<u32>,
+    ramp_at: vec4<f32>,
+    table: array<vec4<u32>, 64>,
+}
+
+struct Slots {
+    count: vec4<u32>,
+    slot: array<Slot, 4>,
+}
+
+@group(3) @binding(0) var<uniform> slots: Slots;
+@group(3) @binding(1) var texels0: texture_2d<u32>;
+@group(3) @binding(2) var texels1: texture_2d<u32>;
+@group(3) @binding(3) var texels2: texture_2d<u32>;
+@group(3) @binding(4) var texels3: texture_2d<u32>;
+@group(3) @binding(5) var values0: texture_2d<f32>;
+@group(3) @binding(6) var values1: texture_2d<f32>;
+@group(3) @binding(7) var values2: texture_2d<f32>;
+@group(3) @binding(8) var values3: texture_2d<f32>;
 
 struct Targets {
     @location(0) color: vec4<f32>,
@@ -284,10 +317,10 @@ fn point_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) ins
 @fragment
 fn point_fragment(in: Splat) -> Targets {
     let away = in.clip.xy - in.shape.xy;
-    if dot(away, away) > in.shape.z || veiled(in.clip.xy) {
+    if dot(away, away) > in.shape.z {
         discard;
     }
-    return Targets(in.color, vec2(in.id, bitcast<u32>(in.depth.x)));
+    return targets(in.color, vec2(in.id, bitcast<u32>(in.depth.x)));
 }
 
 // Points whose centre lands in the frame, as the CPU counts them; a
@@ -582,10 +615,10 @@ fn line_fragment(in: Stroke) -> LineTargets {
             }
         }
     }
-    if nearest == 3.4e38 || veiled(in.clip.xy) {
+    if nearest == 3.4e38 {
         discard;
     }
-    return LineTargets(in.color, vec2(in.id, bitcast<u32>(nearest)), depth_z(nearest));
+    return LineTargets(glass(in.color, nearest), vec2(in.id, bitcast<u32>(nearest)), depth_z(nearest));
 }
 
 fn normal_at(index: u32) -> vec3<f32> {
@@ -631,7 +664,112 @@ fn mesh_vertex(@builtin(vertex_index) vertex: u32) -> Corner {
     }
     out.depth = at.z;
     out.id = draw.id_base + triangle;
+    if slots.count.x > 0u && arrayLength(&uvs) >= index * 2u + 2u {
+        out.uv = vec2(uvs[index * 2u], uvs[index * 2u + 1u]);
+    }
     return out;
+}
+
+fn row(s: u32, k: u32) -> f32 {
+    return slots.slot[s].rows[k / 4u][k % 4u];
+}
+
+fn slot_uv(s: u32, mesh: vec2<f32>, local: vec3<f32>, constant: f32) -> vec2<f32> {
+    let terms = array(mesh.x, mesh.y, local.x, local.y, local.z, constant);
+    var uv = vec2(0.0);
+    for (var k = 0u; k < 6u; k++) {
+        uv += vec2(row(s, k), row(s, 6u + k)) * terms[k];
+    }
+    return uv;
+}
+
+fn texel(s: u32, at: vec2<i32>, level: i32) -> vec4<f32> {
+    if (slots.slot[s].info.x & 2u) == 0u {
+        var t: vec4<u32>;
+        switch s {
+            case 0u: { t = textureLoad(texels0, at, level); }
+            case 1u: { t = textureLoad(texels1, at, level); }
+            case 2u: { t = textureLoad(texels2, at, level); }
+            default: { t = textureLoad(texels3, at, level); }
+        }
+        return vec4<f32>(t);
+    }
+    var v: f32;
+    switch s {
+        case 0u: { v = textureLoad(values0, at, level).x; }
+        case 1u: { v = textureLoad(values1, at, level).x; }
+        case 2u: { v = textureLoad(values2, at, level).x; }
+        default: { v = textureLoad(values3, at, level).x; }
+    }
+    return vec4(v, 0.0, 0.0, 255.0);
+}
+
+// The CPU's Pyramid::bilinear.
+fn bilinear(s: u32, level: u32, uv: vec2<f32>) -> vec4<f32> {
+    let info = slots.slot[s].info;
+    let size = max(vec2<i32>(vec2(info.y, info.z) >> vec2(level)), vec2(1));
+    let at = uv * vec2<f32>(size) - 0.5;
+    let base = floor(at);
+    let f = at - base;
+    let wrap = (info.x & 1u) != 0u;
+    var corners: array<vec4<f32>, 4>;
+    for (var k = 0; k < 4; k++) {
+        var p = vec2<i32>(base) + vec2(k % 2, k / 2);
+        if wrap {
+            p = ((p % size) + size) % size;
+        } else {
+            p = clamp(p, vec2(0), size - 1);
+        }
+        corners[k] = texel(s, p, i32(level));
+    }
+    let top = corners[0] + (corners[1] - corners[0]) * f.x;
+    let bottom = corners[2] + (corners[3] - corners[2]) * f.x;
+    return top + (bottom - top) * f.y;
+}
+
+// The CPU's texture::blend: each slot laid over the base in turn, its
+// level chosen from how far its UV moves to the next pixel.
+fn textured(
+    base: vec3<f32>,
+    mesh: vec2<f32>,
+    local: vec3<f32>,
+    mesh_across: array<vec2<f32>, 2>,
+    local_across: array<vec3<f32>, 2>,
+) -> vec3<f32> {
+    var color = base;
+    for (var s = 0u; s < min(slots.count.x, 4u); s++) {
+        let slot = slots.slot[s];
+        let uv = slot_uv(s, mesh, local, 1.0);
+        if (slot.info.x & 1u) == 0u && (any(uv < vec2(0.0)) || any(uv > vec2(1.0))) {
+            continue;
+        }
+        let size = vec2<f32>(vec2(slot.info.y, slot.info.z));
+        let x = slot_uv(s, mesh_across[0], local_across[0], 0.0);
+        let y = slot_uv(s, mesh_across[1], local_across[1], 0.0);
+        let rho = max(length(x * size), length(y * size));
+        let last = f32((slot.info.x >> 2u) - 1u);
+        var lod = 0.0;
+        if rho > 1.0 {
+            lod = min(log2(rho), last);
+        }
+        let low = floor(lod);
+        var found = bilinear(s, u32(low), uv);
+        if lod - low > 0.0 {
+            found = found + (bilinear(s, u32(low) + 1u, uv) - found) * (lod - low);
+        }
+        var rgb = found.xyz;
+        var alpha = found.w / 255.0;
+        if (slot.info.x & 2u) != 0u {
+            if !finite(found.x) {
+                continue;
+            }
+            let step = u32(clamp(floor((found.x - slot.ramp_at.x) * slot.ramp_at.y), 0.0, 255.0));
+            rgb = channels(slot.table[step / 4u][step % 4u]);
+            alpha = 1.0;
+        }
+        color = color + (rgb - color) * (alpha * bitcast<f32>(slot.info.w));
+    }
+    return color;
 }
 
 fn light(normal: vec3<f32>) -> f32 {
@@ -648,6 +786,10 @@ fn light(normal: vec3<f32>) -> f32 {
 }
 
 fn surface_color(in: Corner) -> vec4<f32> {
+    return lit_color(base_color(in), in);
+}
+
+fn base_color(in: Corner) -> vec3<f32> {
     var base = channels(draw.flat);
     if draw.paint == PAINT_EACH {
         base = in.color;
@@ -656,6 +798,10 @@ fn surface_color(in: Corner) -> vec4<f32> {
     } else if draw.paint == PAINT_FIELD || draw.paint == PAINT_MAGNITUDE {
         base = ramp(in.value);
     }
+    return base;
+}
+
+fn lit_color(base: vec3<f32>, in: Corner) -> vec4<f32> {
     var lit = 1.0;
     if draw.shading == SHADE_FLAT {
         lit = light(in.face);
@@ -667,10 +813,16 @@ fn surface_color(in: Corner) -> vec4<f32> {
 
 @fragment
 fn mesh_fragment(in: Corner) -> Targets {
-    if veiled(in.clip.xy) || !kept(in.local) {
+    let mesh_across = array(dpdxFine(in.uv), dpdyFine(in.uv));
+    let local_across = array(dpdxFine(in.local), dpdyFine(in.local));
+    if !kept(in.local) {
         discard;
     }
-    return Targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
+    var base = base_color(in);
+    if slots.count.x > 0u {
+        base = textured(base, in.uv, in.local, mesh_across, local_across);
+    }
+    return targets(lit_color(base, in), vec2(in.id, bitcast<u32>(in.depth)));
 }
 
 fn vector_at(index: u32) -> vec3<f32> {
@@ -792,10 +944,10 @@ fn glyph_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) ins
 
 @fragment
 fn glyph_fragment(in: Corner) -> Targets {
-    if veiled(in.clip.xy) || !kept(in.local) {
+    if !kept(in.local) {
         discard;
     }
-    return Targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
+    return targets(surface_color(in), vec2(in.id, bitcast<u32>(in.depth)));
 }
 
 // LevelView::sample: the trilinear value of the grid in `values` at
@@ -846,10 +998,10 @@ fn slice_vertex(@builtin(vertex_index) vertex: u32) -> SliceCorner {
 @fragment
 fn slice_fragment(in: SliceCorner) -> Targets {
     let value = sample_grid(in.local, draw.grid, draw.spacing);
-    if veiled(in.clip.xy) || !kept(in.local) || value.y == 0.0 {
+    if !kept(in.local) || value.y == 0.0 {
         discard;
     }
-    return Targets(vec4(ramp(value.x) / 255.0, 1.0), vec2(draw.id_base, bitcast<u32>(in.depth)));
+    return targets(vec4(ramp(value.x) / 255.0, 1.0), vec2(draw.id_base, bitcast<u32>(in.depth)));
 }
 
 fn march_float(at: u32) -> f32 {
@@ -1036,7 +1188,7 @@ fn outlined(at: vec2<i32>) -> bool {
 // The resolved colour with any ray-march over it, as the CPU's composite.
 @fragment
 fn shade_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let under = resolve(position);
+    let under = glazed(resolve(position), vec2<i32>(position.xy));
     if march[0] == 0u {
         return under;
     }
@@ -1087,15 +1239,37 @@ fn resolve(position: vec4<f32>) -> vec4<f32> {
     return vec4(color / 255.0, 1.0);
 }
 
-// Whether a pixel of a draw at its opacity is dropped: the 4 by 4 ordered
-// dither the CPU applies.
-fn veiled(at: vec2<f32>) -> bool {
-    if draw.opacity >= 1.0 {
-        return false;
+// What a fragment writes in the pass `MODE` names: its colour; a
+// see-through layer's colour and weight, summed; or what shows through it,
+// multiplied. The CPU's render::blend_weight.
+fn glass(color: vec4<f32>, depth: f32) -> vec4<f32> {
+    if MODE == 0u {
+        return color;
     }
-    let x = u32(at.x) & 3u;
-    let y = u32(at.y) & 3u;
-    let mixed = x ^ y;
-    let rank = ((mixed & 1u) << 3u) | ((y & 1u) << 2u) | (mixed & 2u) | ((y >> 1u) & 1u);
-    return (f32(rank) + 0.5) / 16.0 >= draw.opacity;
+    let a = draw.opacity;
+    if MODE == 2u {
+        return vec4(a);
+    }
+    let d = clamp((depth - view.depth_low) / view.depth_span, 0.0, 1.0);
+    let w = a * clamp(0.03 / (1e-5 + d * d * d * d), 1e-2, 3e3);
+    return vec4(color.rgb * w, w);
+}
+
+fn targets(color: vec4<f32>, pick: vec2<u32>) -> Targets {
+    return Targets(glass(color, bitcast<f32>(pick.y)), pick);
+}
+
+// The CPU's Pass::glazed: the see-through layers' mean colour by weight
+// over what shows through all of them.
+fn glazed(under: vec4<f32>, at: vec2<i32>) -> vec4<f32> {
+    let sum = textureLoad(accum_target, at, 0);
+    if sum.a <= 0.0 {
+        return under;
+    }
+    let reveal = textureLoad(reveal_target, at, 0).r;
+    let mean = sum.rgb / sum.a * 255.0;
+    let own = round(under * 255.0);
+    let rgb = min(floor(own.rgb * reveal + mean * (1.0 - reveal) + 0.5), vec3(255.0));
+    let alpha = floor(255.0 - (255.0 - own.a) * reveal + 0.5);
+    return vec4(rgb, alpha) / 255.0;
 }

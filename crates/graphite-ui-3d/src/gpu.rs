@@ -21,6 +21,7 @@ use crate::scene::{CHUNK_TRIANGLES, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::software::{Bgr, Dome, Paint, SoftwareRenderer, Splat, Values, normal_axes};
 use crate::source::Geometry;
+use crate::texture::{Levels, MAX_SLOTS, Texture, TextureDraw};
 use crate::volume::{LevelView, March, Volume, VolumeDraw, VolumeMode, occupied, offsets_of};
 use graphite_ui_view::{
     Cause, CpuReason, Degraded, GpuContext, GpuFault, GpuPreference, Quality, RenderBackend,
@@ -34,6 +35,16 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const PICK: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+/// Surface textures: colour bytes and one-channel values, read unfiltered.
+const TEXELS: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Uint;
+const VALUES: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// See-through layers' weighted colours and weights, and what shows
+/// through them.
+const ACCUM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const REVEAL: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// The shader's `MODE` for each see-through pass: weighted colour, then
+/// what shows through, then picks.
+const GLASS_MODES: [f64; 3] = [1., 2., 0.];
 const EMPTY: u32 = u32::MAX;
 /// The side of the pick tile copied back with each frame, in logical
 /// pixels.
@@ -46,7 +57,9 @@ const DRAW_WORDS: usize = 36 + 256 + 4 * MAX_PLANES + 8 + 8 + 8;
 /// A march's words before its table: see `march_words`.
 const MARCH_HEAD: usize = 36 + 4 * MAX_PLANES;
 /// Storage buffers a mesh draw reads.
-const STORAGE: u32 = 5;
+const STORAGE: u32 = 6;
+/// Frames a dynamic layer's slot outlives its last draw.
+const SLOT_FRAMES: u64 = 120;
 /// Pick textures kept per size between frames.
 const POOL: usize = 3;
 /// Targets grow in steps of this many pixels.
@@ -164,7 +177,10 @@ fn copy_ids(
 /// when the application has let the data go.
 struct Upload {
     alive: Box<dyn Fn() -> bool + Send>,
+    /// The data it holds now, which a dynamic layer's slot replaces.
+    source: usize,
     buffers: Vec<wgpu::Buffer>,
+    texture: Option<wgpu::Texture>,
     bytes: usize,
     /// The frame that last drew it.
     used: u64,
@@ -177,6 +193,20 @@ struct Uploads {
 }
 
 impl Uploads {
+    /// Whether an upload is still wanted: its data is held, or it is a
+    /// dynamic layer's slot drawn lately, whose data is replaced often.
+    fn kept(&self, key: usize, upload: &Upload) -> bool {
+        (upload.alive)() || (key & 1 == 1 && self.frame - upload.used < SLOT_FRAMES)
+    }
+
+    fn retain(&mut self) {
+        let gone: Vec<usize> = (self.entries.iter())
+            .filter(|(key, upload)| !self.kept(**key, upload))
+            .map(|(key, _)| *key)
+            .collect();
+        gone.iter().for_each(|key| drop(self.entries.remove(key)));
+    }
+
     fn bytes(&self) -> usize {
         self.entries.values().map(|upload| upload.bytes).sum()
     }
@@ -184,7 +214,7 @@ impl Uploads {
     /// Drops what the application has let go, then the least recently
     /// drawn until `limit` bytes are held; this frame's stay.
     fn trim(&mut self, limit: usize) {
-        self.entries.retain(|_, upload| (upload.alive)());
+        self.retain();
         let mut held = self.bytes();
         if held <= limit {
             return;
@@ -241,6 +271,10 @@ struct Draw {
     corners: u32,
     /// A march's words, for the shading pass.
     march: Vec<u32>,
+    /// A textured surface's slots.
+    textures: Option<wgpu::BindGroup>,
+    /// Its layer is see-through.
+    glass: bool,
 }
 
 struct Pipelines {
@@ -248,11 +282,15 @@ struct Pipelines {
     draw_layout: wgpu::BindGroupLayout,
     shade_layout: wgpu::BindGroupLayout,
     counter_layout: wgpu::BindGroupLayout,
+    slots_layout: wgpu::BindGroupLayout,
     points: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     meshes: wgpu::RenderPipeline,
     glyphs: wgpu::RenderPipeline,
     slices: wgpu::RenderPipeline,
+    /// Points, lines, meshes, glyphs and slices of see-through layers, in
+    /// each of `GLASS_MODES`.
+    glass: [[wgpu::RenderPipeline; 3]; 5],
     shade: wgpu::RenderPipeline,
     count: wgpu::ComputePipeline,
 }
@@ -308,6 +346,16 @@ impl Pipelines {
                 entry(9, Stage::FRAGMENT, storage),
                 entry(3, Stage::FRAGMENT, storage),
                 entry(10, Stage::FRAGMENT, storage),
+                entry(
+                    11,
+                    Stage::FRAGMENT,
+                    target(wgpu::TextureSampleType::Float { filterable: false }),
+                ),
+                entry(
+                    12,
+                    Stage::FRAGMENT,
+                    target(wgpu::TextureSampleType::Float { filterable: false }),
+                ),
             ],
         );
         let counter_layout = layout(
@@ -318,6 +366,18 @@ impl Pipelines {
                 buffer(wgpu::BufferBindingType::Storage { read_only: false }),
             )],
         );
+        let mut slot_entries = vec![entry(0, Stage::VERTEX_FRAGMENT, uniform)];
+        for (first, sample_type) in [
+            (1, wgpu::TextureSampleType::Uint),
+            (
+                1 + MAX_SLOTS as u32,
+                wgpu::TextureSampleType::Float { filterable: false },
+            ),
+        ] {
+            let slots = first..first + MAX_SLOTS as u32;
+            slot_entries.extend(slots.map(|at| entry(at, Stage::FRAGMENT, target(sample_type))));
+        }
+        let slots_layout = layout("texture slots", &slot_entries);
         let geometry = [Some(COLOR.into()), Some(PICK.into())];
         let depth = wgpu::DepthStencilState {
             format: DEPTH,
@@ -334,10 +394,12 @@ impl Pipelines {
             })
         };
         let pipeline = |label,
-                        group: &wgpu::BindGroupLayout,
+                        groups: &[Option<&wgpu::BindGroupLayout>],
                         targets: &[Option<wgpu::ColorTargetState>],
-                        depth: Option<wgpu::DepthStencilState>| {
-            let layout = pipeline_layout(label, &[Some(&view_layout), Some(group)]);
+                        depth: Option<wgpu::DepthStencilState>,
+                        mode: f64| {
+            let groups = [&[Some(&view_layout)], groups].concat();
+            let layout = pipeline_layout(label, &groups);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -351,7 +413,10 @@ impl Pipelines {
                     module: &module,
                     entry_point: Some(&format!("{label}_fragment")),
                     targets,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("MODE", mode)],
+                        ..Default::default()
+                    },
                 }),
                 primitive: Default::default(),
                 depth_stencil: depth,
@@ -360,12 +425,69 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let points = pipeline("point", &draw_layout, &geometry, Some(depth.clone()));
-        let lines = pipeline("line", &draw_layout, &geometry, Some(depth.clone()));
-        let meshes = pipeline("mesh", &draw_layout, &geometry, Some(depth.clone()));
-        let glyphs = pipeline("glyph", &draw_layout, &geometry, Some(depth.clone()));
-        let slices = pipeline("slice", &draw_layout, &geometry, Some(depth));
-        let shade = pipeline("shade", &shade_layout, &[Some(OUT.into())], None);
+        let draw = [Some(&draw_layout)];
+        let textured = [Some(&draw_layout), None, Some(&slots_layout)];
+        let kinds: [(&str, &[Option<&wgpu::BindGroupLayout>]); 5] = [
+            ("point", &draw),
+            ("line", &draw),
+            ("mesh", &textured),
+            ("glyph", &draw),
+            ("slice", &draw),
+        ];
+        let [points, lines, meshes, glyphs, slices] = kinds
+            .map(|(label, groups)| pipeline(label, groups, &geometry, Some(depth.clone()), 0.));
+        // Weighted colours add up and what shows through multiplies, both
+        // behind the opaque depth without writing it; picks then take the
+        // nearest see-through fragment.
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let through = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let blended = |format, part: wgpu::BlendComponent| wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState {
+                color: part,
+                alpha: part,
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let masked = |format| wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::empty(),
+        };
+        let behind = wgpu::DepthStencilState {
+            depth_write_enabled: Some(false),
+            ..depth.clone()
+        };
+        let modes = [
+            [Some(blended(ACCUM, add)), Some(masked(PICK))],
+            [Some(blended(REVEAL, through)), Some(masked(PICK))],
+            [Some(masked(COLOR)), Some(PICK.into())],
+        ];
+        let glass = kinds.map(|(label, groups)| {
+            std::array::from_fn(|at| {
+                let depth = if at < 2 {
+                    behind.clone()
+                } else {
+                    depth.clone()
+                };
+                pipeline(label, groups, &modes[at], Some(depth), GLASS_MODES[at])
+            })
+        });
+        let shade = pipeline(
+            "shade",
+            &[Some(&shade_layout)],
+            &[Some(OUT.into())],
+            None,
+            0.,
+        );
         let count_layout = pipeline_layout(
             "count",
             &[
@@ -387,11 +509,13 @@ impl Pipelines {
             draw_layout,
             shade_layout,
             counter_layout,
+            slots_layout,
             points,
             lines,
             meshes,
             glyphs,
             slices,
+            glass,
             shade,
             count,
         }
@@ -402,6 +526,10 @@ impl Pipelines {
 struct Kit {
     pipelines: Pipelines,
     empty: wgpu::Buffer,
+    /// Views bound to unused texture slots, of each kind.
+    blank: (wgpu::TextureView, wgpu::TextureView),
+    /// The slots of a surface without textures.
+    no_textures: wgpu::BindGroup,
     uploads: Mutex<Uploads>,
     picks: Mutex<Vec<wgpu::Texture>>,
     /// The bytes a storage binding may span.
@@ -439,9 +567,35 @@ impl Kit {
             mapped_at_creation: false,
         });
         let align = limits.min_uniform_buffer_offset_alignment as usize;
+        let blank = [TEXELS, VALUES].map(|format| {
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING;
+            texture(device, "blank", (1, 1), format, usage).create_view(&Default::default())
+        });
+        let none = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("no texture slots"),
+            size: (SLOTS_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: none.as_entire_binding(),
+        }];
+        entries.extend((0..2 * MAX_SLOTS).map(|at| wgpu::BindGroupEntry {
+            binding: 1 + at as u32,
+            resource: wgpu::BindingResource::TextureView(&blank[at / MAX_SLOTS]),
+        }));
+        let no_textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("no texture slots"),
+            layout: &pipelines.slots_layout,
+            entries: &entries,
+        });
+        let [texels, values] = blank;
         Ok(Self {
             pipelines,
             empty,
+            blank: (texels, values),
+            no_textures,
             uploads: Mutex::default(),
             picks: Mutex::default(),
             binding: limits
@@ -486,20 +640,30 @@ struct Uploader<'a> {
     budget: usize,
     spent: usize,
     ms: f32,
+    /// A dynamic item's layer and chunk, and how many uploads it has
+    /// asked for, which key the slots its data is rewritten into.
+    slot: Option<(u64, usize, usize)>,
 }
 
 impl<'a> Uploader<'a> {
     fn new(gpu: &'a GpuContext, kit: &'a Kit, budget: usize) -> Self {
         let mut cache = lock(&kit.uploads);
         cache.frame += 1;
-        cache.entries.retain(|_, upload| (upload.alive)());
+        cache.retain();
         Self {
             gpu,
             cache,
             budget,
             spent: 0,
             ms: 0.,
+            slot: None,
         }
+    }
+
+    /// Keys the uploads of `item` that follow by its slot when it is
+    /// dynamic.
+    fn begin(&mut self, item: &DrawItem) {
+        self.slot = item.dynamic.then_some((item.id.0, item.chunk, 0));
     }
 
     /// Puts `data` on the GPU unless it is there, `items` per buffer of
@@ -512,14 +676,49 @@ impl<'a> Uploader<'a> {
         items: usize,
         bytes: impl FnOnce() -> Cow<'d, [u8]>,
     ) -> Result<Vec<wgpu::Buffer>, Skip> {
-        let key = Arc::as_ptr(data).cast::<u8>() as usize;
+        let source = Arc::as_ptr(data).cast::<u8>() as usize;
+        // Slot keys are odd, as data behind an `Arc` is aligned.
+        let key = match &mut self.slot {
+            Some((layer, chunk, calls)) => {
+                *calls += 1;
+                let mut hasher = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(&(*layer, *chunk, *calls), &mut hasher);
+                std::hash::Hasher::finish(&hasher) as usize | 1
+            }
+            None => source,
+        };
         let frame = self.cache.frame;
-        let cached = self.cache.entries.get_mut(&key);
-        if let Some(upload) = cached.filter(|upload| (upload.alive)()) {
-            upload.used = frame;
-            return Ok(upload.buffers.clone());
-        }
         let size = data.len() * width;
+        let parts = size.div_ceil((items.max(1) * width).max(1));
+        let cached = self.cache.entries.get_mut(&key);
+        if let Some(upload) = cached {
+            if upload.source == source && (upload.alive)() {
+                upload.used = frame;
+                return Ok(upload.buffers.clone());
+            }
+            // A dynamic layer's new data of the same size is written over
+            // its old buffers, so replacing it allocates nothing.
+            if key != source && upload.bytes == size && upload.buffers.len() == parts {
+                if self.spent > 0 && self.spent.saturating_add(size) > self.budget {
+                    return Err(Skip::Wait);
+                }
+                let started = Instant::now();
+                let bytes = bytes();
+                for (buffer, part) in upload
+                    .buffers
+                    .iter()
+                    .zip(bytes.chunks(items.max(1) * width))
+                {
+                    self.gpu.queue.write_buffer(buffer, 0, part);
+                }
+                let owner = Arc::downgrade(data);
+                upload.alive = Box::new(move || owner.strong_count() > 0);
+                (upload.source, upload.used) = (source, frame);
+                self.spent += size;
+                self.ms += elapsed_ms(started);
+                return Ok(upload.buffers.clone());
+            }
+        }
         if self.spent > 0 && self.spent.saturating_add(size) > self.budget {
             return Err(Skip::Wait);
         }
@@ -549,7 +748,9 @@ impl<'a> Uploader<'a> {
             key,
             Upload {
                 alive: Box::new(move || owner.strong_count() > 0),
+                source,
                 buffers: buffers.clone(),
+                texture: None,
                 bytes: size,
                 used: frame,
             },
@@ -557,6 +758,87 @@ impl<'a> Uploader<'a> {
         self.spent += size;
         self.ms += elapsed_ms(started);
         Ok(buffers)
+    }
+
+    /// Puts a texture and its smaller levels on the GPU unless they are
+    /// there, as bytes for colour and floats for one channel, read texel
+    /// by texel so that filtering matches the CPU's.
+    fn texture(&mut self, kit: &Kit, texture: &Arc<Texture>) -> Result<wgpu::Texture, Skip> {
+        let key = Arc::as_ptr(texture).cast::<u8>() as usize;
+        let frame = self.cache.frame;
+        let cached = self.cache.entries.get_mut(&key);
+        if let Some(upload) = cached.filter(|upload| (upload.alive)()) {
+            upload.used = frame;
+            return upload.texture.clone().ok_or(Skip::TooLarge);
+        }
+        if texture.width().max(texture.height()) > kit.max_side {
+            return Err(Skip::TooLarge);
+        }
+        let size = texture.bytes();
+        if self.spent > 0 && self.spent.saturating_add(size) > self.budget {
+            return Err(Skip::Wait);
+        }
+        let started = Instant::now();
+        let pyramid = texture.pyramid();
+        let format = match pyramid.levels {
+            Levels::Rgba(_) => TEXELS,
+            Levels::Float(_) => VALUES,
+        };
+        let gpu = self.gpu;
+        let made = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface texture"),
+            size: wgpu::Extent3d {
+                width: texture.width(),
+                height: texture.height(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: pyramid.sizes.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (level, &[width, height]) in pyramid.sizes.iter().enumerate() {
+            let bytes: &[u8] = match &pyramid.levels {
+                Levels::Rgba(levels) => bytemuck::cast_slice(&levels[level]),
+                Levels::Float(levels) => bytemuck::cast_slice(&levels[level]),
+            };
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &made,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let owner = Arc::downgrade(texture);
+        self.cache.entries.insert(
+            key,
+            Upload {
+                alive: Box::new(move || owner.strong_count() > 0),
+                source: key,
+                buffers: Vec::new(),
+                texture: Some(made.clone()),
+                bytes: size,
+                used: frame,
+            },
+        );
+        self.spent += size;
+        self.ms += elapsed_ms(started);
+        Ok(made)
     }
 
     /// Trims the cache to `limit` bytes and returns the time spent
@@ -569,6 +851,81 @@ impl<'a> Uploader<'a> {
 
 fn floats<T: bytemuck::Pod>(data: &[T]) -> Cow<'_, [u8]> {
     Cow::Borrowed(bytemuck::cast_slice(data))
+}
+
+/// Words of one texture slot: its UV rows, then flags, size and opacity,
+/// then the ramp's low end and scale, then its table.
+const SLOT_WORDS: usize = 12 + 4 + 4 + 256;
+const SLOTS_WORDS: usize = 4 + SLOT_WORDS * MAX_SLOTS;
+
+/// The bind group of a surface's textures, or none when it has none.
+fn slot_group(
+    up: &mut Uploader,
+    kit: &Kit,
+    slots: &[TextureDraw],
+) -> Result<Option<wgpu::BindGroup>, Skip> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let mut words = vec![0_u32; SLOTS_WORDS];
+    words[0] = slots.len() as u32;
+    let mut views = Vec::new();
+    for (slot, at) in slots.iter().zip((4..).step_by(SLOT_WORDS)) {
+        let made = up.texture(kit, &slot.texture)?;
+        let pyramid = slot.texture.pyramid();
+        let float = matches!(pyramid.levels, Levels::Float(_));
+        let rows = slot.u.iter().chain(&slot.v).map(|c| c.to_bits());
+        words.splice(at..at + 12, rows);
+        let [width, height] = pyramid.sizes[0];
+        words[at + 12..at + 16].copy_from_slice(&[
+            u32::from(slot.wrap) | u32::from(float) << 1 | (pyramid.sizes.len() as u32) << 2,
+            width,
+            height,
+            slot.opacity.to_bits(),
+        ]);
+        words[at + 16] = slot.low.to_bits();
+        words[at + 17] = slot.scale.to_bits();
+        let ramp = slot.table.iter().map(|&rgb| pack(rgb));
+        let table = &mut words[at + 20..at + SLOT_WORDS];
+        table
+            .iter_mut()
+            .zip(ramp)
+            .for_each(|(word, color)| *word = color);
+        views.push((made.create_view(&Default::default()), float));
+    }
+    let device = &up.gpu.device;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture slots"),
+        size: (SLOTS_WORDS * 4) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    up.gpu
+        .queue
+        .write_buffer(&buffer, 0, bytemuck::cast_slice(&words));
+    let kit_views = &kit.blank;
+    let view = |at: usize, float: bool| match views.get(at) {
+        Some((view, is_float)) if *is_float == float => view,
+        _ if float => &kit_views.1,
+        _ => &kit_views.0,
+    };
+    let mut entries = vec![wgpu::BindGroupEntry {
+        binding: 0,
+        resource: buffer.as_entire_binding(),
+    }];
+    for at in 0..MAX_SLOTS {
+        for float in [false, true] {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1 + at as u32 + if float { MAX_SLOTS as u32 } else { 0 },
+                resource: wgpu::BindingResource::TextureView(view(at, float)),
+            });
+        }
+    }
+    Ok(Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("texture slots"),
+        layout: &kit.pipelines.slots_layout,
+        entries: &entries,
+    })))
 }
 
 /// What a draw is cut and styled with, beyond its paint.
@@ -715,8 +1072,12 @@ fn draws(
         {
             quality.push(item.name.to_string(), Degraded::Reduced, Cause::GpuLimit);
         }
+        uploader.begin(item);
         match item_draws(uploader, kit, list, item, span.base, view) {
-            Ok(more) => draws.extend(more),
+            Ok(more) => draws.extend(more.into_iter().map(|draw| Draw {
+                glass: item.pass == crate::plan::Pass::Transparent,
+                ..draw
+            })),
             Err(Skip::Wait) => waiting += 1,
             Err(Skip::TooLarge) => {
                 quality.push(
@@ -844,9 +1205,12 @@ fn item_draws(
                     first(&field, 0),
                     None,
                     None,
+                    None,
                 ],
                 count: item.count as u32,
                 pass: Pass::Points,
+                textures: None,
+                glass: false,
                 corners: 0,
                 march: Vec::new(),
             }]
@@ -877,9 +1241,12 @@ fn item_draws(
                     None,
                     marks.get(part).cloned(),
                     None,
+                    None,
                 ],
                 count: item.count as u32,
                 pass: Pass::Lines,
+                textures: None,
+                glass: false,
                 corners: 0,
                 march: Vec::new(),
             }]
@@ -902,6 +1269,11 @@ fn item_draws(
             let field = field
                 .map(|a| up.get(&a.values, 4, whole, || floats(&a.values)))
                 .transpose()?;
+            let textures = slot_group(up, kit, &item.style.textures)?;
+            let uvs = mesh.shared_uvs().filter(|_| textures.is_some());
+            let uvs = uvs
+                .map(|uv| up.get(uv, 8, whole, || floats(uv)))
+                .transpose()?;
             let triangles = mesh.shared_triangles();
             // Parts hold whole chunks, so a chunk is one draw.
             let per_part = (kit.binding / 12 / CHUNK_TRIANGLES).max(1) * CHUNK_TRIANGLES;
@@ -922,9 +1294,12 @@ fn item_draws(
                     first(&field, 0),
                     indices.get(part).cloned(),
                     normals.first().cloned(),
+                    uvs.and_then(|uvs| uvs.first().cloned()),
                 ],
                 count: item.count as u32,
                 pass: Pass::Meshes,
+                textures,
+                glass: false,
                 corners: 0,
                 march: Vec::new(),
             }]
@@ -962,9 +1337,12 @@ fn item_draws(
                     first(&field, 0),
                     vectors.first().cloned(),
                     corners.first().cloned(),
+                    None,
                 ],
                 count: item.count as u32,
                 pass: Pass::Glyphs,
+                textures: None,
+                glass: false,
                 corners: shape.len() as u32,
                 march: Vec::new(),
             }]
@@ -987,9 +1365,12 @@ fn item_draws(
                             values.first().cloned(),
                             None,
                             None,
+                            None,
                         ],
                         count: polygon.len() as u32,
                         pass: Pass::Slices,
+                        textures: None,
+                        glass: false,
                         corners: 0,
                         march: Vec::new(),
                     }]
@@ -1009,9 +1390,11 @@ fn item_draws(
                     let march = March::new(volume, &draw, table, *range);
                     vec![Draw {
                         words: words(0, 0., flat, 2),
-                        reads: [None, None, values.first().cloned(), None, None],
+                        reads: [None, None, values.first().cloned(), None, None, None],
                         count: 0,
                         pass: Pass::March,
+                        textures: None,
+                        glass: false,
                         corners: 0,
                         march: march_words(&march, item, &projector, &cuts),
                     }]
@@ -1218,6 +1601,8 @@ impl Drop for GpuPicks {
 struct Targets {
     size: (u32, u32),
     color: wgpu::TextureView,
+    accum: wgpu::TextureView,
+    reveal: wgpu::TextureView,
     depth: wgpu::TextureView,
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
@@ -1238,6 +1623,9 @@ fn targets<'a>(
             COLOR,
             attach | wgpu::TextureUsages::TEXTURE_BINDING,
         );
+        let sampled = attach | wgpu::TextureUsages::TEXTURE_BINDING;
+        let accum = texture(device, "see-through colour", size, ACCUM, sampled);
+        let reveal = texture(device, "see-through reveal", size, REVEAL, sampled);
         let depth = texture(device, "depth", size, DEPTH, attach);
         let out = texture(
             device,
@@ -1249,6 +1637,8 @@ fn targets<'a>(
         *slot = Some(Targets {
             size,
             color: view(&color),
+            accum: view(&accum),
+            reveal: view(&reveal),
             depth: view(&depth),
             out_view: view(&out),
             out,
@@ -1370,6 +1760,10 @@ impl Frames {
         );
         gpu.queue
             .write_buffer(&uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
+        let slot_groups: Vec<&wgpu::BindGroup> = draws
+            .iter()
+            .map(|draw| draw.textures.as_ref().unwrap_or(&kit.no_textures))
+            .collect();
         let groups: Vec<(wgpu::BindGroup, u32, Pass, u32)> = draws
             .iter()
             .enumerate()
@@ -1467,6 +1861,14 @@ impl Frames {
                     binding: 10,
                     resource: march.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&targets.accum),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&targets.reveal),
+                },
             ],
         });
         let attach = |view, clear| {
@@ -1502,6 +1904,70 @@ impl Frames {
                 pass.dispatch_workgroups(across, needed.div_ceil(across), 1);
             }
         }
+        let glassy = draws.iter().any(|draw| draw.glass);
+        // Draws each kind of the opaque or see-through draws with its pipeline.
+        let record =
+            |pass: &mut wgpu::RenderPass, pipelines: [&wgpu::RenderPipeline; 5], glass: bool| {
+                pass.set_viewport(0., 0., width, height, 0., 1.);
+                pass.set_bind_group(0, &self.view_group, &[]);
+                for (pipeline, kind, corners) in [
+                    (pipelines[0], Pass::Points, 6),
+                    (pipelines[2], Pass::Meshes, 3),
+                    (pipelines[3], Pass::Glyphs, 0),
+                    (pipelines[4], Pass::Slices, 1),
+                    (pipelines[1], Pass::Lines, 6),
+                ] {
+                    let chosen = groups.iter().zip(&slot_groups).zip(&draws);
+                    let mut chosen = chosen
+                        .filter(|(((_, _, of, _), _), draw)| *of == kind && draw.glass == glass)
+                        .peekable();
+                    if chosen.peek().is_none() {
+                        continue;
+                    }
+                    pass.set_pipeline(pipeline);
+                    for (((group, count, _, shape), slots), _) in chosen {
+                        pass.set_bind_group(1, group, &[]);
+                        if kind == Pass::Meshes {
+                            pass.set_bind_group(3, *slots, &[]);
+                        }
+                        match kind {
+                            Pass::Meshes => pass.draw(0..count * corners, 0..1),
+                            Pass::Glyphs => pass.draw(0..*shape, 0..*count),
+                            Pass::Slices => pass.draw(0..*count, 0..1),
+                            _ => pass.draw(0..corners, 0..*count),
+                        }
+                    }
+                }
+            };
+        let keep = |view, load| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })
+        };
+        let depth_ops = |load| {
+            Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            })
+        };
+        let opaque = [
+            &pipes.points,
+            &pipes.lines,
+            &pipes.meshes,
+            &pipes.glyphs,
+            &pipes.slices,
+        ];
+        let glass = |mode: usize| pipes.glass.each_ref().map(|modes| &modes[mode]);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("geometry"),
@@ -1509,35 +1975,30 @@ impl Frames {
                     attach(&targets.color, wgpu::Color::TRANSPARENT),
                     attach(&pick_view, nothing),
                 ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
+                depth_stencil_attachment: depth_ops(wgpu::LoadOp::Clear(0.)),
                 ..Default::default()
             });
-            pass.set_viewport(0., 0., width, height, 0., 1.);
-            pass.set_bind_group(0, &self.view_group, &[]);
-            for (pipeline, kind, corners) in [
-                (&pipes.points, Pass::Points, 6),
-                (&pipes.meshes, Pass::Meshes, 3),
-                (&pipes.glyphs, Pass::Glyphs, 0),
-                (&pipes.slices, Pass::Slices, 1),
-                (&pipes.lines, Pass::Lines, 6),
-            ] {
-                pass.set_pipeline(pipeline);
-                for (group, count, _, shape) in groups.iter().filter(|(_, _, of, _)| *of == kind) {
-                    pass.set_bind_group(1, group, &[]);
-                    match kind {
-                        Pass::Meshes => pass.draw(0..count * corners, 0..1),
-                        Pass::Glyphs => pass.draw(0..*shape, 0..*count),
-                        Pass::Slices => pass.draw(0..*count, 0..1),
-                        _ => pass.draw(0..corners, 0..*count),
-                    }
-                }
+            record(&mut pass, opaque, false);
+        }
+        // The weighted colours are always cleared, as the shading reads them.
+        for (mode, target, clear) in [
+            (0, &targets.accum, wgpu::Color::TRANSPARENT),
+            (1, &targets.reveal, wgpu::Color::WHITE),
+        ] {
+            if mode > 0 && !glassy {
+                break;
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("see-through"),
+                color_attachments: &[
+                    keep(target, wgpu::LoadOp::Clear(clear)),
+                    keep(&pick_view, wgpu::LoadOp::Load),
+                ],
+                depth_stencil_attachment: depth_ops(wgpu::LoadOp::Load),
+                ..Default::default()
+            });
+            if glassy {
+                record(&mut pass, glass(mode), true);
             }
         }
         {
@@ -1551,6 +2012,18 @@ impl Frames {
             pass.set_bind_group(0, &self.view_group, &[]);
             pass.set_bind_group(1, &shade_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if glassy {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("see-through picks"),
+                color_attachments: &[
+                    keep(&targets.color, wgpu::LoadOp::Load),
+                    keep(&pick_view, wgpu::LoadOp::Load),
+                ],
+                depth_stencil_attachment: depth_ops(wgpu::LoadOp::Load),
+                ..Default::default()
+            });
+            record(&mut pass, glass(2), true);
         }
         encoder.copy_texture_to_buffer(
             targets.out.as_image_copy(),
@@ -1788,6 +2261,19 @@ pub(crate) fn cached(key: usize) -> bool {
         .is_some_and(|kit| lock(&kit.uploads).entries.contains_key(&key))
 }
 
+/// The buffers of dynamic layers' slots in the shared upload cache.
+#[cfg(test)]
+fn slot_buffers() -> Vec<wgpu::Buffer> {
+    let Some(kit) = GpuContext::current().and_then(|gpu| Kit::on(&gpu).ok()) else {
+        return Vec::new();
+    };
+    let uploads = lock(&kit.uploads);
+    let slots = uploads.entries.iter().filter(|(key, _)| *key & 1 == 1);
+    slots
+        .flat_map(|(_, upload)| upload.buffers.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1846,6 +2332,12 @@ mod tests {
         let slab = Mesh::from_world(
             &[(-6., -6.), (6., -6.), (6., -5.), (-6., -5.)]
                 .map(|(x, y)| far + DVec3::new(x, y, 2.)),
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        // Crosses the slab above it, so two see-through layers blend.
+        let veil = Mesh::from_world(
+            &[(-4., -7.), (-3., -7.), (-3., 3.), (-4., 3.)]
+                .map(|(x, y)| far + DVec3::new(x, y, 2.5)),
             vec![[0, 1, 2], [0, 2, 3]],
         );
         let height = ColorBy::Height {
@@ -1927,6 +2419,14 @@ mod tests {
                     MeshStyle::new(ColorBy::Uniform([180, 120, 60]), Shading::Flat),
                 )
                 .opacity(0.6),
+            )
+            .with(
+                Layer::mesh(
+                    "veil",
+                    veil,
+                    MeshStyle::new(ColorBy::Uniform([40, 110, 200]), Shading::Flat),
+                )
+                .opacity(0.4),
             )
             .with(
                 Layer::lines(
@@ -2060,6 +2560,11 @@ mod tests {
     fn renderers() -> Option<(WgpuRenderer, SoftwareRenderer)> {
         match WgpuRenderer::new() {
             Ok(gpu) => Some((gpu, SoftwareRenderer::with_threads(2))),
+            // A GPU that is there but cannot build the viewport is a failure,
+            // not a reason to skip.
+            Err(reason @ (CpuReason::DeviceFailed | CpuReason::OutOfMemory)) => {
+                panic!("{}", reason.describe())
+            }
             Err(reason) => {
                 println!("GPU skipped: {}", reason.describe());
                 None
@@ -2082,6 +2587,7 @@ mod tests {
                 let on_sheet = DVec3::new(-3.5, 4., (-7_f64).sin() * 0.3 - 0.8);
                 let probes: Vec<Vec2> = [
                     DVec3::new(-3.5, -6., 2.5),
+                    DVec3::new(-3.5, -5.5, 2.),
                     DVec3::new(3., -3., 0.),
                     on_sheet,
                 ]
@@ -2268,6 +2774,129 @@ mod tests {
                             .collect();
                     agree(&mut gpu, &mut cpu, list, &probes, &case);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn dynamic_layers_rewrite_their_buffers_in_place() {
+        let Some((mut gpu, _)) = renderers() else {
+            return;
+        };
+        let settings = RenderSettings::new([255; 3], None);
+        let mut kept = Vec::new();
+        // Points a side each frame, and whether the slots' buffers are the
+        // last frame's.
+        for (frame, (points, same)) in [(70, false), (70, true), (70, true), (80, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let cloud = crate::plan::tests::lattice(points, DVec3::splat(frame as f64));
+            let layer = Layer::points("live", cloud, PointStyle::default()).dynamic(true);
+            let scene = Scene::new().with(layer);
+            let camera = cameras(&scene).remove(0).1;
+            let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+            let request = RenderRequest::new(list, settings);
+            gpu.render(&request, &Cancel::default()).expect("gpu frame");
+            let buffers = slot_buffers();
+            assert!(!buffers.is_empty(), "frame {frame}");
+            assert_eq!(buffers == kept, same, "frame {frame}");
+            kept = buffers;
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn textures_terrain_and_levels_draw_alike_on_both_renderers() {
+        use crate::scene::Shading;
+        use crate::terrain::{HeightGrid, HeightStyle};
+        use crate::texture::{Drape, Texture, TextureSlot};
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        let side = 300;
+        let heights: Vec<f32> = (0..side * side)
+            .map(|at| ((at % side) as f32 * 0.05).sin() * ((at / side) as f32 * 0.04).cos() * 2.)
+            .collect();
+        let checker: Vec<[u8; 4]> = (0..64 * 64)
+            .map(|i| match (i % 64 / 8 + i / 64 / 8) % 2 {
+                0 => [230, 80, 40, 255],
+                _ => [40, 90, 200, 160],
+            })
+            .collect();
+        let tiles = TextureSlot::new(Texture::rgba(64, 64, checker))
+            .place(glam::Vec2::splat(3.), glam::Vec2::ZERO);
+        let field: Vec<f32> = (0..32 * 32).map(|i| ((i % 32) * (i / 32)) as f32).collect();
+        let values = TextureSlot::new(Texture::float(32, 32, field))
+            .ramp(Ramp::Viridis, None)
+            .opacity(0.7);
+        let height = ColorBy::Height {
+            ramp: Ramp::Terrain,
+            range: None,
+        };
+        // Colour, a drape of values over the terrain, exaggeration, and a
+        // block drawn at its coarser level.
+        let rows = [
+            (ColorBy::Texture([tiles.clone()].into()), false, 1., false),
+            (height.clone(), true, 2., true),
+            (
+                ColorBy::Texture([tiles, values.clone()].into()),
+                true,
+                1.,
+                true,
+            ),
+        ];
+        for far in [DVec3::ZERO, DVec3::new(500_000., 6_400_000., 100.)] {
+            let grid = HeightGrid::new(far, DVec2::splat(0.05), [side, side], heights.clone());
+            for (color, draped, lift, coarse) in rows.clone() {
+                let style = HeightStyle::new(color.clone()).exaggeration(lift);
+                let block = crate::scene::tests::block().with_origin(far + DVec3::new(6., 6., 3.));
+                let block = if coarse {
+                    let fine = Mesh::grid(far, DVec2::splat(1.), [3, 3], &[0.; 9]);
+                    block.clone().with_lods([(fine, 1e-6)])
+                } else {
+                    block
+                };
+                let mut scene = Scene::new()
+                    .with(Layer::height_grid("terrain", grid.clone(), style))
+                    .with(Layer::mesh(
+                        "block",
+                        block,
+                        MeshStyle::new(color, Shading::Flat),
+                    ));
+                if draped {
+                    let ids = [LayerId(0), LayerId(1)];
+                    let span = DVec2::splat(15.);
+                    scene.set_drapes([Drape::over(
+                        values.clone(),
+                        far.truncate(),
+                        far.truncate() + span,
+                        ids,
+                    )]);
+                }
+                let mut coarsest = 0;
+                for (view, camera) in cameras(&scene) {
+                    let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+                    let levels = list.items.iter().filter_map(|i| i.node).map(|n| n.0 >> 32);
+                    coarsest = coarsest.max(levels.max().unwrap_or(0));
+                    let block = list.items.iter().filter(|item| item.layer == 1);
+                    assert!(
+                        block.clone().all(|item| (item.lod > 0) == coarse),
+                        "the block's level"
+                    );
+                    let case = format!("{draped} {lift} {coarse} {view} far {far}");
+                    // Exaggerated about world zero, not the grid's origin.
+                    let ground = (far.z + f64::from(heights[150 + 150 * side])) * lift;
+                    let size = DVec2::splat(f64::from(SIZE));
+                    let probes: Vec<Vec2> = camera
+                        .project(DVec3::new(far.x + 7.5, far.y + 7.5, ground), size)
+                        .map(|at| Vec2::new(at.x as f32, at.y as f32))
+                        .into_iter()
+                        .collect();
+                    agree(&mut gpu, &mut cpu, list, &probes, &case);
+                }
+                assert!(coarsest > 0, "terrain tiles coarsen");
             }
         }
     }

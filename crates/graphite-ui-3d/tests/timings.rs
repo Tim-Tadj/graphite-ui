@@ -1,25 +1,32 @@
-//! Prints planning, frame and readback times for large clouds, meshes and glyph sets on each
-//! backend, and the time to cap a large solid; the GPU is skipped without a
+//! Prints planning, frame and readback times for large clouds, meshes, glyph sets, a streamed
+//! tree, terrain and a cloud replaced each frame on each backend, and the time to cap a large
+//! solid; the GPU is skipped without a
 //! hardware adapter. Run it optimised:
 //! `cargo test --release -p graphite-ui-3d --test timings -- --ignored --nocapture`
 use graphite_ui_3d::glam::{DAffine3, DVec2, DVec3, Vec3};
 use graphite_ui_3d::{
-    Camera, Cancel, CapStyle, ColorBy, Edges, EyeDome, FrameStats, GlyphSet, GlyphStyle, Instance,
-    Layer, Mesh, MeshStyle, Orbit, PlanView, Planner, PointCloud, PointStyle, Ramp, RenderRequest,
-    RenderSettings, Renderer, Scene, Section, Shading, Slice, SoftwareRenderer, Solid,
+    Camera, Cancel, CapStyle, ColorBy, Edges, EyeDome, FrameStats, Geometry, GlyphSet, GlyphStyle,
+    HeightGrid, HeightStyle, Instance, Layer, Mesh, MeshStyle, NodeId, NodeKey, NodeLookup, Orbit,
+    PlanView, Planner, PointCloud, PointStyle, Ramp, RenderRequest, RenderSettings, Renderer,
+    Scene, Section, Shading, Slice, SoftwareRenderer, Solid, SourceNode, SourceStyle,
     TransferFunction, Volume, VolumeData, VolumeStyle, WgpuRenderer, turntable,
 };
 use graphite_ui_view::{BudgetPolicy, PacedBudget, Pacer, PlanMode};
+use octree::Octree;
+use std::collections::HashMap;
 use std::f64::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[path = "../examples/sources/octree.rs"]
+mod octree;
 
 const SIZE: (u32, u32) = (1280, 800);
 const BUDGET_MS: f64 = 25.;
 const FRAMES: usize = 30;
 
 /// Rolling terrain sampled on a square lattice, as an aerial scan would be.
-fn terrain(points: usize) -> PointCloud {
+fn terrain_cloud(points: usize) -> PointCloud {
     let side = (points as f32).sqrt().ceil() as usize;
     let step = 200. / side as f32;
     let positions: Vec<Vec3> = (0..points)
@@ -79,6 +86,114 @@ fn cap_times() {
     );
 }
 
+/// The CPU renderer, and the GPU's when there is a hardware adapter.
+fn renderers() -> Vec<(&'static str, Box<dyn Renderer>)> {
+    let gpu = WgpuRenderer::new()
+        .inspect_err(|reason| println!("GPU skipped: {}", reason.describe()))
+        .ok();
+    [
+        Some((
+            "cpu",
+            Box::new(SoftwareRenderer::default()) as Box<dyn Renderer>,
+        )),
+        gpu.map(|gpu| ("gpu", Box::new(gpu) as Box<dyn Renderer>)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// An octree's nodes made as the planner asks for them, as a cache that
+/// had loaded them would hold them.
+struct Grown(Octree, Mutex<HashMap<NodeId, Geometry>>);
+
+impl NodeLookup for Grown {
+    fn node(&self, key: &NodeKey) -> Option<Geometry> {
+        let mut made = self.1.lock().unwrap();
+        Some(
+            made.entry(key.node)
+                .or_insert_with(|| self.0.points(key.node))
+                .clone(),
+        )
+    }
+    fn children(&self, key: &NodeKey) -> Option<Arc<[SourceNode]>> {
+        Some(self.0.children_of(key.node).into())
+    }
+}
+
+#[test]
+#[ignore = "a measurement, not a check"]
+fn streamed_terrain_and_dynamic_times() {
+    let tree = Octree {
+        origin: DVec3::ZERO,
+        side: 200.,
+        depth: 7,
+    };
+    let grown = Grown(tree, Mutex::default());
+    let streamed = Scene::new().with(Layer::source(
+        "tree",
+        Arc::new(tree),
+        SourceStyle::default(),
+    ));
+    let side = 8192;
+    let started = Instant::now();
+    let heights: Vec<f32> = (0..side * side)
+        .map(|at| {
+            let (x, y) = ((at % side) as f32 * 0.025, (at / side) as f32 * 0.025);
+            6. * (x * 0.05).sin() * (y * 0.04).cos() + 1.5 * (x * 0.31 + y * 0.17).sin()
+        })
+        .collect();
+    let grid = HeightGrid::new(DVec3::ZERO, DVec2::splat(0.025), [side, side], heights);
+    println!(
+        "{side}² height grid tiled in {:.0} ms",
+        started.elapsed().as_secs_f32() * 1e3
+    );
+    let terrain = Scene::new().with(Layer::height_grid("terrain", grid, HeightStyle::default()));
+    let clouds = [0., 1.].map(|lift| {
+        let mut cloud = terrain_cloud(100_000);
+        cloud = cloud.with_origin(DVec3::Z * lift);
+        Arc::new(cloud)
+    });
+    for (name, mut renderer) in renderers() {
+        let nodes = format!("{} nodes streamed", tree.len());
+        // Four million points a frame at most, about 8 000 nodes.
+        let cap = 4e6 * Planner::default().costs.point;
+        measure_within(name, &mut *renderer, &nodes, &streamed, &grown, cap);
+        measure(
+            name,
+            &mut *renderer,
+            &format!("{side}² terrain"),
+            &terrain,
+            &(),
+        );
+        // A cloud replaced each frame by another of the same size.
+        let times = (0..FRAMES * 2).map(|frame| {
+            let cloud = clouds[frame % 2].clone();
+            let layer = Layer::points("live", cloud, PointStyle::default()).dynamic(true);
+            let scene = Scene::new().with(layer);
+            let mut camera = Camera::default();
+            let size = DVec2::new(SIZE.0.into(), SIZE.1.into());
+            camera.fit(scene.bounds().center(), scene.bounds().radius(), size);
+            let view = PlanView::new(camera, SIZE.0, SIZE.1, 1.);
+            let budgets =
+                PacedBudget::default().budgets(&Pacer::default(), PlanMode::Rested, BUDGET_MS);
+            let caps = renderer.capabilities();
+            let list =
+                Planner::default().plan(&scene, view, &budgets, &caps, PlanMode::Rested, &());
+            let settings = RenderSettings::new([247, 248, 250], None);
+            let request = RenderRequest::new(Arc::new(list), settings);
+            let frame = renderer.render(&request, &Cancel::default()).unwrap();
+            let total = frame.stats.total_ms;
+            renderer.recycle(frame.picks);
+            total
+        });
+        println!(
+            "{name} 100000 points replaced each frame: {}",
+            summary(times.skip(2))
+        );
+    }
+}
+
 /// The fastest time is the one other work on the machine disturbed least.
 fn summary(times: impl Iterator<Item = f32>) -> String {
     let mut times: Vec<f32> = times.collect();
@@ -89,33 +204,21 @@ fn summary(times: impl Iterator<Item = f32>) -> String {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn frame_times() {
-    let gpu = WgpuRenderer::new()
-        .inspect_err(|reason| println!("GPU skipped: {}", reason.describe()))
-        .ok();
-    let renderers: Vec<(&str, Box<dyn Renderer>)> = [
-        Some((
-            "cpu",
-            Box::new(SoftwareRenderer::default()) as Box<dyn Renderer>,
-        )),
-        gpu.map(|gpu| ("gpu", Box::new(gpu) as Box<dyn Renderer>)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
     let ball = Arc::new(ball());
-    for (name, mut renderer) in renderers {
+    for (name, mut renderer) in renderers() {
         for points in [1_000_000, 10_000_000] {
             let color = ColorBy::Height {
                 ramp: Ramp::Viridis,
                 range: None,
             };
             let style = PointStyle { color, size: 2. };
-            let scene = Scene::new().with(Layer::points("scan", terrain(points), style));
+            let scene = Scene::new().with(Layer::points("scan", terrain_cloud(points), style));
             measure(
                 name,
                 &mut *renderer,
                 &format!("{points:>10} points"),
                 &scene,
+                &(),
             );
         }
         // A million triangles in sixteen chunks, edged, then as nine instances.
@@ -141,7 +244,7 @@ fn frame_times() {
                 Layer::mesh("torus", torus.clone(), edged).instances(copies),
             ),
         ] {
-            measure(name, &mut *renderer, what, &Scene::new().with(layer));
+            measure(name, &mut *renderer, what, &Scene::new().with(layer), &());
         }
         for glyphs in [100_000, 1_000_000] {
             let scene =
@@ -151,6 +254,7 @@ fn frame_times() {
                 &mut *renderer,
                 &format!("{glyphs:>10} glyphs"),
                 &scene,
+                &(),
             );
         }
         for (what, style) in [
@@ -171,7 +275,7 @@ fn frame_times() {
             ),
         ] {
             let scene = Scene::new().with(Layer::volume("ball", ball.clone(), style));
-            measure(name, &mut *renderer, &format!("512³ {what}"), &scene);
+            measure(name, &mut *renderer, &format!("512³ {what}"), &scene, &());
         }
     }
 }
@@ -194,7 +298,7 @@ fn ball() -> Volume {
 
 /// A swirling field over the terrain, one arrow per lattice point.
 fn field(glyphs: usize) -> GlyphSet {
-    let cloud = terrain(glyphs);
+    let cloud = terrain_cloud(glyphs);
     let positions: Vec<Vec3> = (0..glyphs)
         .map(|index| cloud.position(index).unwrap().as_vec3())
         .collect();
@@ -206,7 +310,26 @@ fn field(glyphs: usize) -> GlyphSet {
 }
 
 /// Rested and interactive frames of `scene` turning, with their plans.
-fn measure(name: &str, renderer: &mut dyn Renderer, what: &str, scene: &Scene) {
+fn measure(
+    name: &str,
+    renderer: &mut dyn Renderer,
+    what: &str,
+    scene: &Scene,
+    nodes: &dyn NodeLookup,
+) {
+    measure_within(name, renderer, what, scene, nodes, f64::INFINITY);
+}
+
+/// As [`measure`], with every frame's draw units capped, as a streamed
+/// tree's would be by the points a frame can afford.
+fn measure_within(
+    name: &str,
+    renderer: &mut dyn Renderer,
+    what: &str,
+    scene: &Scene,
+    nodes: &dyn NodeLookup,
+    cap: f64,
+) {
     let (planner, policy) = (Planner::default(), PacedBudget::default());
     let (bounds, size) = (scene.bounds(), DVec2::new(SIZE.0.into(), SIZE.1.into()));
     let mut camera = Camera::default();
@@ -219,12 +342,13 @@ fn measure(name: &str, renderer: &mut dyn Renderer, what: &str, scene: &Scene) {
         turned.set_axes(turntable(heading, elevation));
         turned.fit(bounds.center(), bounds.radius(), size);
         let budgeting = Instant::now();
-        let budgets = policy.budgets(pacer, mode, BUDGET_MS);
+        let mut budgets = policy.budgets(pacer, mode, BUDGET_MS);
+        budgets.draw_units = budgets.draw_units.min(cap);
         let budget_ms = budgeting.elapsed().as_secs_f32() * 1e3;
         let view = PlanView::new(turned, SIZE.0, SIZE.1, 1.);
         let planning = Instant::now();
         let capabilities = renderer.capabilities();
-        let mut list = planner.plan(scene, view, &budgets, &capabilities, mode, &());
+        let mut list = planner.plan(scene, view, &budgets, &capabilities, mode, nodes);
         list.stats.plan_ms = planning.elapsed().as_secs_f32() * 1e3;
         let settings = RenderSettings {
             upload_bytes: budgets.upload_bytes,

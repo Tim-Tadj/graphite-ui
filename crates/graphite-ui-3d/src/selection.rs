@@ -258,7 +258,7 @@ pub(crate) fn index_of(element: Element) -> usize {
         | Element::Triangle(index)
         | Element::Glyph(index)
         | Element::Voxel(index) => index,
-        Element::Segment { index, .. } => index,
+        Element::Segment { index, .. } | Element::Cell { index, .. } => index,
         Element::Cap { triangle, .. } => triangle,
     }
 }

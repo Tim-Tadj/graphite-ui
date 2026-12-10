@@ -8,13 +8,15 @@ use crate::lines::{CHUNK_SEGMENTS, ENDS_RUN, STARTS_RUN};
 use crate::plan::{Coloring, DrawItem, LineDraw, RAY_MARCH};
 use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, PickBuffer, Picks,
-    RenderRequest, Renderer, Span, chosen, dash_on, dithered, elapsed_ms, item_cuts, march_share,
+    RenderRequest, Renderer, Span, blend_weight, chosen, dash_on, elapsed_ms, item_cuts,
+    march_share,
 };
 use crate::scene::{CHUNK_TRIANGLES, Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
 use crate::section::{LocalCuts, MAX_PLANES};
 use crate::source::Geometry;
+use crate::texture::{self, TextureDraw};
 use crate::volume::{LevelView, March, Marched, VolumeMode, box_span, jitter, offsets_of};
-use glam::{DAffine3, DMat3, Mat3, Vec2, Vec3, Vec4};
+use glam::{DAffine3, DMat3, Mat3, Vec2, Vec3, Vec3Swizzles, Vec4};
 use graphite_ui_view::{Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -172,10 +174,9 @@ impl Splat {
         }
     }
 
-    /// Returns whether the centre is inside the frame. Pixels the dither of
-    /// `opacity` drops are left alone.
+    /// Returns whether the centre is inside the frame.
     #[inline(always)]
-    fn stamp(&self, picks: &PickBuffer, x: f32, y: f32, key: u64, opacity: f32) -> bool {
+    fn stamp(&self, picks: &PickBuffer, x: f32, y: f32, key: u64) -> bool {
         let (width, height) = (picks.width() as i32, picks.height() as i32);
         let inside = |at: f32, size: i32, margin: f32| at >= -margin && at < size as f32 + margin;
         if !(inside(x, width, self.reach) && inside(y, height, self.reach)) {
@@ -191,9 +192,7 @@ impl Splat {
                 continue;
             }
             for column in (column + first).max(0)..(column + last).min(width) {
-                if dithered(column, row, opacity) {
-                    picks.write(column as usize + row as usize * width as usize, key);
-                }
+                picks.write(column as usize + row as usize * width as usize, key);
             }
         }
         inside(x, width, 0.) && inside(y, height, 0.)
@@ -604,6 +603,7 @@ struct Surface<'a> {
     projector: Projector,
     axes: [Vec3; 3],
     shading: Shading,
+    textures: &'a [TextureDraw],
 }
 
 impl Surface<'_> {
@@ -617,7 +617,25 @@ impl Surface<'_> {
         let weights =
             ray_hit(pixel_ray(p, pixel), camera).map_or([1. / 3.; 3], |(_, raw)| inside(raw));
         let at = (0..3).fold(Vec3::ZERO, |sum, k| sum + local[k] * weights[k]);
-        let base = paint.blend(corners, weights, at);
+        let mut base = paint.blend(corners, weights, at);
+        if !self.textures.is_empty() {
+            let uvs = self.mesh.uvs().unwrap_or(&[]);
+            let mix = |w: [f32; 3]| {
+                let uv = |k: usize| uvs.get(corners[k] as usize).copied().unwrap_or_default();
+                let sum = (0..3).fold(Vec2::ZERO, |sum, k| sum + uv(k) * w[k]);
+                (sum, (0..3).fold(Vec3::ZERO, |sum, k| sum + local[k] * w[k]))
+            };
+            let here = mix(weights);
+            // How far the UV moves to the next pixel each way, on the
+            // triangle's plane, as the GPU's derivatives see it.
+            let across = [Vec2::X, Vec2::Y].map(|step| {
+                let (mesh, local) =
+                    ray_hit(pixel_ray(p, pixel + step), camera).map_or(here, |(_, raw)| mix(raw));
+                (mesh - here.0, local - here.1)
+            });
+            let rgb = texture::blend(base.zyx(), self.textures, here, across);
+            base = rgb.zyx();
+        }
         let lit = match self.shading {
             Shading::Unlit => 1.,
             Shading::Flat => light(&self.axes, (local[1] - local[0]).cross(local[2] - local[0])),
@@ -725,6 +743,7 @@ struct Shader<'a> {
     span: Span,
     paint: Paint<'a>,
     surface: Option<Surfaced<'a>>,
+    opacity: f32,
 }
 
 /// `log2` of a positive float from its bits, within 0.01.
@@ -811,6 +830,11 @@ struct Pass<'a> {
     march: Option<MarchJob<'a>>,
     shaders: Vec<Shader<'a>>,
     work: Vec<Work>,
+    /// Work and lines of see-through layers, drawn after the rest.
+    glass_work: Vec<Work>,
+    glass_lines: Vec<LineJob<'a>>,
+    /// The frame's depth range, which blend weights are normalised over.
+    depths: [f32; 2],
     background: Bgr,
     alpha: u8,
     dome: Option<Dome>,
@@ -876,6 +900,7 @@ impl<'a> Pass<'a> {
                         projector,
                         axes: normal_axes(item.eye_relative, basis),
                         shading: item.style.shading,
+                        textures: &item.style.textures,
                     }));
                 }
                 Geometry::Glyphs(set) => {
@@ -935,6 +960,7 @@ impl<'a> Pass<'a> {
                 span: *span,
                 paint,
                 surface,
+                opacity,
             });
         }
         let point_work = points.iter().enumerate().flat_map(|(job, points)| {
@@ -950,10 +976,23 @@ impl<'a> Pass<'a> {
             starts.map(move |start| Work::Glyphs(job, start))
         });
         let slice_work = (0..slices.len()).map(Work::Slice);
-        Self {
-            work: (point_work.chain(mesh_work).chain(glyph_work))
+        let see_through = |work: &Work| match *work {
+            Work::Points(job, _) => points[job].opacity < 1.,
+            Work::Triangles(job, _) => meshes[job].opacity < 1.,
+            Work::Glyphs(job, _) => glyphs[job].opacity < 1.,
+            Work::Slice(job) => slices[job].opacity < 1.,
+        };
+        let (glass_work, work): (Vec<Work>, Vec<Work>) =
+            (point_work.chain(mesh_work).chain(glyph_work))
                 .chain(slice_work)
-                .collect(),
+                .partition(see_through);
+        let (glass_lines, lines): (Vec<LineJob>, Vec<LineJob>) =
+            lines.into_iter().partition(|job| job.opacity < 1.);
+        Self {
+            work,
+            glass_work,
+            glass_lines,
+            depths: [view.depth_low, view.depth_span],
             points,
             lines,
             meshes,
@@ -981,6 +1020,93 @@ impl<'a> Pass<'a> {
 }
 
 impl Pass<'_> {
+    /// The colour of element `id` drawn at `cell` and `depth`: shaded again
+    /// from its surface, or its paint, lit by the dome below `lit_below`.
+    #[inline(always)]
+    fn color_of(
+        &self,
+        picks: &PickBuffer,
+        cell: usize,
+        (depth, id): (f32, u32),
+        current: &mut usize,
+        placed: &mut Placed,
+    ) -> Bgr {
+        let (pass, shaders, width) = (self, &self.shaders, picks.width());
+        let current = &mut *current;
+
+        if id.wrapping_sub(shaders[*current].span.base) >= shaders[*current].span.len {
+            *current = shaders
+                .iter()
+                .position(|shader| id.wrapping_sub(shader.span.base) < shader.span.len)
+                .unwrap_or(*current);
+        }
+        let shader = &shaders[*current];
+        let index = (id - shader.span.base) as usize;
+        let (x, y) = ((cell % width) as i32, (cell / width) as i32);
+        let centre = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+        match &shader.surface {
+            Some(Surfaced::Mesh(surface)) => {
+                return surface.color(&shader.paint, index, centre);
+            }
+            Some(Surfaced::Glyphs(surface)) => {
+                let at = (*current, index);
+                return surface.color(&shader.paint, at, centre, placed);
+            }
+            Some(Surfaced::Slice(slice)) => {
+                return shader.paint.of_value(slice.sample(centre));
+            }
+            None => {}
+        }
+        let color = shader.paint.color(index);
+        match &pass.dome {
+            Some(dome) if id < dome.lit_below => {
+                let light = dome.light(picks, x, y, depth);
+                color.map(|channel| (f32::from(channel) * light + 0.5) as u8)
+            }
+            _ => color,
+        }
+    }
+
+    /// `color` under the see-through fragments of a cell nearer than the
+    /// key `under`, blended by weight in any order: the sum of weighted
+    /// colours over the sum of weights, over what shows through all of them.
+    #[inline(always)]
+    fn glazed(
+        &self,
+        under: u64,
+        fragments: &[(u32, u64)],
+        [b, g, r]: Bgr,
+        alpha: u8,
+        shade: &mut impl FnMut(u64) -> Bgr,
+    ) -> (Bgr, u8) {
+        let (mut sum, mut weights, mut reveal) = (Vec3::ZERO, 0_f32, 1_f32);
+        for &(_, key) in fragments.iter().filter(|(_, key)| *key < under) {
+            let (depth, id) = PickBuffer::unkey(key);
+            let Some(shader) = self
+                .shaders
+                .iter()
+                .find(|s| id.wrapping_sub(s.span.base) < s.span.len)
+            else {
+                continue;
+            };
+            let a = shader.opacity;
+            let w = blend_weight(a, depth, self.depths);
+            let [fb, fg, fr] = shade(key);
+            sum += Vec3::new(fr.into(), fg.into(), fb.into()) / 255. * w;
+            weights += w;
+            reveal *= 1. - a;
+        }
+        if weights <= 0. {
+            return ([b, g, r], alpha);
+        }
+        let mean = sum / weights * 255.;
+        let mix = |own: u8, glass: f32| {
+            (f32::from(own) * reveal + glass * (1. - reveal) + 0.5).min(255.) as u8
+        };
+        let alpha = (255. - (255. - f32::from(alpha)) * reveal + 0.5) as u8;
+        ([mix(b, mean.z), mix(g, mean.y), mix(r, mean.x)], alpha)
+    }
+
     /// A pixel's colour with the selection's tint or outline.
     #[inline(always)]
     fn highlighted(&self, picks: &PickBuffer, cell: usize, color: Bgr, alpha: u8) -> (Bgr, u8) {
@@ -1018,12 +1144,21 @@ struct Job {
     request: RenderRequest,
     cancel: Cancel,
     picks: PickBuffer,
+    /// The nearest and every fragment of see-through layers, then those
+    /// fragments by cell.
+    glass: PickBuffer,
+    fragments: OnceLock<Vec<(u32, u64)>>,
     bgra: Mutex<Vec<u8>>,
-    /// The next unit of work and the next band of rows to take.
+    /// The next unit of work, of see-through work and the next band of
+    /// rows to take.
     chunk: AtomicUsize,
+    glass_chunk: AtomicUsize,
     band: AtomicUsize,
     splatted: Barrier,
     outlined: Barrier,
+    glazed: Barrier,
+    sorted: Barrier,
+    shaded: Barrier,
     drawn: AtomicUsize,
     splatting: Instant,
     points_ms: OnceLock<f32>,
@@ -1032,9 +1167,13 @@ struct Job {
 impl Job {
     /// One thread's share: all draw points and triangles, one of them draws
     /// the lines while the rest wait, then all shade.
+    /// See-through layers are drawn after the rest into their own buffer,
+    /// which keeps every fragment; the shading blends those in front, and
+    /// their nearest are picked where they are nearer than the rest.
     fn work(&self) {
         let pass = Pass::new(&self.request);
-        self.drawn.fetch_add(self.splat(&pass), Ordering::Relaxed);
+        let drawn = self.splat(&pass, &pass.work, &self.chunk, &self.picks);
+        self.drawn.fetch_add(drawn, Ordering::Relaxed);
         if self.splatted.wait().is_leader() {
             self.points_ms.get_or_init(|| elapsed_ms(self.splatting));
             for job in &pass.lines {
@@ -1042,26 +1181,44 @@ impl Job {
             }
         }
         self.outlined.wait();
+        let glassy = !pass.glass_work.is_empty() || !pass.glass_lines.is_empty();
+        if glassy {
+            let drawn = self.splat(&pass, &pass.glass_work, &self.glass_chunk, &self.glass);
+            self.drawn.fetch_add(drawn, Ordering::Relaxed);
+            if self.glazed.wait().is_leader() {
+                for job in &pass.glass_lines {
+                    draw_lines(job, &pass.splats, &self.glass);
+                }
+                let log = self.glass.log().map(|log| log.sorted());
+                self.fragments.get_or_init(|| log.unwrap_or_default());
+            }
+            self.sorted.wait();
+        }
         if !self.cancel.is_cancelled() {
             self.shade(&pass);
         }
+        if glassy && self.shaded.wait().is_leader() {
+            for cell in 0..self.picks.width() * self.picks.height() {
+                self.picks.write(cell, self.glass.raw(cell));
+            }
+        }
     }
 
-    /// Takes work until none is left, and returns how many points landed in
-    /// the frame.
-    fn splat(&self, pass: &Pass) -> usize {
+    /// Takes `work` until none is left, and returns how many points landed
+    /// in the frame.
+    fn splat(&self, pass: &Pass, work: &[Work], chunk: &AtomicUsize, picks: &PickBuffer) -> usize {
         let mut drawn = 0;
         while !self.cancel.is_cancelled() {
-            let next = self.chunk.fetch_add(1, Ordering::Relaxed);
-            match pass.work.get(next) {
+            let next = chunk.fetch_add(1, Ordering::Relaxed);
+            match work.get(next) {
                 None => break,
                 Some(&Work::Triangles(job, start)) => {
-                    draw_triangles(&pass.meshes[job], start, &self.picks);
+                    draw_triangles(&pass.meshes[job], start, picks);
                 }
                 Some(&Work::Glyphs(job, start)) => {
-                    draw_glyphs(&pass.glyphs[job], start, &self.picks);
+                    draw_glyphs(&pass.glyphs[job], start, picks);
                 }
-                Some(&Work::Slice(job)) => draw_slice(&pass.slices[job], &self.picks),
+                Some(&Work::Slice(job)) => draw_slice(&pass.slices[job], picks),
                 Some(&Work::Points(job, start)) => {
                     let job = &pass.points[job];
                     let end = (start + CHUNK).min(job.positions.len());
@@ -1071,13 +1228,7 @@ impl Job {
                         }
                         if let Some(pixel) = job.projector.project(job.positions[index]) {
                             let key = PickBuffer::key(pixel.z, job.base + index as u32);
-                            drawn += usize::from(job.splat.stamp(
-                                &self.picks,
-                                pixel.x,
-                                pixel.y,
-                                key,
-                                job.opacity,
-                            ));
+                            drawn += usize::from(job.splat.stamp(picks, pixel.x, pixel.y, key));
                         }
                     }
                 }
@@ -1088,7 +1239,7 @@ impl Job {
 
     /// Takes bands of rows until none are left, and colours their pixels.
     fn shade(&self, pass: &Pass) {
-        let (picks, shaders) = (&self.picks, &pass.shaders);
+        let picks = &self.picks;
         let (width, cells) = (picks.width(), picks.width() * picks.height());
         let mut rows = vec![0; width * BAND * 4];
         let mut current = 0;
@@ -1102,6 +1253,11 @@ impl Job {
             }
             let rows = &mut rows[..band.len() * 4];
             let top = first / width;
+            let glass = self
+                .fragments
+                .get()
+                .filter(|fragments| !fragments.is_empty());
+            let mut next = glass.map_or(0, |f| f.partition_point(|&(at, _)| (at as usize) < first));
             if let Some(job) = &pass.march {
                 let f = job.factor;
                 let across = width.div_ceil(f);
@@ -1119,39 +1275,34 @@ impl Job {
                     pass.alpha
                 };
                 let color = picks.cell(cell).map_or(pass.background, |(depth, id)| {
-                    if id.wrapping_sub(shaders[current].span.base) >= shaders[current].span.len {
-                        current = shaders
-                            .iter()
-                            .position(|shader| id.wrapping_sub(shader.span.base) < shader.span.len)
-                            .unwrap_or(current);
-                    }
-                    let shader = &shaders[current];
-                    let index = (id - shader.span.base) as usize;
-                    let (x, y) = ((cell % width) as i32, (cell / width) as i32);
-                    let centre = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                    match &shader.surface {
-                        Some(Surfaced::Mesh(surface)) => {
-                            return surface.color(&shader.paint, index, centre);
-                        }
-                        Some(Surfaced::Glyphs(surface)) => {
-                            let at = (current, index);
-                            return surface.color(&shader.paint, at, centre, &mut placed);
-                        }
-                        Some(Surfaced::Slice(slice)) => {
-                            return shader.paint.of_value(slice.sample(centre));
-                        }
-                        None => {}
-                    }
-                    let color = shader.paint.color(index);
-                    match &pass.dome {
-                        Some(dome) if id < dome.lit_below => {
-                            let light = dome.light(picks, x, y, depth);
-                            color.map(|channel| (f32::from(channel) * light + 0.5) as u8)
-                        }
-                        _ => color,
-                    }
+                    pass.color_of(picks, cell, (depth, id), &mut current, &mut placed)
                 });
                 let (mut color, mut alpha) = pass.highlighted(picks, cell, color, alpha);
+                if let Some(fragments) = glass {
+                    while fragments
+                        .get(next)
+                        .is_some_and(|&(at, _)| (at as usize) < cell)
+                    {
+                        next += 1;
+                    }
+                    let end =
+                        next + fragments[next..].partition_point(|&(at, _)| at as usize == cell);
+                    let over = &fragments[next..end];
+                    if !over.is_empty() {
+                        let mut shade = |key| {
+                            pass.color_of(
+                                picks,
+                                cell,
+                                PickBuffer::unkey(key),
+                                &mut current,
+                                &mut placed,
+                            )
+                        };
+                        (color, alpha) =
+                            pass.glazed(picks.raw(cell), over, color, alpha, &mut shade);
+                    }
+                    next = end;
+                }
                 if let Some(job) = &pass.march {
                     let f = job.factor;
                     let block = (cell % width) / f + (cell / width - top) / f * width.div_ceil(f);
@@ -1234,7 +1385,6 @@ fn raster(
     projector: &Projector,
     id: u32,
     picks: &PickBuffer,
-    opacity: f32,
     cuts: &LocalCuts,
     covers: &impl Fn(Vec2) -> bool,
 ) {
@@ -1292,7 +1442,7 @@ fn raster(
             }
             let kept = cuts.count == 0
                 || cuts.keeps_by(|i| w[0] * ca.cuts[i] + w[1] * cb.cuts[i] + w[2] * cc.cuts[i]);
-            if !kept || !dithered(column, row, opacity) || !covers(p) {
+            if !kept || !covers(p) {
                 continue;
             }
             let depth = warp(w[0] * da + w[1] * db + w[2] * dc);
@@ -1309,7 +1459,6 @@ fn fill(
     id: u32,
     projector: &Projector,
     cuts: &LocalCuts,
-    opacity: f32,
     picks: &PickBuffer,
     covers: &impl Fn(Vec2) -> bool,
 ) {
@@ -1322,13 +1471,13 @@ fn fill(
         }
     });
     if !projector.perspective {
-        raster(corners, projector, id, picks, opacity, cuts, covers);
+        raster(corners, projector, id, picks, cuts, covers);
         return;
     }
     let (clipped, count) = clip_near(corners, projector.near);
     for k in 1..count.saturating_sub(1) {
         let part = [clipped[0], clipped[k], clipped[k + 1]];
-        raster(part, projector, id, picks, opacity, cuts, covers);
+        raster(part, projector, id, picks, cuts, covers);
     }
 }
 
@@ -1339,15 +1488,7 @@ fn draw_triangles(job: &MeshJob, start: usize, picks: &PickBuffer) {
     for (index, triangle) in chunk[start..end].iter().enumerate() {
         let id = job.base + (start + index) as u32;
         let local = triangle.map(|corner| positions[corner as usize]);
-        fill(
-            local,
-            id,
-            &job.projector,
-            &job.cuts,
-            job.opacity,
-            picks,
-            &|_| true,
-        );
+        fill(local, id, &job.projector, &job.cuts, picks, &|_| true);
     }
 }
 
@@ -1356,15 +1497,7 @@ fn draw_slice(job: &SliceJob, picks: &PickBuffer) {
     let covers = |pixel: Vec2| job.sample(pixel).is_finite();
     for triangle in job.polygon.chunks_exact(3) {
         let local = [triangle[0], triangle[1], triangle[2]];
-        fill(
-            local,
-            job.base,
-            &job.projector,
-            &job.cuts,
-            job.opacity,
-            picks,
-            &covers,
-        );
+        fill(local, job.base, &job.projector, &job.cuts, picks, &covers);
     }
 }
 
@@ -1378,15 +1511,7 @@ fn draw_glyphs(job: &GlyphJob, start: usize, picks: &PickBuffer) {
         let id = job.base + slot as u32;
         for triangle in job.template.chunks_exact(3) {
             let local = [0, 1, 2].map(|k| glyph.place(&triangle[k]).0);
-            fill(
-                local,
-                id,
-                &job.projector,
-                &job.cuts,
-                job.opacity,
-                picks,
-                &|_| true,
-            );
+            fill(local, id, &job.projector, &job.cuts, picks, &|_| true);
         }
     }
 }
@@ -1560,7 +1685,7 @@ fn draw_lines(job: &LineJob, splats: &[Splat], picks: &PickBuffer) {
             let at = seen.from + path * t;
             let key = PickBuffer::key(biased(depth), id);
             let splat = &splats[step_size(width(depth)) - 1];
-            splat.stamp(picks, at.x, at.y, key, job.opacity);
+            splat.stamp(picks, at.x, at.y, key);
         }
         let ends = [(0, STARTS_RUN, a), (1, ENDS_RUN, b)];
         for (end, flag, point) in ends {
@@ -1589,7 +1714,7 @@ fn draw_lines(job: &LineJob, splats: &[Splat], picks: &PickBuffer) {
                 let t = step as f32 / steps;
                 let at = base + (tip - base) * t;
                 let splat = &splats[step_size(head * 0.5 + (1. - head * 0.5) * t) - 1];
-                splat.stamp(picks, at.x, at.y, key, job.opacity);
+                splat.stamp(picks, at.x, at.y, key);
             }
         }
     }
@@ -1623,16 +1748,31 @@ impl Renderer for SoftwareRenderer {
         let (width, height) = (request.width as usize, request.height as usize);
         let mut picks = std::mem::take(&mut self.spare);
         picks.reset(width, height, request.list.spans.iter().copied());
+        let mut glass = PickBuffer::logging();
+        if request
+            .list
+            .items
+            .iter()
+            .any(|item| item.style.opacity < 1.)
+        {
+            glass.reset(width, height, []);
+        }
         let threads = self.crew.workers + 1;
         let job = Arc::new(Job {
             request: request.clone(),
             cancel: cancel.clone(),
             picks,
+            glass,
+            fragments: OnceLock::new(),
             bgra: Mutex::new(vec![0; width * height * 4]),
             chunk: AtomicUsize::new(0),
+            glass_chunk: AtomicUsize::new(0),
             band: AtomicUsize::new(0),
             splatted: Barrier::new(threads),
             outlined: Barrier::new(threads),
+            glazed: Barrier::new(threads),
+            sorted: Barrier::new(threads),
+            shaded: Barrier::new(threads),
             drawn: AtomicUsize::new(0),
             splatting: Instant::now(),
             points_ms: OnceLock::new(),
@@ -1999,11 +2139,16 @@ mod tests {
                     .is_some()
             })
             .count();
-        let share = covered as f32 / whole as f32;
-        assert!(
-            (share - 0.5).abs() < 0.05,
-            "half opacity keeps half the pixels: {share}"
-        );
+        assert_eq!(covered, whole, "a see-through floor is picked everywhere");
+        let centre = (SIZE / 2 * SIZE + SIZE / 2) * 4;
+        for channel in 0..3 {
+            let (half, solid) = (frame.bgra[centre + channel], all.bgra[centre + channel]);
+            let mixed = (i32::from(solid) + i32::from(BACKGROUND[2 - channel]) + 1) / 2;
+            assert!(
+                (i32::from(half) - mixed).abs() <= 1,
+                "channel {channel}: {half} {solid}"
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! and `GRAPHITE_3D_ORBIT=300` turns the camera that many steps, one per
 //! frame, then reports. `GRAPHITE_3D_SECTION=1` starts with the building
 //! cut open by a section box and the section tool in charge. `GRAPHITE_3D_GLYPHS=1` adds wind arrows
-//! over the site and `GRAPHITE_3D_VOLUME=1` a ray-marched exposure field. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
+//! over the site and `GRAPHITE_3D_VOLUME=1` a ray-marched exposure field. `GRAPHITE_3D_STREAM=1`
+//! adds a streamed octree of 2.4 million nodes beside it. `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without taking the keyboard focus.
 use graphite_ui::gpui_kit::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, SharedString,
@@ -18,11 +19,16 @@ use graphite_ui_3d::{
     Aabb, Camera, CapStyle, ColorBy, Dashes, Element, EyeDome, GlyphSet, GlyphShape, GlyphStyle,
     Grid, Hatch, Keep, Layer, LayerPanel, LineSet, LineStyle, LineUnit, MeasureKind, MeasureTool,
     Measurement, Mesh, MeshStyle, Orbit, Pick, PointCloud, PointStyle, Polyline, Projection, Ramp,
-    Rgb, Scene, Section, SectionTool, SelectTool, Shading, Solid, SolidStyle, StandardView,
-    TransferFunction, Viewport3d, ViewportEvent, ViewportPane, Volume, VolumeData, VolumeStyle,
-    axis_colors, presets3d, rgb, turntable,
+    Rgb, Scene, Section, SectionTool, SelectTool, Shading, Solid, SolidStyle, SourceStyle,
+    StandardView, TransferFunction, Viewport3d, ViewportEvent, ViewportPane, Volume, VolumeData,
+    VolumeStyle, axis_colors, presets3d, rgb, turntable,
 };
+use octree::Octree;
 use std::f32::consts::TAU;
+use std::sync::Arc;
+
+#[path = "sources/octree.rs"]
+mod octree;
 use std::f64::consts::FRAC_PI_2;
 
 const DEFAULT_POINTS: usize = 3_000_000;
@@ -529,6 +535,16 @@ impl Inspector {
         }
         if std::env::var_os("GRAPHITE_3D_VOLUME").is_some() {
             scene.push(exposure());
+        }
+        if std::env::var_os("GRAPHITE_3D_STREAM").is_some() {
+            let tree = Octree {
+                origin: ORIGIN + DVec3::new(-200., -40., 0.),
+                side: 80.,
+                depth: 7,
+            };
+            let style = SourceStyle::default();
+            let name = format!("Streamed, {} nodes", short_count(tree.len() as usize));
+            scene.push(Layer::source(&name, Arc::new(tree), style).group("Scan"));
         }
         let viewport = cx.new(|cx| {
             let mut viewport = Viewport3d::new(scene, cx);

@@ -207,12 +207,45 @@ pub(crate) fn dash_on(lengths: [f32; 4], distance: f32) -> bool {
     true
 }
 
-/// Whether a pixel of a layer drawn at `opacity` is kept: a 4 by 4 ordered
-/// dither that both renderers apply alike.
+/// A see-through fragment's weight in the blend, both renderers alike:
+/// McGuire and Bavoil's, its opacity times a falloff with depth normalised
+/// over the frame, so nearer fragments count for more in any order.
 #[inline(always)]
-pub(crate) fn dithered(x: i32, y: i32, opacity: f32) -> bool {
-    const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-    opacity >= 1. || (f32::from(BAYER[((y & 3) * 4 + (x & 3)) as usize]) + 0.5) / 16. < opacity
+pub(crate) fn blend_weight(alpha: f32, depth: f32, [low, span]: [f32; 2]) -> f32 {
+    let d = ((depth - low) / span).clamp(0., 1.);
+    alpha * (0.03 / (1e-5 + d * d * d * d)).clamp(1e-2, 3e3)
+}
+
+/// Fragments of see-through layers, every one kept, in shards so that
+/// threads seldom wait on each other.
+#[derive(Debug, Default)]
+pub(crate) struct Fragments {
+    shards: Vec<std::sync::Mutex<Vec<(u32, u64)>>>,
+}
+
+impl Fragments {
+    const SHARDS: usize = 64;
+
+    fn push(&self, cell: usize, key: u64) {
+        let shard = &self.shards[cell / 64 % Self::SHARDS];
+        let mut shard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shard.push((cell as u32, key));
+    }
+
+    /// All fragments by cell, emptying the shards.
+    pub(crate) fn sorted(&self) -> Vec<(u32, u64)> {
+        let mut all = Vec::new();
+        for shard in &self.shards {
+            let mut shard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            all.append(&mut shard);
+        }
+        all.sort_unstable();
+        all
+    }
 }
 
 /// What a frame drew and what it cost.
@@ -343,6 +376,8 @@ pub struct PickBuffer {
     height: usize,
     cells: Vec<AtomicU64>,
     spans: Vec<Span>,
+    /// Every write as well as the nearest, for see-through layers.
+    log: Option<Fragments>,
 }
 
 impl PickBuffer {
@@ -357,6 +392,20 @@ impl PickBuffer {
             .resize_with(width * height, || AtomicU64::new(EMPTY));
         self.spans.clear();
         self.spans.extend(spans);
+        if let Some(log) = &self.log {
+            log.sorted();
+        }
+    }
+    /// A buffer that also keeps every write, for see-through layers.
+    pub(crate) fn logging() -> Self {
+        let shards = (0..Fragments::SHARDS).map(|_| Default::default()).collect();
+        Self {
+            log: Some(Fragments { shards }),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn log(&self) -> Option<&Fragments> {
+        self.log.as_ref()
     }
     pub fn width(&self) -> usize {
         self.width
@@ -376,6 +425,9 @@ impl PickBuffer {
     /// Keeps `key` at cell `x + y * width` if it is nearer than what is there.
     #[inline(always)]
     pub fn write(&self, cell: usize, key: u64) {
+        if let Some(log) = &self.log {
+            log.push(cell, key);
+        }
         let cell = &self.cells[cell];
         if key < cell.load(Ordering::Relaxed) {
             cell.fetch_min(key, Ordering::Relaxed);
@@ -385,9 +437,19 @@ impl PickBuffer {
     #[inline(always)]
     pub fn cell(&self, cell: usize) -> Option<(f32, u32)> {
         let key = self.cells[cell].load(Ordering::Relaxed);
+        (key != EMPTY).then(|| Self::unkey(key))
+    }
+    /// The raw key at a cell, `u64::MAX` when nothing was drawn there.
+    #[inline(always)]
+    pub(crate) fn raw(&self, cell: usize) -> u64 {
+        self.cells[cell].load(Ordering::Relaxed)
+    }
+    /// The depth and id a key packs.
+    #[inline(always)]
+    pub(crate) fn unkey(key: u64) -> (f32, u32) {
         let ordered = (key >> 32) as u32;
         let bits = ordered ^ (((!ordered as i32) >> 31) as u32 | SIGN);
-        (key != EMPTY).then_some((f32::from_bits(bits), key as u32))
+        (f32::from_bits(bits), key as u32)
     }
 }
 
@@ -504,13 +566,5 @@ mod tests {
         }
         picks.reset(2, 2, spans);
         assert!((0..4).all(|cell| picks.cell(cell).is_none()));
-    }
-
-    #[test]
-    fn the_dither_keeps_its_share_of_pixels() {
-        for (opacity, kept) in [(1., 16), (0.5, 8), (0.25, 4), (0.01, 0), (0.99, 16)] {
-            let count = (0..16).filter(|i| dithered(i % 4, i / 4, opacity)).count();
-            assert_eq!(count, kept, "{opacity}");
-        }
     }
 }

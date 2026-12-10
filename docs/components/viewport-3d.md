@@ -4,7 +4,7 @@
 clouds of millions of points, surfaces and CAD line work, cut by sections,
 placed at `f64` origins, in the library's theme tokens. Frames are drawn with wgpu, or on the CPU when no
 GPU can, and the viewport says which. Which parts to use and how to wire them:
-[3D viewport guide](../guides/viewport-3d.md), with [lines and sections](../guides/viewport-3d-lines.md), [fields and volumes](../guides/viewport-3d-fields.md) ([catalogue](viewport-3d-fields.md)),
+[3D viewport guide](../guides/viewport-3d.md), with [lines and sections](../guides/viewport-3d-lines.md), [fields and volumes](../guides/viewport-3d-fields.md) ([catalogue](viewport-3d-fields.md)), [surfaces and streaming](../guides/viewport-3d-surfaces.md) ([catalogue](viewport-3d-surfaces.md)),
 [navigation](../guides/viewport-3d-navigation.md), [tools](../guides/viewport-3d-tools.md) and [output](../guides/viewport-3d-output.md). Modules are under
 [`crates/graphite-ui-3d/src`](../../crates/graphite-ui-3d/src).
 
@@ -45,13 +45,11 @@ flowchart LR
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Scene`, `Layer`, `LayerId`, `Content`, `Instance` | Layers with stable ids, visibility, group, transform, opacity, clipping and pickability; a layer's `Content` is points, lines, a mesh, a solid, glyphs, a volume or a streamed source, drawn once or as `Instance`s that share one upload and that picks name. The scene also holds its sections and the selection renderers tint. Geometry is shared, so a scene clones cheaply. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
+| `Scene`, `Layer`, `LayerId`, `Content`, `Instance` | Layers with stable ids, visibility, group, transform, opacity, clipping and pickability; a layer's `Content` is points, lines, a mesh, a solid, glyphs, a volume, a height grid or a streamed source, drawn once or as `Instance`s that share one upload and that picks name. The scene also holds its sections and the selection renderers tint. Geometry is shared, so a scene clones cheaply. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `PointCloud`, `PointChunk`, `CHUNK_POINTS`, `Attribute` | `f32` offsets from an `f64` origin in shuffled, spatially split chunks of up to `CHUNK_POINTS`, with optional colours and named per-point values, each with its range; any prefix of a chunk is an even sample. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
-| `Mesh`, `MeshStyle`, `Shading`, `Edges`, `CHUNK_TRIANGLES`, `FEATURE_ANGLE` | Indexed triangles in chunks of up to `CHUNK_TRIANGLES`, with smooth normals split at a crease angle (`with_crease`), height grids with holes, face groups whose caller ids picks report (`with_groups`, `group`); smooth, flat or unlit shading, and feature, boundary or all edges drawn over the faces. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `PointStyle`, `ColorBy`, `Ramp`, `RAMP_STEPS`, `Legend` | Point size; uniform, own, height, attribute or vector-length colour for points, meshes and glyphs; the built-in ramps, custom stops and any `graphite_ui::ColorRamp`; and what a ramp-coloured layer's legend shows. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `LineSet`, `Polyline`, `CHUNK_SEGMENTS` | Polylines and independent segments from an origin, with caller ids, in chunks of up to `CHUNK_SEGMENTS`; builders for grids, axes, boxes, arcs, circles, Béziers and splines to a chord tolerance. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
 | `LineStyle`, `LineUnit`, `Dashes`, `Arrows` | Width in pixels or world units, up to four dash lengths in either, and arrowheads at polyline ends. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
-| `Solid`, `SolidError`, `SolidStyle`, `CapStyle`, `Hatch` | A mesh proven closed, or why it is not; its surface style and the fill, hatch and outline of the caps sections cut in it, which the viewport builds as ordinary geometry and `Solid::cap` returns. | [`solid.rs`](../../crates/graphite-ui-3d/src/solid.rs) |
 | `Section`, `Keep`, `Cuts`, `MAX_PLANES` | Planes and oriented boxes, keeping their inside or outside, that cut every `clipped` layer; resolved per frame to at most `MAX_PLANES` planes. | [`section.rs`](../../crates/graphite-ui-3d/src/section.rs) |
 | `Aabb`, `Rgb` | An axis-aligned bounding box with its centre and radius; a colour as three bytes. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 
@@ -82,17 +80,6 @@ flowchart LR
 | `SelectGranularity`, `Occlusion` | `ViewportOptions` for what a hit selects (element, polyline or layer) and whether a region keeps only what the frame on screen shows, read back from the ids over the region alone. | [`selection.rs`](../../crates/graphite-ui-3d/src/selection.rs) |
 | `SectionTool` | Handles that slide, tilt, resize, turn and flip one of the scene's sections, snapping to axes and snapped points, and lay a plane on a picked face. | [`gizmo.rs`](../../crates/graphite-ui-3d/src/gizmo.rs) |
 | `ElementSnap`, `PrioritySnap`, `snap_kinds` | Snaps to cloud points, segment ends and middles, edges, triangle corners and faces within a pixel radius, best kind first; the 3D snap kinds. | [`snapping.rs`](../../crates/graphite-ui-3d/src/snapping.rs) |
-
-## Planning, streaming and snapshots
-
-| Component | For | Module |
-| --- | --- | --- |
-| `Planner`, `CostModel` | Turns a scene, a view and the view core's `Budgets` into a draw list: culls chunks out of view, thins points by on-screen density and to the budget, and says what it left out. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
-| `DrawList`, `DrawItem`, `DrawStyle`, `LineDraw`, `Coloring`, `Pass`, `PlanView` | What a frame draws: chunks in drawing order with their eye-relative placement, resolved style, line style, cuts and pick ids, for the frame size and camera planned. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
-| `PlanStats`, `KindStats` | Elements, chunks culled and drawn, cost planned and deferred, the share of points drawn and the time planning took. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
-| `GeometrySource`, `SourceNode`, `NodeId`, `Refine`, `MemorySource`, `SourceStyle` | Geometry loaded on demand as a tree of nodes that the planner descends by screen-space error, as jobs on the background executor, optionally with exact section loops; an in-memory source; and a streamed layer's styles. | [`source.rs`](../../crates/graphite-ui-3d/src/source.rs) |
-| `Geometry`, `NodeKey`, `NodeLookup`, `kind` | One node's points, lines, mesh or solid, whose caps are sliced from its triangles until the source's exact loops arrive or if they fail; a node of a streamed layer, as the viewport's `SourceCache` keys it; what the planner reads loaded nodes from; and a geometry's capability name. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
-| `Snapshot`, `SnapshotContent` | `Viewport3d::snapshot` draws the view in full at any size, tile by tile, on an opaque or clear background: the frame alone or with the legend, scale bar and view cube drawn in, with what it left out. | [`snapshot.rs`](../../crates/graphite-ui-3d/src/snapshot.rs) |
 
 ## Renderers
 

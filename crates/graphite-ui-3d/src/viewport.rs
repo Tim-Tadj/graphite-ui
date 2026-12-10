@@ -106,6 +106,14 @@ pub enum Element {
         section: usize,
         triangle: usize,
     },
+    /// A cell of a height grid by its index, `column + row * (columns -
+    /// 1)`; the pick's position is on the grid's own heights, before any
+    /// exaggeration.
+    Cell {
+        index: usize,
+        column: usize,
+        row: usize,
+    },
 }
 
 /// An element under the pointer.
@@ -461,7 +469,17 @@ impl Queries<'_> {
                 let mesh = item.geometry.surface()?;
                 id = mesh.group(index);
                 normal = world_normal(mesh, index, item.eye_relative);
-                (Element::Triangle(index), world)
+                match &layer.content {
+                    Content::HeightGrid { grid, style } => {
+                        let lift = DVec3::new(1., 1., style.exaggeration);
+                        let flat = place.inverse().transform_point3(world) / lift;
+                        let ([column, row], at) = grid.cell_at(flat)?;
+                        let index = column + row * (grid.dims()[0] - 1);
+                        let cell = Element::Cell { index, column, row };
+                        (cell, place.transform_point3(at))
+                    }
+                    _ => (Element::Triangle(index), world),
+                }
             }
             Geometry::Volume(volume) => voxel(volume, place, world)?,
         };
@@ -2437,19 +2455,17 @@ impl Render for Viewport3d {
             .children(outline)
             .children(labels)
             .children(marker)
-            .children(
+            .child(overlay::corners(
+                zoom,
                 shown
                     .filter(|_| self.options.legend)
                     .and_then(|shown| shown.scene.legend())
                     .map(|legend| overlay::legend(&legend)),
-            )
-            .children(shown.filter(|_| self.options.stats).map(|_| {
-                let margin = px(graphite_ui::theme::metrics().s8);
-                let stats = StatsOverlay::new(ViewInfo::stats(self));
-                div().absolute().bottom(margin).right(margin).child(stats)
-            }))
-            .children(scale_bar)
-            .children(zoom)
+                scale_bar,
+                shown
+                    .filter(|_| self.options.stats)
+                    .map(|_| StatsOverlay::new(ViewInfo::stats(self))),
+            ))
     }
 }
 
@@ -2585,6 +2601,44 @@ mod tests {
         });
         settle(cx);
         (view, events, cx)
+    }
+
+    #[gpui::test]
+    fn corner_overlays_never_overlap(cx: &mut TestAppContext) {
+        let (view, _, cx) = open(cx);
+        view.update(cx, |view, cx| {
+            view.update_scene(cx, |scene| {
+                let height = crate::scene::ColorBy::Height {
+                    ramp: crate::scene::Ramp::Viridis,
+                    range: None,
+                };
+                scene.layers_mut()[0]
+                    .point_style_mut()
+                    .expect("points")
+                    .color = height;
+            })
+        });
+        let names = [
+            "viewport-zoom",
+            "viewport-scale-bar",
+            "viewport-legend",
+            "viewport-stats",
+        ];
+        for (width, height) in [(1280., 800.), (640., 400.), (420., 300.)] {
+            cx.simulate_resize(graphite_ui::gpui_kit::size(px(width), px(height)));
+            settle(cx);
+            let bounds = names.map(|name| cx.debug_bounds(name).expect(name));
+            for (i, a) in bounds.iter().enumerate() {
+                for (j, b) in bounds.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        !a.intersects(b),
+                        "{} and {} at {width}x{height}: {a:?} {b:?}",
+                        names[i],
+                        names[j]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
