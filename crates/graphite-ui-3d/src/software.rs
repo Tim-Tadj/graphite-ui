@@ -28,7 +28,7 @@ const CHUNK: usize = 1 << 14;
 const TRIANGLES: usize = 1 << 11;
 const GLYPHS: usize = 1 << 6;
 const BAND: usize = 16;
-pub(crate) const MAX_SPLAT: i32 = 32;
+pub(crate) const MAX_SPLAT: i32 = 64;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -1148,6 +1148,8 @@ struct Job {
     /// fragments by cell.
     glass: PickBuffer,
     fragments: OnceLock<Vec<(u32, u64)>>,
+    /// Samples a side of each pixel of `bgra`.
+    factor: usize,
     bgra: Mutex<Vec<u8>>,
     /// The next unit of work, of see-through work and the next band of
     /// rows to take.
@@ -1320,8 +1322,41 @@ impl Job {
                 pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
-            bgra[first * 4..][..rows.len()].copy_from_slice(rows);
+            let f = self.factor;
+            let out = &mut bgra[first / (f * f) * 4..][..rows.len() / (f * f)];
+            downsample(rows, width, f, out);
         }
+    }
+}
+
+/// Each `factor`-a-side block of straight-alpha `fine` rows, `width`
+/// wide, as one pixel of `out`: the mean, its colour weighted by alpha.
+fn downsample(fine: &[u8], width: usize, factor: usize, out: &mut [u8]) {
+    if factor == 1 {
+        out.copy_from_slice(fine);
+        return;
+    }
+    let (across, samples) = (width / factor, (factor * factor) as u32);
+    for (at, pixel) in out.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (at % across * factor, at / across * factor);
+        let (mut weighted, mut plain, mut alpha) = ([0_u32; 3], [0_u32; 3], 0);
+        for row in y..y + factor {
+            for sample in fine[(row * width + x) * 4..][..factor * 4].chunks_exact(4) {
+                let a = u32::from(sample[3]);
+                for channel in 0..3 {
+                    weighted[channel] += u32::from(sample[channel]) * a;
+                    plain[channel] += u32::from(sample[channel]);
+                }
+                alpha += a;
+            }
+        }
+        for channel in 0..3 {
+            pixel[channel] = match alpha {
+                0 => (plain[channel] + samples / 2) / samples,
+                _ => (weighted[channel] + alpha / 2) / alpha,
+            } as u8;
+        }
+        pixel[3] = ((alpha + samples / 2) / samples) as u8;
     }
 }
 
@@ -1734,6 +1769,8 @@ fn draw_lines(job: &LineJob, splats: &[Splat], picks: &PickBuffer) {
 pub struct SoftwareRenderer {
     crew: Crew,
     spare: PickBuffer,
+    /// The samples of an antialiased frame, which stay here.
+    fine: PickBuffer,
 }
 
 impl Default for SoftwareRenderer {
@@ -1747,6 +1784,16 @@ impl SoftwareRenderer {
         Self {
             crew: Crew::new(threads.saturating_sub(1)),
             spare: PickBuffer::default(),
+            fine: PickBuffer::default(),
+        }
+    }
+
+    /// The buffer a frame of `factor` samples a side draws into.
+    fn buffer(&mut self, factor: u32) -> &mut PickBuffer {
+        if factor == 1 {
+            &mut self.spare
+        } else {
+            &mut self.fine
         }
     }
 }
@@ -1754,8 +1801,15 @@ impl SoftwareRenderer {
 impl Renderer for SoftwareRenderer {
     fn render(&mut self, request: &RenderRequest, cancel: &Cancel) -> Option<Frame> {
         let started = Instant::now();
-        let (width, height) = (request.width as usize, request.height as usize);
-        let mut picks = std::mem::take(&mut self.spare);
+        // Moving views keep one sample a pixel, to stay interactive.
+        let factor = if request.list.stats.rested {
+            request.settings.samples()
+        } else {
+            1
+        };
+        let fine = request.supersampled(factor);
+        let (width, height) = (fine.width as usize, fine.height as usize);
+        let mut picks = std::mem::take(self.buffer(factor));
         picks.reset(width, height, request.list.spans.iter().copied());
         let mut glass = PickBuffer::logging();
         if request
@@ -1767,13 +1821,15 @@ impl Renderer for SoftwareRenderer {
             glass.reset(width, height, []);
         }
         let threads = self.crew.workers + 1;
+        let factor = factor as usize;
         let job = Arc::new(Job {
-            request: request.clone(),
+            request: fine,
             cancel: cancel.clone(),
             picks,
             glass,
             fragments: OnceLock::new(),
-            bgra: Mutex::new(vec![0; width * height * 4]),
+            factor,
+            bgra: Mutex::new(vec![0; width * height * 4 / (factor * factor)]),
             chunk: AtomicUsize::new(0),
             glass_chunk: AtomicUsize::new(0),
             band: AtomicUsize::new(0),
@@ -1790,9 +1846,17 @@ impl Renderer for SoftwareRenderer {
         self.crew.run(Arc::new(move || work.work()));
         let job = Arc::into_inner(job)?;
         if cancel.is_cancelled() {
-            self.spare = job.picks;
+            *self.buffer(factor as u32) = job.picks;
             return None;
         }
+        let picks = if factor == 1 {
+            job.picks
+        } else {
+            let mut picks = std::mem::take(&mut self.spare);
+            picks.downsample(&job.picks, factor);
+            self.fine = job.picks;
+            picks
+        };
         Some(Frame {
             width: request.width,
             height: request.height,
@@ -1800,7 +1864,7 @@ impl Renderer for SoftwareRenderer {
                 .bgra
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner),
-            picks: Box::new(job.picks),
+            picks: Box::new(picks),
             stats: FrameStats {
                 plan: request.list.stats,
                 drawn: job.drawn.into_inner(),
@@ -1859,7 +1923,12 @@ mod tests {
     }
 
     fn draw(list: Arc<DrawList>, eye_dome: Option<EyeDome>) -> Frame {
-        let request = RenderRequest::new(list, RenderSettings::new(BACKGROUND, eye_dome));
+        // These check the samples that antialiasing averages.
+        let settings = RenderSettings {
+            antialias: false,
+            ..RenderSettings::new(BACKGROUND, eye_dome)
+        };
+        let request = RenderRequest::new(list, settings);
         SoftwareRenderer::with_threads(3)
             .render(&request, &Cancel::default())
             .expect("not cancelled")

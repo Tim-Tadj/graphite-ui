@@ -86,7 +86,7 @@ flowchart LR
 | Component | For | Module |
 | --- | --- | --- |
 | `Renderer`, `RAY_MARCH` | The drawing seam: turns a `RenderRequest` into a `Frame`, and reports its backend and what it can draw; the capability a renderer reduces when it ray-marches volumes only in part. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
-| `RenderRequest`, `RenderSettings`, `Highlight` | One frame or tile of a draw list, with the pointer; the background, depth shading, the selection's tint and outline, and the GPU's upload budget and memory. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
+| `RenderRequest`, `RenderSettings`, `Highlight` | One frame or tile of a draw list, with the pointer; the background, depth shading, antialiasing, the selection's tint and outline, and the GPU's upload budget and memory. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `Frame`, `FrameStats`, `Pending` | A frame as BGRA pixels with its picks, plan, timings, cache use and `Quality`; a submitted frame still on its way back. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `Picks`, `PickBuffer`, `Span`, `Hit` | What a pixel shows, read on demand around it or over a region: the nearest element per pixel, the ids an item owns, and the item, index and depth found. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |
 | `Cancel`, `EyeDome` | The flag raised when a newer request supersedes a render, and depth shading. | [`render.rs`](../../crates/graphite-ui-3d/src/render.rs) |

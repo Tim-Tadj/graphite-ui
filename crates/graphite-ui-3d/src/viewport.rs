@@ -169,6 +169,8 @@ pub struct ViewportOptions {
     /// goes first.
     pub gpu_memory_bytes: usize,
     pub eye_dome: Option<EyeDome>,
+    /// Smooths the edges of what the frames draw.
+    pub antialias: bool,
     /// `None` follows the theme.
     pub background: Option<Rgb>,
     /// The view cube in the top right corner.
@@ -199,6 +201,7 @@ impl Default for ViewportOptions {
             frame_budget_ms: 25.,
             gpu_memory_bytes: 1 << 30,
             eye_dome: Some(EyeDome::default()),
+            antialias: true,
             background: None,
             gizmo: true,
             axis_labels: None,
@@ -1169,6 +1172,7 @@ impl Viewport3d {
         let settings = RenderSettings {
             transparent: options.transparent,
             highlight: highlight(),
+            antialias: self.options.antialias,
             ..RenderSettings::new(self.background, self.options.eye_dome)
         };
         let renderer = self.renderer.clone();
@@ -1868,6 +1872,7 @@ impl Viewport3d {
             upload_bytes: budgets.upload_bytes,
             memory_bytes: self.options.gpu_memory_bytes,
             highlight: highlight(),
+            antialias: self.options.antialias,
             ..RenderSettings::new(self.background, self.options.eye_dome)
         };
         let request = RenderRequest {

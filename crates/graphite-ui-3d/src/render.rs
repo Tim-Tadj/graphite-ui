@@ -86,7 +86,13 @@ pub struct RenderSettings {
     pub memory_bytes: usize,
     /// How the list's selected ids are drawn.
     pub highlight: Highlight,
+    /// Smooths edges: each pixel is the mean of a 2 by 2 grid of samples.
+    /// The CPU renderer smooths only frames of a view at rest.
+    pub antialias: bool,
 }
+
+/// Samples a side of an antialiased pixel.
+const SUPERSAMPLE: u32 = 2;
 
 impl RenderSettings {
     pub fn new(background: Rgb, eye_dome: Option<EyeDome>) -> Self {
@@ -97,7 +103,13 @@ impl RenderSettings {
             upload_bytes: usize::MAX,
             memory_bytes: usize::MAX,
             highlight: Highlight::default(),
+            antialias: true,
         }
+    }
+
+    /// Samples a side of each pixel.
+    pub(crate) fn samples(&self) -> u32 {
+        if self.antialias { SUPERSAMPLE } else { 1 }
     }
 }
 
@@ -125,6 +137,43 @@ impl RenderRequest {
             list,
             settings,
             pointer: None,
+        }
+    }
+
+    /// The same frame drawn `factor` times as many pixels a side, with
+    /// every length in pixels scaled to match.
+    pub(crate) fn supersampled(&self, factor: u32) -> Self {
+        if factor == 1 {
+            return self.clone();
+        }
+        let k = factor as f32;
+        let mut list = (*self.list).clone();
+        let view = &mut list.view;
+        (view.width, view.height, view.scale) =
+            (view.width * factor, view.height * factor, view.scale * k);
+        for style in list.items.iter_mut().map(|item| &mut item.style) {
+            let pixels = |world: bool| if world { 1. } else { k };
+            style.size *= pixels(style.line.world_width || style.glyph.world);
+            let dashes = pixels(style.line.world_dashes);
+            style.line.dashes = style.line.dashes.map(|length| length * dashes);
+            let glyph = &mut style.glyph;
+            let unit = pixels(glyph.world);
+            (glyph.size, glyph.scale, glyph.min, glyph.max) = (
+                glyph.size * unit,
+                glyph.scale * unit,
+                glyph.min * unit,
+                glyph.max * unit,
+            );
+            glyph.spacing *= k;
+            style.volume.factor = style.volume.factor.max(1) * factor;
+        }
+        Self {
+            list: Arc::new(list),
+            offset: self.offset.map(|at| at * factor),
+            width: self.width * factor,
+            height: self.height * factor,
+            pointer: self.pointer.map(|at| at * k),
+            ..self.clone()
         }
     }
 }
@@ -438,6 +487,17 @@ impl PickBuffer {
     pub fn cell(&self, cell: usize) -> Option<(f32, u32)> {
         let key = self.cells[cell].load(Ordering::Relaxed);
         (key != EMPTY).then(|| Self::unkey(key))
+    }
+    /// The sample `factor / 2` along and down each `factor`-a-side block of
+    /// `fine`, as every renderer picks it.
+    pub(crate) fn downsample(&mut self, fine: &PickBuffer, factor: usize) {
+        let (width, height) = (fine.width / factor, fine.height / factor);
+        self.reset(width, height, fine.spans.iter().copied());
+        let middle = factor / 2;
+        for (at, cell) in self.cells.iter_mut().enumerate() {
+            let (x, y) = (at % width * factor + middle, at / width * factor + middle);
+            *cell.get_mut() = fine.raw(x + y * fine.width);
+        }
     }
     /// The raw key at a cell, `u64::MAX` when nothing was drawn there.
     #[inline(always)]

@@ -288,6 +288,7 @@ struct Pipelines {
     view_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     shade_layout: wgpu::BindGroupLayout,
+    downsample_layout: wgpu::BindGroupLayout,
     slots_layout: wgpu::BindGroupLayout,
     points: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
@@ -298,6 +299,7 @@ struct Pipelines {
     /// each of `GLASS_MODES`.
     glass: [[wgpu::RenderPipeline; 3]; 5],
     shade: wgpu::RenderPipeline,
+    downsample: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -372,6 +374,7 @@ impl Pipelines {
             ),
         ]);
         let shade_layout = layout("shade", &shade_entries);
+        let downsample_layout = layout("downsample", &shade_entries[MARCH_GRIDS.len()..][..2]);
         let mut slot_entries = vec![entry(0, Stage::VERTEX_FRAGMENT, uniform)];
         for (first, sample_type) in [
             (1, wgpu::TextureSampleType::Uint),
@@ -494,10 +497,18 @@ impl Pipelines {
             None,
             0.,
         );
+        let downsample = pipeline(
+            "downsample",
+            &[Some(&downsample_layout)],
+            &[Some(OUT.into()), Some(PICK.into())],
+            None,
+            0.,
+        );
         Self {
             view_layout,
             draw_layout,
             shade_layout,
+            downsample_layout,
             slots_layout,
             points,
             lines,
@@ -506,6 +517,7 @@ impl Pipelines {
             slices,
             glass,
             shade,
+            downsample,
         }
     }
 }
@@ -609,9 +621,7 @@ impl Kit {
                 return texture;
             }
         }
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         texture(&gpu.device, "picks", size, PICK, usage)
     }
 
@@ -1466,7 +1476,7 @@ pub(crate) fn evict() {
 }
 /// The view uniform: the projection, the depth range, eye-dome settings
 /// and the background.
-fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<u32> {
+fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32, factor: u32) -> Vec<u32> {
     let projector = &view.projector;
     let highlight = request.settings.highlight;
     let dome = request
@@ -1509,6 +1519,7 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32) -> Vec<
         words.extend(color.map(|channel| (f32::from(channel) / 255.).to_bits()));
         words.push(1_f32.to_bits());
     }
+    words.push(factor);
     words.resize(VIEW_WORDS, 0);
     words
 }
@@ -1648,12 +1659,15 @@ impl Drop for GpuPicks {
     }
 }
 
+/// A frame's targets: all but `out` hold its samples, `fine` a side.
 struct Targets {
-    size: (u32, u32),
+    sizes: [(u32, u32); 2],
     color: wgpu::TextureView,
+    picks: wgpu::TextureView,
     accum: wgpu::TextureView,
     reveal: wgpu::TextureView,
     depth: wgpu::TextureView,
+    shaded: wgpu::TextureView,
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
 }
@@ -1661,22 +1675,21 @@ struct Targets {
 fn targets<'a>(
     device: &wgpu::Device,
     slot: &'a mut Option<Targets>,
-    size: (u32, u32),
+    [size, fine]: [(u32, u32); 2],
 ) -> &'a Targets {
-    if slot.as_ref().is_none_or(|targets| targets.size != size) {
+    if slot
+        .as_ref()
+        .is_none_or(|targets| targets.sizes != [size, fine])
+    {
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-        let color = texture(
-            device,
-            "colour",
-            size,
-            COLOR,
-            attach | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
         let sampled = attach | wgpu::TextureUsages::TEXTURE_BINDING;
-        let accum = texture(device, "see-through colour", size, ACCUM, sampled);
-        let reveal = texture(device, "see-through reveal", size, REVEAL, sampled);
-        let depth = texture(device, "depth", size, DEPTH, attach);
+        let color = texture(device, "colour", fine, COLOR, sampled);
+        let picks = texture(device, "pick samples", fine, PICK, sampled);
+        let accum = texture(device, "see-through colour", fine, ACCUM, sampled);
+        let reveal = texture(device, "see-through reveal", fine, REVEAL, sampled);
+        let depth = texture(device, "depth", fine, DEPTH, attach);
+        let shaded = texture(device, "shaded", fine, OUT, sampled);
         let out = texture(
             device,
             "frame",
@@ -1685,11 +1698,13 @@ fn targets<'a>(
             attach | wgpu::TextureUsages::COPY_SRC,
         );
         *slot = Some(Targets {
-            size,
+            sizes: [size, fine],
             color: view(&color),
+            picks: view(&picks),
             accum: view(&accum),
             reveal: view(&reveal),
             depth: view(&depth),
+            shaded: view(&shaded),
             out_view: view(&out),
             out,
         });
@@ -1830,14 +1845,22 @@ impl Frames {
         }
         let started = Instant::now();
         let size = (request.width, request.height);
-        let view = FrameView::new(request);
-        let list = &*request.list;
+        let fits = |side: u32| side * request.settings.samples() <= kit.max_side;
+        let factor = if fits(size.0) && fits(size.1) {
+            request.settings.samples()
+        } else {
+            1
+        };
+        let fine_request = request.supersampled(factor);
+        let fine = (fine_request.width, fine_request.height);
+        let view = FrameView::new(&fine_request);
+        let list = &*fine_request.list;
         let mut quality = list.quality.clone();
         let mut uploader = Uploader::new(&gpu, &kit, request.settings.upload_bytes);
         let drawing = draws(&mut uploader, &kit, list, &view, &mut quality);
         let (upload_ms, cache_bytes) = uploader.finish(request.settings.memory_bytes);
         let (draws, waiting) = drawing.ok()?;
-        let words = view_words(request, &view, list.lit_below);
+        let words = view_words(&fine_request, &view, list.lit_below, factor);
         let (device, pipes) = (&gpu.device, &kit.pipelines);
         gpu.queue
             .write_buffer(&self.view, 0, bytemuck::cast_slice(&words));
@@ -1910,7 +1933,7 @@ impl Frames {
         let pick_texture = kit.pick_texture(&gpu, bucket);
         let pick_view = pick_texture.create_view(&Default::default());
         let row = padded_row(bucket.0 * 4);
-        let tile_side = ((TILE * list.view.scale).ceil() as i32).max(1);
+        let tile_side = ((TILE * request.list.view.scale).ceil() as i32).max(1);
         let tile_row = padded_row(tile_side as u32 * PICK_BYTES);
         let tile_at = u64::from(row) * u64::from(bucket.1);
         let staging = gpu.staging(tile_at + u64::from(tile_row) * tile_side as u64);
@@ -1952,7 +1975,7 @@ impl Frames {
                 read.unwrap_or_else(|| kit.empty.clone())
             })
             .collect();
-        let targets = targets(device, &mut self.targets, bucket);
+        let targets = targets(device, &mut self.targets, [bucket, kit.bucket(fine)]);
         let mut shade_entries: Vec<_> = (MARCH_GRIDS.iter().zip(&grids))
             .map(|(&binding, grid)| wgpu::BindGroupEntry {
                 binding,
@@ -1966,7 +1989,7 @@ impl Frames {
             },
             wgpu::BindGroupEntry {
                 binding: 8,
-                resource: wgpu::BindingResource::TextureView(&pick_view),
+                resource: wgpu::BindingResource::TextureView(&targets.picks),
             },
             wgpu::BindGroupEntry {
                 binding: 9,
@@ -1990,6 +2013,20 @@ impl Frames {
             layout: &pipes.shade_layout,
             entries: &shade_entries,
         });
+        let downsample_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("downsample"),
+            layout: &pipes.downsample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&targets.shaded),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&targets.picks),
+                },
+            ],
+        });
         let attach = |view, clear| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -2005,7 +2042,7 @@ impl Frames {
             r: f64::from(EMPTY),
             ..wgpu::Color::TRANSPARENT
         };
-        let (width, height) = (size.0 as f32, size.1 as f32);
+        let (width, height) = (fine.0 as f32, fine.1 as f32);
         let mut encoder = device.create_command_encoder(&Default::default());
         let glassy = draws.iter().any(|draw| draw.glass);
         // Draws each kind of the opaque or see-through draws with its pipeline.
@@ -2076,7 +2113,7 @@ impl Frames {
                 label: Some("geometry"),
                 color_attachments: &[
                     attach(&targets.color, wgpu::Color::TRANSPARENT),
-                    attach(&pick_view, nothing),
+                    attach(&targets.picks, nothing),
                 ],
                 depth_stencil_attachment: depth_ops(wgpu::LoadOp::Clear(0.)),
                 ..Default::default()
@@ -2095,7 +2132,7 @@ impl Frames {
                 label: Some("see-through"),
                 color_attachments: &[
                     keep(target, wgpu::LoadOp::Clear(clear)),
-                    keep(&pick_view, wgpu::LoadOp::Load),
+                    keep(&targets.picks, wgpu::LoadOp::Load),
                 ],
                 depth_stencil_attachment: depth_ops(wgpu::LoadOp::Load),
                 ..Default::default()
@@ -2107,7 +2144,7 @@ impl Frames {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shade"),
-                color_attachments: &[attach(&targets.out_view, wgpu::Color::BLACK)],
+                color_attachments: &[attach(&targets.shaded, wgpu::Color::BLACK)],
                 ..Default::default()
             });
             pass.set_viewport(0., 0., width, height, 0., 1.);
@@ -2121,12 +2158,27 @@ impl Frames {
                 label: Some("see-through picks"),
                 color_attachments: &[
                     keep(&targets.color, wgpu::LoadOp::Load),
-                    keep(&pick_view, wgpu::LoadOp::Load),
+                    keep(&targets.picks, wgpu::LoadOp::Load),
                 ],
                 depth_stencil_attachment: depth_ops(wgpu::LoadOp::Load),
                 ..Default::default()
             });
             record(&mut pass, glass(2), true);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("downsample"),
+                color_attachments: &[
+                    attach(&targets.out_view, wgpu::Color::BLACK),
+                    attach(&pick_view, nothing),
+                ],
+                ..Default::default()
+            });
+            pass.set_viewport(0., 0., size.0 as f32, size.1 as f32, 0., 1.);
+            pass.set_pipeline(&pipes.downsample);
+            pass.set_bind_group(0, &self.view_group, &[]);
+            pass.set_bind_group(1, &downsample_group, &[]);
+            pass.draw(0..3, 0..1);
         }
         encoder.copy_texture_to_buffer(
             targets.out.as_image_copy(),
@@ -2157,11 +2209,11 @@ impl Frames {
         let submitted = Instant::now();
         let submission = gpu.queue.submit([encoder.finish()]);
         let mapped = gpu.request_map(&staging, Some(submitted));
-        let drawn = landed(list, &view, size);
+        let drawn = landed(list, &view, fine);
 
         let encoded = submitted.duration_since(started);
         let (cancel, plan, spans) = (cancel.clone(), list.stats, list.spans.clone());
-        let march_share = march_share(list);
+        let march_share = march_share(&request.list);
         Some(Pending::new(move || {
             let busy = match gpu.await_map(submission, &mapped, FRAME_WAIT) {
                 Ok(busy) => busy,
@@ -2723,6 +2775,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU adapter; run with --ignored"]
+    fn both_renderers_antialias_edges_when_asked() {
+        let Some((mut gpu, mut cpu)) = renderers() else {
+            return;
+        };
+        let corners = [[-1., -1.], [1., -0.6], [-0.3, 1.]].map(|[x, y]| glam::Vec3::new(x, y, 0.));
+        let mesh = Mesh::new(corners.to_vec(), vec![[0, 1, 2]]);
+        let style = MeshStyle::new(ColorBy::Uniform([0; 3]), crate::scene::Shading::Unlit);
+        let scene = Scene::new().with(Layer::mesh("triangle", mesh, style));
+        let mut camera = Camera::default();
+        camera.set_axes(turntable(0., std::f64::consts::FRAC_PI_2));
+        camera.fit(DVec3::ZERO, 1.5, DVec2::splat(f64::from(SIZE)));
+        let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
+        for antialias in [false, true] {
+            let settings = RenderSettings {
+                antialias,
+                ..RenderSettings::new([255; 3], None)
+            };
+            let request = RenderRequest::new(list.clone(), settings);
+            for renderer in [&mut gpu as &mut dyn Renderer, &mut cpu] {
+                let frame = renderer
+                    .render(&request, &Cancel::default())
+                    .expect("a frame");
+                let between = frame.bgra.chunks(4).filter(|pixel| pixel[0] % 255 != 0);
+                let between = between.count();
+                let backend = renderer.backend();
+                assert_eq!(
+                    between > 0,
+                    antialias,
+                    "{backend:?}, antialias {antialias}: {between}"
+                );
+            }
+        }
+        on_gpu(&gpu, "antialiased");
     }
 
     /// A swirl of glyphs on a tilted lattice, with a value for a ramp.
