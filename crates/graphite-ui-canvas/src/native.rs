@@ -3,7 +3,7 @@
 //! path per paint and clip.
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::{WorldRect, linear_scale};
-use crate::paint::{Align, Cap, Join, Length, Paint, Stroke};
+use crate::paint::{Cap, Join, Length, Paint, Stroke};
 use crate::plan::{PlacedLabel, level_texts, place_labels};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
@@ -38,8 +38,7 @@ impl Painting<'_> {
         )
     }
     fn color(&self, paint: &Paint) -> Hsla {
-        let color = paint.resolve(self.palette);
-        color.opacity(color.a * self.opacity)
+        paint.resolve(self.palette).opacity(self.opacity)
     }
     fn bounds(&self, rect: WorldRect) -> Bounds<Pixels> {
         let size_px = rect.size();
@@ -355,13 +354,7 @@ pub(crate) fn paint_label(
         window
             .text_system()
             .shape_line(label.text.clone(), px(label.size as f32), &[run], None);
-    let width = f64::from(f32::from(line.width));
-    let x = match label.align {
-        Align::Start => label.anchor.x,
-        Align::Center => label.anchor.x - width / 2.,
-        Align::End => label.anchor.x - width,
-    };
-    let at = painting.at(DVec2::new(x, label.origin.y));
+    let at = painting.at(label.start(f64::from(f32::from(line.width))));
     line.paint(
         at,
         px(label.line_height as f32),

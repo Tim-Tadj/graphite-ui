@@ -138,6 +138,16 @@ impl Drawing {
         (out.texts, out.text_scale) = (0, 0.);
         out
     }
+    /// The same drawing without the text runs of `text` at `at`, as the
+    /// text editor covers them.
+    pub(crate) fn without_run(&self, text: &str, at: DVec2) -> Self {
+        let mut out = self.clone();
+        out.ops.retain(
+            |op| !matches!(op, Op::Text { text: t, at: a, .. } if t.as_ref() == text && *a == at),
+        );
+        out.texts = out.texts().count();
+        out
+    }
     fn space(&self, index: u32) -> Space {
         self.spaces
             .get(index as usize)

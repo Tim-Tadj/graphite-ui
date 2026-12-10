@@ -16,6 +16,7 @@ mod raster;
 mod snapping;
 mod state;
 mod text;
+mod text_edit;
 mod tiles;
 mod tools;
 mod view;
@@ -26,8 +27,8 @@ pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Out
 pub use geom::WorldRect;
 pub use grid::{GridKind, GridLayer, GridStyle};
 pub use item::{
-    Ellipse, Handle, HandleCursor, HandleKind, Hit, Item, ItemId, ItemState, Label, PaintCx, Part,
-    PathShape, Polyline, Proposal, Rect, VERTEX_PART,
+    EditableText, Ellipse, Handle, HandleCursor, HandleKind, Hit, Item, ItemId, ItemState, Label,
+    PaintCx, Part, PathShape, Polyline, Proposal, Rect, VERTEX_PART,
 };
 pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,

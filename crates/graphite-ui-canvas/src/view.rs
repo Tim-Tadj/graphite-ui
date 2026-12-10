@@ -5,24 +5,26 @@ use crate::commands::{ids, presets};
 use crate::drawing::{Drawing, Painter};
 use crate::edit::{Decorations, EditKind, EditRequest};
 use crate::geom::WorldRect;
-use crate::item::HandleCursor;
+use crate::item::{HandleCursor, Part};
 use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps};
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Paint, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
+use crate::text_edit::editor_box;
 use crate::tiles::{Revisions, TileGrid, TileKey};
 use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool, box_overlay};
 use glam::{DAffine2, DVec2, IVec2};
 use graphite_ui::Selection;
+use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use graphite_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    Entity, EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior, InteractiveElement,
-    IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage, RenderOnce,
-    ScrollEvent, SharedString, Styled, Subscription, Task, ViewElement, Window, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, Hitbox, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
+    RenderImage, RenderOnce, ScrollEvent, SharedString, Styled, Subscription, Task, TextRun,
+    ViewElement, Window, canvas, div, point, px, size,
 };
 use graphite_ui::strings::Text;
 use graphite_ui::text::{self, TextExt};
@@ -183,6 +185,12 @@ pub struct CanvasView {
     pointer: Option<DVec2>,
     /// Buttons held down over the canvas, whoever handled the press.
     pressed: usize,
+    /// The in-place text editor, made at its first use.
+    editor: Option<(Entity<InputState>, Subscription)>,
+    /// The editor was opened and takes its text and focus at the next render.
+    editor_fresh: bool,
+    /// The editor closed; focus returns to the canvas if it held it.
+    refocus: bool,
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}
@@ -261,6 +269,9 @@ impl CanvasView {
             raster_times: (0., 0),
             pointer: None,
             pressed: 0,
+            editor: None,
+            editor_fresh: false,
+            refocus: false,
         }
     }
 
@@ -562,6 +573,7 @@ impl CanvasView {
                     self.flush(cx);
                 }
             }
+            ids::EDIT_TEXT => self.edit_or_activate(None, cx),
             ids::TOOL_PAN => self.set_tool(Box::new(PanTool::default()), cx),
             ids::TOOL_ZOOM => self.set_tool(Box::new(ZoomTool::default()), cx),
             ids::TOOL_POINT => {
@@ -617,9 +629,11 @@ impl CanvasView {
             })
         };
         match id {
-            ids::DELETE | ids::DUPLICATE | actions::FIT_SELECTION | ids::ACTIVATE => {
-                state(selected)
-            }
+            ids::DELETE
+            | ids::DUPLICATE
+            | actions::FIT_SELECTION
+            | ids::ACTIVATE
+            | ids::EDIT_TEXT => state(selected),
             ids::NUDGE_LEFT
             | ids::NUDGE_RIGHT
             | ids::NUDGE_UP
@@ -658,7 +672,7 @@ impl CanvasView {
     }
 
     /// One step of `view.cancel`: a drag of the bindings, a glide or the
-    /// tool's gesture; then the tool; then the selection.
+    /// tool's gesture; then the text editor; then the tool; then the selection.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> CancelStep {
         let mut bound = false;
         for action in self.router.cancel() {
@@ -676,12 +690,88 @@ impl CanvasView {
             self.flush(cx);
             return CancelStep::Gesture;
         }
+        // Closing the text editor counts as the gesture in progress.
+        if self.cancel_text_edit(cx) {
+            return CancelStep::Gesture;
+        }
         let step = self.tools.cancel(&mut self.state);
         if step == CancelStep::Selection {
             self.state.clear_selection();
         }
         self.flush(cx);
         step
+    }
+
+    /// Opens the in-place editor on the text `part` of an item names;
+    /// `false` when it names none or its layer is locked.
+    pub fn edit_text(&mut self, key: ItemKey, part: Part, cx: &mut Context<Self>) -> bool {
+        if !self.state.is_editable(key) {
+            return false;
+        }
+        self.cancel_text_edit(cx);
+        if !self.state.open_editor(key, part) {
+            return false;
+        }
+        self.editor_fresh = true;
+        self.flush(cx);
+        true
+    }
+    /// The item and part whose text is being edited.
+    pub fn text_editing(&self) -> Option<(ItemKey, Part)> {
+        let editing = self.state.editing.as_ref()?;
+        Some((editing.lifted.key, editing.text.part))
+    }
+    /// Closes the editor and reports a changed text as `CanvasEvent::TextEdited`.
+    pub fn commit_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let value = self
+            .editor
+            .as_ref()
+            .map(|(input, _)| input.read(cx).value());
+        let Some(editing) = self.state.close_editor() else {
+            return false;
+        };
+        self.refocus = true;
+        if let Some(text) = value.filter(|text| *text != editing.text.text) {
+            self.state.emit(CanvasEvent::TextEdited {
+                item: editing.lifted.key,
+                part: editing.text.part,
+                text,
+            });
+        }
+        self.flush(cx);
+        true
+    }
+    /// Closes the editor and drops what was typed; `false` when none was open.
+    pub fn cancel_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.close_editor().is_none() {
+            return false;
+        }
+        self.refocus = true;
+        self.flush(cx);
+        true
+    }
+
+    /// Edits the text of `pick`, or of the one selected item, else activates it.
+    fn edit_or_activate(&mut self, pick: Option<Pick>, cx: &mut Context<Self>) {
+        let pick = pick.or_else(|| {
+            let keys: Vec<ItemKey> = self.state.selection.rows().iter().copied().collect();
+            let [key] = keys[..] else {
+                return None;
+            };
+            let bounds = self.state.item_bounds(key)?;
+            Some(Pick {
+                layer: key.0,
+                item: key.1,
+                part: Part::BODY,
+                world: bounds.center(),
+            })
+        });
+        let Some(pick) = pick else {
+            return;
+        };
+        if !self.edit_text(pick.key(), pick.part, cx) {
+            self.state.emit(CanvasEvent::Activated(pick));
+        }
     }
 
     /// Selects the item after or before the selected one in draw order,
@@ -947,6 +1037,12 @@ impl CanvasView {
         }
     }
 
+    /// Handles input as the pointer and keys deliver it, in pixels from the
+    /// canvas's top left: for scripted tours, tests and captures.
+    pub fn input(&mut self, input: ViewInput, cx: &mut Context<Self>) {
+        self.handle(input, cx);
+    }
+
     fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
         self.transition = None;
         if matches!(input, ViewInput::Down { .. } | ViewInput::Scroll(_)) {
@@ -955,6 +1051,10 @@ impl CanvasView {
         }
         if let Some(at) = input.position() {
             self.pointer = Some(at);
+        }
+        if matches!(input, ViewInput::Down { .. }) {
+            // A press on the canvas leaves the text editor, as a loss of focus does.
+            self.commit_text_edit(cx);
         }
         match input {
             ViewInput::Down { .. } => self.pressed += 1,
@@ -1031,6 +1131,11 @@ impl CanvasView {
             ids::ACTIVATE => {
                 if let Some(pick) = self.state.pick(action.position) {
                     self.state.emit(CanvasEvent::Activated(pick));
+                }
+            }
+            ids::EDIT_TEXT => {
+                if let Some(pick) = self.state.pick(action.position) {
+                    self.edit_or_activate(Some(pick), cx);
                 }
             }
             actions::SNAP_OFF => {
@@ -1598,11 +1703,14 @@ impl CanvasView {
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
     fn paint_interactive(&self, painting: &Painting, window: &mut Window, cx: &mut App) {
         let mut batch = Batch::new();
-        let gesture: Vec<ItemKey> = self.state.lifted();
+        let edited = self.state.editing.as_ref().map(|e| &e.lifted);
+        let mut gesture: Vec<ItemKey> = self.state.lifted();
+        gesture.extend(edited.map(|l| l.key));
         let stateful = self.state.stateful.iter().map(|(l, _)| l);
         for lifted in stateful
             .filter(|l| !gesture.contains(&l.key))
             .chain(&self.state.lifted)
+            .chain(edited)
         {
             let moved = Painting {
                 to_screen: painting.to_screen * lifted.transform,
@@ -1619,6 +1727,111 @@ impl CanvasView {
             native::paint_drawing(overlay, painting, &mut batch, window, cx);
         }
         batch.finish(window);
+    }
+
+    /// The text editor over the label it edits, at the label's size on
+    /// screen; it follows the view and grows with what is typed.
+    fn editor_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editing_key = self.text_editing().map(|(key, _)| key);
+        if editing_key.is_some_and(|key| self.state.item(key).is_none()) {
+            self.cancel_text_edit(cx);
+        }
+        if std::mem::take(&mut self.refocus)
+            && let Some((input, _)) = &self.editor
+            && input.focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
+        let editing = self.state.editing.as_ref()?;
+        let (text, placement) = (editing.text.clone(), editing.placement);
+        let input = match &self.editor {
+            Some((input, _)) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx));
+                let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                    // Only a real loss of focus commits, not one the editor regains.
+                    if matches!(event, InputEvent::Blur)
+                        && !input.focus_handle(cx).is_focused(window)
+                    {
+                        this.commit_text_edit(cx);
+                    } else if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.editor = Some((input.clone(), events));
+                input
+            }
+        };
+        if std::mem::take(&mut self.editor_fresh) {
+            input.update(cx, |state, cx| {
+                state.set_value(text.text.clone(), window, cx);
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        }
+        let value = input.read(cx).value();
+        let to_screen = self.plan.as_ref().map_or_else(
+            || view_transform(&self.state.view, self.state.size),
+            |p| p.to_screen,
+        );
+        let turn = self.state.view.screen_turn();
+        let size = editor_box(&text, &placement, &to_screen, turn, 0.).size;
+        let font = native::font(text.style.family.as_ref(), window);
+        let color = text.style.paint.resolve(&self.palette);
+        let run = TextRun {
+            len: value.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(value, px(size as f32), &[run], None);
+        let width = f64::from(f32::from(shaped.width));
+        let line = editor_box(&text, &placement, &to_screen, turn, width);
+        let ring = vec![BoxShadow {
+            color: self.palette.accent,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        }];
+        let (commit, cancel) = (cx.entity(), cx.entity());
+        let field = Styled::h(
+            Input::new(&input).appearance(false),
+            px(line.line_height as f32),
+        )
+        .w_full()
+        .p(px(0.))
+        .font_family(font.family)
+        .text_size(px(line.size as f32))
+        .line_height(px(line.line_height as f32))
+        .text_color(color);
+        Some(
+            div()
+                .absolute()
+                .left(px(line.origin.x as f32))
+                .top(px(line.origin.y as f32))
+                .w(px((width + line.size) as f32))
+                .h(px(line.line_height as f32))
+                .bg(self.palette.surface)
+                .shadow(ring)
+                .occlude()
+                .on_action(move |_: &Enter, _, cx| {
+                    commit.update(cx, |this, cx| this.commit_text_edit(cx));
+                })
+                .on_action(move |_: &Escape, _, cx| {
+                    cancel.update(cx, |this, cx| this.cancel_text_edit(cx));
+                })
+                .child(field)
+                .into_any_element(),
+        )
     }
 
     fn stats_line(&self) -> SharedString {
@@ -1674,7 +1887,7 @@ fn cursor_style(cursor: HandleCursor) -> CursorStyle {
 }
 
 /// World to the canvas's logical pixels for `view`.
-fn view_transform(view: &View2d, size: DVec2) -> DAffine2 {
+pub(crate) fn view_transform(view: &View2d, size: DVec2) -> DAffine2 {
     let linear = TileGrid::for_view(view, 1, 1.).linear();
     DAffine2::from_mat2_translation(linear, size / 2. - linear * view.center)
 }
@@ -1817,6 +2030,7 @@ impl Render for CanvasView {
         )
         .absolute()
         .size_full();
+        let editor = self.editor_element(window, cx);
         let background = self.options.background.resolve(&self.palette);
         let metrics = theme::metrics();
         let stats = self.options.stats.then(|| {
@@ -1834,12 +2048,21 @@ impl Render for CanvasView {
         });
         div()
             .track_focus(&self.focus)
-            .on_key_down(
-                cx.listener(|this, event: &KeyDownEvent, _, cx| this.handle(event.into(), cx)),
-            )
-            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| this.handle(event.into(), cx)))
+            // Keys typed into the text editor are not the canvas's.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.state.editing.is_none() {
+                    this.handle(event.into(), cx)
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if this.state.editing.is_none() {
+                    this.handle(event.into(), cx)
+                }
+            }))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                this.handle(event.into(), cx)
+                if this.state.editing.is_none() {
+                    this.handle(event.into(), cx)
+                }
             }))
             .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
                 let undo = action.id == ids::UNDO;
@@ -1865,6 +2088,7 @@ impl Render for CanvasView {
             .overflow_hidden()
             .bg(background)
             .child(surface)
+            .children(editor)
             .children(stats)
     }
 }
@@ -2268,6 +2492,185 @@ mod tests {
             assert_eq!((active.as_str(), any), (tool, selected), "{step:?}");
         }
         cx.simulate_mouse_up(middle, MouseButton::Middle, none);
+    }
+
+    #[gpui::test]
+    fn text_edits_in_place_and_reports_commits(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        let label = DVec2::new(20., 80.);
+        let mut labels = ItemLayer::new();
+        labels.insert(
+            ItemId(7),
+            crate::item::Label::new("Valve", label, Default::default()),
+        );
+        let key = canvas.update(cx, |c, cx| {
+            (
+                c.add_layer(LayerProps::new("labels"), labels, cx),
+                ItemId(7),
+            )
+        });
+        settle(cx);
+        let edits = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = edits.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+                if let CanvasEvent::TextEdited { item, text, .. } = event {
+                    seen.borrow_mut().push((*item, text.to_string()));
+                }
+            })
+            .detach()
+        });
+        let none = Modifiers::default();
+        let double_click = |cx: &mut VisualTestContext| {
+            let position = at(&canvas, label, cx);
+            for click_count in [1, 2] {
+                let (button, modifiers) = (MouseButton::Left, none);
+                cx.simulate_event(MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                });
+                cx.simulate_event(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                });
+            }
+        };
+        let f2 = |cx: &mut VisualTestContext| {
+            canvas.update(cx, |c, cx| {
+                c.select(SelectOp::Replace, &[key], cx);
+                c.run_command(ids::EDIT_TEXT, cx);
+            });
+        };
+        let elsewhere = |cx: &mut VisualTestContext| {
+            let position = at(&canvas, DVec2::new(160., 120.), cx);
+            cx.simulate_click(position, none);
+        };
+        // (name, how it opens, what is typed, how it closes, the text reported)
+        type Case = (
+            &'static str,
+            bool,
+            Option<&'static str>,
+            &'static str,
+            Option<&'static str>,
+        );
+        let cases: [Case; 4] = [
+            (
+                "double click, type, Enter",
+                true,
+                Some("Gate valve"),
+                "enter",
+                Some("Gate valve"),
+            ),
+            ("F2 then Escape", false, Some("Check valve"), "escape", None),
+            ("Enter on the same text", false, None, "enter", None),
+            (
+                "a click away commits",
+                true,
+                Some("Relief valve"),
+                "click",
+                Some("Relief valve"),
+            ),
+        ];
+        for (name, by_mouse, typed, close, reported) in cases {
+            edits.borrow_mut().clear();
+            if by_mouse {
+                double_click(cx);
+            } else {
+                f2(cx);
+            }
+            settle(cx);
+            let (open, hidden) = canvas.read_with(cx, |c, _| {
+                (
+                    c.text_editing().map(|(k, _)| k),
+                    c.state.hidden.contains_key(&key.0),
+                )
+            });
+            assert_eq!(open, Some(key), "{name}: the editor opens");
+            assert!(hidden, "{name}: the label leaves the plan");
+            if let Some(text) = typed {
+                cx.simulate_input(text);
+            }
+            match close {
+                "click" => elsewhere(cx),
+                keys => cx.simulate_keystrokes(keys),
+            }
+            settle(cx);
+            let (open, hidden) = canvas.read_with(cx, |c, _| {
+                (c.text_editing(), c.state.hidden.contains_key(&key.0))
+            });
+            assert!(open.is_none() && !hidden, "{name}: closed and back");
+            let expected: Vec<_> = reported.map(|t| (key, t.to_owned())).into_iter().collect();
+            assert_eq!(*edits.borrow(), expected, "{name}");
+            assert_eq!(
+                canvas.read_with(cx, |c, _| c
+                    .state
+                    .item(key)
+                    .map(|(i, _)| { i.editable_text(Part::BODY).map(|t| t.text) })),
+                Some(Some("Valve".into())),
+                "{name}: the canvas leaves the item to the application"
+            );
+        }
+        f2(cx);
+        let step = canvas.update(cx, |c, cx| c.cancel(cx));
+        assert_eq!(
+            step,
+            CancelStep::Gesture,
+            "view.cancel closes the editor first"
+        );
+        assert!(canvas.read_with(cx, |c, _| c.text_editing().is_none()));
+    }
+
+    /// What the focused canvas tells menus and toolbars of each command, as
+    /// the selection, the history, snapping and the tool change.
+    #[gpui::test]
+    fn command_state_follows_the_canvas(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+        cx.update(|window, cx| {
+            Commands::register(crate::commands(&presets::default()), cx).detach();
+            let focus = canvas.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        let one = [(LayerId(0), ItemId(1))];
+        type Step = fn(&mut CanvasView, &[ItemKey], &mut Context<CanvasView>);
+        let nothing: Step = |_, _, _| {};
+        let select: Step = |c, keys, cx| c.select(SelectOp::Replace, keys, cx);
+        let nudge: Step = |c, _, cx| _ = c.run_command(ids::NUDGE_RIGHT, cx);
+        let snap_off: Step = |c, _, cx| _ = c.run_command(actions::TOGGLE_SNAP, cx);
+        let pan: Step = |c, _, cx| _ = c.run_command(ids::TOOL_PAN, cx);
+        // (after, command, enabled, checked)
+        let rows: [(Step, &str, bool, Option<bool>); 12] = [
+            (nothing, ids::DELETE, false, None),
+            (nothing, ids::EDIT_TEXT, false, None),
+            (nothing, ids::UNDO, false, None),
+            (nothing, actions::TOGGLE_SNAP, true, Some(true)),
+            (nothing, ids::TOOL_SELECT, true, Some(true)),
+            (select, ids::DELETE, true, None),
+            (select, ids::NUDGE_LEFT, true, None),
+            (nudge, ids::UNDO, true, None),
+            (nudge, ids::REDO, false, None),
+            (snap_off, actions::TOGGLE_SNAP, true, Some(false)),
+            (pan, ids::TOOL_PAN, true, Some(true)),
+            (pan, ids::TOOL_SELECT, true, Some(false)),
+        ];
+        canvas.update(cx, |c, _| c.set_history(Some(history.clone())));
+        for (step, id, enabled, checked) in rows {
+            canvas.update(cx, |c, cx| step(c, &one, cx));
+            let state = cx.update(|window, cx| {
+                let focus = canvas.read(cx).focus.clone();
+                Commands::state(id, Some(&focus), window, cx)
+            });
+            assert_eq!(
+                state.map(|s| (s.enabled, s.checked)),
+                Some((enabled, checked)),
+                "{id}"
+            );
+        }
     }
 
     #[gpui::test]

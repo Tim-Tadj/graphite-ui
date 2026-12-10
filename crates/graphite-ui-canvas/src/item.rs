@@ -1,7 +1,8 @@
 use crate::drawing::Painter;
 use crate::geom::{WorldRect, polygon_contains, segment_distance};
-use crate::paint::{Path, ShapeStyle, Stroke, TextStyle};
-use glam::DVec2;
+use crate::paint::{Length, Path, ShapeStyle, Stroke, TextStyle};
+use crate::plan::{line_height, line_origin};
+use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
 
 /// The caller's id of an item, unique within its layer.
@@ -133,6 +134,29 @@ pub enum Proposal {
     Handle { part: Part, to: DVec2 },
 }
 
+/// Text of an item that the canvas edits in place: what it reads and how
+/// it is painted, so that the editor sits exactly over it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct EditableText {
+    pub part: Part,
+    pub text: SharedString,
+    /// The anchor `paint` passes to [`Painter::text`], in item coordinates.
+    pub at: DVec2,
+    pub style: TextStyle,
+}
+
+impl EditableText {
+    pub fn new(part: Part, text: impl Into<SharedString>, at: DVec2, style: TextStyle) -> Self {
+        Self {
+            part,
+            text: text.into(),
+            at,
+            style,
+        }
+    }
+}
+
 /// Anything a canvas can show: it reports its bounds, records itself into a
 /// [`Painter`] and answers whether a point hits it, all in item coordinates.
 /// The rest are optional: handles, constraints and snap points.
@@ -163,6 +187,11 @@ pub trait Item: 'static {
         let mut points = bounds.corners().to_vec();
         points.push(bounds.center());
         points
+    }
+    /// The text a double click, Enter or F2 edits at `part`, painted with
+    /// [`Painter::text`] at its anchor and style; by default none.
+    fn editable_text(&self, _part: Part) -> Option<EditableText> {
+        None
     }
     /// Whether `paint` draws selection or hover itself; the canvas then
     /// lifts the item out of its tiles while either holds, and does not
@@ -468,15 +497,51 @@ impl Label {
     }
 }
 
+impl Label {
+    /// The corners of its line before shaping, turned by its angle, when
+    /// its size is in world units; it is a point while sized in pixels.
+    fn outline(&self) -> Option<(DAffine2, WorldRect)> {
+        let Length::World(size) = self.style.size else {
+            return None;
+        };
+        let width = 0.56 * size * self.text.chars().count() as f64;
+        let style = &self.style;
+        let origin = line_origin(DVec2::ZERO, style.align, style.baseline, size, width);
+        let line = WorldRect::new(origin, origin + DVec2::new(width, line_height(size)));
+        let angle = if style.upright { 0. } else { style.angle };
+        Some((DAffine2::from_angle_translation(angle, self.at), line))
+    }
+}
+
 impl Item for Label {
     fn bounds(&self) -> WorldRect {
-        WorldRect::new(self.at, self.at)
+        match self.outline() {
+            Some((to_item, line)) => {
+                WorldRect::from_points(line.corners().map(|c| to_item.transform_point2(c)))
+            }
+            None => WorldRect::new(self.at, self.at),
+        }
+    }
+    fn hit(&self, at: DVec2, tolerance: f64) -> Option<Hit> {
+        let distance = match self.outline() {
+            Some((to_item, line)) => line.distance(to_item.inverse().transform_point2(at)),
+            None => self.at.distance(at),
+        };
+        (distance <= tolerance).then(|| Hit::body(distance))
     }
     fn paint(&self, painter: &mut Painter, _: &PaintCx) {
         painter.text(self.text.clone(), self.at, &self.style);
     }
     fn snap_points(&self) -> Vec<DVec2> {
         vec![self.at]
+    }
+    fn editable_text(&self, part: Part) -> Option<EditableText> {
+        Some(EditableText::new(
+            part,
+            self.text.clone(),
+            self.at,
+            self.style.clone(),
+        ))
     }
 }
 
@@ -577,6 +642,28 @@ mod tests {
                     fill,
                 )),
             ),
+            (
+                "label",
+                Box::new(Label::new(
+                    "Valve",
+                    DVec2::ZERO,
+                    TextStyle::default().size(Length::World(10.)),
+                )),
+            ),
+            (
+                "turned label",
+                Box::new(Label::new(
+                    "Valve",
+                    DVec2::ZERO,
+                    TextStyle::default()
+                        .size(Length::World(10.))
+                        .angle(std::f64::consts::FRAC_PI_2),
+                )),
+            ),
+            (
+                "pixel label",
+                Box::new(Label::new("Valve", DVec2::ZERO, TextStyle::default())),
+            ),
         ];
         let centre = DVec2::splat(5.);
         let near_edge = DVec2::new(10.5, 5.);
@@ -597,6 +684,12 @@ mod tests {
             ("polyline", centre, 0.5, None),
             ("path", DVec2::new(8., 2.), 0., Some(Part::BODY)),
             ("path", DVec2::new(2., 8.), 0.5, None),
+            ("label", DVec2::new(20., 3.), 0., Some(Part::BODY)),
+            ("label", DVec2::new(40., 0.), 1., None),
+            ("turned label", DVec2::new(-3., 20.), 0., Some(Part::BODY)),
+            ("turned label", DVec2::new(20., 3.), 1., None),
+            ("pixel label", DVec2::new(0.5, 0.), 1., Some(Part::BODY)),
+            ("pixel label", DVec2::new(20., 3.), 1., None),
         ] {
             let item = &items.iter().find(|(n, _)| *n == name).unwrap().1;
             assert_eq!(

@@ -2,11 +2,14 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
 use crate::geom::WorldRect;
 use crate::grid::{GridLayer, GridStyle};
-use crate::item::{HandleCursor, Item, ItemId, ItemState, PaintCx, Part, box_handles};
+use crate::item::{
+    EditableText, HandleCursor, Item, ItemId, ItemState, PaintCx, Part, box_handles,
+};
 use crate::layer::{LayerId, LayerProps, Placement};
 use crate::plan::LayerEntry;
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
+use graphite_ui::gpui_kit::SharedString;
 use graphite_ui_view::{
     Action, ActionParams, Binding, Containment, InputBindings, ModifierPolicy, Modifiers,
     NearestPick, Nudge, Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy,
@@ -65,6 +68,12 @@ pub enum CanvasEvent {
     /// An edit for the application to make: duplicates, deletes, and every
     /// edit while `CanvasOptions::apply_edits` is off.
     EditRequested(EditRequest),
+    /// The in-place editor committed a changed text; the application edits the item.
+    TextEdited {
+        item: ItemKey,
+        part: Part,
+        text: SharedString,
+    },
     /// The point tool picked a world point, snapped.
     PointPicked(DVec2),
     /// An action the bindings produced that the canvas does not handle, such
@@ -144,6 +153,13 @@ pub(crate) struct Lifted {
     pub transform: DAffine2,
 }
 
+/// The text an editor is open on; its item is drawn natively without it.
+pub(crate) struct TextEditing {
+    pub text: EditableText,
+    pub placement: DAffine2,
+    pub lifted: Lifted,
+}
+
 /// What tools act on: the layers, the view, the selection, the overlay,
 /// snapping and the items a gesture lifts. It is the context of [`Space2d`].
 pub struct CanvasState {
@@ -184,6 +200,7 @@ pub struct CanvasState {
     pub snap_radius: f64,
     pub(crate) hover: Option<Pick>,
     pub(crate) cursor: Option<HandleCursor>,
+    pub(crate) editing: Option<TextEditing>,
 }
 
 impl Default for CanvasState {
@@ -221,6 +238,7 @@ impl Default for CanvasState {
             snap_radius: 8.,
             hover: None,
             cursor: None,
+            editing: None,
         }
     }
 }
@@ -458,6 +476,45 @@ impl CanvasState {
     }
     /// Lifts the selected and hovered items that paint their own state,
     /// drawn in that state; others return to their tiles.
+    /// Lifts `key` out of its tiles for the text editor, drawn natively
+    /// without the text edited; `false` when it has no such text.
+    pub(crate) fn open_editor(&mut self, key: ItemKey, part: Part) -> bool {
+        let Some(((item, placement), entry)) = self.item(key).zip(self.layer(key.0)) else {
+            return false;
+        };
+        let Some(text) = item.editable_text(part) else {
+            return false;
+        };
+        let cx = PaintCx {
+            lod: 0,
+            state: self.state_of(key),
+        };
+        let (Some(drawing), Some(bounds)) = (
+            entry.layer.item_drawing(key.1, &cx),
+            entry.layer.item_bounds(key.1),
+        ) else {
+            return false;
+        };
+        let lifted = Lifted {
+            key,
+            drawing: Arc::new(drawing.without_run(&text.text, text.at)),
+            bounds,
+            transform: DAffine2::IDENTITY,
+        };
+        self.editing = Some(TextEditing {
+            text,
+            placement: placement.transform,
+            lifted,
+        });
+        self.sync_hidden();
+        true
+    }
+    /// Returns the edited item to its tiles.
+    pub(crate) fn close_editor(&mut self) -> Option<TextEditing> {
+        let editing = self.editing.take()?;
+        self.sync_hidden();
+        Some(editing)
+    }
     pub(crate) fn sync_stateful(&mut self) {
         let mut keys: Vec<ItemKey> = self.selection.rows().iter().copied().collect();
         keys.extend(self.hover.map(|h| h.key()));
@@ -493,6 +550,7 @@ impl CanvasState {
             .lifted
             .iter()
             .chain(self.stateful.iter().map(|(l, _)| l))
+            .chain(self.editing.iter().map(|e| &e.lifted))
         {
             hidden.entry(lifted.key.0).or_default().push(lifted.key.1);
         }
@@ -593,11 +651,13 @@ impl CanvasState {
             .map(|(_, spot)| spot)
     }
     pub(crate) fn decoration_cx(&self) -> DecorationCx {
+        let edited = self.editing.as_ref().map(|e| e.lifted.key);
         let plain = |key: &ItemKey| {
             !self.item(*key).is_some_and(|(item, _)| item.paints_state())
                 && !self.lifted.iter().any(|l| l.key == *key)
+                && edited != Some(*key)
         };
-        let idle = self.lifted.is_empty();
+        let idle = self.lifted.is_empty() && edited.is_none();
         DecorationCx {
             selected: self
                 .selection

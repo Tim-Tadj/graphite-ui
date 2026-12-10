@@ -2,7 +2,7 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md) and [editing](../guides/canvas-2d-editing.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
 the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
 
@@ -13,7 +13,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | `CanvasView` | The entity: layers, view, input, tiles, labels, selection; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, and unhandled actions. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits and unhandled actions. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -27,6 +27,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | --- | --- | --- |
 | `presets`, `commands`, `ids` | The `default`, `design`, `cad`, `map` and `plot` presets; the canvas's commands with their shortcuts and ids. | [`commands.rs`](../../crates/graphite-ui-canvas/src/commands.rs) |
 | `EditRequest`, `EditKind` | A move, handle drag, resize, duplicate or delete of the selection, applied or reported. | [`edit.rs`](../../crates/graphite-ui-canvas/src/edit.rs) |
+| `EditableText` | The text of an item a double click, Enter or F2 edits in place, reported as `CanvasEvent::TextEdited`. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
 | `Decorations`, `Outlines`, `DecorationCx`, `HandleSpot` | The replaceable overlay of selection, hover and handles, and what it is given. | [`edit.rs`](../../crates/graphite-ui-canvas/src/edit.rs) |
 | `Handle`, `HandleKind`, `HandleCursor`, `Proposal`, `ItemState`, `VERTEX_PART` | Item handles, what a gesture proposes to `Item::constrain`, and the state `paint` receives. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
 | `GridSnap2d`, `EdgeSnap`, `SpacingSnap`, `AngleSnap`, `PointSnap`, `default_providers`, `EDGE`, `SPACING`, `ANGLE` | Snap providers for the grid, edges and centres, equal spacing, angles and `Item::snap_points`. | [`snapping.rs`](../../crates/graphite-ui-canvas/src/snapping.rs) |

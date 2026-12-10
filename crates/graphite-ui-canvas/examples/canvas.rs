@@ -2,6 +2,8 @@
 //! `VelloCpu` tiles. `GRAPHITE_CANVAS_ITEMS=100000` sets the node count,
 //! `GRAPHITE_CANVAS_ROTATE=0.4` turns the view, `GRAPHITE_CANVAS_REPORT=1`
 //! prints plan, raster and paint times once the tiles are drawn,
+//! `GRAPHITE_CANVAS_GESTURE=select` (or `box`, `move`, `reshape`, `snap`,
+//! `edit`) zooms in and stages that gesture mid-way, for captures,
 //! `GRAPHITE_UI_DARK=1` starts dark, `GRAPHITE_UI_SIZE=1280x800` sizes the
 //! window and `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -17,7 +19,7 @@ use graphite_ui_canvas::{
     Length, Paint, Placement, Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, WorldRect,
     commands,
 };
-use graphite_ui_view::{SelectOp, View2d};
+use graphite_ui_view::{Button, Modifiers, SelectOp, View2d, ViewInput};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,7 +114,13 @@ impl Demo {
                 .with_layer(LayerProps::new("Links"), links)
                 .with_layer(LayerProps::new("Nodes"), nodes)
                 .with_layer(LayerProps::new("Origin"), origin);
-            if let Some(rotation) = env::<f64>("GRAPHITE_CANVAS_ROTATE") {
+            if std::env::var_os("GRAPHITE_CANVAS_GESTURE").is_some() {
+                canvas = canvas.with_view(View2d {
+                    center: DVec2::new(300., 165.),
+                    scale: 1.4,
+                    ..View2d::default()
+                });
+            } else if let Some(rotation) = env::<f64>("GRAPHITE_CANVAS_ROTATE") {
                 let scale = env("GRAPHITE_CANVAS_SCALE").unwrap_or(1.);
                 canvas = canvas.with_view(View2d {
                     center: DVec2::new(580., 370.),
@@ -143,6 +151,9 @@ impl Demo {
         if std::env::var_os("GRAPHITE_CANVAS_REPORT").is_some() {
             report(canvas.clone(), cx);
         }
+        if let Ok(gesture) = std::env::var("GRAPHITE_CANVAS_GESTURE") {
+            stage(canvas.clone(), gesture, cx);
+        }
         Self { canvas }
     }
 }
@@ -168,6 +179,82 @@ fn copy_or_delete(
             _ => {}
         });
     }
+}
+
+/// Plays the pointer input of a gesture over nodes 0, 1 and 20 and stops
+/// before its release, once the canvas has a size.
+fn stage(canvas: Entity<CanvasView>, gesture: String, cx: &mut Context<Demo>) {
+    cx.spawn(async move |_, cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        cx.update(|cx| {
+            canvas.update(cx, |canvas, cx| {
+                let (body, label) = ((LayerId(2), ItemId(2)), (LayerId(2), ItemId(3)));
+                let screen =
+                    |canvas: &CanvasView, x: f64, y: f64| canvas.world_to_screen(DVec2::new(x, y));
+                let modifiers = Modifiers::NONE;
+                let press = |at: DVec2, clicks: usize| ViewInput::Down {
+                    button: Button::Left,
+                    position: at,
+                    modifiers,
+                    clicks,
+                };
+                let to = |at: DVec2| ViewInput::Move {
+                    position: at,
+                    modifiers,
+                };
+                let release = |at: DVec2| ViewInput::Up {
+                    button: Button::Left,
+                    position: at,
+                    modifiers,
+                };
+                // (select first, press, drag through, clicks)
+                let (select, from, path, clicks): (Vec<_>, DVec2, Vec<DVec2>, usize) =
+                    match gesture.as_str() {
+                        "select" => (vec![], DVec2::new(326., 130.), vec![], 1),
+                        "box" => (
+                            vec![],
+                            DVec2::new(90., 70.),
+                            vec![DVec2::new(200., 120.), DVec2::new(360., 150.)],
+                            1,
+                        ),
+                        "move" => (
+                            vec![body, label],
+                            DVec2::new(296., 114.),
+                            vec![DVec2::new(320., 130.), DVec2::new(350., 170.)],
+                            1,
+                        ),
+                        "reshape" => (
+                            vec![body],
+                            DVec2::new(344., 136.),
+                            vec![DVec2::new(370., 150.), DVec2::new(392., 166.)],
+                            1,
+                        ),
+                        "snap" => (
+                            vec![body, label],
+                            DVec2::new(296., 114.),
+                            vec![DVec2::new(270., 160.), DVec2::new(258., 203.)],
+                            1,
+                        ),
+                        _ => (vec![], DVec2::new(296., 114.), vec![], 2),
+                    };
+                canvas.select(SelectOp::Replace, &select, cx);
+                let from = screen(canvas, from.x, from.y);
+                canvas.input(to(from), cx);
+                for click in 1..=clicks {
+                    canvas.input(press(from, click), cx);
+                    if path.is_empty() {
+                        canvas.input(release(from), cx);
+                    }
+                }
+                for at in path {
+                    canvas.input(to(screen(canvas, at.x, at.y)), cx);
+                }
+            })
+        });
+    })
+    .detach();
 }
 
 /// Prints the canvas statistics once every wanted tile is drawn.

@@ -75,35 +75,8 @@ legibility size it becomes a bar, and under a pixel it is left out.
 
 ## Input, tools and editing
 
-Input goes to the `ToolStack` first, then to the preset's bindings and the
-`PanZoom2d` controller. `SelectTool`, the default, selects by click, Ctrl and
-Shift click and a box on empty space (solid rightwards selects what is
-inside, dashed leftwards what it touches), drags items, handles and the box
-of a multi-selection, and duplicates on Alt-drag. `presets::default` zooms
-with the wheel and pans with the middle button or Space; `design`, `cad`,
-`map` and `plot` follow the conventions of those tools, and every cell is one
-binding or shortcut to change. Register `commands` for the shortcuts, menus
-and toolbars; the canvas answers them and says which are enabled:
-
-```rust
-let canvas = cx.new(|cx| CanvasView::new(cx).with_preset(presets::cad()).with_history(history));
-Commands::register(commands(canvas.read(cx).preset()), cx).detach();
-cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| match event {
-    CanvasEvent::EditRequested(edit) => this.duplicate_or_delete(edit, cx),
-    CanvasEvent::ContextMenu { pick, position } => this.menu(*pick, *position, cx),
-    _ => {}
-}).detach();
-```
-
-A gesture lifts its items out of the tiles and draws them natively until it
-commits. Moves, handle drags, resizes and nudges are then applied to layers
-that take transactions (`ItemLayer` does) and pushed to the `UndoStack`, one
-step per gesture; `CanvasOptions::apply_edits(false)` only reports them.
-Duplicates and deletes are always `EditRequested`. Items add `handles`,
-`with_handle`, `constrain` and `snap_points`. Snapping, held off with Ctrl
-and toggled with F9 by default, resolves the providers of `snapping_mut`
-per axis. Escape (`view.cancel`) ends a drag, then a pushed tool, then the
-selection. `Decorations` replaces the outlines and handles.
+Selecting, dragging, handles, snapping, commands, undo and editing text in
+place: [editing on the 2D canvas](canvas-2d-editing.md).
 
 `fit`, `fit_items`, `fit_rect` and `zoom_to` ease the view, or jump under
 reduced motion, as a map's glide stops; `set_view` jumps. For plots,

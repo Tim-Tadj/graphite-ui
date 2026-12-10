@@ -26,6 +26,9 @@ pub mod ids {
     pub const NEXT: &str = "canvas.next";
     pub const PREVIOUS: &str = "canvas.previous";
     pub const ACTIVATE: &str = "canvas.activate";
+    /// Edits the text of the item picked or selected in place; on one
+    /// without editable text it activates.
+    pub const EDIT_TEXT: &str = "canvas.edit_text";
     pub const UNDO: &str = "edit.undo";
     pub const REDO: &str = "edit.redo";
     pub const TOOL_SELECT: &str = "tool.select";
@@ -64,6 +67,7 @@ pub fn commands(preset: &InputPreset) -> Vec<Command> {
         (NEXT, Text::CanvasNext),
         (PREVIOUS, Text::CanvasPrevious),
         (ACTIVATE, Text::CanvasActivate),
+        (EDIT_TEXT, Text::CanvasEditText),
         (UNDO, Text::Undo),
         (REDO, Text::Redo),
         (TOOL_SELECT, Text::CanvasToolSelect),
@@ -148,6 +152,7 @@ pub mod presets {
             .bind(NEXT, "tab")
             .bind(PREVIOUS, "shift-tab")
             .bind(ACTIVATE, "enter")
+            .bind(EDIT_TEXT, "f2")
             .bind(UNDO, "secondary-z")
             .bind(
                 REDO,
@@ -176,10 +181,16 @@ pub mod presets {
             .bind(ACTIVATE, "enter")
     }
 
+    /// Shortcuts of the presets where Enter edits text, as a double click does.
+    fn text_keys() -> Keymap {
+        edit_keys().unbind(ACTIVATE).bind(EDIT_TEXT, "enter, f2")
+    }
+
     /// Diagrams and drawings: the wheel zooms about the pointer, Shift
     /// scrolls across, middle or Space drag pans, a box selects inside
-    /// rightwards and touching leftwards, Alt-drag duplicates, holding Ctrl
-    /// suspends snapping and F9 toggles it.
+    /// rightwards and touching leftwards, a double click or Enter edits
+    /// text, Alt-drag duplicates, holding Ctrl suspends snapping and F9
+    /// toggles it.
     pub fn default() -> InputPreset {
         let ctrl = Modifiers::SECONDARY;
         let bindings = base()
@@ -189,15 +200,16 @@ pub mod presets {
             .with(Trigger::wheel().with(ctrl), ZOOM)
             .with_params(Trigger::wheel().with(Modifiers::SHIFT), PAN, across())
             .with(Trigger::drag(Button::Left).with(Modifiers::ALT), DUPLICATE)
+            .with(Trigger::double_click(Button::Left), EDIT_TEXT)
             .with(Trigger::key(secondary_key()), SNAP_OFF);
         InputPreset::new("default", bindings)
-            .keymap(edit_keys())
+            .keymap(text_keys())
             .containment(Containment::Directional)
             .nudge(Nudge::GridWhenSnapping)
     }
 
     /// Design tools: the wheel scrolls, Ctrl zooms, Shift scrolls across; a
-    /// box selects what it touches; nudges are pixels.
+    /// box selects what it touches; a double click edits text; nudges are pixels.
     pub fn design() -> InputPreset {
         let ctrl = Modifiers::SECONDARY;
         let bindings = base()
@@ -207,9 +219,10 @@ pub mod presets {
             .with(Trigger::wheel().with(ctrl), ZOOM)
             .with_params(Trigger::wheel().with(Modifiers::SHIFT), PAN, across())
             .with(Trigger::drag(Button::Left).with(Modifiers::ALT), DUPLICATE)
+            .with(Trigger::double_click(Button::Left), EDIT_TEXT)
             .with(Trigger::key(secondary_key()), SNAP_OFF);
         InputPreset::new("design", bindings)
-            .keymap(edit_keys().unbind(TOGGLE_SNAP))
+            .keymap(text_keys().unbind(TOGGLE_SNAP))
             .containment(Containment::Touching)
             .nudge(Nudge::Pixel)
     }
@@ -378,7 +391,13 @@ mod tests {
                 "double click",
                 TriggerKind::DoubleClick(left),
                 Modifiers::NONE,
-                [None, None, Some(ids::ACTIVATE), Some(ZOOM), Some(FIT)],
+                [
+                    Some(ids::EDIT_TEXT),
+                    Some(ids::EDIT_TEXT),
+                    Some(ids::ACTIVATE),
+                    Some(ZOOM),
+                    Some(FIT),
+                ],
             ),
         ];
         let presets = presets::all();
@@ -389,7 +408,15 @@ mod tests {
             }
         }
         // (command, shortcut per preset; `None` unbound)
-        let keys: [(&str, [Option<&str>; 5]); 7] = [
+        let keys: [(&str, [Option<&str>; 5]); 9] = [
+            (
+                ids::EDIT_TEXT,
+                [Some("enter"), Some("enter"), Some("f2"), None, None],
+            ),
+            (
+                ids::ACTIVATE,
+                [None, None, Some("enter"), Some("enter"), Some("enter")],
+            ),
             (
                 FIT,
                 [

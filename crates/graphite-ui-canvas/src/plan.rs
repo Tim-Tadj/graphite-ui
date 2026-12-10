@@ -145,6 +145,14 @@ pub(crate) struct PlacedLabel {
     pub band: usize,
 }
 
+impl PlacedLabel {
+    /// Where its line starts once shaped `width` wide.
+    pub(crate) fn start(&self, width: f64) -> DVec2 {
+        let x = line_origin(self.anchor, self.align, Baseline::Top, self.size, width).x;
+        DVec2::new(x, self.origin.y)
+    }
+}
+
 pub(crate) struct Plan {
     pub grid: TileGrid,
     /// Device pixels from the tile grid to the screen: stretch and offset.
@@ -375,19 +383,36 @@ pub(crate) fn level_texts(
 /// that collision culling is safe with.
 fn label_box(c: &LabelCandidate) -> (DVec2, DVec2) {
     let width = 0.56 * c.size * c.text.chars().count() as f64;
-    let height = 1.25 * c.size;
-    let x = match c.align {
-        Align::Start => c.anchor.x,
-        Align::Center => c.anchor.x - width / 2.,
-        Align::End => c.anchor.x - width,
+    let origin = line_origin(c.anchor, c.align, c.baseline, c.size, width);
+    (origin, DVec2::new(width, line_height(c.size)))
+}
+
+pub(crate) fn line_height(size: f64) -> f64 {
+    1.25 * size
+}
+
+/// The top left of a line `width` wide, placed from `anchor` by its
+/// alignment and baseline: labels and the text editor share it.
+pub(crate) fn line_origin(
+    anchor: DVec2,
+    align: Align,
+    baseline: Baseline,
+    size: f64,
+    width: f64,
+) -> DVec2 {
+    let height = line_height(size);
+    let x = match align {
+        Align::Start => anchor.x,
+        Align::Center => anchor.x - width / 2.,
+        Align::End => anchor.x - width,
     };
-    let y = match c.baseline {
-        Baseline::Top => c.anchor.y,
-        Baseline::Middle => c.anchor.y - height / 2.,
-        Baseline::Alphabetic => c.anchor.y - height * 0.78,
-        Baseline::Bottom => c.anchor.y - height,
+    let y = match baseline {
+        Baseline::Top => anchor.y,
+        Baseline::Middle => anchor.y - height / 2.,
+        Baseline::Alphabetic => anchor.y - height * 0.78,
+        Baseline::Bottom => anchor.y - height,
     };
-    (DVec2::new(x, y), DVec2::new(width, height))
+    DVec2::new(x, y)
 }
 
 /// Keeps the labels on screen that collide with no label of higher

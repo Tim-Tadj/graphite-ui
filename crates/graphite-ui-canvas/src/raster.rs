@@ -42,12 +42,26 @@ pub struct RasterJob {
     pub legibility: f64,
 }
 
-/// Premultiplied BGRA pixels, rows top to bottom, as GPUI images take them.
+/// BGRA pixels with straight alpha, rows top to bottom, as GPUI images take them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TilePixels {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+/// Premultiplied RGBA, as vello draws it, to the straight-alpha BGRA GPUI
+/// images hold: GPUI multiplies by alpha again as it composites.
+pub(crate) fn straight_bgra(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        let alpha = u16::from(pixel[3]);
+        if alpha > 0 && alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// Draws a [`RasterJob`] off the UI thread. `VelloCpu` is the default.
@@ -205,9 +219,7 @@ impl Rasterizer for VelloCpu {
             .unwrap_or_else(PoisonError::into_inner)
             .push((ctx, resources));
         let mut bgra = pixmap.data_as_u8_slice().to_vec();
-        for pixel in bgra.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
+        straight_bgra(&mut bgra);
         Some(TilePixels {
             width: job.width,
             height: job.height,

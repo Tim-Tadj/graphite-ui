@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Captures every gallery page, every openable overlay, the 3D example, the 2D
-canvas and the video player, in the light and the dark theme, into docs/images.
+canvas with its gestures staged and the video player, in the light and the dark theme, into docs/images.
 
 .DESCRIPTION
 Each image is one launch of an example, set up through its environment
@@ -29,6 +29,7 @@ param(
         'application-chrome'       = '1280x1120'
         'more-components'          = '1280x1240'
         'player'                   = '960x600'
+        'canvas-gesture'           = '720x400'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,
@@ -153,6 +154,10 @@ $shots += @{ Name = 'canvas'; File = 'canvas'; Exe = 'canvas.exe'; Page = 'canva
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'canvas-rotated'; File = 'canvas-rotated'; Exe = 'canvas.exe'; Page = 'canvas'
     Environment = @{ GRAPHITE_CANVAS_ITEMS = '400'; GRAPHITE_CANVAS_ROTATE = '0.4' }; Settle = $ViewportSettleSeconds }
+foreach ($gesture in 'select', 'box', 'move', 'reshape', 'snap', 'edit') {
+    $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
+        Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
+}
 $shots += @{ Name = 'player'; File = 'player'; Exe = 'player.exe'; Page = 'player'
     Environment = @{ GRAPHITE_VIDEO_AT = '12.3' }; Settle = $SettleSeconds }
 
