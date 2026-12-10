@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/graphite-ui", "crates/graphite-ui-3d", "crates/graphite-ui-canvas", "crates/graphite-ui-media", "crates/graphite-ui-view"]
+# Needs a prebuilt Open CASCADE, so it builds on its own: scripts/occt.ps1.
+exclude = ["crates/graphite-ui-occt"]
 
 [workspace.package]
 version = "0.1.1"

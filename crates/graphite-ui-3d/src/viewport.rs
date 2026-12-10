@@ -15,7 +15,7 @@ use crate::render::{
     Cancel, EyeDome, Frame, FrameStats, Highlight, Picks, RenderRequest, RenderSettings, Renderer,
     elapsed_ms, span_of,
 };
-use crate::scene::{Content, Layer, LayerId, Rgb, Scene};
+use crate::scene::{Content, Layer, LayerId, Mesh, Rgb, Scene};
 use crate::section::Section;
 use crate::selection::{
     Occlusion, Outline, Region, SelectGranularity, SelectionSet, select_region,
@@ -366,7 +366,10 @@ impl Queries<'_> {
                 id = lines.id(polyline);
                 (Element::Segment { index, polyline }, world)
             }
-            Geometry::Mesh(_) => (Element::Triangle(index), world),
+            Geometry::Mesh(_) | Geometry::Solid(_) => {
+                id = item.geometry.surface().and_then(|mesh| mesh.group(index));
+                (Element::Triangle(index), world)
+            }
         };
         Some(Pick {
             layer: layer.id,
@@ -974,7 +977,7 @@ impl Viewport3d {
         let view = PlanView::new(self.camera, frame_width, frame_height, scale);
         let mut scene = (*self.scene).clone();
         scene.set_selection(self.selection.clone());
-        let (caps, missing) = self.caps.lookup(&solid::wanted(&self.scene));
+        let (caps, missing) = self.caps.lookup(&self.wanted_caps());
         let built: Vec<Cap> = missing.into_iter().map(Cap::build).collect();
         let fresh = built.iter().flat_map(|cap| cap.layers.iter().cloned());
         let older = caps.iter().filter(|cap| {
@@ -1448,12 +1451,33 @@ impl Viewport3d {
         Arc::new(scene)
     }
 
+    /// The solids a source layer drew in the last frame, to slice its caps
+    /// from until its exact loops arrive.
+    fn loaded_solids(&self, layer: LayerId) -> Vec<Arc<Mesh>> {
+        let mut out: Vec<Arc<Mesh>> = Vec::new();
+        let items = self.shown.iter().flat_map(|shown| shown.list.items.iter());
+        for item in items.filter(|item| item.id == layer) {
+            let Some(node) = item.node else { continue };
+            if let Some(Geometry::Solid(solid)) = self.nodes.get(&NodeKey { layer, node })
+                && !out.iter().any(|m| Arc::ptr_eq(m, solid.mesh()))
+            {
+                out.push(solid.mesh().clone());
+            }
+        }
+        out
+    }
+
+    fn wanted_caps(&self) -> Vec<solid::CapSource> {
+        solid::wanted(&self.scene, &|layer| self.loaded_solids(layer))
+    }
+
     /// Picks the caps the scene's sections cut in its solids from those
     /// built, and builds the rest off the UI thread; meanwhile an older cap
     /// of the same solid and section stands in, and the solid is reported
-    /// pending.
+    /// pending. A source's loaded solids are sliced first, and its exact
+    /// loops replace that cap when they arrive.
     fn refresh_caps(&mut self, cx: &mut Context<Self>) {
-        let wanted = solid::wanted(&self.scene);
+        let wanted = self.wanted_caps();
         let (drawn, missing) = self.caps.lookup(&wanted);
         self.caps_failed = (drawn.iter())
             .filter(|cap| cap.failed)
@@ -1465,13 +1489,11 @@ impl Viewport3d {
             return;
         }
         let executor = cx.background_executor().clone();
-        let (solids, sourced): (Vec<_>, Vec<_>) =
-            (missing.into_iter()).partition(|m| matches!(m.from, CapFrom::Solid(_)));
         // A source sections each cut face in its own coordinates.
-        let asked: Vec<_> = (sourced.into_iter())
-            .map(|cap| {
-                let CapFrom::Source(source) = &cap.from else {
-                    unreachable!("partitioned above")
+        let asked: Vec<_> = (missing.iter())
+            .filter_map(|cap| {
+                let CapFrom::Source { source, .. } = &cap.from else {
+                    return None;
                 };
                 let jobs: Vec<_> = (cap.section.cap_planes().into_iter())
                     .filter_map(|plane| {
@@ -1479,14 +1501,20 @@ impl Viewport3d {
                         Some((local, source.section(local, &executor)?))
                     })
                     .collect();
-                (cap, jobs)
+                (!jobs.is_empty()).then(|| (cap.clone(), jobs))
             })
             .collect();
         let job =
-            executor.spawn(async move { solids.into_iter().map(Cap::build).collect::<Vec<_>>() });
+            executor.spawn(async move { missing.into_iter().map(Cap::build).collect::<Vec<_>>() });
         self.capping = Some(cx.spawn(async move |this, cx| {
-            let mut built = job.await;
-            for (cap, jobs) in asked {
+            let sliced = job.await;
+            this.update(cx, |this, cx| {
+                this.caps.store(sliced, &this.wanted_caps());
+                this.invalidate(cx);
+            })
+            .ok();
+            let mut built = Vec::new();
+            for (source, jobs) in asked {
                 let (mut loops, mut failed) = (Vec::new(), false);
                 for (plane, job) in jobs {
                     match job.await {
@@ -1494,18 +1522,23 @@ impl Viewport3d {
                         None => failed = true,
                     }
                 }
-                let mut cap = Cap::assemble(cap, loops);
-                cap.failed = failed;
+                let cap = if failed {
+                    Cap {
+                        failed,
+                        ..Cap::build(source)
+                    }
+                } else {
+                    Cap {
+                        exact: true,
+                        ..Cap::assemble(source, loops)
+                    }
+                };
                 built.push(cap);
             }
             this.update(cx, |this, cx| {
-                for cap in built.iter_mut().filter(|cap| cap.failed) {
-                    let stale = (this.caps.lookup(std::slice::from_ref(&cap.source)).0)
-                        .into_iter()
-                        .next();
-                    cap.layers = stale.map(|s| s.layers.clone()).unwrap_or_default();
+                if !built.is_empty() {
+                    this.caps.store(built, &this.wanted_caps());
                 }
-                this.caps.store(built, &solid::wanted(&this.scene));
                 this.capping = None;
                 this.invalidate(cx);
             })
@@ -1608,6 +1641,12 @@ impl Viewport3d {
                 Degraded::Pending,
                 Cause::Other("caps".into()),
             );
+        }
+        // A source that could not section keeps the cap sliced from its
+        // triangles.
+        for name in &self.caps_failed {
+            list.quality
+                .push(name.to_string(), Degraded::Reduced, Cause::Source);
         }
         self.load(&list.wanted, cx);
         self.list(&list.listing, cx);
@@ -2749,38 +2788,99 @@ mod tests {
         assert_eq!(changes, 3);
     }
 
+    use crate::source::{GeometrySource, NodeId, SourceNode};
+    use glam::DVec4;
+    use graphite_ui::gpui_kit::BackgroundExecutor;
+
+    /// A source of one solid whose `section` answers exactly, fails or is
+    /// not offered.
+    #[derive(Debug)]
+    struct Sectioned {
+        solid: Arc<crate::solid::Solid>,
+        answer: Option<bool>,
+    }
+
+    impl GeometrySource for Sectioned {
+        fn root(&self) -> SourceNode {
+            let bounds = self.solid.mesh().bounds();
+            SourceNode {
+                id: NodeId(0),
+                bounds,
+                error: 0.,
+                refine: crate::source::Refine::Replace,
+            }
+        }
+        fn children(&self, _: NodeId, executor: &BackgroundExecutor) -> Job<Vec<SourceNode>> {
+            Job::spawn(executor, |_| Some(Vec::new()))
+        }
+        fn load(&self, _: NodeId, executor: &BackgroundExecutor) -> Job<Geometry> {
+            let solid = Geometry::Solid(self.solid.clone());
+            Job::spawn(executor, move |_| Some(solid))
+        }
+        fn section(&self, _: DVec4, executor: &BackgroundExecutor) -> Option<Job<Vec<Vec<DVec3>>>> {
+            let exact = self.answer?;
+            let square = [(-4., -4.), (4., -4.), (4., 4.), (-4., 4.)]
+                .map(|(x, y)| DVec3::new(x, y, 3.))
+                .to_vec();
+            Some(Job::spawn(executor, move |_| exact.then(|| vec![square])))
+        }
+    }
+
     #[gpui::test]
     fn sections_cap_solids_that_picks_name(cx: &mut TestAppContext) {
+        use crate::scene::SourceStyle;
         use crate::solid::{CapStyle, Solid, SolidStyle};
         let (view, _, cx) = open(cx);
         let block = crate::solid::tests::cube(DVec3::new(-4., -4., 1.), DVec3::new(4., 4., 5.));
-        let id = view.update(cx, |view, cx| {
-            let mut id = LayerId::default();
-            view.update_scene(cx, |scene| {
-                let solid = Solid::new(block).expect("closed");
-                let style = SolidStyle::new(MeshStyle::default(), CapStyle::new([200, 60, 60]));
-                id = scene.push(Layer::solid("block", solid, style));
-                scene.set_sections([Section::plane(DVec3::Z * 3., -DVec3::Z)]);
+        let solid = Arc::new(Solid::new(block).expect("closed"));
+        let style = SolidStyle::new(MeshStyle::default(), CapStyle::new([200, 60, 60]));
+        let sourced = |answer| {
+            let source = Arc::new(Sectioned {
+                solid: solid.clone(),
+                answer,
             });
-            view.look(StandardView::Top, cx);
-            view.fit(cx);
-            id
-        });
-        for _ in 0..3 {
-            settle(cx);
+            Layer::source("block", source, SourceStyle::default())
+        };
+        // Content; then whether the cap is exact and whether it failed.
+        for (case, layer, exact, failed) in [
+            (
+                "solid",
+                Layer::solid("block", solid.clone(), style),
+                false,
+                false,
+            ),
+            ("exact source", sourced(Some(true)), true, false),
+            ("failing source", sourced(Some(false)), false, true),
+            ("source without sections", sourced(None), false, false),
+        ] {
+            let id = view.update(cx, |view, cx| {
+                let mut id = LayerId::default();
+                view.update_scene(cx, |scene| {
+                    *scene = plate();
+                    id = scene.push(layer);
+                    scene.set_sections([Section::plane(DVec3::Z * 3., -DVec3::Z)]);
+                });
+                view.look(StandardView::Top, cx);
+                view.fit(cx);
+                id
+            });
+            for _ in 0..4 {
+                settle(cx);
+            }
+            view.read_with(cx, |view, _| {
+                let pending = view.quality().0.iter().any(|d| d.layer == "block");
+                assert_eq!(pending, failed, "{case}: only a failure is reported");
+                let cap = view.drawn_caps.first().expect(case);
+                assert_eq!((cap.exact, cap.failed), (exact, failed), "{case}");
+                let at = view.screen_position(DVec3::new(1., 1., 3.));
+                let pick = view.pick_at(at.expect("in view"));
+                let element = pick.filter(|p| p.layer == id).map(|p| p.element);
+                assert!(
+                    matches!(element, Some(Element::Cap { section: 0, .. })),
+                    "{case}: {pick:?}"
+                );
+            });
         }
-        let pending = view.read_with(cx, |view, _| {
-            let quality = view.quality();
-            quality.0.iter().any(|d| d.layer == "block")
-        });
-        assert!(!pending, "the cap is built");
-        let at = view.read_with(cx, |view, _| view.screen_position(DVec3::new(1., 1., 3.)));
-        let pick = view.read_with(cx, |view, _| view.pick_at(at.expect("in view")));
-        let element = pick.filter(|p| p.layer == id).map(|p| p.element);
-        assert!(
-            matches!(element, Some(Element::Cap { section: 0, .. })),
-            "{pick:?}"
-        );
     }
 
     #[gpui::test]

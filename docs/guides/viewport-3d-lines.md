@@ -96,7 +96,9 @@ snap to its corners and edges. Caps are built off the UI thread; while a
 section moves, the last cap stands in and `quality()` lists the solid as
 pending. `Solid::cap` gives the same layers for export. A streamed source
 that knows exact sections answers `GeometrySource::section` with loops, and
-its layer is capped from those with `SourceStyle::cap`.
+its layer is capped from those with `SourceStyle::cap`; nodes it loads as
+`Geometry::Solid` are sliced meanwhile, and that cap stays, reported, if the
+loops fail. B-rep models: [B-rep bodies](viewport-3d-brep.md).
 
 ## Moving sections
 

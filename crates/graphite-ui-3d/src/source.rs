@@ -6,6 +6,7 @@
 use crate::cloud::PointCloud;
 use crate::lines::LineSet;
 use crate::scene::{Aabb, Mesh};
+use crate::solid::Solid;
 use glam::{DVec3, DVec4};
 use graphite_ui::gpui_kit::BackgroundExecutor;
 use graphite_ui_view::Job;
@@ -41,6 +42,9 @@ pub enum Geometry {
     Points(Arc<PointCloud>),
     Lines(Arc<LineSet>),
     Mesh(Arc<Mesh>),
+    /// A closed mesh: drawn as its surface and, where sections cut it,
+    /// capped from its triangles until the source's exact loops arrive.
+    Solid(Arc<Solid>),
 }
 
 impl Geometry {
@@ -49,6 +53,7 @@ impl Geometry {
             Self::Points(cloud) => cloud.bounds(),
             Self::Lines(lines) => lines.bounds(),
             Self::Mesh(mesh) => mesh.bounds(),
+            Self::Solid(solid) => solid.mesh().bounds(),
         }
     }
     /// Points, segments or triangles.
@@ -57,6 +62,7 @@ impl Geometry {
             Self::Points(cloud) => cloud.len(),
             Self::Lines(lines) => lines.segments().len(),
             Self::Mesh(mesh) => mesh.len(),
+            Self::Solid(solid) => solid.mesh().len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -68,6 +74,22 @@ impl Geometry {
             Self::Points(cloud) => cloud.len() * 20,
             Self::Lines(lines) => lines.segments().len() * 28,
             Self::Mesh(mesh) => mesh.positions().len() * 28 + mesh.len() * 12,
+            Self::Solid(solid) => Self::Mesh(solid.mesh().clone()).bytes(),
+        }
+    }
+    /// A mesh's or a solid's surface.
+    pub fn surface(&self) -> Option<&Arc<Mesh>> {
+        match self {
+            Self::Mesh(mesh) => Some(mesh),
+            Self::Solid(solid) => Some(solid.mesh()),
+            _ => None,
+        }
+    }
+    /// What is drawn: a solid's surface stands for it.
+    pub(crate) fn drawn(self) -> Self {
+        match self {
+            Self::Solid(solid) => Self::Mesh(solid.mesh().clone()),
+            other => other,
         }
     }
 }

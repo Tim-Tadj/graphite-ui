@@ -138,7 +138,7 @@ impl DrawItem {
         match &self.geometry {
             Geometry::Points(cloud) => cloud.chunks()[self.chunk].index(slot),
             Geometry::Lines(_) => self.chunk * CHUNK_SEGMENTS + slot,
-            Geometry::Mesh(_) => slot,
+            Geometry::Mesh(_) | Geometry::Solid(_) => slot,
         }
     }
 }
@@ -269,7 +269,7 @@ impl Kind {
         match geometry {
             Geometry::Points(_) => Self::Points,
             Geometry::Lines(_) => Self::Lines,
-            Geometry::Mesh(_) => Self::Meshes,
+            Geometry::Mesh(_) | Geometry::Solid(_) => Self::Meshes,
         }
     }
     fn name(self) -> &'static str {
@@ -364,7 +364,7 @@ impl Descent<'_> {
     /// Draws `node` if it is loaded, else asks for it.
     fn take(&mut self, node: &SourceNode, error: f64) -> bool {
         let key = self.key(node);
-        match self.nodes.node(&key) {
+        match self.nodes.node(&key).map(Geometry::drawn) {
             Some(geometry) => {
                 self.drawn.push((Some(node.id), geometry));
                 true
@@ -575,7 +575,10 @@ impl Planner {
                             add(chunk, lines.chunk_bounds(chunk), len, lines.origin());
                         }
                     }
-                    Geometry::Mesh(mesh) => add(0, mesh.bounds(), mesh.len(), mesh.origin()),
+                    Geometry::Mesh(_) | Geometry::Solid(_) => {
+                        let mesh = geometry.surface().expect("a surface");
+                        add(0, mesh.bounds(), mesh.len(), mesh.origin())
+                    }
                 }
             }
         }
@@ -772,7 +775,8 @@ impl Planner {
                 let color = resolve(&style.color, &index, &range);
                 (color, style.size * scale, Shading::Unlit)
             }
-            (Geometry::Mesh(mesh), content) => {
+            (Geometry::Mesh(_) | Geometry::Solid(_), content) => {
+                let mesh = geometry.surface().expect("a surface");
                 let style = match content {
                     Content::Mesh { style, .. } => style.clone(),
                     Content::Solid { style, .. } => style.mesh.clone(),

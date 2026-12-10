@@ -47,7 +47,7 @@ flowchart LR
 | --- | --- | --- |
 | `Scene`, `Layer`, `LayerId`, `Content` | Layers with stable ids, visibility, group, transform, opacity, clipping and pickability; a layer's `Content` is points, lines, a mesh, a solid or a streamed source. The scene also holds its sections and the selection renderers tint. Geometry is shared, so a scene clones cheaply. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `PointCloud`, `PointChunk`, `CHUNK_POINTS`, `Attribute` | `f32` offsets from an `f64` origin in shuffled, spatially split chunks of up to `CHUNK_POINTS`, with optional colours and named per-point values, each with its range; any prefix of a chunk is an even sample. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
-| `Mesh`, `MeshStyle`, `Shading` | Indexed triangles with smooth normals, height grids with holes, and smooth, flat or unlit shading. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
+| `Mesh`, `MeshStyle`, `Shading` | Indexed triangles with smooth normals, height grids with holes, face groups whose caller ids picks report (`with_groups`, `group`), and smooth, flat or unlit shading. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `PointStyle`, `ColorBy`, `Ramp`, `RAMP_STEPS`, `Legend` | Point size; uniform, own, height or attribute colour for points and meshes; the built-in ramps, custom stops and any `graphite_ui::ColorRamp`; and what a ramp-coloured layer's legend shows. | [`scene.rs`](../../crates/graphite-ui-3d/src/scene.rs) |
 | `LineSet`, `Polyline`, `CHUNK_SEGMENTS` | Polylines and independent segments from an origin, with caller ids, in chunks of up to `CHUNK_SEGMENTS`; builders for grids, axes, boxes, arcs, circles, Béziers and splines to a chord tolerance. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
 | `LineStyle`, `LineUnit`, `Dashes`, `Arrows` | Width in pixels or world units, up to four dash lengths in either, and arrowheads at polyline ends. | [`lines.rs`](../../crates/graphite-ui-3d/src/lines.rs) |
@@ -91,7 +91,7 @@ flowchart LR
 | `DrawList`, `DrawItem`, `DrawStyle`, `LineDraw`, `Coloring`, `Pass`, `PlanView` | What a frame draws: chunks in drawing order with their eye-relative placement, resolved style, line style, cuts and pick ids, for the frame size and camera planned. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
 | `PlanStats`, `KindStats` | Elements, chunks culled and drawn, cost planned and deferred, the share of points drawn and the time planning took. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
 | `GeometrySource`, `SourceNode`, `NodeId`, `Refine`, `MemorySource`, `SourceStyle` | Geometry loaded on demand as a tree of nodes that the planner descends by screen-space error, as jobs on the background executor, optionally with exact section loops; an in-memory source; and a streamed layer's styles. | [`source.rs`](../../crates/graphite-ui-3d/src/source.rs) |
-| `Geometry`, `NodeKey`, `NodeLookup`, `kind` | One node's points, lines or mesh; a node of a streamed layer, as the viewport's `SourceCache` keys it; what the planner reads loaded nodes from; and a geometry's capability name. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
+| `Geometry`, `NodeKey`, `NodeLookup`, `kind` | One node's points, lines, mesh or solid, whose caps are sliced from its triangles until the source's exact loops arrive or if they fail; a node of a streamed layer, as the viewport's `SourceCache` keys it; what the planner reads loaded nodes from; and a geometry's capability name. | [`plan.rs`](../../crates/graphite-ui-3d/src/plan.rs) |
 | `Snapshot`, `SnapshotContent` | `Viewport3d::snapshot` draws the view in full at any size, tile by tile, on an opaque or clear background: the frame alone or with the legend, scale bar and view cube drawn in, with what it left out. | [`snapshot.rs`](../../crates/graphite-ui-3d/src/snapshot.rs) |
 
 ## Renderers
@@ -106,3 +106,14 @@ flowchart LR
 | `WgpuRenderer` | The default renderer, on the shared `GpuContext` or one you pass; frames are read back as images because GPUI cannot composite a foreign texture. | [`gpu.rs`](../../crates/graphite-ui-3d/src/gpu.rs) |
 | `SoftwareRenderer` | The multi-threaded CPU renderer: the fallback, and the reference the GPU's output is tested against. | [`software.rs`](../../crates/graphite-ui-3d/src/software.rs) |
 | `RenderBackend`, `CpuReason`, `RENDERER_VAR` | Re-exported from the view core: the backend in use or why frames are on the CPU; and the variable, `GRAPHITE_3D_RENDERER`, that forces `gpu` or `cpu`. | [`backend.rs`](../../crates/graphite-ui-3d/src/backend.rs) |
+
+## B-rep adapter
+
+Crate `graphite-ui-occt`, optional and outside the workspace, links the LGPL
+Open CASCADE kernel: [B-rep guide](../guides/viewport-3d-brep.md).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Body`, `OcctError` | An immutable kernel shape read from STEP or BREP: meshing, edges, vertices, exact sections, bounds, booleans and the kernel's reason when one fails. | [`body.rs`](../../crates/graphite-ui-occt/src/body.rs) |
+| `TopoId`, `TopoKind`, `BodyMesh`, `Outline` | A face, edge or vertex, stable across tessellations, as picks carry it; one level's faces; a section outline with the face it cuts. | [`body.rs`](../../crates/graphite-ui-occt/src/body.rs) |
+| `BodySource`, `Part`, `Levels` | A body's faces or edges as a `GeometrySource` whose levels halve the chord tolerance, answering `section` and `locate` exactly. | [`source.rs`](../../crates/graphite-ui-occt/src/source.rs) |

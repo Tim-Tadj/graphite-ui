@@ -39,6 +39,8 @@ const CALLOUT_DOT: f32 = 8.;
 const ORBIT_STEP: f64 = 0.02;
 const PRESETS: [&str; 4] = ["CAD", "Blender", "Map", "Game"];
 const TOOLS: [&str; 6] = ["Navigate", "Distance", "Area", "Angle", "Box", "Section"];
+/// [`TOOLS`] split over two rows, so each fits the side panel.
+const TOOL_ROWS: [(&str, [usize; 3]); 2] = [("Tool", [0, 4, 5]), ("Measure", [1, 2, 3])];
 /// The building as a closed model, hidden until the section tool cuts it.
 const MODEL: &str = "Building model";
 const LAYER_COLORS: [Rgb; 3] = [[150, 132, 96], [206, 96, 72], [72, 150, 88]];
@@ -668,6 +670,13 @@ impl Inspector {
         let on_dome = viewport.clone();
         let on_strength = viewport.clone();
         let on_fit = viewport.clone();
+        let tool_row = |(name, tools): (&'static str, [usize; 3])| {
+            let shown = tools.iter().position(|tool| *tool == self.tool);
+            let labels = tools.map(|tool| TOOLS[tool]);
+            row(name).child(segmented(name, shown, &labels).on_change(
+                cx.listener(move |this, index: &usize, _, cx| this.set_tool(tools[*index], cx)),
+            ))
+        };
         let strengths = [0.5, 1., 2.];
         let strength = options.eye_dome.map_or(1., |dome| dome.strength);
         let body = graphite_ui::panel_body()
@@ -776,23 +785,20 @@ impl Inspector {
                             }),
                     ),
             )
+            .child(tool_row(TOOL_ROWS[0]))
             .child(
-                row("Tool")
-                    .child(segmented("Tool", Some(self.tool), &TOOLS).on_change(
-                        cx.listener(|this, index: &usize, _, cx| this.set_tool(*index, cx)),
-                    ))
-                    .below(
-                        Button::new("clear", "Clear measurements")
-                            .small()
-                            .disabled(self.measurements.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.measurements.clear();
-                                this.viewport.update(cx, |viewport, cx| {
-                                    viewport.set_measurements(Vec::new(), cx)
-                                });
-                                cx.notify();
-                            })),
-                    ),
+                tool_row(TOOL_ROWS[1]).below(
+                    Button::new("clear", "Clear measurements")
+                        .small()
+                        .disabled(self.measurements.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.measurements.clear();
+                            this.viewport.update(cx, |viewport, cx| {
+                                viewport.set_measurements(Vec::new(), cx)
+                            });
+                            cx.notify();
+                        })),
+                ),
             )
             .child(graphite_ui::divider())
             .child(row("Renderer").child(text::small(renderer)))

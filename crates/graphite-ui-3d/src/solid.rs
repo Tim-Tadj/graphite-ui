@@ -382,28 +382,50 @@ pub(crate) struct CapSource {
 }
 
 /// What a cap is cut from: a solid's mesh, sliced here, or a source that
-/// answers with exact loops.
+/// may answer with exact loops; until it does, or when it cannot, its
+/// loaded solids are sliced instead.
 #[derive(Clone, Debug)]
 pub(crate) enum CapFrom {
     Solid(Arc<Mesh>),
-    Source(Arc<dyn GeometrySource>),
+    Source {
+        source: Arc<dyn GeometrySource>,
+        solids: Arc<[Arc<Mesh>]>,
+    },
 }
 
 impl CapFrom {
-    fn same(&self, other: &Self) -> bool {
+    /// Whether `other` cuts the same thing; an exact cap does not depend on
+    /// which of a source's solids are loaded.
+    fn same(&self, other: &Self, exact: bool) -> bool {
+        let meshes = |a: &[Arc<Mesh>], b: &[Arc<Mesh>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
+        };
         match (self, other) {
             (Self::Solid(a), Self::Solid(b)) => Arc::ptr_eq(a, b),
-            (Self::Source(a), Self::Source(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::Source { source, solids },
+                Self::Source {
+                    source: other,
+                    solids: theirs,
+                },
+            ) => Arc::ptr_eq(source, other) && (exact || meshes(solids, theirs)),
             _ => false,
+        }
+    }
+    /// The meshes sliced for the cap.
+    fn meshes(&self) -> &[Arc<Mesh>] {
+        match self {
+            Self::Solid(mesh) => std::slice::from_ref(mesh),
+            Self::Source { solids, .. } => solids,
         }
     }
 }
 
 impl CapSource {
     /// Whether `other` draws the same cap.
-    fn same(&self, other: &Self) -> bool {
+    fn same(&self, other: &Self, exact: bool) -> bool {
         self.slot() == other.slot()
-            && self.from.same(&other.from)
+            && self.from.same(&other.from, exact)
             && self.place == other.place
             && self.section == other.section
             && self.style == other.style
@@ -414,13 +436,17 @@ impl CapSource {
 }
 
 /// The caps `scene` wants: every visible, clipped solid or source by every
-/// section.
-pub(crate) fn wanted(scene: &Scene) -> Vec<CapSource> {
+/// section; `solids` gives the solids a source layer has loaded.
+pub(crate) fn wanted(scene: &Scene, solids: &dyn Fn(LayerId) -> Vec<Arc<Mesh>>) -> Vec<CapSource> {
     let mut out = Vec::new();
     for layer in scene.layers() {
         let (from, style) = match &layer.content {
             Content::Solid { solid, style } => (CapFrom::Solid(solid.mesh().clone()), &style.cap),
-            Content::Source { source, style } => (CapFrom::Source(source.clone()), &style.cap),
+            Content::Source { source, style } => {
+                let source = source.clone();
+                let solids = solids(layer.id).into();
+                (CapFrom::Source { source, solids }, &style.cap)
+            }
             _ => continue,
         };
         if !layer.visible || !layer.clipped || layer.opacity <= 0. {
@@ -447,23 +473,23 @@ pub(crate) fn local_plane(plane: DVec4, place: DAffine3) -> DVec4 {
     normal.extend(plane.truncate().dot(place.translation) + plane.w)
 }
 
-/// A built cap: its fill, hatch and outline layers, or, when its source
-/// failed to section, the older cap's layers kept.
+/// A built cap: its fill, hatch and outline layers, sliced from triangles
+/// or, when `exact`, from a source's own loops. `failed` marks a source
+/// that could not section, whose sliced cap is kept.
 #[derive(Clone, Debug)]
 pub(crate) struct Cap {
     pub(crate) source: CapSource,
     pub(crate) layers: Vec<Layer>,
     pub(crate) failed: bool,
+    pub(crate) exact: bool,
 }
 
 impl Cap {
-    /// Slices every face of the section through a solid.
+    /// Slices every face of the section through the solids.
     pub(crate) fn build(source: CapSource) -> Self {
-        let CapFrom::Solid(mesh) = &source.from else {
-            return Self::assemble(source, Vec::new());
-        };
-        let loops = (source.section.cap_planes().into_iter())
-            .filter_map(|plane| slice(mesh, source.place, plane))
+        let planes = source.section.cap_planes();
+        let loops = (source.from.meshes().iter())
+            .flat_map(|mesh| planes.iter().filter_map(|p| slice(mesh, source.place, *p)))
             .collect();
         Self::assemble(source, loops)
     }
@@ -505,6 +531,7 @@ impl Cap {
             source,
             layers,
             failed: false,
+            exact: false,
         }
     }
     /// The fill, which picks and snaps report as the cap.
@@ -528,7 +555,7 @@ impl Caps {
     pub(crate) fn lookup(&self, wanted: &[CapSource]) -> (Vec<Arc<Cap>>, Vec<CapSource>) {
         let (mut drawn, mut missing) = (Vec::new(), Vec::new());
         for source in wanted {
-            match self.built.iter().find(|cap| cap.source.same(source)) {
+            match (self.built.iter()).find(|cap| cap.source.same(source, cap.exact)) {
                 Some(cap) => drawn.push(cap.clone()),
                 None => {
                     let stale = self.built.iter().find(|c| c.source.slot() == source.slot());

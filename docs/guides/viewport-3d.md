@@ -13,6 +13,7 @@ lines around it.
 | Lines with widths, dashes, arrows and curves | `LineSet`, `Polyline`, `LineStyle` | [lines and sections](viewport-3d-lines.md) |
 | Cut the scene open with planes or a box | `Scene::set_sections` | [lines and sections](viewport-3d-lines.md) |
 | Data too large to hold, loaded as needed | `Layer::source` with your `GeometrySource` | this one |
+| CAD models from STEP or BREP, exact sections | `graphite-ui-occt` (optional, LGPL kernel) | [B-rep bodies](viewport-3d-brep.md) |
 | Different mouse buttons, keys or camera | `set_preset`, `set_controller` | [navigation](viewport-3d-navigation.md) |
 | Measure, select or snap with the mouse | `MeasureTool`, `SelectTool` on `tools_mut()` | [tools](viewport-3d-tools.md) |
 | Animate the scene or camera over time | `add_hook` with a `FrameHook`, `play` | this one |
@@ -64,7 +65,8 @@ largest first. A `Replace` node stays drawn until all its children in view
 have landed; an `Add` node is drawn with them. Until a node lands,
 `quality()` says the layer is pending. Every call returns a `Job`, so a
 source may read files or a server off the UI thread; `MemorySource` builds a
-tree from geometry you hold.
+tree from geometry you hold. A node may be a `Geometry::Solid`, capped where
+sections cut it, and a mesh's `with_groups` gives picks your id per face.
 
 ```rust
 let mut tiles = MemorySource::new(Geometry::Points(coarse));

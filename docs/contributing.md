@@ -33,6 +33,13 @@ The tests open pages through [`testing`](guides/testing.md). Kit's own
 `test-support` feature does not resolve with the locked `taffy`, so the crate's
 `test-support` feature enables `gpui-base` and `gpui-component`'s instead.
 
+The Open CASCADE adapter, `crates/graphite-ui-occt`, is outside the
+workspace so that these checks never need OCCT or C++. `scripts/occt.ps1`
+checks it (fmt, clippy, tests) against `OCCT_ROOT`; `-Install` first fetches
+the official OCCT 8.0.2 Windows build and its runtime DLLs, about 250 MB and
+under a minute here. Run it after changing the adapter or the 3D crate's
+`GeometrySource`, `Solid` or `Mesh`.
+
 The GPU parity test, which compares the wgpu renderer with the CPU one, needs a
 hardware adapter and is `#[ignore]`d: run it with
 `cargo test --locked -p graphite-ui-3d --lib -- --ignored the_gpu_draws_what_the_cpu_draws`.
@@ -46,6 +53,7 @@ The scripts need Windows and PowerShell; they drive real windows.
 | `scripts/check-docs.ps1` | Fails on a document over its line limit, a broken link or image, a gallery page or overlay without screenshots, and a component or 3D export that no catalogue page names |
 | `scripts/check-a11y.ps1` | Opens every gallery page and overlay in a debug build with a UI Automation client attached and fails if any panics, such as on a duplicate accessibility node id (roles and names are the cargo test above); `-SettleSeconds` waits longer per window |
 | `scripts/capture-gallery.ps1` | Renders every gallery page, overlay and the 3D example in the light and dark theme into `docs/images`; `-Only tables, overlay-menu, viewport` limits it, `-Size` sets the window size. The window is parked off screen and read with `PrintWindow`, so the mouse and keyboard stay free |
+| `scripts/occt.ps1` | Checks the optional Open CASCADE adapter with OCCT on `PATH`; `-Install` downloads OCCT 8.0.2 first, `-Root` says where it is |
 | `scripts/phosphor.ps1` | Vendors one Phosphor weight from a checkout of upstream and regenerates its icon enum |
 
 After adding or changing a component, run `capture-gallery.ps1 -Only <page>`

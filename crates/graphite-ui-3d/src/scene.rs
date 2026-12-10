@@ -290,6 +290,7 @@ pub struct Mesh {
     normals: Arc<[Vec3]>,
     triangles: Arc<[[u32; 3]]>,
     paint: Paint,
+    groups: Arc<[(u32, u64)]>,
     bounds: Aabb,
 }
 
@@ -328,6 +329,7 @@ impl Mesh {
             normals: normals.into(),
             triangles,
             paint: Paint::default(),
+            groups: Arc::new([]),
             bounds,
         }
     }
@@ -430,6 +432,31 @@ impl Mesh {
         );
         self.paint.attributes.push(attribute);
         self
+    }
+    /// Face groups: runs of triangles, each starting at its first triangle
+    /// and named by a caller id that picks report, such as a model's face.
+    ///
+    /// # Panics
+    /// When the starts do not ascend.
+    pub fn with_groups(mut self, groups: impl Into<Arc<[(u32, u64)]>>) -> Self {
+        let groups = groups.into();
+        assert!(
+            groups.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "group starts ascend"
+        );
+        self.groups = groups;
+        self
+    }
+    pub fn groups(&self) -> &[(u32, u64)] {
+        &self.groups
+    }
+    /// The caller id of the group triangle `index` is in.
+    pub fn group(&self, index: usize) -> Option<u64> {
+        let after = self
+            .groups
+            .partition_point(|(start, _)| *start as usize <= index);
+        let (_, id) = self.groups.get(after.checked_sub(1)?)?;
+        (index < self.len()).then_some(*id)
     }
     pub fn origin(&self) -> DVec3 {
         self.origin
@@ -926,6 +953,23 @@ mod tests {
         let names: Vec<_> = scene.layers().iter().map(|l| &*l.name).collect();
         assert_eq!(names, ["c", "b"]);
         assert!(scene.get(a).is_none() && !scene.move_to(a, 0));
+    }
+
+    #[test]
+    fn face_groups_name_their_triangles() {
+        let flat = Mesh::grid(DVec3::ZERO, DVec2::ONE, [4, 2], &[0.; 8]);
+        let grouped = flat.with_groups([(0, 7), (2, 9)]);
+        for (triangle, id) in [
+            (0, Some(7)),
+            (1, Some(7)),
+            (2, Some(9)),
+            (5, Some(9)),
+            (6, None),
+        ] {
+            assert_eq!(grouped.group(triangle), id, "{triangle}");
+        }
+        let ungrouped = Mesh::grid(DVec3::ZERO, DVec2::ONE, [2, 2], &[0.; 4]);
+        assert_eq!(ungrouped.group(0), None);
     }
 
     #[test]

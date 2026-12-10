@@ -246,7 +246,10 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
             let chunk = &cloud.chunks()[item.chunk];
             (chunk.positions(), chunk.colors())
         }
-        Geometry::Mesh(mesh) => (mesh.positions(), mesh.colors()),
+        Geometry::Mesh(_) | Geometry::Solid(_) => {
+            let mesh = item.geometry.surface().expect("a surface");
+            (mesh.positions(), mesh.colors())
+        }
         Geometry::Lines(lines) => {
             let first = item.chunk * CHUNK_SEGMENTS;
             let colors = lines.colors().map(|c| &c[first..first + item.count]);
@@ -259,7 +262,10 @@ fn item_data(item: &DrawItem) -> (&[Vec3], Option<&[Rgb]>) {
 pub(crate) fn item_values(item: &DrawItem, index: usize) -> Option<&[f32]> {
     match &item.geometry {
         Geometry::Points(cloud) => cloud.chunks()[item.chunk].values(index),
-        Geometry::Mesh(mesh) => mesh.attributes().get(index).map(|a| &*a.values),
+        Geometry::Mesh(_) | Geometry::Solid(_) => {
+            let mesh = item.geometry.surface()?;
+            mesh.attributes().get(index).map(|a| &*a.values)
+        }
         Geometry::Lines(_) => None,
     }
 }
@@ -597,7 +603,8 @@ impl<'a> Pass<'a> {
                         cuts,
                     });
                 }
-                Geometry::Mesh(mesh) => {
+                Geometry::Mesh(_) | Geometry::Solid(_) => {
+                    let mesh = item.geometry.surface().expect("a surface");
                     meshes.push(MeshJob {
                         mesh,
                         base,

@@ -776,7 +776,8 @@ fn item_draws(
                 pass: Pass::Lines,
             }]
         }
-        Geometry::Mesh(mesh) => {
+        Geometry::Mesh(_) | Geometry::Solid(_) => {
+            let mesh = item.geometry.surface().expect("a surface");
             let vertices = mesh.shared_positions();
             if vertices.len() * 12 > kit.binding {
                 return Err(Skip::TooLarge);
@@ -1734,7 +1735,7 @@ mod tests {
             Solid::new(shell).expect("closed"),
             style,
         ));
-        for cap in crate::solid::wanted(&scene) {
+        for cap in crate::solid::wanted(&scene, &|_| Vec::new()) {
             for layer in Cap::build(cap).layers {
                 scene.push(layer);
             }
