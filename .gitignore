@@ -1,5 +1,6 @@
 # Build output and local cargo settings
 /target/
+/crates/graphite-ui-occt/target/
 /.cargo/
 *.pdb
 
