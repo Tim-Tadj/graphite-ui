@@ -2,9 +2,9 @@
 //! images. `GRAPHITE_GOLDEN_UPDATE=1` rewrites them; a missing one is written.
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Blend, Dash, Fill, Length, Marker, Paint, Painter, Path, RasterJob, RasterLayer,
-    Rasterizer, Shadow, ShapeStyle, Stroke, Symbol, SystemText, TextStyle, Token, VelloCpu,
-    WorldRect,
+    Align, Blend, CanvasImage, Dash, Fill, ImageSampling, Length, Marker, Paint, Painter, Path,
+    RasterJob, RasterLayer, Rasterizer, Shadow, ShapeStyle, Stroke, Symbol, SystemText, TextStyle,
+    Token, VelloCpu, WorldRect,
 };
 use graphite_ui_view::Cancel;
 use std::path::PathBuf;
@@ -186,6 +186,22 @@ fn symbols(p: &mut Painter) {
     }
 }
 
+fn images(p: &mut Painter) {
+    let mut rgba = Vec::new();
+    for i in 0..16u8 {
+        let on = (i % 4 + i / 4) % 2 == 0;
+        rgba.extend(if on {
+            [30, 90, 200, 255]
+        } else {
+            [240, 180, 40, 160]
+        });
+    }
+    let checker = CanvasImage::from_rgba(4, 4, rgba).expect("4 by 4");
+    let at = |x: f64, y: f64| WorldRect::new(DVec2::new(x, y), DVec2::new(x + 36., y + 36.));
+    p.image(at(8., 8.), &checker, 1., ImageSampling::Nearest);
+    p.image(at(52., 52.), &checker, 0.7, ImageSampling::Linear);
+}
+
 fn about_center(scale: f64, angle: f64) -> DAffine2 {
     let c = DVec2::splat(f64::from(SIZE) / 2.);
     DAffine2::from_translation(c)
@@ -258,7 +274,8 @@ fn rows() -> Vec<(String, Draw, DAffine2, f64, bool)> {
         .into_iter()
         .map(|(name, draw, to, turn, font)| (name.to_string(), draw, to, turn, font))
         .collect();
-    let styled: [(&str, Row); 6] = [
+    let styled: [(&str, Row); 7] = [
+        ("images", images),
         ("dashes", dashes),
         ("ends", markers_at_ends),
         ("fills", fills),

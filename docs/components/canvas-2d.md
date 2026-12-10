@@ -2,7 +2,7 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md) and [styling](../guides/canvas-2d-styling.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md) and [streamed, plotted and live content](../guides/canvas-2d-content.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
 the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
 
@@ -37,6 +37,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | Component | For | Module |
 | --- | --- | --- |
 | `CanvasLayer`, `DrawQuery`, `DrawSink`, `LayerHit`, `Dirty` | A layer: bounds, drawings for a region, picks, box selection and what changed. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `LayerLoad`, `LoadCx`, `Loading` | Work a layer runs off the UI thread, such as a tile load, and what its last draw lacked. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
@@ -65,3 +66,16 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | `VelloCpu` | vello_cpu: no GPU, the same pixels everywhere; the test reference and the fallback. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
 | `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
 | `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |
+
+## Streamed, plotted and live content
+
+| Component | For | Module |
+| --- | --- | --- |
+| `TileSource`, `TilePyramid`, `SourceTile`, `TileContent` | A pyramid of image or vector tiles loaded on demand, bounded or wrapping, levels of any ratio. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
+| `TileLayer` | Draws the tiles a view needs, nearest the pointer first, from an ancestor until they load; failures reported. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
+| `CanvasImage`, `ImageSampling` | Shared RGBA pixels for `Painter::image`, linear or nearest. | [`bitmap.rs`](../../crates/graphite-ui-canvas/src/bitmap.rs) |
+| `Scale`, `LinearScale`, `LogScale`, `TimeScale`, `Tick` | Data to axis coordinates, with ticks and labels: nice steps, decades, calendar boundaries. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
+| `Scales` | A scale per axis; maps points and bends polylines where a scale does. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
+| `SampledLine` | A native layer of one sorted series, at most four vertices per pixel column, appendable. | [`series.rs`](../../crates/graphite-ui-canvas/src/series.rs) |
+| `InkStroke`, `InkSample`, `InkSamples` | A stroke built sample by sample with optional widths. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |
+| `InkTool`, `fit_ink`, `widths_by_speed` | Records timed samples and commits on release; smooths them to curves; widths from speed. | [`ink.rs`](../../crates/graphite-ui-canvas/src/ink.rs) |

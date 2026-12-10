@@ -1,3 +1,4 @@
+use crate::bitmap::{CanvasImage, ImageSampling};
 use crate::geom::{WorldRect, linear_scale};
 use crate::paint::{Blend, Fill, Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
 use glam::{DAffine2, DVec2};
@@ -89,6 +90,13 @@ pub(crate) enum Op {
         symbol: Symbol,
         transform: u32,
         paint: Option<Paint>,
+    },
+    Image {
+        image: CanvasImage,
+        rect: WorldRect,
+        opacity: f32,
+        sampling: ImageSampling,
+        transform: u32,
     },
 }
 
@@ -386,6 +394,27 @@ impl Painter {
     }
     pub fn path(&mut self, path: &Path, style: &ShapeStyle) {
         self.shape(Shape::Path(Arc::new(path.clone())), style);
+    }
+    /// `image` stretched over `rect`, its first pixel at `rect.min`.
+    pub fn image(
+        &mut self,
+        rect: WorldRect,
+        image: &CanvasImage,
+        opacity: f32,
+        sampling: ImageSampling,
+    ) {
+        if rect.is_empty() || opacity <= 0. {
+            return;
+        }
+        self.grow(rect);
+        let transform = self.current;
+        self.drawing.ops.push(Op::Image {
+            image: image.clone(),
+            rect,
+            opacity: opacity.min(1.),
+            sampling,
+            transform,
+        });
     }
     /// One line of text anchored at `at`, placed by the style's alignment,
     /// baseline and angle.

@@ -6,7 +6,9 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::{Decorations, EditKind, EditRequest};
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Part};
-use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps};
+use crate::layer::{
+    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx,
+};
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Paint, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
@@ -34,10 +36,11 @@ use graphite_ui::theme::{self, Palette, palette};
 use graphite_ui::{Badge, Tone};
 use graphite_ui::{CommandState, Commands, Edit, RunCommand, UndoStack};
 use graphite_ui_view::{
-    Action, CachePolicy, CameraController, Cancel, CancelStep, DefaultClassifier, DeviceClassifier,
-    Flow, Inertia, InputPreset, InputRouter, Load, LodPolicy, PanZoom2d, Phase, Quality,
-    RenderBackend, SelectGesture, SelectOp, SnapProvider, SourceCache, Tool, ToolEvent, ToolStack,
-    Transition, View2d, ViewInfo, ViewInput, actions, easing,
+    Action, CachePolicy, CameraController, Cancel, CancelStep, Clock, DefaultClassifier,
+    DeviceClassifier, Flow, FrameHook, Inertia, InputPreset, InputRouter, Load, LodPolicy,
+    PanZoom2d, Phase, Quality, RenderBackend, SelectGesture, SelectOp, SnapProvider, SourceCache,
+    Tool, ToolEvent, ToolStack, Transition, View2d, ViewInfo, ViewInput, actions, easing,
+    run_hooks,
 };
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
@@ -171,6 +174,8 @@ pub struct CanvasView {
     previews: HashMap<u32, Preview>,
     previewing: HashSet<u32>,
     sprites: HashMap<SpriteKey, Sprite>,
+    /// Images of native layers given to GPUI, and whether this frame showed them.
+    images: HashMap<u64, (Arc<RenderImage>, bool)>,
     inertia: Inertia,
     /// The time of the last glide step, while the view glides.
     glide: Option<f64>,
@@ -198,6 +203,10 @@ pub struct CanvasView {
     editor_fresh: bool,
     /// The editor closed; focus returns to the canvas if it held it.
     refocus: bool,
+    hooks: Vec<Box<dyn FrameHook<Space2d>>>,
+    clock: Clock,
+    /// When hooks last ran while asking for frames.
+    hooked: Option<f64>,
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}
@@ -217,6 +226,7 @@ impl CanvasView {
                 .retired
                 .drain(..)
                 .chain(this.painted.drain().map(|(_, image)| image))
+                .chain(this.images.drain().map(|(_, (image, _))| image))
             {
                 cx.drop_image(image, None);
             }
@@ -260,6 +270,7 @@ impl CanvasView {
             previews: HashMap::new(),
             previewing: HashSet::new(),
             sprites: HashMap::new(),
+            images: HashMap::new(),
             inertia: Inertia::default(),
             glide: None,
             plan: None,
@@ -280,6 +291,9 @@ impl CanvasView {
             editor: None,
             editor_fresh: false,
             refocus: false,
+            hooks: Vec::new(),
+            clock: Clock::default(),
+            hooked: None,
         }
     }
 
@@ -348,6 +362,24 @@ impl CanvasView {
             entry.props = props;
             self.invalidate(cx);
         }
+    }
+    /// Runs `hook` before each plan; the canvas repaints on its own only
+    /// while a hook asks for another frame.
+    pub fn add_frame_hook(
+        &mut self,
+        hook: impl FrameHook<Space2d> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.hooks.push(Box::new(hook));
+        cx.notify();
+    }
+    /// The playback time hooks read.
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+    pub fn update_clock(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Clock)) {
+        edit(&mut self.clock);
+        cx.notify();
     }
     /// A layer as its own type, to read.
     pub fn layer<T: CanvasLayer>(&self, id: LayerId) -> Option<&T> {
@@ -1262,8 +1294,29 @@ impl CanvasView {
             stats.items_simplified = self.stats.items_simplified;
             stats.tile_labels_thinned = self.stats.tile_labels_thinned;
             stats.raster_ms = self.stats.raster_ms;
+            let mut quality = made.quality.clone();
+            for entry in self.state.layers.iter().filter(|e| e.props.visible) {
+                let loading = entry.layer.loading();
+                stats.source_pending += loading.pending;
+                stats.source_failed += loading.failed;
+                let name = entry.props.name.to_string();
+                if loading.pending > 0 {
+                    quality.push(
+                        name.clone(),
+                        graphite_ui_view::Degraded::Pending,
+                        graphite_ui_view::Cause::Source,
+                    );
+                }
+                if let Some(error) = loading.error.filter(|_| loading.failed > 0) {
+                    quality.push(
+                        name,
+                        graphite_ui_view::Degraded::Reduced,
+                        graphite_ui_view::Cause::Other(error.into()),
+                    );
+                }
+            }
             self.stats = stats;
-            self.quality = made.quality.clone();
+            self.quality = quality;
             self.plan = Some(made);
         }
         let wanted: Vec<TileKey> = self
@@ -1277,6 +1330,22 @@ impl CanvasView {
             .copied()
             .collect();
         let now = self.now();
+        let load_cx = LoadCx {
+            now,
+            pointer: self
+                .pointer
+                .map(|at| self.state.view.to_world(at, self.state.size)),
+        };
+        for entry in &mut self.state.layers {
+            for work in entry.layer.loads(&load_cx) {
+                let done = cx.background_spawn(async move { work() });
+                cx.spawn(async move |this, cx| {
+                    done.await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+            }
+        }
         let loads = self.tiles.plan(&wanted, now);
         if !loads.is_empty() {
             (self.stats.items_drawn, self.stats.items_dropped) = (0, 0);
@@ -1700,12 +1769,24 @@ impl CanvasView {
                                     );
                                 }
                             }
+                            for (id, image) in std::mem::take(&mut batch.images) {
+                                self.images.insert(id, (image, true));
+                            }
                             batch.finish(window);
                         });
                     }
                 }
             }
-            self.paint_interactive(&painting(1.), window, cx);
+            for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
+                self.images.insert(id, (image, true));
+            }
+        });
+        let retired = &mut self.retired;
+        self.images.retain(|_, (image, shown)| {
+            std::mem::take(shown) || {
+                retired.push(image.clone());
+                false
+            }
         });
         let unused: Vec<SpriteKey> = self
             .sprites
@@ -1726,7 +1807,12 @@ impl CanvasView {
     }
 
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
-    fn paint_interactive(&self, painting: &Painting, window: &mut Window, cx: &mut App) {
+    fn paint_interactive(
+        &self,
+        painting: &Painting,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<(u64, Arc<RenderImage>)> {
         let mut batch = Batch::new();
         let edited = self.state.editing.as_ref().map(|e| &e.lifted);
         let mut gesture: Vec<ItemKey> = self.state.lifted();
@@ -1751,7 +1837,9 @@ impl CanvasView {
         if let Some(overlay) = &self.state.overlay {
             native::paint_drawing(overlay, painting, &mut batch, window, cx);
         }
+        let images = std::mem::take(&mut batch.images);
         batch.finish(window);
+        images
     }
 
     /// The text editor over the label it edits, at the label's size on
@@ -2016,6 +2104,16 @@ impl Render for CanvasView {
             self.revisions.all();
             self.plan = None;
         }
+        if !self.hooks.is_empty() {
+            let now = self.now();
+            self.clock
+                .advance(self.hooked.map_or(0., |then| now - then));
+            let more = run_hooks(&mut self.hooks, &self.clock, &mut self.state);
+            self.hooked = more.then_some(now);
+            if more {
+                window.request_animation_frame();
+            }
+        }
         self.collect_changes();
         if let Some(transition) = &self.transition {
             let now = self.now();
@@ -2218,7 +2316,7 @@ mod tests {
     use super::*;
     use crate::item::{ItemId, Rect};
     use crate::layer::ItemLayer;
-    use crate::paint::ShapeStyle;
+    use crate::paint::{ShapeStyle, Stroke};
     use graphite_ui::UndoStack;
     use graphite_ui::gpui_kit::{
         Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
@@ -2317,6 +2415,98 @@ mod tests {
     }
 
     /// Two 40 unit squares at x 0 and 100 in an editable layer, at scale 1.
+    #[gpui::test]
+    fn sources_load_off_the_ui_thread_and_hooks_run_while_they_ask(cx: &mut TestAppContext) {
+        use crate::bitmap::{CanvasImage, ImageSampling};
+        use crate::series::SampledLine;
+        use crate::source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
+        struct White(TilePyramid);
+        impl TileSource for White {
+            fn pyramid(&self) -> &TilePyramid {
+                &self.0
+            }
+            fn load(&self, _: SourceTile, _: &Cancel) -> Result<TileContent, String> {
+                let image = CanvasImage::from_rgba(2, 2, vec![255; 16]).ok_or("size")?;
+                Ok(TileContent::Image(image, ImageSampling::Linear))
+            }
+        }
+        struct Grow(LayerId);
+        impl FrameHook<Space2d> for Grow {
+            fn before_plan(&mut self, _: &Clock, state: &mut CanvasState) -> bool {
+                let Some(line) = state.layer_mut::<SampledLine>(self.0) else {
+                    return false;
+                };
+                let n = line.len();
+                if n < 5 {
+                    line.extend([DVec2::new(n as f64, 0.)]);
+                }
+                line.len() < 5
+            }
+        }
+        cx.update(graphite_ui::init);
+        let extent = WorldRect::new(DVec2::ZERO, DVec2::splat(1024.));
+        let tiles = TileLayer::new(White(TilePyramid::halving(extent, 3, 256)));
+        let line = SampledLine::new(Stroke::hairline(Token::Accent));
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            CanvasView::new(cx)
+                .with_layer(LayerProps::new("imagery"), tiles)
+                .with_layer(LayerProps::new("series"), line)
+        });
+        canvas.update(cx, |c, cx| c.add_frame_hook(Grow(LayerId(1)), cx));
+        for _ in 0..4 {
+            settle(cx);
+        }
+        canvas.update(cx, |c, _| {
+            let stats = c.stats();
+            assert_eq!((stats.source_pending, stats.source_failed), (0, 0));
+            assert!(c.quality().is_full(), "{:?}", c.quality());
+            let line = c.layer::<SampledLine>(LayerId(1)).expect("the series");
+            assert_eq!(line.len(), 5, "frames come while the hook asks");
+        });
+    }
+
+    #[gpui::test]
+    fn ink_reports_timed_samples_and_commits_on_release(cx: &mut TestAppContext) {
+        let (canvas, cx) = scene(cx);
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+                if matches!(
+                    event,
+                    CanvasEvent::InkSample(_) | CanvasEvent::InkCommitted(_)
+                ) {
+                    seen.borrow_mut().push(event.clone());
+                }
+            })
+            .detach()
+        });
+        canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(crate::ink::InkTool::default()), cx)
+        });
+        let none = Modifiers::none();
+        let path = [(10., 60.), (30., 70.), (50., 65.)].map(|(x, y)| point(px(x), px(y)));
+        cx.simulate_mouse_down(path[0], MouseButton::Left, none);
+        cx.simulate_mouse_move(path[1], MouseButton::Left, none);
+        cx.simulate_mouse_move(path[2], MouseButton::Left, none);
+        cx.simulate_mouse_up(path[2], MouseButton::Left, none);
+        let events = events.borrow();
+        let samples = events
+            .iter()
+            .filter(|e| matches!(e, CanvasEvent::InkSample(_)))
+            .count();
+        let Some(CanvasEvent::InkCommitted(stroke)) = events.last() else {
+            panic!("committed last: {events:?}");
+        };
+        assert_eq!(
+            (samples, stroke.len()),
+            (4, 3),
+            "the release repeats the last point"
+        );
+        assert!(stroke.windows(2).all(|w| w[0].time <= w[1].time));
+        canvas.update(cx, |c, _| assert!(c.state().overlay.is_none()));
+    }
+
     fn scene(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext) {
         cx.update(graphite_ui::init);
         let mut layer = ItemLayer::new();

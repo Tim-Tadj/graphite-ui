@@ -1,6 +1,7 @@
 //! Paints drawings, labels and outlines with GPUI's own primitives. Paths of
 //! a band are tessellated here with 32-bit indices and merged into one GPUI
 //! path per paint and clip.
+use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::{WorldRect, linear_scale};
 use crate::paint::{Cap, Fill, Join, Paint, Stroke};
@@ -9,8 +10,8 @@ use crate::render::{output_outline, stroke_width};
 use crate::style::{Scale, stroke_parts};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
-    App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, Path, Pixels, Point, SharedString,
-    TextAlign, TextRun, Window, point, px, quad, size,
+    App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, Path, Pixels, Point, RenderImage,
+    SharedString, TextAlign, TextRun, Window, point, px, quad, size,
 };
 use graphite_ui::theme::{self, Palette};
 use lyon_tessellation::math::point as lpoint;
@@ -20,6 +21,7 @@ use lyon_tessellation::{
     StrokeOptions, StrokeTessellator, StrokeVertex, VertexBuffers,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Painting<'a> {
@@ -77,6 +79,9 @@ pub(crate) struct Batch {
     buffers: VertexBuffers<DVec2, u32>,
     paths: Vec<(Hsla, Option<Bounds<Pixels>>, Path<Pixels>)>,
     index: HashMap<([u32; 4], MaskKey), usize>,
+    /// Images painted, by id, so the view can drop them from GPUI's atlas
+    /// once they are no longer shown.
+    pub images: Vec<(u64, Arc<RenderImage>)>,
 }
 
 impl Batch {
@@ -225,6 +230,19 @@ pub(crate) fn needs_sprite(drawing: &Drawing, painting: &Painting) -> bool {
             };
             symbol.0.has_text() || needs_sprite(&symbol.0, &placed)
         }
+        Op::Image {
+            image,
+            rect,
+            opacity,
+            sampling,
+            transform,
+        } => {
+            let full = drawing.to_output(*transform, &painting.to_screen, 1.);
+            let upright = full.matrix2.x_axis.x > 0. && full.matrix2.y_axis.y > 0.;
+            let texel = rect.transform(&full).size().x / f64::from(image.width());
+            let magnified = *sampling == ImageSampling::Nearest && texel > 1.01;
+            !(axis_aligned(&full) && upright) || *opacity * painting.opacity < 1. || magnified
+        }
         Op::PopClip | Op::PopGroup => false,
     })
 }
@@ -314,6 +332,21 @@ pub(crate) fn paint_drawing(
                 }));
             }
             Op::PopClip => _ = masks.pop(),
+            Op::Image {
+                image,
+                rect,
+                transform,
+                ..
+            } => {
+                let full = drawing.to_output(*transform, &painting.to_screen, 1.);
+                let place = painting.bounds(rect.transform(&full));
+                let native = image.native();
+                window.with_content_mask(mask.map(|bounds| ContentMask { bounds }), |w| {
+                    w.paint_image(place, place, Corners::default(), native.clone(), 0, false)
+                        .ok()
+                });
+                batch.images.push((image.id(), native));
+            }
             Op::Symbol {
                 symbol,
                 transform,

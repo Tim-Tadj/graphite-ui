@@ -1,5 +1,6 @@
 //! A [`Drawing`] to vello calls, shared by the CPU and GPU rasterisers so
 //! that both draw the same thing.
+use crate::bitmap::{CanvasImage, ImageSampling};
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::linear_scale;
 use crate::paint::{Blend, Cap, Fill, Join, Length, Paint, Path, Seg, ShapeStyle, Stops, Stroke};
@@ -30,6 +31,8 @@ pub(crate) trait Target {
     fn shadow(&mut self, place: Affine, rect: kurbo::Rect, radius: f64, std_dev: f64, color: Color);
     fn push(&mut self, clip: Option<&BezPath>, blend: BlendMode, opacity: f32);
     fn pop(&mut self);
+    /// An image's pixels placed by `place`, from image pixels to output pixels.
+    fn image(&mut self, image: &CanvasImage, place: Affine, opacity: f32, nearest: bool);
     /// Glyph ids at offsets along the run, placed by `place`.
     fn glyphs(
         &mut self,
@@ -306,6 +309,22 @@ impl Translate<'_> {
                     let full = drawing.to_output(*transform, to_pixels, job.pixel);
                     let recolor = paint.as_ref().or(recolor);
                     self.drawing(target, &symbol.0, &full, recolor, false);
+                }
+                Op::Image {
+                    image,
+                    rect,
+                    opacity,
+                    sampling,
+                    transform,
+                } => {
+                    let full = drawing.to_output(*transform, to_pixels, job.pixel);
+                    let size = rect.size();
+                    let texel = DVec2::new(f64::from(image.width()), f64::from(image.height()));
+                    let place = full
+                        * DAffine2::from_translation(rect.min)
+                        * DAffine2::from_scale(size / texel);
+                    let nearest = *sampling == ImageSampling::Nearest;
+                    target.image(image, affine(&place), *opacity, nearest);
                 }
             }
         }

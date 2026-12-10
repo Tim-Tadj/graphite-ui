@@ -365,3 +365,43 @@ fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
         );
     }
 }
+
+/// P4.11: a ten million sample series drawn for a full-HD view.
+#[test]
+#[ignore = "a benchmark: run explicitly"]
+fn ten_million_samples() {
+    use crate::series::SampledLine;
+    const N: usize = 10_000_000;
+    let sample = |i: usize| DVec2::new(i as f64, (i as f64 * 0.001).sin() * 100. + (i % 97) as f64);
+    let start = Instant::now();
+    let mut line = SampledLine::new(crate::paint::Stroke::hairline(Token::Accent));
+    line.extend((0..N).map(sample));
+    let build = ms(start);
+    let lod = LodPolicy::default();
+    let draw = |line: &SampledLine, region: WorldRect| {
+        let start = Instant::now();
+        let mut sink = DrawSink::default();
+        line.draw(
+            &DrawQuery {
+                region,
+                pixels_per_unit: 1920. / region.size().x,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            },
+            &mut sink,
+        );
+        ms(start)
+    };
+    let all = WorldRect::new(DVec2::new(0., -200.), DVec2::new(N as f64, 200.));
+    let near = WorldRect::new(DVec2::new(5e6, -200.), DVec2::new(5e6 + 20_000., 200.));
+    let (overview, close) = (draw(&line, all), draw(&line, near));
+    let start = Instant::now();
+    line.extend((N..N + 10_000).map(sample));
+    let append = ms(start);
+    println!(
+        "{N} samples: pyramid built in {build:.0} ms; a 1920 px view drawn in {overview:.2} ms over all, \
+         {close:.2} ms over 20 000; 10 000 appended in {append:.2} ms"
+    );
+}

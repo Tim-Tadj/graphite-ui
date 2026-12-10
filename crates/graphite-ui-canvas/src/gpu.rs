@@ -1,6 +1,7 @@
 //! `VelloGpu`: vello on the process's shared wgpu device, read back through
 //! its staging pool. It opens the device on its first tile, off the UI
 //! thread, and draws through `VelloCpu` whenever the GPU cannot.
+use crate::bitmap::CanvasImage;
 use crate::raster::{RasterJob, Rasterizer, TilePixels, VelloCpu};
 use crate::render::{Brush, Color, Fonts, Target, Translate};
 use crate::text::{SystemText, TextEngine};
@@ -11,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use vello::kurbo::{self, Affine, BezPath, Rect};
-use vello::peniko::{BlendMode, Fill, FontData};
+use vello::peniko::{BlendMode, Fill, FontData, ImageBrush, ImageQuality, ImageSampler};
 use vello::{AaConfig, AaSupport, Glyph, RenderParams, Renderer, RendererOptions, Scene};
 
 /// Set to `gpu` or `cpu` to force the canvas's rasteriser; `gpu` also
@@ -172,10 +173,18 @@ impl Rasterizer for VelloGpu {
             return self.cpu.rasterize(job, cancel);
         };
         let gpu = gpu.clone();
-        match draw(&gpu, renderer, surface, &scene, job) {
+        // Only the render and the copy take turns; the readback waits
+        // outside the lock, so the next tile renders while this one maps.
+        let read = submit(&gpu, renderer, surface, &scene, job);
+        drop(state);
+        match read.and_then(|read| read.collect(&gpu)) {
             Ok(pixels) => Some(pixels),
             Err(fault) => {
-                *state = fallen(gpu.fail(fault).unwrap_or(CpuReason::DeviceFailed));
+                let reason = gpu.fail(fault).unwrap_or(CpuReason::DeviceFailed);
+                let mut state = lock(&self.state);
+                if matches!(*state, State::Ready(..)) {
+                    *state = fallen(reason);
+                }
                 drop(state);
                 self.cpu.rasterize(job, cancel)
             }
@@ -183,14 +192,24 @@ impl Rasterizer for VelloGpu {
     }
 }
 
-/// Renders `scene` to a storage texture and reads it back as BGRA.
-fn draw(
+/// A tile copied to a staging buffer whose mapping was requested.
+struct Readback {
+    staging: vello::wgpu::Buffer,
+    submission: vello::wgpu::SubmissionIndex,
+    mapping: graphite_ui_view::Mapping,
+    row: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Renders `scene` to a storage texture and queues its copy for readback.
+fn submit(
     gpu: &GpuContext,
     renderer: &mut Renderer,
     surface: &mut Option<Surface>,
     scene: &Scene,
     job: &RasterJob,
-) -> Result<TilePixels, GpuFault> {
+) -> Result<Readback, GpuFault> {
     let (width, height) = (job.width, job.height);
     let surface = match surface {
         Some(kept) if kept.size == (width, height) => kept,
@@ -208,12 +227,11 @@ fn draw(
             log::warn!("vello: {error}");
             GpuFault::Unmapped
         })?;
-    let texture = &surface.texture;
     let row = (width * 4).next_multiple_of(vello::wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let staging = gpu.staging(u64::from(row) * u64::from(height));
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
+        surface.texture.as_image_copy(),
         vello::wgpu::TexelCopyBufferInfo {
             buffer: &staging,
             layout: vello::wgpu::TexelCopyBufferLayout {
@@ -228,34 +246,58 @@ fn draw(
             depth_or_array_layers: 1,
         },
     );
+    // The queue orders the next tile's render into the same texture after
+    // this copy.
     let submission = gpu.queue.submit([encoder.finish()]);
     let mapping = gpu.request_map(&staging, None);
-    gpu.await_map(submission, &mapping, READBACK_LIMIT)?;
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    {
-        let mapped = staging
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|_| GpuFault::Unmapped)?;
-        for line in mapped.chunks_exact(row as usize) {
-            bgra.extend_from_slice(&line[..(width * 4) as usize]);
-        }
-    }
-    staging.unmap();
-    gpu.recycle_staging(staging);
-    // vello stores straight alpha; GPUI images take it as BGRA. Clear
-    // pixels keep no colour, as with `VelloCpu`.
-    for pixel in bgra.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-        if pixel[3] == 0 {
-            pixel[..3].fill(0);
-        }
-    }
-    Ok(TilePixels {
+    Ok(Readback {
+        staging,
+        submission,
+        mapping,
+        row,
         width,
         height,
-        bgra,
     })
+}
+
+impl Readback {
+    /// Waits for the copy and returns its pixels as BGRA.
+    fn collect(self, gpu: &GpuContext) -> Result<TilePixels, GpuFault> {
+        let Self {
+            staging,
+            submission,
+            mapping,
+            row,
+            width,
+            height,
+        } = self;
+        gpu.await_map(submission, &mapping, READBACK_LIMIT)?;
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        {
+            let mapped = staging
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|_| GpuFault::Unmapped)?;
+            for line in mapped.chunks_exact(row as usize) {
+                bgra.extend_from_slice(&line[..(width * 4) as usize]);
+            }
+        }
+        staging.unmap();
+        gpu.recycle_staging(staging);
+        // vello stores straight alpha; GPUI images take it as BGRA. Clear
+        // pixels keep no colour, as with `VelloCpu`.
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            if pixel[3] == 0 {
+                pixel[..3].fill(0);
+            }
+        }
+        Ok(TilePixels {
+            width,
+            height,
+            bgra,
+        })
+    }
 }
 
 fn make_surface(gpu: &GpuContext, width: u32, height: u32) -> Surface {
@@ -287,6 +329,20 @@ struct SceneTarget<'a> {
 }
 
 impl Target for SceneTarget<'_> {
+    fn image(&mut self, image: &CanvasImage, place: Affine, opacity: f32, nearest: bool) {
+        let quality = if nearest {
+            ImageQuality::Low
+        } else {
+            ImageQuality::Medium
+        };
+        let brush = ImageBrush {
+            image: image.data(),
+            sampler: ImageSampler::new()
+                .with_quality(quality)
+                .with_alpha(opacity),
+        };
+        self.scene.draw_image(&brush, place);
+    }
     fn fill(&mut self, path: &BezPath, brush: &Brush) {
         match brush {
             Brush::Solid(color) => {

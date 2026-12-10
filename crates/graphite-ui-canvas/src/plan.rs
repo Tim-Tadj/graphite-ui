@@ -57,6 +57,10 @@ pub struct CanvasStats {
     pub previews: usize,
     /// Native drawings GPUI cannot draw, rasterised to sprites this frame.
     pub sprites: usize,
+    /// Tiles of tile sources still loading, drawn from an ancestor meanwhile.
+    pub source_pending: usize,
+    /// Tiles of tile sources that failed to load.
+    pub source_failed: usize,
     pub plan_ms: f64,
     /// The mean time of the tiles rasterised since the last plan.
     pub raster_ms: f64,

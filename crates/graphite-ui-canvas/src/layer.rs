@@ -158,6 +158,30 @@ impl Dirty {
     }
 }
 
+/// Work a layer wants run off the UI thread, such as loading a tile; the
+/// layer reports its result through [`CanvasLayer::take_dirty`].
+pub type LayerLoad = Box<dyn FnOnce() + Send>;
+
+/// What a layer is told when the view starts its loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct LoadCx {
+    /// Seconds since the view was made.
+    pub now: f64,
+    /// The pointer in world coordinates, to load nearest it first.
+    pub pointer: Option<DVec2>,
+}
+
+/// Content a layer's last draw lacked: still loading, or failed.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Loading {
+    pub pending: usize,
+    pub failed: usize,
+    /// Why the last failure failed.
+    pub error: Option<String>,
+}
+
 /// A layer of a canvas: it draws, answers picks and box selection, and says
 /// what changed. Implement it for content the built-in layers do not suit.
 pub trait CanvasLayer: Any {
@@ -192,6 +216,15 @@ pub trait CanvasLayer: Any {
     /// takes no edits, and then nothing changed.
     fn apply(&mut self, _ops: &[ItemOp]) -> Option<Vec<ItemOp>> {
         None
+    }
+    /// Loads to start for what the draws since the last call wanted; once
+    /// one ends, the view asks [`Self::take_dirty`] again.
+    fn loads(&mut self, _cx: &LoadCx) -> Vec<LayerLoad> {
+        Vec::new()
+    }
+    /// What the last draw lacked, for statistics and quality.
+    fn loading(&self) -> Loading {
+        Loading::default()
     }
     /// The item after (or before) `from` in draw order, or the first (or
     /// last) one; for keyboard traversal.

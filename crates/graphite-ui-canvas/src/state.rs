@@ -2,10 +2,11 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
 use crate::geom::WorldRect;
 use crate::grid::{GridLayer, GridStyle};
+use crate::ink::{InkSample, InkSamples};
 use crate::item::{
     EditableText, HandleCursor, Item, ItemId, ItemState, PaintCx, Part, box_handles,
 };
-use crate::layer::{LayerId, LayerProps, Placement};
+use crate::layer::{CanvasLayer, LayerId, LayerProps, Placement};
 use crate::plan::LayerEntry;
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
@@ -77,6 +78,10 @@ pub enum CanvasEvent {
     },
     /// The point tool picked a world point, snapped.
     PointPicked(DVec2),
+    /// The ink tool received a pointer sample of the stroke being drawn.
+    InkSample(InkSample),
+    /// The ink tool's stroke ended; the application adds what it wants.
+    InkCommitted(InkSamples),
     /// An action the bindings produced that the canvas does not handle, such
     /// as an application's own.
     Action(Cow<'static, str>),
@@ -266,6 +271,12 @@ impl CanvasState {
     }
     pub fn layer(&self, id: LayerId) -> Option<&LayerEntry> {
         self.layers.iter().find(|l| l.id == id)
+    }
+    /// A layer as its own type, to change, as a frame hook does; the view
+    /// redraws what its changes touch.
+    pub fn layer_mut<T: CanvasLayer>(&mut self, id: LayerId) -> Option<&mut T> {
+        let entry = self.layers.iter_mut().find(|l| l.id == id)?;
+        (entry.layer.as_mut() as &mut dyn std::any::Any).downcast_mut()
     }
     pub fn selection(&self) -> &Selection<ItemKey> {
         &self.selection

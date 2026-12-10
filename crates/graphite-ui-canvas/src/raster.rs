@@ -1,3 +1,4 @@
+use crate::bitmap::CanvasImage;
 use crate::drawing::Drawing;
 use crate::paint::{Align, Baseline};
 use crate::render::{Brush, Color, Fonts, Target, Translate};
@@ -8,7 +9,7 @@ use graphite_ui::theme::Palette;
 use graphite_ui_view::{Cancel, Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::{Arc, Mutex, PoisonError};
 use vello_cpu::kurbo::{self, Affine, BezPath};
-use vello_cpu::peniko::{BlendMode, FontData};
+use vello_cpu::peniko::{BlendMode, FontData, ImageQuality, ImageSampler};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
 /// Drawings of one layer, drawn at its opacity.
@@ -190,6 +191,25 @@ struct CpuTarget<'a> {
 }
 
 impl Target for CpuTarget<'_> {
+    fn image(&mut self, image: &CanvasImage, place: Affine, opacity: f32, nearest: bool) {
+        let quality = if nearest {
+            ImageQuality::Low
+        } else {
+            ImageQuality::Medium
+        };
+        let sampler = ImageSampler::new()
+            .with_quality(quality)
+            .with_alpha(opacity);
+        self.ctx.set_transform(place);
+        self.ctx.reset_paint_transform();
+        self.ctx.set_paint(vello_cpu::Image {
+            image: vello_cpu::ImageSource::Pixmap(image.pixmap()),
+            sampler,
+        });
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        self.ctx.fill_rect(&kurbo::Rect::new(0., 0., w, h));
+        self.ctx.set_transform(Affine::IDENTITY);
+    }
     fn fill(&mut self, path: &BezPath, brush: &Brush) {
         self.ctx.set_transform(Affine::IDENTITY);
         match brush {
