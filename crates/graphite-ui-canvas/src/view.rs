@@ -1186,18 +1186,25 @@ impl CanvasView {
     /// had: an index in the sheet's own coordinates and the transform that
     /// places the sheet in the world. `SegmentSnap` looks in every sheet.
     pub fn set_segments(&mut self, sheet: u64, index: Arc<SegmentIndex>, to_world: DAffine2) {
-        self.remove_segments(sheet);
+        self.state.segments.retain(|placed| placed.sheet != sheet);
         self.state.segments.push(Placed {
             sheet,
             index,
             to_world,
         });
+        self.regather_snaps();
     }
     /// Forgets a sheet's line work; `false` when it had none.
     pub fn remove_segments(&mut self, sheet: u64) -> bool {
         let before = self.state.segments.len();
         self.state.segments.retain(|placed| placed.sheet != sheet);
+        self.regather_snaps();
         self.state.segments.len() != before
+    }
+    /// Providers gather as a gesture starts, so line work that changes
+    /// under a tool already up would otherwise wait for its next point.
+    fn regather_snaps(&mut self) {
+        self.state.prepare_snapping(self.state.snap_anchor());
     }
     /// The size of the canvas in logical pixels, as last laid out.
     pub fn viewport_size(&self) -> DVec2 {
@@ -3619,46 +3626,50 @@ mod tests {
         type Step = (DVec2, graphite_ui_view::Modifiers, usize);
         // Presses and releases at world points; a release far from its
         // press is a drag. `clicks` of zero is the Enter key.
-        let play = |tool: Box<dyn Tool<Space2d>>, steps: &[Step], cx: &mut VisualTestContext| {
-            canvas.update(cx, |c, cx| {
-                c.set_tool(tool, cx);
-                for &(world, modifiers, clicks) in steps {
-                    let position = c.world_to_screen(world);
-                    if clicks == 0 {
-                        let key = "enter".into();
-                        c.input(ViewInput::KeyDown { key, modifiers }, cx);
-                        continue;
+        let play =
+            |tool: Option<Box<dyn Tool<Space2d>>>, steps: &[Step], cx: &mut VisualTestContext| {
+                canvas.update(cx, |c, cx| {
+                    if let Some(tool) = tool {
+                        c.set_tool(tool, cx);
                     }
-                    c.input(
-                        ViewInput::Move {
-                            position,
-                            modifiers,
-                        },
-                        cx,
-                    );
-                    let button = graphite_ui_view::Button::Left;
-                    c.input(
-                        ViewInput::Down {
-                            button,
-                            position,
-                            modifiers,
-                            clicks,
-                        },
-                        cx,
-                    );
-                    c.input(
-                        ViewInput::Up {
-                            button,
-                            position,
-                            modifiers,
-                        },
-                        cx,
-                    );
-                }
-            });
-            events.borrow().last().cloned()
-        };
-        let draw = |kind| Box::new(DrawTool::new(kind).layer(LayerId(0))) as Box<dyn Tool<Space2d>>;
+                    for &(world, modifiers, clicks) in steps {
+                        let position = c.world_to_screen(world);
+                        if clicks == 0 {
+                            let key = "enter".into();
+                            c.input(ViewInput::KeyDown { key, modifiers }, cx);
+                            continue;
+                        }
+                        c.input(
+                            ViewInput::Move {
+                                position,
+                                modifiers,
+                            },
+                            cx,
+                        );
+                        let button = graphite_ui_view::Button::Left;
+                        c.input(
+                            ViewInput::Down {
+                                button,
+                                position,
+                                modifiers,
+                                clicks,
+                            },
+                            cx,
+                        );
+                        c.input(
+                            ViewInput::Up {
+                                button,
+                                position,
+                                modifiers,
+                            },
+                            cx,
+                        );
+                    }
+                });
+                events.borrow().last().cloned()
+            };
+        let draw =
+            |kind| Some(Box::new(DrawTool::new(kind).layer(LayerId(0))) as Box<dyn Tool<Space2d>>);
         // (kind, steps, points drawn)
         let shapes: Vec<(DrawKind, Vec<Step>, Vec<DVec2>)> = vec![
             (
@@ -3713,8 +3724,21 @@ mod tests {
         cx.update(|window, cx| UndoStack::redo(&history, window, cx));
         assert!(canvas.read_with(cx, |c, _| c.state.item(last).is_some()));
 
+        // Line work that arrives while a tool is up snaps its next point.
+        canvas.update(cx, |c, cx| {
+            c.set_tool(draw(DrawKind::Line).expect("a tool"), cx);
+            let late = Arc::new(SegmentIndex::new([[p(300., 300.), p(340., 300.)]]));
+            c.set_segments(8, late, DAffine2::IDENTITY);
+        });
+        let steps = [(p(301., 301.), none, 1), (p(339.5, 301.), none, 1)];
+        let Some(CanvasEvent::Drawn(drawn)) = play(None, &steps, cx) else {
+            panic!("no line drawn");
+        };
+        assert_eq!(drawn.points, [p(300., 300.), p(340., 300.)]);
+
         let half = Calibration::uniform(0.5);
-        let measure = |kind| Box::new(MeasureTool::new(kind).scale(half)) as Box<dyn Tool<Space2d>>;
+        let measure =
+            |kind| Some(Box::new(MeasureTool::new(kind).scale(half)) as Box<dyn Tool<Space2d>>);
         let ring = |x: f64, y: f64, side: f64, close: graphite_ui_view::Modifiers| {
             vec![
                 (p(x, y), none, 1),
