@@ -216,6 +216,10 @@ pub struct SheetLayer {
     source: Arc<dyn SheetSource>,
     sheets: Vec<Sheet>,
     revisions: Vec<u32>,
+    /// The revision each sheet last got pixels of before its own, and
+    /// whether its own got any: several changes may pass before one is drawn.
+    before: Vec<u32>,
+    fresh: Vec<bool>,
     index: RTree<Node>,
     bounds: WorldRect,
     cache: SourceCache<Key, CanvasImage>,
@@ -252,6 +256,8 @@ impl SheetLayer {
             source,
             sheets: Vec::new(),
             revisions: Vec::new(),
+            before: Vec::new(),
+            fresh: Vec::new(),
             index: RTree::new(),
             bounds: WorldRect::EMPTY,
             cache: SourceCache::new(policy),
@@ -312,6 +318,8 @@ impl SheetLayer {
     /// [`Self::invalidate`] for an index that now shows something else.
     pub fn set_sheets(&mut self, sheets: Vec<Sheet>) {
         self.revisions.resize(sheets.len(), 0);
+        self.before.resize(sheets.len(), 0);
+        self.fresh.resize(sheets.len(), false);
         let nodes = sheets.iter().enumerate().map(|(sheet, placed)| Node {
             sheet: sheet as u32,
             bounds: placed.bounds(),
@@ -328,6 +336,9 @@ impl SheetLayer {
     /// showed stays until the new pixels arrive.
     pub fn invalidate(&mut self, sheet: usize) {
         if let Some(revision) = self.revisions.get_mut(sheet) {
+            if std::mem::take(&mut self.fresh[sheet]) {
+                self.before[sheet] = *revision;
+            }
             *revision = revision.wrapping_add(1);
             self.dirty = self.dirty.merge(Dirty::Region(self.sheets[sheet].bounds()));
         }
@@ -417,7 +428,7 @@ impl SheetLayer {
     /// the content before; and whether they are final.
     fn image(&self, key: &Key) -> Option<(&CanvasImage, bool)> {
         let before = Key {
-            revision: key.revision.wrapping_sub(1),
+            revision: self.before[key.sheet as usize],
             ..*key
         };
         let own = self.cache.get(key).map(|image| (image, true));
@@ -611,6 +622,8 @@ impl CanvasLayer for SheetLayer {
                 Arrived::Draft(image) => _ = self.drafts.insert(key, image),
                 Arrived::Done(result) => {
                     self.drafts.remove(&key);
+                    let current = self.revisions[key.sheet as usize] == key.revision;
+                    self.fresh[key.sheet as usize] |= current && result.is_ok();
                     let result = result.map(|image| {
                         let bytes = image.bytes();
                         (image, bytes)
@@ -810,13 +823,14 @@ mod tests {
         assert_eq!(generation, 2);
 
         // Leaving cancels what was asked for; new content is asked for
-        // while the old shows.
+        // while the old shows, however often it changed before any arrived.
         frame(&mut layer, view(8200., 2.), 2., 1.3);
         assert_eq!(asked(false), 2, "the two of the sheet now in view");
         source.0.lock().unwrap().clear();
         frame(&mut layer, view(0., 1.), 1., 2.);
         frame(&mut layer, view(0., 1.), 1., 2.2);
         source.0.lock().unwrap().clear();
+        layer.invalidate(0);
         layer.invalidate(0);
         assert_eq!(frame(&mut layer, view(0., 1.), 1., 2.3), (2, 3));
         assert_eq!((asked(true), asked(false)), (1, 2));
