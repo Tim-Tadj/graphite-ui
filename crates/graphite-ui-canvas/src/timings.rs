@@ -48,6 +48,39 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e3
 }
 
+/// Replaces every item of a layer whose draw order a wide draw has built.
+#[test]
+#[ignore = "a benchmark: run explicitly"]
+fn bulk_replace() {
+    for count in [10_000, 100_000] {
+        let node = |i: usize| -> Arc<dyn Item> { Arc::new(Node(i, false)) };
+        let place = |i: usize| Placement::at(DVec2::new((i % 400) as f64, (i / 400) as f64) * 90.);
+        let items = (0..count).map(|i| (ItemId(i as u64), node(i), place(i)));
+        let mut layer = ItemLayer::from_items(items);
+        let lod = LodPolicy::default();
+        let query = DrawQuery {
+            region: layer.bounds(),
+            pixels_per_unit: 1.,
+            lod: &lod,
+            texts_only: false,
+            max_texts: usize::MAX,
+            hidden: &[],
+        };
+        layer.draw(&query, &mut DrawSink::default());
+        let start = Instant::now();
+        for i in 0..count {
+            layer.insert_placed(ItemId(i as u64), node(i), place(i));
+        }
+        let replaced = ms(start);
+        let start = Instant::now();
+        layer.draw(&query, &mut DrawSink::default());
+        println!(
+            "replace {count} items: {replaced:.1} ms, next wide draw {:.1} ms",
+            ms(start)
+        );
+    }
+}
+
 #[test]
 #[ignore = "a benchmark: run explicitly"]
 fn hundred_thousand_items() {

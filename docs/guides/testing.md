@@ -29,7 +29,11 @@ example.
 
 Both openers wrap the window in Kit's `Root`, so dialogs, sheets, toasts and
 tool windows work, and call `graphite_ui::init` with the light theme once per
-test app.
+test app. The feature turns on GPUI's and Kit's own test support, which builds
+some twenty-five crates more (`proptest` among them) in test builds only, and
+makes Cargo write the unbuilt `gpui-fast` into `Cargo.lock`, which holds
+`taffy` at 0.15.0. A headless window gets no frame callbacks: wait for a
+canvas's size with `CanvasEvent::Resized`, not `on_next_frame`.
 
 ## A test
 

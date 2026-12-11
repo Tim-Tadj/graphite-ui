@@ -421,6 +421,9 @@ impl Ranked {
 
 /// The most items of one change drawn over the tiles until the tiles hold them.
 const MOST_FRESH: usize = 32;
+/// The most edits between two wide draws that the kept draw order follows
+/// one by one; each moves half of it, so a longer run drops it instead.
+const MOST_FOLLOWED: usize = 32;
 
 struct Entry {
     item: Arc<dyn Item>,
@@ -504,6 +507,8 @@ pub struct ItemLayer {
     /// Every item in draw order, built when a draw covers much of the layer
     /// and kept in step by each edit, so that a zoom never sorts the view.
     ranked: RefCell<Option<Vec<Ranked>>>,
+    /// Edits since `ranked` was last drawn from.
+    edits: Cell<usize>,
 }
 
 impl ItemLayer {
@@ -547,7 +552,7 @@ impl ItemLayer {
         self.tree.insert(node(id, &entry.bounds));
         let rank = Ranked::of(id, &entry);
         let old = self.entries.insert(id, entry);
-        if let Some(ranked) = self.ranked.get_mut() {
+        if let Some(ranked) = self.followed() {
             if let Some(old) = &old {
                 unrank(ranked, &Ranked::of(id, old));
             }
@@ -567,7 +572,7 @@ impl ItemLayer {
     pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
         let old = self.entries.remove(&id)?;
         self.by_priority.take();
-        if let Some(ranked) = self.ranked.get_mut() {
+        if let Some(ranked) = self.followed() {
             unrank(ranked, &Ranked::of(id, &old));
         }
         self.forget(&old);
@@ -589,6 +594,16 @@ impl ItemLayer {
     }
     pub fn ids(&self) -> impl Iterator<Item = ItemId> + '_ {
         self.entries.keys().copied()
+    }
+
+    /// The kept draw order for one more edit to follow, unless a bulk
+    /// edit is under way: then it is dropped and the next wide draw sorts once.
+    fn followed(&mut self) -> Option<&mut Vec<Ranked>> {
+        *self.edits.get_mut() += 1;
+        if self.edits.get() > MOST_FOLLOWED {
+            self.ranked.get_mut().take();
+        }
+        self.ranked.get_mut().as_mut()
     }
 
     fn draw_order(a: &Entry, b: &Entry) -> Ordering {
@@ -746,6 +761,7 @@ impl ItemLayer {
     /// The items touching `region` in draw order, from the kept order:
     /// one pass and no sort, for a region that holds much of the layer.
     fn ordered<'a>(&'a self, region: &WorldRect) -> Vec<(ItemId, &'a Entry)> {
+        self.edits.set(0);
         let mut ranked = self.ranked.borrow_mut();
         let ranked = ranked.get_or_insert_with(|| {
             let mut all: Vec<Ranked> = self
@@ -1087,6 +1103,14 @@ mod tests {
         let part = WorldRect::new(DVec2::splat(50.), DVec2::splat(120.));
         assert_eq!(ids(layer.ordered(&part)), ids(layer.sorted(&part, true)));
         assert_eq!(layer.fresh_items(), vec![ItemId(9), ItemId(99)]);
+        // A bulk edit drops the kept order; the next wide draw sorts once.
+        for i in 100..=140 {
+            layer.insert_placed(ItemId(i), square(i as f64), Placement::default().z(1.));
+            layer.remove(ItemId(i - 99));
+        }
+        assert!(layer.ranked.get_mut().is_none());
+        assert_eq!(ids(layer.ordered(&all)), ids(layer.sorted(&all, true)));
+        assert!(layer.ranked.get_mut().is_some());
     }
 
     #[test]

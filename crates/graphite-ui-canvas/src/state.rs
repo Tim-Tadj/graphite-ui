@@ -66,6 +66,9 @@ pub enum CanvasEvent {
     },
     SelectionChanged,
     ViewChanged(View2d),
+    /// The canvas was laid out at a new size in logical pixels, the first
+    /// time included: from then on `viewport_size` and fits are real.
+    Resized(DVec2),
     /// Enter, or a binding, asked to act on an item.
     Activated(Pick),
     /// The canvas applied an edit to its layers (and history).

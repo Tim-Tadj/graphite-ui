@@ -98,11 +98,13 @@ CanvasEvent::TextEdited { item, part, text } => canvas.update(cx, |canvas, cx| {
 ![A label being edited in place](../images/canvas-edit-light.png)
 
 `edit_text`, `commit_text_edit` and `cancel_text_edit` drive the editor from
-code. `CanvasView::input` plays pointer and key input for scripted tours.
+code; `text_edit_changed` says whether the open editor's text differs from the
+text it opened with. `CanvasView::input` plays pointer and key input for scripted tours.
 
 ## Pointer and cursor
 
 Every press, move and release is also reported as `CanvasEvent::Pointer`
 with its world point, before a tool acts; `SheetLayer::sheet_at` turns that
 point into a sheet and a point on it. `set_cursor` shows
-`HandleCursor::Hand` or `Text` wherever no tool or handle sets a pointer.
+`HandleCursor::Hand` or `Text` wherever no tool or handle sets a pointer;
+`cursor` returns the one shown.

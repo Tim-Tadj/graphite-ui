@@ -1,10 +1,11 @@
 //! Ten thousand shapes, strokes and labels on one sheet, all in view: the
 //! case a canvas of many small items must zoom, pan and take edits in.
 //! `GRAPHITE_ITEMS_COUNT=10000` sets how many. `GRAPHITE_ITEMS_BENCH=400`
-//! zooms that many frames, pans as many, then adds strokes one at a time
-//! and removes them again, and prints each stage's frame interval, the
-//! canvas's own time in the frame and how long a stroke took to show and
-//! to leave; `GRAPHITE_ITEMS_LIVE=1` (or
+//! zooms that many frames within the scale tiles stretch to, as many past
+//! it, then in steps that each rest; pans as many, then adds strokes one
+//! at a time and removes them again, and prints each stage's frame
+//! interval, the canvas's own time in the frame, its slowest frame and
+//! those over 16.7 ms, and how long a stroke took to show and to leave; `GRAPHITE_ITEMS_LIVE=1` (or
 //! `0`) forces zooms to draw the whole view each frame (or never to).
 //! `GRAPHITE_UI_DARK=1` starts
 //! dark, `GRAPHITE_UI_SIZE=1600x1000` sizes the window and
@@ -143,6 +144,8 @@ impl Demo {
                 shown: Vec::new(),
                 strokes: Vec::new(),
                 gone: Vec::new(),
+                wanted: None,
+                sharp: Vec::new(),
             };
             window.on_next_frame(move |window, cx| bench.step(window, cx));
         }
@@ -155,6 +158,10 @@ enum Stage {
     /// Waits for the tiles of the resting view, counting frames.
     Settle(usize),
     Zoom(usize),
+    /// Past the scale tiles stretch to and back, so tiles are drawn anew.
+    Wide(usize),
+    /// Jumps of scale, each left to rest until its tiles are drawn.
+    Steps(usize, Instant),
     Pan(usize),
     Add(usize),
     Remove(usize),
@@ -177,10 +184,15 @@ struct Bench {
     shown: Vec<(f64, usize)>,
     strokes: Vec<ItemId>,
     gone: Vec<(f64, usize)>,
+    /// When a step's new tiles were first wanted, and how long each step's took.
+    wanted: Option<Instant>,
+    sharp: Vec<f64>,
 }
 
 impl Bench {
     const STROKES: usize = 40;
+    /// The scales of the `steps` stage, as multiples of the resting one.
+    const STEPS: [f64; 12] = [1.5, 2.3, 3.4, 5., 3.4, 2.3, 1.5, 1., 0.66, 0.44, 0.66, 1.];
 
     fn step(mut self, window: &mut Window, cx: &mut App) {
         let stats = self.canvas.read(cx).stats();
@@ -189,6 +201,8 @@ impl Bench {
         let name = match self.stage {
             Stage::Settle(_) => "",
             Stage::Zoom(_) => "zoom",
+            Stage::Wide(_) => "wide",
+            Stage::Steps(..) => "steps",
             Stage::Pan(_) => "pan",
             Stage::Add(_) => "add",
             Stage::Remove(_) => "remove",
@@ -196,6 +210,16 @@ impl Bench {
         self.rows
             .push((name, interval, stats.frame_ms, stats.plan_ms));
         let rested = stats.tiles_pending == 0 && stats.tiles_drawn > 0;
+        if matches!(self.stage, Stage::Steps(..)) {
+            match self.wanted {
+                None if !rested => self.wanted = Some(Instant::now()),
+                Some(since) if rested => {
+                    self.sharp.push(since.elapsed().as_secs_f64() * 1e3);
+                    self.wanted = None;
+                }
+                _ => {}
+            }
+        }
         let turn = |i: usize| (i as f64 / 90. * std::f64::consts::TAU).cos();
         let mut view = self.home;
         self.stage = match self.stage {
@@ -215,7 +239,21 @@ impl Bench {
                 view.scale *= 0.75 + 0.25 * turn(i);
                 Stage::Zoom(i + 1)
             }
-            Stage::Zoom(_) => Stage::Pan(0),
+            Stage::Zoom(_) => Stage::Wide(0),
+            Stage::Wide(i) if i < self.frames => {
+                view.scale *= 8f64.powf(0.5 - 0.5 * turn(i));
+                Stage::Wide(i + 1)
+            }
+            Stage::Wide(_) => Stage::Steps(0, Instant::now()),
+            Stage::Steps(n, since) if n < Self::STEPS.len() => {
+                view.scale *= Self::STEPS[n];
+                if rested && since.elapsed().as_millis() > 250 {
+                    Stage::Steps(n + 1, Instant::now())
+                } else {
+                    Stage::Steps(n, since)
+                }
+            }
+            Stage::Steps(..) => Stage::Pan(0),
             Stage::Pan(i) if i < self.frames => {
                 view.center.x += 200. * (1. - turn(i)) / view.scale;
                 Stage::Pan(i + 1)
@@ -301,7 +339,7 @@ impl Bench {
             canvas.backend(),
             canvas.viewport_size()
         );
-        for stage in ["zoom", "pan", "add", "remove"] {
+        for stage in ["zoom", "wide", "steps", "pan", "add", "remove"] {
             // The first frames of a stage still show the one before.
             let rows: Vec<_> = self.rows.iter().filter(|r| r.0 == stage).skip(3).collect();
             let column = |pick: fn(&(&str, f64, f64, f64)) -> f64| {
@@ -309,8 +347,10 @@ impl Bench {
                 (quantile(&mut values, 0.5), quantile(&mut values, 0.99))
             };
             let (interval, canvas, plan) = (column(|r| r.1), column(|r| r.2), column(|r| r.3));
+            let slowest = rows.iter().map(|r| r.2).fold(0., f64::max);
+            let late = rows.iter().filter(|r| r.2 > 1e3 / 60.).count();
             println!(
-                "{stage}: frames {} · interval ms p50 {:.2} p99 {:.2} · canvas ms p50 {:.2} p99 {:.2} · plan ms p50 {:.2} p99 {:.2}",
+                "{stage}: frames {} · interval ms p50 {:.2} p99 {:.2} · canvas ms p50 {:.2} p99 {:.2} max {slowest:.2}, {late} over 16.7 · plan ms p50 {:.2} p99 {:.2}",
                 rows.len(),
                 interval.0,
                 interval.1,
@@ -320,6 +360,12 @@ impl Bench {
                 plan.1
             );
         }
+        let mut sharp = self.sharp.clone();
+        println!(
+            "steps: tiles of a new scale drawn in ms p50 {:.1} max {:.1}",
+            quantile(&mut sharp, 0.5),
+            quantile(&mut sharp, 1.)
+        );
         for (name, taken) in [("to screen", &self.shown), ("off screen", &self.gone)] {
             let mut ms: Vec<f64> = taken.iter().map(|s| s.0).collect();
             let mut frames: Vec<f64> = taken.iter().map(|s| s.1 as f64).collect();

@@ -98,9 +98,9 @@ lost: a warning badge, `CanvasEvent::BackendChanged` and `quality()` say so.
 forces one; `with_rasterizer` installs any. Tiles are 512 device pixels by default, keyed by scale, rotation and the
 revision of the newest change that touched them. A pan reuses them; while
 turning, a whole-view preview shows until the view rests. While zooming,
-tiles stretch, and the last scale's stay up until the next one's are all drawn; where the GPU and the UI thread keep up (`CanvasOptions::live_zoom` forces it on or off), the whole view is drawn again
+tiles stretch, and the last scale's stay up until the next one's are all drawn; new tiles reach the screen a few a frame, within a share of the display's frame time; where the GPU and the UI thread keep up (`CanvasOptions::live_zoom` forces it on or off), the whole view is drawn again
 each frame instead, leaving out the smallest items when a frame cannot fit them all
 (reported as deferred in `quality()`). Native layers' angled text and rotated clips become cached
-sprites. The [`items`](../../crates/graphite-ui-canvas/examples/items.rs) example times a zoom, a pan and edits over ten thousand items. Tiles load through `SourceCache` under a memory budget. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
+sprites. The [`items`](../../crates/graphite-ui-canvas/examples/items.rs) example times zooms, a pan and edits over ten thousand items. `CanvasEvent::Resized` reports each size the canvas is laid out at, the first included. Tiles load through `SourceCache` under a memory budget. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
 and pending, plan, raster and paint times), `CanvasOptions::stats` shows them
 over the canvas, and `ViewInfo::quality` reports anything reduced or pending.
