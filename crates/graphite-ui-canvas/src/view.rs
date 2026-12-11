@@ -1273,7 +1273,7 @@ impl CanvasView {
         if self.retry.as_ref().is_some_and(|(due, _)| *due == at) {
             return;
         }
-        let delay = Duration::from_secs_f64((at - self.now()).max(0.004));
+        let delay = Duration::from_secs_f64(retry_delay(at, self.now()));
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| {
@@ -3037,6 +3037,15 @@ impl RenderOnce for CanvasPane {
     }
 }
 
+/// Seconds to wait before planning again for a layer that asked at `at`.
+/// A time still ahead is kept to within a few milliseconds, so a short
+/// settle holds. One already past was due in the plan that reported it:
+/// a layer that keeps reporting it would otherwise spin the canvas.
+fn retry_delay(at: f64, now: f64) -> f64 {
+    let wait = at - now;
+    if wait > 0. { wait.max(0.004) } else { 0.05 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3593,6 +3602,19 @@ mod tests {
         }
         cx.update(|window, cx| UndoStack::redo(&history, window, cx));
         assert_eq!(bounds(&canvas, 1, cx).min.x, 30., "redo moves again");
+    }
+
+    #[test]
+    fn a_wake_already_due_does_not_spin() {
+        // (due, now, seconds waited)
+        for (at, now, wait) in [
+            (1.1, 1., 0.1),
+            (1.002, 1., 0.004),
+            (1., 1., 0.05),
+            (0.5, 1., 0.05),
+        ] {
+            assert!((retry_delay(at, now) - wait).abs() < 1e-9, "{at} at {now}");
+        }
     }
 
     #[gpui::test]
