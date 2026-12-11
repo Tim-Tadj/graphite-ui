@@ -64,7 +64,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `Symbol` | A drawing recorded once and placed many times with a transform and a paint override. | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) |
 | `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. |
 | `Dash`, `Marker` | Dashes of up to four lengths in pixels or world units; arrows, diamonds, circles, bars or a path at stroke ends. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
-| `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; the sixteen group blend modes, separable and not. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; the sixteen group blend modes, separable and not. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `TextStyle`, `Align`, `Baseline` | Text size, paint, anchor, angle, upright, turning with the view and label priority. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `WorldRect` | An axis-aligned world rectangle in `f64`. | [`geom.rs`](../../crates/graphite-ui-canvas/src/geom.rs) |
 
@@ -75,8 +75,8 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `Rasterizer`, `RasterJob`, `RasterLayer`, `TilePixels` | Draws layers of drawings into an image off the UI thread. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
 | `VelloGpu`, `RASTERIZER_VAR` | The default rasteriser (feature `raster-gpu`, on by default): vello on the shared GPU device, falling back to `VelloCpu` with a badge and an event; the variable forces `gpu` or `cpu`. | [`gpu.rs`](../../crates/graphite-ui-canvas/src/gpu.rs) |
 | `VelloCpu` | vello_cpu: no GPU, the same pixels everywhere; the test reference and the fallback. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
-| `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. |
-| `GlyphRun` | Glyphs by id from the bytes of an embedded font for `Painter::glyphs`, and their outlines as a path. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `GlyphRun` | Glyphs by id from the bytes of an embedded font for `Painter::glyphs`, and their outlines as a path. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
 | `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |
 
 ## Streamed, plotted and live content
