@@ -1,9 +1,10 @@
 //! Ten thousand shapes, strokes and labels on one sheet, all in view: the
 //! case a canvas of many small items must zoom, pan and take edits in.
 //! `GRAPHITE_ITEMS_COUNT=10000` sets how many. `GRAPHITE_ITEMS_BENCH=400`
-//! zooms that many frames, pans as many, then adds strokes one at a time,
-//! and prints each stage's frame interval, the canvas's own time in the
-//! frame and how long a stroke took to show; `GRAPHITE_ITEMS_LIVE=1` (or
+//! zooms that many frames, pans as many, then adds strokes one at a time
+//! and removes them again, and prints each stage's frame interval, the
+//! canvas's own time in the frame and how long a stroke took to show and
+//! to leave; `GRAPHITE_ITEMS_LIVE=1` (or
 //! `0`) forces zooms to draw the whole view each frame (or never to).
 //! `GRAPHITE_UI_DARK=1` starts
 //! dark, `GRAPHITE_UI_SIZE=1600x1000` sizes the window and
@@ -17,8 +18,8 @@ use graphite_ui::{Assets, Commands};
 use graphite_ui_canvas::glam::DVec2;
 use graphite_ui_canvas::{
     CanvasOptions, CanvasPane, CanvasView, Ellipse, InkSample, InkStroke, Item, ItemId, ItemLayer,
-    Label, LayerId, LayerProps, Length, Paint, PathShape, Placement, Polyline, Rect, ShapeStyle,
-    Stroke, TextStyle, Token, WorldRect, cloud_path, commands,
+    ItemOp, Label, LayerId, LayerProps, Length, Paint, PathShape, Placement, Polyline, Rect,
+    ShapeStyle, Stroke, TextStyle, Token, WorldRect, cloud_path, commands,
 };
 use graphite_ui_view::View2d;
 use std::sync::Arc;
@@ -140,6 +141,8 @@ impl Demo {
                 random,
                 added: None,
                 shown: Vec::new(),
+                strokes: Vec::new(),
+                gone: Vec::new(),
             };
             window.on_next_frame(move |window, cx| bench.step(window, cx));
         }
@@ -154,6 +157,7 @@ enum Stage {
     Zoom(usize),
     Pan(usize),
     Add(usize),
+    Remove(usize),
 }
 
 /// A scripted run that records every frame: its interval and the canvas's
@@ -167,9 +171,12 @@ struct Bench {
     /// The interval, the canvas's frame time and its plan time, per stage.
     rows: Vec<(&'static str, f64, f64, f64)>,
     random: Random,
-    /// When the stroke not yet on screen was added, and the frames since.
+    /// When the stroke not yet on screen was added, or the one still on
+    /// it removed, and the frames since.
     added: Option<(Instant, usize)>,
     shown: Vec<(f64, usize)>,
+    strokes: Vec<ItemId>,
+    gone: Vec<(f64, usize)>,
 }
 
 impl Bench {
@@ -184,6 +191,7 @@ impl Bench {
             Stage::Zoom(_) => "zoom",
             Stage::Pan(_) => "pan",
             Stage::Add(_) => "add",
+            Stage::Remove(_) => "remove",
         };
         self.rows
             .push((name, interval, stats.frame_ms, stats.plan_ms));
@@ -213,9 +221,11 @@ impl Bench {
                 Stage::Pan(i + 1)
             }
             Stage::Pan(_) => Stage::Add(0),
+            Stage::Add(Self::STROKES) if self.added.is_none() && rested => Stage::Remove(0),
             Stage::Add(n) => self.add(n, rested, stats.items_bridged > 0, cx),
+            Stage::Remove(n) => self.remove(n, rested || stats.areas_patched > 0, cx),
         };
-        if self.stage == Stage::Add(Self::STROKES) && self.added.is_none() && rested {
+        if self.stage == Stage::Remove(Self::STROKES) && self.added.is_none() {
             return self.report(cx);
         }
         self.canvas.update(cx, |canvas, cx| {
@@ -243,11 +253,33 @@ impl Bench {
         }
         let at = self.random.point(SHEET - 400.) + 200.;
         let ink = Arc::new(stroke(&mut self.random, at, 60, Token::Danger));
-        self.canvas.update(cx, |canvas, cx| {
-            canvas.insert_item(ITEMS, ink, Placement::default(), "Stroke", cx);
+        let id = self.canvas.update(cx, |canvas, cx| {
+            canvas.insert_item(ITEMS, ink, Placement::default(), "Stroke", cx)
         });
+        self.strokes.extend(id);
         self.added = Some((Instant::now(), 0));
         Stage::Add(n + 1)
+    }
+
+    /// Removes a stroke once the last has left the screen, and notes when
+    /// each did: drawn over in its tiles, or out of them.
+    fn remove(&mut self, n: usize, gone: bool, cx: &mut App) -> Stage {
+        if let Some((at, frames)) = &mut self.added {
+            *frames += 1;
+            if gone {
+                self.gone.push((at.elapsed().as_secs_f64() * 1e3, *frames));
+                self.added = None;
+            }
+            return Stage::Remove(n);
+        }
+        let Some(id) = self.strokes.pop() else {
+            return Stage::Remove(Self::STROKES);
+        };
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.apply_transaction(ITEMS, &[ItemOp::remove(id)], cx);
+        });
+        self.added = Some((Instant::now(), 0));
+        Stage::Remove(n + 1)
     }
 
     fn report(&self, cx: &App) {
@@ -258,17 +290,18 @@ impl Bench {
         let canvas = self.canvas.read(cx);
         let stats = canvas.stats();
         println!(
-            "items {} of {} drawn, {} simplified, {} too small · tiles {} · scale {:.3} · {:?} · {:?}",
+            "items {} of {} drawn, {} simplified, {} too small · tiles {} · tile ms {:.1} · scale {:.3} · {:?} · {:?}",
             stats.items_drawn,
             canvas.layer::<ItemLayer>(ITEMS).map_or(0, ItemLayer::len),
             stats.items_simplified,
             stats.items_dropped,
             stats.tiles_drawn,
+            stats.raster_ms,
             canvas.view().scale,
             canvas.backend(),
             canvas.viewport_size()
         );
-        for stage in ["zoom", "pan", "add"] {
+        for stage in ["zoom", "pan", "add", "remove"] {
             // The first frames of a stage still show the one before.
             let rows: Vec<_> = self.rows.iter().filter(|r| r.0 == stage).skip(3).collect();
             let column = |pick: fn(&(&str, f64, f64, f64)) -> f64| {
@@ -287,15 +320,17 @@ impl Bench {
                 plan.1
             );
         }
-        let mut ms: Vec<f64> = self.shown.iter().map(|s| s.0).collect();
-        let mut frames: Vec<f64> = self.shown.iter().map(|s| s.1 as f64).collect();
-        println!(
-            "stroke to screen: ms p50 {:.2} p99 {:.2} · frames p50 {:.0} max {:.0}",
-            quantile(&mut ms, 0.5),
-            quantile(&mut ms, 0.99),
-            quantile(&mut frames, 0.5),
-            quantile(&mut frames, 1.),
-        );
+        for (name, taken) in [("to screen", &self.shown), ("off screen", &self.gone)] {
+            let mut ms: Vec<f64> = taken.iter().map(|s| s.0).collect();
+            let mut frames: Vec<f64> = taken.iter().map(|s| s.1 as f64).collect();
+            println!(
+                "stroke {name}: ms p50 {:.2} p99 {:.2} · frames p50 {:.0} max {:.0}",
+                quantile(&mut ms, 0.5),
+                quantile(&mut ms, 0.99),
+                quantile(&mut frames, 0.5),
+                quantile(&mut frames, 1.),
+            );
+        }
         std::process::exit(0);
     }
 }

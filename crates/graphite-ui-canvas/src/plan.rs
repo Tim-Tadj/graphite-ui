@@ -42,6 +42,9 @@ pub struct CanvasStats {
     pub tile_labels_thinned: usize,
     /// Items just added or changed, drawn over the tiles until the tiles hold them.
     pub items_bridged: usize,
+    /// Areas a removal or a move left stale in the tiles, drawn from the
+    /// layers until the tiles are redrawn.
+    pub areas_patched: usize,
     pub labels_drawn: usize,
     /// Left out by collision or the label cap.
     pub labels_culled: usize,

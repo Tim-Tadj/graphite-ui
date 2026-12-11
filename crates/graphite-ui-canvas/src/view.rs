@@ -67,6 +67,10 @@ const MOST_DEFERRED: f64 = 0.75;
 /// drawings and to hand its image to GPUI; a view of more items or pixels
 /// than that allows stretches its tiles.
 const LIVE_UI_MS: f64 = 2.;
+/// The most areas, and drawings in one, drawn again over stale tiles;
+/// past either, what a change took away stays until its tiles are redrawn.
+const MOST_PATCHES: usize = 8;
+const MOST_PATCHED: usize = 512;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -235,6 +239,15 @@ struct Bridge {
     revision: u64,
 }
 
+/// Where a change took something out of the tiles, drawn again from the
+/// layers until the tiles are, so that what was removed leaves at once.
+struct Patch {
+    /// The layer that changed; `None` for every tile set.
+    layer: Option<LayerId>,
+    area: WorldRect,
+    revision: u64,
+}
+
 /// A second planned view of the same layers, sharing the tile cache: the
 /// whole extent at a minimap's size.
 struct Overview {
@@ -285,6 +298,7 @@ pub struct CanvasView {
     /// scale's tiles until those are all drawn.
     shown: HashMap<u32, (TileGrid, Vec<TileKey>)>,
     bridges: Vec<Bridge>,
+    patches: Vec<Patch>,
     sprites: HashMap<SpriteKey, Sprite>,
     /// Images of native layers given to GPUI, and whether this frame showed them.
     images: HashMap<u64, (Arc<RenderImage>, bool)>,
@@ -419,6 +433,7 @@ impl CanvasView {
             previewing: HashSet::new(),
             shown: HashMap::new(),
             bridges: Vec::new(),
+            patches: Vec::new(),
             gather_rate: 0.,
             upload_rate: 0.,
             sprites: HashMap::new(),
@@ -1408,11 +1423,13 @@ impl CanvasView {
                 .unwrap_or_else(|| entry.layer.default_cache())
                 == LayerCache::Raster;
             let cx = crate::item::PaintCx::default();
+            let mut bridged = WorldRect::EMPTY;
             for id in fresh.into_iter().filter(|_| raster && entry.props.visible) {
                 let key = (entry.id, id);
                 self.bridges.retain(|bridge| bridge.key != key);
                 let drawn = entry.layer.item_drawing(id, &cx);
                 if let Some((drawing, bounds)) = drawn.zip(entry.layer.item_bounds(id)) {
+                    bridged = bridged.union(bounds);
                     self.bridges.push(Bridge {
                         key,
                         drawing,
@@ -1429,7 +1446,17 @@ impl CanvasView {
             }
             match dirty {
                 crate::layer::Dirty::None => {}
-                crate::layer::Dirty::Region(rect) if raster => self.revisions.region(rect),
+                crate::layer::Dirty::Region(rect) if raster => {
+                    self.revisions.region(rect);
+                    // Beyond what was added lies what was removed or moved away.
+                    if entry.props.visible && rect != bridged {
+                        self.patches.push(Patch {
+                            layer: Some(entry.id),
+                            area: rect,
+                            revision: self.revisions.latest(),
+                        });
+                    }
+                }
                 crate::layer::Dirty::Region(_) => {}
                 crate::layer::Dirty::All if raster => self.revisions.all(),
                 crate::layer::Dirty::All => {}
@@ -1505,6 +1532,11 @@ impl CanvasView {
         self.state.sync_stateful();
         for rect in std::mem::take(&mut self.state.stale) {
             self.revisions.region(rect);
+            self.patches.push(Patch {
+                layer: None,
+                area: rect,
+                revision: self.revisions.latest(),
+            });
             self.plan = None;
         }
         for event in std::mem::take(&mut self.state.events) {
@@ -2297,7 +2329,15 @@ impl CanvasView {
                                 },
                             );
                         }
-                        if !self.bridges.is_empty() {
+                        if !plan.preview {
+                            let stale: Vec<WorldRect> = seen
+                                .iter()
+                                .filter(|key| self.tiles.get(key).is_none())
+                                .map(|key| plan.grid.tile_bounds(key.at))
+                                .collect();
+                            self.paint_patches(&plan, index, &stale, bounds, &painting, window, cx);
+                        }
+                        if !self.bridges.is_empty() || !self.patches.is_empty() {
                             let lacking = keys.iter().filter(|key| self.tiles.get(key).is_none());
                             waiting_areas.extend(lacking.map(|key| plan.grid.tile_bounds(key.at)));
                         }
@@ -2315,25 +2355,17 @@ impl CanvasView {
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
                         window.paint_layer(bounds, |window| {
-                            let mut batch = Batch::new();
-                            for drawing in drawings {
-                                if native::needs_sprite(drawing, &painting) {
-                                    self.paint_sprite(drawing, &painting, bounds, window);
-                                } else {
-                                    native::paint_drawing(
-                                        drawing, &painting, &mut batch, window, cx,
-                                    );
-                                }
-                            }
-                            for (id, image) in std::mem::take(&mut batch.images) {
-                                self.images.insert(id, (image, true));
-                            }
-                            batch.finish(window);
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx)
                         });
                     }
                 }
             }
             let reach = TILE_OVERHANG / plan.grid.scale;
+            self.patches.truncate(MOST_PATCHES);
+            self.patches.retain(|patch| {
+                let under = patch.area.inflate(reach);
+                patch.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
+            });
             self.bridges.retain(|bridge| {
                 let under = bridge.bounds.inflate(reach);
                 bridge.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
@@ -2361,6 +2393,7 @@ impl CanvasView {
         self.plan = Some(plan);
         self.stats.tiles_drawn = drawn;
         self.stats.items_bridged = self.bridges.len();
+        self.stats.areas_patched = self.patches.len();
         self.stats.items_drawn = counts.drawn;
         self.stats.items_dropped = counts.dropped;
         self.stats.items_simplified = counts.simplified;
@@ -2474,17 +2507,8 @@ impl CanvasView {
                     }
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
-                        let mut batch = Batch::new();
                         // Too small here to need what only a sprite draws.
-                        for drawing in drawings {
-                            if !native::needs_sprite(drawing, &painting) {
-                                native::paint_drawing(drawing, &painting, &mut batch, window, cx);
-                            }
-                        }
-                        for (id, image) in std::mem::take(&mut batch.images) {
-                            self.images.insert(id, (image, true));
-                        }
-                        batch.finish(window);
+                        self.paint_native(drawings, &painting, None, window, cx);
                     }
                 }
             }
@@ -2554,6 +2578,90 @@ impl CanvasView {
             }
         }
         (drawn, pending, uploaded, counts)
+    }
+
+    /// Paints drawings at once; with `sprites`, the canvas's bounds, those
+    /// that need one are drawn through a sprite, and otherwise left out.
+    fn paint_native(
+        &mut self,
+        drawings: &[Arc<Drawing>],
+        painting: &Painting,
+        sprites: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut batch = Batch::new();
+        for drawing in drawings {
+            match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
+                Some(bounds) => self.paint_sprite(drawing, painting, bounds, window),
+                None if native::needs_sprite(drawing, painting) => {}
+                None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
+            }
+        }
+        for (id, image) in std::mem::take(&mut batch.images) {
+            self.images.insert(id, (image, true));
+        }
+        batch.finish(window);
+    }
+
+    /// Draws again, from the layers, the patches of tile band `index` that
+    /// lie on a tile of `stale`: the background, the bands below, then the
+    /// band's own items, all within the patch.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_patches<'a>(
+        &mut self,
+        plan: &Plan,
+        index: usize,
+        stale: &[WorldRect],
+        bounds: Bounds<Pixels>,
+        painting: &dyn Fn(f32) -> Painting<'a>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Band::Tiles { layers, .. } = &plan.bands[index] else {
+            return;
+        };
+        let reach = TILE_OVERHANG / plan.grid.scale;
+        let fill = self.options.background.resolve(&self.palette);
+        let mut at = 0;
+        while let Some(patch) = self.patches.get(at) {
+            at += 1;
+            let area = patch.area.inflate(reach);
+            let own = |id| layers.iter().any(|l| self.state.layers[*l].id == id);
+            if !patch.layer.is_none_or(own) || !stale.iter().any(|tile| tile.intersects(&area)) {
+                continue;
+            }
+            let (drawn, _) = self.raster_layers(layers, area, plan.grid.scale);
+            if drawn.iter().map(|l| l.drawings.len()).sum::<usize>() > MOST_PATCHED {
+                at -= 1;
+                self.patches.remove(at);
+                continue;
+            }
+            let on_screen = area.corners().map(|c| plan.to_screen.transform_point2(c));
+            let mask = image_at(bounds, WorldRect::from_points(on_screen)).intersect(&bounds);
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                window.paint_quad(gpui_fill(mask, fill));
+                for (below, band) in plan.bands[..index].iter().enumerate() {
+                    match band {
+                        Band::Tiles { keys, .. } => {
+                            let (stretch, offset) = (plan.stretch, plan.offset);
+                            self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                            for label in plan.labels.iter().filter(|l| l.band == below) {
+                                native::paint_label(label, &painting(1.), window, cx);
+                            }
+                        }
+                        Band::Native { layer, drawings } => {
+                            let painting = painting(self.state.layers[*layer].props.opacity);
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx);
+                        }
+                    }
+                }
+                for layer in &drawn {
+                    let painting = painting(layer.opacity);
+                    self.paint_native(&layer.drawings, &painting, Some(bounds), window, cx);
+                }
+            });
+        }
     }
 
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
@@ -4026,6 +4134,18 @@ mod tests {
         assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 1);
         settle(cx);
         assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 0);
+
+        // A removed item leaves in the frame of its removal: where it was
+        // is drawn from the layers until its tiles are drawn without it.
+        let (layer, id) = drawn.item.expect("the path is in its layer");
+        canvas.update(cx, |c, cx| {
+            c.apply_transaction(layer, &[ItemOp::remove(id)], cx)
+                .expect("the layer takes edits");
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 1);
+        settle(cx);
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 0);
 
         let half = Calibration::uniform(0.5);
         let measure =

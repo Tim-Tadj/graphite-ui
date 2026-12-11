@@ -41,8 +41,8 @@ An `Item` reports its bounds in its own coordinates, records itself into a
 `DAffine2` and a z value. Items are immutable behind `Arc`: to change one,
 insert a new one under the same `ItemId`. `ItemLayer::from_items` bulk-loads
 large scenes; `transaction` returns a `Change` with the dirty area, and only
-the tiles it touches are redrawn. An item just added or replaced is drawn
-over the tiles until they hold it, so a stroke shows in the frame it ends.
+the tiles it touches are redrawn. Until they are, an item just added or replaced is drawn
+over the tiles and the place of one removed or moved is drawn from its layer, so an edit shows in its own frame.
 
 ```rust
 let style = ShapeStyle::filled(Token::Accent).stroke(Stroke::hairline(Token::Text));
