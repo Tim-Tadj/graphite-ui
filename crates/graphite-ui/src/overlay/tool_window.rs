@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, size,
+    SharedString, Styled, Window, div, point, px, size,
 };
 use std::rc::Rc;
 
@@ -234,16 +234,13 @@ impl ToolWindowLayer {
                             })),
                     ),
             )
-            .child(
+            .child(crate::scroll_area(
+                "tool-window-body",
                 text::column()
-                    .id("tool-window-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .p(px(theme::metrics().s12))
                     .gap(px(theme::metrics().s8))
                     .children(spec.body),
-            )
+            ))
             .when(spec.resizable, |this| {
                 this.child(
                     div()

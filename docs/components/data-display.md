@@ -20,7 +20,7 @@ Example: [`gallery/lists.rs`](../../crates/graphite-ui/src/gallery/lists.rs).
 | `List` | A scrolling column of rows that holds focus and keys; `List::uniform` virtualises long ones. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
 | `ListRow` | One row: one or two lines, icon, tag, meta, trailing actions, zebra, drag to reorder. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
 | `list_section`, `drag_grip` | A caption band grouping rows; the six-dot mark of a reorderable row. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
-| `scroll_area` | A scrolling column for content that is not a list, such as a page of panels. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
+| `scroll_area`, `ScrollArea` | A scrolling column for content that is not a list, such as a page of panels. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `Selection`, `RowSelection` | Keyed multi-selection the application owns for a `List`; tables and trees keep theirs in their state. | [`selection.rs`](../../crates/graphite-ui/src/selection.rs) |
 
 ## Tables

@@ -2,10 +2,10 @@
 //! path and command spans, and search-match backgrounds.
 use super::text;
 use crate::ids::part_id;
+use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
 use crate::strings::Text;
 use crate::theme::{self, Tone, palette};
 use crate::{Button, InputState, search_field, switch};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     App, AppContext, Context, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement,
     IntoElement, ParentElement, RenderOnce, ScrollStrategy, SharedString, Styled, StyledText,
@@ -271,6 +271,13 @@ pub struct LogView {
     placeholder: SharedString,
     filters: bool,
     follow: bool,
+    scrollbar: ScrollbarStyle,
+}
+
+impl ScrollbarExt for LogView {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 /// The level a line is filtered under: errors, warnings, successes, the rest.
@@ -353,6 +360,7 @@ impl LogView {
             placeholder: Text::NoActivity.get(),
             filters: false,
             follow: false,
+            scrollbar: ScrollbarStyle::default(),
         }
     }
     /// A bar above the log: toggles that hide errors, warnings, successes or
@@ -580,8 +588,13 @@ impl RenderOnce for LogView {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(rows)
-                    .vertical_scrollbar(&handle),
+                    .child(scroll::frame(
+                        "frame",
+                        self.scrollbar,
+                        rows,
+                        Some(Handle::new(&handle).step(px(theme::metrics().log_row))),
+                        None,
+                    )),
             ),
         )
     }

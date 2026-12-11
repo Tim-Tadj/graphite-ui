@@ -4,12 +4,12 @@ use super::column::{Align, CellValue, Column, Editor, Step};
 use super::state::{TableState, Target};
 use crate::button::{IconButton, tooltip};
 use crate::icons::{Glyph, icon};
+use crate::menu::MenuPopup;
 use crate::row::{Check, revealed};
 use crate::strings::Text;
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputState, OutdentInline};
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -199,7 +199,7 @@ pub(crate) struct RowCells<K> {
     cursor: bool,
     active: Option<usize>,
     editing: Option<(usize, Option<SharedString>)>,
-    menu: Option<(usize, Entity<PopupMenu>)>,
+    menu: Option<(usize, Entity<MenuPopup>)>,
     pending: Option<usize>,
     input: Entity<InputState>,
 }
@@ -306,7 +306,7 @@ pub(crate) struct Slot<'a, K> {
     pub enter: Option<Step>,
     /// The editor is open here, with the live validation error.
     pub editing: Option<Option<SharedString>>,
-    pub menu: Option<Entity<PopupMenu>>,
+    pub menu: Option<Entity<MenuPopup>>,
     pub input: &'a Entity<InputState>,
 }
 

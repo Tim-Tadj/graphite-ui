@@ -16,8 +16,8 @@ pub(crate) use state::{CopyRows, Target};
 use crate::RunCommand;
 use crate::clipboard::{is_copy_command, is_copy_key};
 use crate::row::{RowFrame, RowState};
+use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
 use gpui_kit::base::ElementExt;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce,
@@ -42,6 +42,13 @@ pub struct Table<K: Ord + Clone + 'static> {
     grid: bool,
     separators: bool,
     empty: Option<AnyElement>,
+    scrollbar: ScrollbarStyle,
+}
+
+impl<K: Ord + Clone + 'static> ScrollbarExt for Table<K> {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 impl<K: Ord + Clone + 'static> Table<K> {
@@ -56,6 +63,7 @@ impl<K: Ord + Clone + 'static> Table<K> {
             grid: false,
             separators: true,
             empty: None,
+            scrollbar: ScrollbarStyle::default(),
         }
     }
     pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
@@ -222,6 +230,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             on_key: Box::new(move |event, _, cx| {
                 keyed.update(cx, |table, cx| table.key_down(event, cx))
             }),
+            scrollbar: self.scrollbar,
         }
         .render(cx)
     }
@@ -239,6 +248,7 @@ pub(crate) struct Shell<K> {
     pub width: f32,
     pub empty: Option<AnyElement>,
     pub on_key: crate::list::KeyAction,
+    pub scrollbar: ScrollbarStyle,
 }
 
 impl<K: Ord + Clone + 'static> Shell<K> {
@@ -249,11 +259,9 @@ impl<K: Ord + Clone + 'static> Shell<K> {
             state.scroll.clone(),
             state.h_scroll.clone(),
         );
-        let top = if self.header.is_some() {
-            crate::theme::components().table.row
-        } else {
-            0.
-        };
+        let row = crate::theme::components().table.row;
+        let top = if self.header.is_some() { row } else { 0. };
+        let fit = state.fit_width().min(self.width);
         let (measured, dragged) = (self.state.clone(), self.state.clone());
         let (copied_by_key, copied_by_command) = (self.state.clone(), self.state);
         div()
@@ -283,48 +291,69 @@ impl<K: Ord + Clone + 'static> Shell<K> {
                 let x = event.event.position.x;
                 dragged.update(cx, |table, cx| table.drag_resize(column, x, cx));
             })
-            .on_prepaint(move |bounds, window, cx| {
-                let width = f32::from(bounds.size.width);
-                if (measured.read(cx).viewport() - width).abs() > 0.5 {
-                    window.defer(cx, move |_, cx| {
-                        measured.update(cx, |table, cx| table.set_viewport(width, cx))
-                    });
-                }
-            })
-            .child(
-                div()
-                    .id("columns")
-                    .flex()
-                    .size_full()
-                    .overflow_x_scroll()
-                    .track_scroll(&h_scroll)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .h_full()
-                            .w(px(self.width))
-                            .min_w_full()
-                            .children(self.header)
-                            .child(self.body),
-                    ),
-            )
-            .when_some(self.empty, |this, empty| {
-                this.child(
+            .when(top > 0., |shell| {
+                let p = crate::theme::palette();
+                shell.child(
                     div()
                         .absolute()
-                        .top(px(top))
+                        .top_0()
                         .left_0()
                         .right_0()
-                        .bottom_0()
-                        .flex()
-                        .flex_col()
-                        .child(empty),
+                        .h(px(top))
+                        .bg(p.sunken)
+                        .border_b_1()
+                        .border_color(p.border),
                 )
             })
-            .vertical_scrollbar(&scroll)
-            .horizontal_scrollbar(&h_scroll)
+            .child(scroll::frame(
+                "frame",
+                self.scrollbar,
+                div()
+                    .relative()
+                    .size_full()
+                    .on_prepaint(move |bounds, window, cx| {
+                        let width = f32::from(bounds.size.width);
+                        if (measured.read(cx).viewport() - width).abs() > 0.5 {
+                            window.defer(cx, move |_, cx| {
+                                measured.update(cx, |table, cx| table.set_viewport(width, cx))
+                            });
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("columns")
+                            .flex()
+                            .size_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&h_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(self.width))
+                                    .min_w_full()
+                                    .children(self.header)
+                                    .child(self.body),
+                            ),
+                    )
+                    .when_some(self.empty, |this, empty| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(top))
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .flex()
+                                .flex_col()
+                                .child(empty),
+                        )
+                    }),
+                Some(Handle::new(&scroll).below(px(top)).step(px(row))),
+                Some(Handle::new(&h_scroll).content_width(px(fit)).step(px(row))),
+            ))
     }
 }
 
@@ -423,7 +452,10 @@ mod tests {
         live: bool,
         cx: &mut TestAppContext,
     ) -> (Entity<Layers>, &mut VisualTestContext) {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::menu::init(cx);
+        });
         let (view, cx) = cx.add_window_view(|window, cx| Layers::new(count, live, window, cx));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();

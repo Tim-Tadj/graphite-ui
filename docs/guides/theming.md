@@ -72,6 +72,9 @@ theme::scope(|spec| spec.density = Density::Compact, || {
   shared metrics: `button` radius, height and padding; `panel` radius, padding
   and header; `table` row. `None` follows the metric; heights and padding follow
   density. Other components read the shared metrics only.
+- **Scrollbars:** `spec.components.scrollbar` styles graphite's scrolling
+  components; one overrides it with `.scrollbar(style)` or `.classic_scrollbar()`.
+  Kit's own surfaces (dialogs, sheets, pickers) take only its `visibility`.
 - **Interface font:** `typography.ui_families` in preference order; the first
   installed is used for graphite and Kit text, else the system font.
   `typography.mono_families` works the same way for code and numbers.
@@ -83,6 +86,7 @@ theme::scope(|spec| spec.density = Density::Compact, || {
 ```rust
 theme::update(cx, |spec| {
     spec.components.button.radius = Some(14.);
+    spec.components.scrollbar = ScrollbarStyle::classic();
     spec.typography.ui_families = &["Inter", "Segoe UI"];
     spec.contrast = Contrast::High;
 });

@@ -59,3 +59,25 @@ Example: [`gallery/panes.rs`](../../crates/graphite-ui/src/gallery/panes.rs).
 | --- | --- | --- |
 | `Sidebar`, `SidebarGroup`, `SidebarItem` | Navigation on Kit's sidebar that collapses to an icon rail with label tooltips; items can be commands. | [`sidebar.rs`](../../crates/graphite-ui/src/sidebar.rs) |
 | `VirtualListState`, `VirtualRow` | A list of rows of any height built only in view, with section headers that stay at the top. | [`virtual_list.rs`](../../crates/graphite-ui/src/virtual_list.rs) |
+
+## Scrollbars
+
+![Scrollbars](../images/gallery/scrollbars-light.png)
+
+Example: [`gallery/scrollbars.rs`](../../crates/graphite-ui/src/gallery/scrollbars.rs).
+Every graphite scrolling surface (`List`, `Table`, `Tree`, `LogView`,
+`VirtualListState`, `ThumbnailGrid`, `scroll_area`, tool windows, menus,
+`select`, `combobox`) draws its bars the same way.
+
+An open `select` under classic bars:
+![Classic select](../images/gallery/overlay-classic-select-light.png)
+
+| Component | For | Module |
+| --- | --- | --- |
+| `ScrollbarStyle` | How bars look and sit; app-wide in `spec.components.scrollbar`, or per component. `classic()`, `hidden()`, `custom()`; `arrows` adds step buttons to a reserved bar. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ScrollbarExt` | `scrollbar(style)` and `classic_scrollbar()` on every scrolling component. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ScrollFrame` | An application's own scrolling element, tracked by its own Kit scroll handles, with graphite's bars. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ScrollbarPlacement` | Overlaid (default), in a reserved gutter, or hidden. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ScrollbarGutter` | A reserved gutter only while overflowing (default) or always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ScrollbarVisibility` | While scrolling, on hover or always; reserved bars default to always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `RenderScrollbar`, `ScrollbarHook`, `ScrollbarParts` | A bar the application draws in the place graphite gives it, while the content overflows. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |

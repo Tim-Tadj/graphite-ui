@@ -15,10 +15,10 @@ Example: [`gallery/menus.rs`](../../crates/graphite-ui/src/gallery/menus.rs).
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Menu`, `MenuItem` | One description of a menu's entries: icons, shortcut hints, checks, headings, radio groups, submenus and danger entries. It serves all three openers below. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
+| `Menu`, `MenuItem` | One description of a menu's entries: icons, shortcut hints, checks, headings, radio groups, submenus and danger entries. It serves all three openers below; `max_height` caps it and it scrolls. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `MenuButton` | A labelled or icon-only button that opens a `Menu` under itself. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `SplitButton` | A default action joined to a chevron that opens the alternatives. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
-| `context_menu` | Wraps an element so that a right-click on it opens a `Menu`. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
+| `context_menu`, `ContextMenu` | Wraps an element so that a right-click on it opens a `Menu`. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 | `ShortcutSheet` | A cheat sheet of every registered command that has a shortcut, grouped by id prefix and following the keymap. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
 | `HotkeyInput`, `HotkeyState`, `HotkeyChanged` | A field that records the next key combination, with a plus to add bindings and a cross to remove one; for a command it rebinds at once and shows what else uses the keys. | [`shortcuts.rs`](../../crates/graphite-ui/src/shortcuts.rs) |
 | `Toolbar` | Buttons in groups with separators and a trailing slot; arrow keys move along it. It has no surface: put it in a `panel_toolbar`, a header or over a viewport. | [`toolbar.rs`](../../crates/graphite-ui/src/toolbar.rs) |

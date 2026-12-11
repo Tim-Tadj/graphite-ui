@@ -1,5 +1,5 @@
-//! Kit inputs, text areas, selects, comboboxes, colour pickers, checkboxes and
-//! switches at the library token sizes.
+//! Kit inputs, text areas, colour pickers, checkboxes and switches at the
+//! library token sizes.
 use super::button::{Button, Click, tooltip};
 use super::text::{self, TextExt};
 use crate::icons::{Glyph, icon, icon_at};
@@ -9,13 +9,10 @@ use crate::theme::{self, palette};
 use gpui_kit::component::calendar::Date;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
-use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerState};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::searchable_list::SearchableVec;
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, IconNamed, IndexPath, Sizable, ThemeStyled};
+use gpui_kit::component::{Disableable, IconNamed, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, ClickEvent, Div, ElementId, Entity, Focusable, Hsla, InteractiveElement,
@@ -24,50 +21,12 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub type Choices = SearchableVec<SharedString>;
-pub type SelectModel = SelectState<Choices>;
-/// What `cx.subscribe` on a `SelectModel` receives when the choice changes.
-pub type SelectChange = SelectEvent<Choices>;
-pub type ComboboxModel = ComboboxState<Choices>;
-/// What `cx.subscribe` on a `ComboboxModel` receives when the choice changes.
-pub type ComboboxChange = ComboboxEvent<Choices>;
-
-fn choices<S: AsRef<str>>(options: &[S]) -> Choices {
-    SearchableVec::new(
-        options
-            .iter()
-            .map(|option| SharedString::from(option.as_ref().to_owned()))
-            .collect::<Vec<SharedString>>(),
-    )
-}
-
 pub fn input_state(
     placeholder: &'static str,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-}
-
-pub fn select_state<S: AsRef<str>>(
-    options: &[S],
-    selected: usize,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<SelectModel> {
-    let items = choices(options);
-    cx.new(|cx| SelectState::new(items, Some(IndexPath::new(selected)), window, cx))
-}
-
-/// State for a [`combobox`]; `selected` may be empty.
-pub fn combobox_state<S: AsRef<str>>(
-    options: &[S],
-    selected: Option<usize>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<ComboboxModel> {
-    let selected = selected.map(IndexPath::new).into_iter().collect();
-    cx.new(|cx| ComboboxState::new(choices(options), selected, window, cx))
 }
 
 /// State for a [`color_field`]; subscribe to Kit's `ColorPickerEvent` on it.
@@ -116,19 +75,6 @@ pub fn search_field(state: &Entity<InputState>) -> Input {
         .cleanable(true)
 }
 
-/// A Kit select in a fixed-width box; subscribe to `SelectChange` on the state.
-pub fn select(state: &Entity<SelectModel>, name: impl Into<SharedString>, width: f32) -> Div {
-    boxed(width).child(
-        Select::new(state)
-            .accessibility_label(name.into())
-            .h(px(theme::metrics().control))
-            .px(px(theme::metrics().s8))
-            .pt(px(0.))
-            .pb(px(theme::metrics().s2))
-            .bg(palette().sunken),
-    )
-}
-
 /// The frame of a field whose Kit part draws no chrome of its own.
 pub(crate) fn frame(focused: bool, disabled: bool, window: &mut Window, cx: &mut App) -> Div {
     let p = palette();
@@ -146,23 +92,6 @@ pub(crate) fn frame(focused: bool, disabled: bool, window: &mut Window, cx: &mut
 
 fn boxed(width: f32) -> Div {
     div().min_w_0().w(px(width)).h(px(theme::metrics().control))
-}
-
-/// A select that filters its options as the user types; subscribe to
-/// `ComboboxChange` on the state.
-pub fn combobox(
-    state: &Entity<ComboboxModel>,
-    placeholder: impl Into<SharedString>,
-    width: f32,
-) -> Div {
-    boxed(width).child(
-        Combobox::new(state)
-            .placeholder(placeholder)
-            .search_placeholder(Text::Search.get())
-            .h(px(theme::metrics().control))
-            .px(px(theme::metrics().s8))
-            .bg(palette().sunken),
-    )
 }
 
 /// A swatch and its hex value that open Kit's colour picker; `swatches` are

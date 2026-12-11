@@ -10,6 +10,7 @@ pub use row::TreeRow;
 pub use state::{TreeEvent, TreeState};
 
 use crate::menu::Menu;
+use crate::scroll::{ScrollbarExt, ScrollbarStyle};
 use crate::strings::Text;
 use crate::table::{Column, CopyRows, Header, Shell};
 use gpui_kit::prelude::FluentBuilder;
@@ -41,6 +42,13 @@ pub struct Tree<K: Ord + Clone + 'static> {
     grid: bool,
     separators: Option<bool>,
     empty: Option<AnyElement>,
+    scrollbar: ScrollbarStyle,
+}
+
+impl<K: Ord + Clone + 'static> ScrollbarExt for Tree<K> {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 impl<K: Ord + Clone + 'static> Tree<K> {
@@ -61,6 +69,7 @@ impl<K: Ord + Clone + 'static> Tree<K> {
             grid: false,
             separators: None,
             empty: None,
+            scrollbar: ScrollbarStyle::default(),
         }
     }
 
@@ -256,6 +265,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
             on_key: Box::new(move |event, _, cx| {
                 keyed.update(cx, |tree, cx| tree.key_down(event, cx))
             }),
+            scrollbar: self.scrollbar,
         }
         .render(cx)
     }
@@ -264,12 +274,13 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::MenuItem;
     use crate::selection::Selection;
     use crate::theme;
     use gpui_kit::base::CheckboxState;
     use gpui_kit::{
-        AppContext, Context, Focusable, Modifiers, ParentElement, Render, TestAppContext,
-        VisualTestContext, div, point, px,
+        AppContext, Context, Focusable, Modifiers, MouseButton, MouseDownEvent, ParentElement,
+        Render, TestAppContext, VisualTestContext, div, point, px,
     };
     use std::cell::{Cell as Counter, RefCell};
 
@@ -292,7 +303,8 @@ mod tests {
                     .rows(move |_, _, _| {
                         built.set(built.get() + 1);
                         TreeRow::new()
-                    }),
+                    })
+                    .context_menu(|_, _, _| Menu::new().item(MenuItem::new("Rename"))),
             )
         }
     }
@@ -353,6 +365,39 @@ mod tests {
         assert_eq!(tree.update(cx, |tree, _| tree.visible().len()), 50_050);
         let built = built.get();
         assert!(built > 0 && built < 200, "{built} of 50,050 rows built");
+    }
+
+    #[gpui_kit::test]
+    fn a_right_click_selects_and_focuses_its_row_before_the_menu_opens(cx: &mut TestAppContext) {
+        let (view, cx) = explorer(project(), cx);
+        cx.update(|window, cx| {
+            crate::menu::init(cx);
+            window.activate_window();
+            window.blur(cx);
+        });
+        let tree = view.read_with(cx, |view, _| view.tree.clone());
+        let archive = point(px(300.), px(theme::metrics().row * 1.5));
+        let (button, modifiers) = (MouseButton::Right, Modifiers::default());
+        cx.simulate_event(MouseDownEvent {
+            button,
+            position: archive,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let rows: Vec<usize> = tree.read_with(cx, |tree, cx| {
+            tree.selection(cx).rows().iter().copied().collect()
+        });
+        assert_eq!(rows, [7], "the row under the press is selected");
+        cx.simulate_keystrokes("escape");
+        let focus = tree.read_with(cx, |tree, cx| tree.focus_handle(cx));
+        let focused = cx.update(|window, cx| focus.contains_focused(window, cx));
+        assert!(
+            focused,
+            "the tree took focus, and has it back from the menu"
+        );
     }
 
     #[gpui_kit::test]

@@ -7,9 +7,9 @@ use super::text::{self, TextExt};
 use crate::RunCommand;
 use crate::clipboard::{self, is_copy_command, is_copy_key};
 use crate::icons::{icon, icon_at};
+use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle, scroll_area};
 use crate::theme::{self, palette};
 use gpui_kit::component::IconNamed;
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, RenderOnce,
@@ -18,15 +18,6 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use std::rc::Rc;
-
-/// Fill the remaining height with a scrolling column of `content`.
-pub fn scroll_area(id: impl Into<ElementId>, content: Div) -> impl IntoElement {
-    content
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scrollbar()
-        .id(id.into())
-}
 
 pub(crate) type KeyAction = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 type RenderRows = Box<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static>;
@@ -51,6 +42,13 @@ pub struct List {
     copy_text: Option<CopyText>,
     on_key: Option<KeyAction>,
     on_click_empty: Option<Click>,
+    scrollbar: ScrollbarStyle,
+}
+
+impl ScrollbarExt for List {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 type CopyText = Rc<dyn Fn(&mut Window, &mut App) -> Option<String>>;
@@ -68,6 +66,7 @@ impl List {
             copy_text: None,
             on_key: None,
             on_click_empty: None,
+            scrollbar: ScrollbarStyle::default(),
         }
     }
 
@@ -181,7 +180,7 @@ impl RenderOnce for List {
                 }
             }
         };
-        let (focus, on_click_empty) = (self.focus, self.on_click_empty);
+        let (focus, on_click_empty, style) = (self.focus, self.on_click_empty, self.scrollbar);
         let attach = move |element: Div| {
             let mut element =
                 element
@@ -212,29 +211,46 @@ impl RenderOnce for List {
                 count,
                 scroll,
                 render,
-            }) => attach(div().relative().flex_1().min_h_0())
-                .id(self.id.clone())
-                .child(
-                    uniform_list((self.id, "rows"), count, render)
-                        .track_scroll(&scroll)
-                        .size_full(),
-                )
-                .vertical_scrollbar(&scroll)
-                .into_any_element(),
+            }) => {
+                let row = scroll
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .filter(|_| count > 0)
+                    .map(|size| size.contents.height / count as f32);
+                let handle = Handle::new(&scroll);
+                let handle = row.map_or(handle.clone(), |row| handle.step(row));
+                attach(div().relative().flex_1().min_h_0())
+                    .id(self.id.clone())
+                    .child(scroll::frame(
+                        self.id.clone(),
+                        style,
+                        uniform_list((self.id, "rows"), count, render)
+                            .track_scroll(&scroll)
+                            .size_full(),
+                        Some(handle),
+                        None,
+                    ))
+                    .into_any_element()
+            }
             None => match self.scroll {
                 Some(scroll) => attach(div().relative().flex_1().min_h_0())
                     .id(self.id.clone())
-                    .child(
+                    .child(scroll::frame(
+                        self.id.clone(),
+                        style,
                         text::column()
                             .id((self.id, "rows"))
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
                             .children(self.rows),
-                    )
-                    .vertical_scrollbar(&scroll)
+                        Some(Handle::new(&scroll)),
+                        None,
+                    ))
                     .into_any_element(),
                 None => scroll_area(self.id, attach(text::column()).children(self.rows))
+                    .scrollbar(style)
                     .into_any_element(),
             },
         }

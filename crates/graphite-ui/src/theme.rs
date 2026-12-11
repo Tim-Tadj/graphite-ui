@@ -7,6 +7,7 @@
 //! the accessors stay free functions, and [`scope`] swaps that slot around a
 //! subtree, or a window around its own draw.
 use crate::motion::{self, Motion};
+use crate::scroll::ScrollbarStyle;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, SharedString, Subscription, Window, px, rgb};
 use serde::{Deserialize, Serialize};
@@ -727,6 +728,8 @@ pub struct ComponentTokens<T = Option<f32>> {
     pub button: ButtonTokens<T>,
     pub panel: PanelTokens<T>,
     pub table: TableTokens<T>,
+    /// Every scrolling component's bars, unless the component sets its own.
+    pub scrollbar: ScrollbarStyle,
 }
 
 impl ComponentTokens {
@@ -749,6 +752,7 @@ impl ComponentTokens {
             table: TableTokens {
                 row: dense(t.row, m.row),
             },
+            scrollbar: self.scrollbar,
         }
     }
 }
@@ -941,6 +945,11 @@ pub fn follow_system(window: &Window) -> Subscription {
 }
 
 fn apply(spec: ThemeSpec, window: Option<&mut Window>, cx: &mut App) {
+    // Unset visibility hands the Kit's scrollbar mode back to the system.
+    let visibility = |spec: &ThemeSpec| spec.components.scrollbar.visibility;
+    if visibility(&spec).is_none() && read(|a| visibility(&a.spec)).is_some() {
+        Theme::sync_scrollbar_appearance(cx);
+    }
     match spec.appearance {
         Appearance::System => Theme::sync_system_appearance(window, cx),
         Appearance::Light => Theme::change(ThemeMode::Light, window, cx),
@@ -977,6 +986,9 @@ fn project(theme: &mut Theme, a: &Active) {
     theme.radius_lg = px(m.panel_radius);
     theme.focus_ring = true;
     a.spec.motion.project(&mut theme.motion);
+    if let Some(visibility) = a.spec.components.scrollbar.visibility {
+        theme.scrollbar_mode = visibility.into();
+    }
     theme.sheet.margin_top = px(0.);
     let c = &mut theme.colors;
     c.background = p.surface;
@@ -1293,6 +1305,7 @@ mod tests {
             s.density = Density::Compact;
             s.metrics.radius = 3.;
             s.components.table.row = Some(22.);
+            s.components.scrollbar = crate::ScrollbarStyle::classic();
             s.typography.ui_families = &["Inter"];
         });
         for (name, text, base, expected) in [
@@ -1347,6 +1360,18 @@ radius = 0"
                     .into(),
                 d,
                 with(|s| s.components.button.radius = Some(0.)),
+            ),
+            (
+                "scrollbar style",
+                "[components.scrollbar]
+placement = \"reserved\"
+visibility = \"on_hover\""
+                    .into(),
+                d,
+                with(|s| {
+                    s.components.scrollbar.placement = Some(crate::ScrollbarPlacement::Reserved);
+                    s.components.scrollbar.visibility = Some(crate::ScrollbarVisibility::OnHover);
+                }),
             ),
             (
                 "motion in ms",

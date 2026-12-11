@@ -3,13 +3,12 @@
 //! on every platform. Kit's `AppMenuBar` reads the platform's action menus, so
 //! the bar follows its key context, role and hover switching over our `Menu`.
 use super::commands::{FocusMenuBar, on_window_action};
-use super::menu::{Build, Menu};
+use super::menu::{Build, Menu, MenuPopup};
 use super::text::{self, TextExt};
 use crate::icons::icon_at;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectLeft, SelectRight};
 use gpui_kit::component::IconNamed;
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{TITLE_BAR_HEIGHT, TitleBar as KitTitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -41,7 +40,7 @@ pub struct MenuBar {
     menus: Vec<(SharedString, Build)>,
     open: Option<usize>,
     highlighted: Option<usize>,
-    popup: Option<Entity<PopupMenu>>,
+    popup: Option<Entity<MenuPopup>>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
     /// Where the open menus send their commands: what had focus when the
@@ -131,14 +130,10 @@ impl MenuBar {
         if let Some(context) = &self.context {
             context.focus(window, cx);
         }
-        let (build, context) = (build.clone(), self.context.clone());
-        let popup = PopupMenu::build(window, cx, move |popup, window, cx| {
-            let popup = build(window, cx).build(popup, window, cx);
-            match context {
-                Some(context) => popup.action_context(context),
-                None => popup,
-            }
-        });
+        let popup = MenuPopup::build(build(window, cx), self.context.clone(), window, cx);
+        if popup.read(cx).is_empty() {
+            return;
+        }
         self.dismiss =
             Some(
                 cx.subscribe_in(&popup, window, |bar, _, _: &DismissEvent, window, cx| {

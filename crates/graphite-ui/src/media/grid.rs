@@ -3,6 +3,7 @@
 use super::image::Image;
 use super::paint::Fit;
 use super::source::ImageSource;
+use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
 use crate::selection::RowSelection;
 use crate::text;
 use crate::theme::{self, palette};
@@ -196,6 +197,13 @@ pub struct ThumbnailGrid {
     size: f32,
     fit: Fit,
     captions: bool,
+    scrollbar: ScrollbarStyle,
+}
+
+impl ScrollbarExt for ThumbnailGrid {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 impl ThumbnailGrid {
@@ -213,6 +221,7 @@ impl ThumbnailGrid {
             size: DEFAULT_SIZE,
             fit: Fit::default(),
             captions: false,
+            scrollbar: ScrollbarStyle::default(),
         }
     }
 
@@ -245,6 +254,7 @@ impl RenderOnce for ThumbnailGrid {
             size,
             fit,
             captions,
+            scrollbar,
         } = self;
         let pad = theme::metrics().s6;
         let tile = size + 2. * pad;
@@ -386,8 +396,13 @@ impl RenderOnce for ThumbnailGrid {
                     }
                 })
             })
-            .child(sizer)
-            .child(list)
+            .child(scroll::frame(
+                "frame",
+                scrollbar,
+                div().relative().size_full().child(sizer).child(list),
+                Some(Handle::new(&scroll)),
+                None,
+            ))
     }
 }
 
