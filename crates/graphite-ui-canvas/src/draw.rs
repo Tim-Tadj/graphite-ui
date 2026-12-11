@@ -18,6 +18,8 @@ use std::sync::Arc;
 const DRAG: f64 = 4.;
 /// The size of a cloud's arcs in pixels where it is drawn.
 const CLOUD_ARC: f64 = 14.;
+/// The most arcs along one side of a cloud, whatever size is asked for.
+const CLOUD_ARCS: f64 = 1024.;
 
 /// What a placed point snaps to, strongest group first: points of the
 /// content, then its lines, then the grid and the boxes of items.
@@ -155,7 +157,8 @@ pub fn cloud_path(points: &[DVec2], arc: f64) -> Path {
             path = path.move_to(*from);
         }
         let side = to - *from;
-        let count = (side.length() / arc.max(f64::MIN_POSITIVE)).round().max(1.);
+        let count = (side.length() / arc.max(f64::MIN_POSITIVE)).round();
+        let count = count.clamp(1., CLOUD_ARCS);
         let chord = side / count;
         // Controls this far out give a bump as high as half the chord.
         let bulge = chord.perp() * outward * (2. / 3.);
@@ -492,6 +495,8 @@ mod tests {
                 "{kind:?}: {bounds:?}"
             );
         }
+        // Arcs of no size at all still end.
+        assert!(cloud_path(&square, 0.).segs.len() <= 4 * CLOUD_ARCS as usize + 2);
         // (a box, pointer from the origin, where Shift holds it)
         for (boxed, at, held) in [
             (false, p(10., 1.), p(10., 0.)),
