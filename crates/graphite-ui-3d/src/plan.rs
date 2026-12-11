@@ -2103,17 +2103,22 @@ pub(crate) mod tests {
         ));
         let view = looking_down(DVec3::new(50., 50., 0.), 120.);
         let planner = Planner::default();
-        let started = Instant::now();
-        let list = planner.plan(
-            &scene,
-            view,
-            &budget(1e6),
-            &Capabilities::default(),
-            PlanMode::Interactive,
-            &(),
-        );
-        let ms = started.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(list.stats.points.chunks, 10_000);
+        // The quickest of a few runs: another thread taking the core for
+        // a while says nothing of the planner.
+        let mut ms = f64::INFINITY;
+        for _ in 0..5 {
+            let started = Instant::now();
+            let list = planner.plan(
+                &scene,
+                view,
+                &budget(1e6),
+                &Capabilities::default(),
+                PlanMode::Interactive,
+                &(),
+            );
+            ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(list.stats.points.chunks, 10_000);
+        }
         let limit = if cfg!(debug_assertions) { 50. } else { 1. };
         assert!(ms < limit, "{ms:.2} ms");
     }
