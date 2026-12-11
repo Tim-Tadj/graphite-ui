@@ -24,7 +24,13 @@ pub(crate) fn editor_box(
 ) -> EditorBox {
     let mut painter = Painter::new();
     painter.push_transform(*placement);
-    painter.text(edit.text.clone(), edit.at, &edit.style);
+    // Text not yet typed still has a place and a size: empty text records nothing.
+    let text = if edit.text.is_empty() {
+        " ".into()
+    } else {
+        edit.text.clone()
+    };
+    painter.text(text, edit.at, &edit.style);
     let drawing = painter.finish();
     let (anchor, size) = drawing
         .texts()
@@ -93,8 +99,21 @@ mod tests {
                 0.,
             ),
             ("level in a turned view", world.clone(), moved, 3., 0.6),
-            ("turned label", world.angle(0.5), moved, 3., 0.),
+            ("turned label", world.clone().angle(0.5), moved, 3., 0.),
         ];
+        let empty = EditableText::new(Part::BODY, "", DVec2::new(4., 9.), world);
+        let typed = EditableText::new(Part::BODY, "Pump", empty.at, empty.style.clone());
+        let at = |edit: &EditableText| {
+            editor_box(
+                edit,
+                &moved,
+                &DAffine2::from_scale(DVec2::splat(3.)),
+                0.,
+                0.,
+            )
+        };
+        assert_eq!(at(&empty), at(&typed), "text not yet typed has its place");
+        assert_eq!(at(&empty).size, 6.);
         let size = DVec2::new(800., 600.);
         for (name, style, placement, scale, rotation) in cases {
             let view = View2d {
@@ -112,7 +131,7 @@ mod tests {
             painter.text(edit.text.clone(), edit.at, &edit.style);
             let drawing = painter.finish();
             let mut labels = Vec::new();
-            level_texts(&drawing, &to_screen, turn, 1., 0, &mut labels);
+            level_texts(&drawing, &to_screen, turn, 1., (0, false), &mut labels);
             let (placed, _) = place_labels(labels, usize::MAX, DVec2::splat(f64::INFINITY));
             match placed.first() {
                 Some(label) => {

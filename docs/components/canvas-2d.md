@@ -4,16 +4,16 @@
 layers and items, drawn from cached raster tiles with a GPUI-native
 interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md), [streamed, plotted and live content](../guides/canvas-2d-content.md), [drawing, measuring and snapping](../guides/canvas-2d-drawing.md), [sheets drawn by the application](../guides/canvas-2d-sheets.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
-the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs), [`drafting.rs`](../../crates/graphite-ui-canvas/examples/drafting.rs) and [`sheets.rs`](../../crates/graphite-ui-canvas/examples/sheets.rs).
+the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs), [`drafting.rs`](../../crates/graphite-ui-canvas/examples/drafting.rs), [`sheets.rs`](../../crates/graphite-ui-canvas/examples/sheets.rs) and [`items.rs`](../../crates/graphite-ui-canvas/examples/items.rs).
 
 ## The canvas
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_cursor`; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser, `live_zoom`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `CanvasEvent` | Pointer presses, moves and releases with their world point, hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -49,7 +49,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | --- | --- | --- |
 | `CanvasLayer`, `DrawQuery`, `DrawSink`, `LayerHit`, `Dirty` | A layer: bounds, drawings for a region, picks, box selection and what changed. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `LayerLoad`, `LoadCx`, `Loading`, `Wake` | Work a layer runs off the UI thread, such as a tile load, what its last draw lacked, and a handle that draws the canvas again from any thread. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
-| `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index and a kept draw order; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `GridLayer`, `GridStyle`, `GridKind` | Lines or dots at nice steps, major lines distinct. | [`grid.rs`](../../crates/graphite-ui-canvas/src/grid.rs) |

@@ -495,6 +495,15 @@ mod tests {
         let (view, cx) = layers(5_000, false, cx);
         let built = view.read_with(cx, |view, _| view.built.get());
         assert!(built > 0 && built < 200, "{built} of 5,000 rows built");
+        let table = view.read_with(cx, |view, _| view.table.clone());
+        table.update(cx, |table, cx| table.scroll_to(4_000, cx));
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let scrolled = table.read_with(cx, |table, _| {
+            -f32::from(table.scroll.0.borrow().base_handle.offset().y)
+        });
+        assert!(scrolled > 1_000., "row 4,000 was scrolled to: {scrolled}");
     }
 
     #[gpui_kit::test]

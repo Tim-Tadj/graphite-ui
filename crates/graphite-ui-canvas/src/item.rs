@@ -76,6 +76,10 @@ pub enum HandleCursor {
     /// Bottom left to top right.
     ResizeUp,
     Crosshair,
+    /// A pointing hand, over something a click follows, such as a link.
+    Hand,
+    /// An I-beam, over text that can be selected.
+    Text,
 }
 
 /// What a handle looks like.

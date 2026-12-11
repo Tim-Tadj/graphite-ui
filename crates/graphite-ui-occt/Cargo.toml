@@ -2,7 +2,7 @@
 # and check it with scripts/occt.ps1 (docs/guides/viewport-3d-brep.md).
 [package]
 name = "graphite-ui-occt"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"

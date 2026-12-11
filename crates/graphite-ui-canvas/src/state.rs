@@ -18,7 +18,7 @@ use graphite_ui_view::RenderBackend;
 use graphite_ui_view::{
     Action, Binding, Containment, InputBindings, ModifierPolicy, Modifiers, NearestPick, Nudge,
     Phase, PickCandidate, PickPolicy, SelectOp, SelectionOps, SelectionPolicy, SnapKind, SnapQuery,
-    Snapped, Snapping, TriggerKind, View2d, ViewQueries, ViewSpace, nice_step,
+    Snapped, Snapping, TriggerKind, View2d, ViewInput, ViewQueries, ViewSpace, nice_step,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -92,6 +92,13 @@ pub enum CanvasEvent {
     /// An action the bindings produced that the canvas does not handle, such
     /// as an application's own.
     Action(Cow<'static, str>),
+    /// A press, move or release over the canvas with its world point,
+    /// before any tool acts on it; `SheetLayer::sheet_at` maps the point
+    /// into a sheet.
+    Pointer {
+        input: ViewInput,
+        world: DVec2,
+    },
     /// What rasterises the tiles changed: decided on the first tile, or
     /// moved to the CPU, with the reason.
     BackendChanged(RenderBackend),

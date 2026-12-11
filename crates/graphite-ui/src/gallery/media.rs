@@ -6,7 +6,7 @@ use crate::{
     self as ui, Fit, Image, ImageSource, ImageViewer, ImageViewerState, ThumbnailGrid,
     ThumbnailGridState, ThumbnailItem, text,
 };
-use gpui_kit::{AnyElement, AppContext, Context, Entity, ParentElement, Styled, px};
+use gpui_kit::{AnyElement, AppContext, Context, Entity, ParentElement, Styled, div, px};
 use image::{Delay, Frame, ImageFormat, Rgba, RgbaImage, codecs::gif::GifEncoder};
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -175,8 +175,25 @@ impl GalleryPage {
 
         let selected = self.media.grid.read(cx).selection().len();
         let items = media.thumbnails.clone();
+        // The part of the first sheet on show elsewhere; the fourth is not drawn yet.
+        let shown = || {
+            let inset = px(theme::metrics().s12);
+            div()
+                .absolute()
+                .left(inset)
+                .top(inset)
+                .right(inset)
+                .bottom(inset * 2.)
+                .border_1()
+                .border_color(theme::palette().accent)
+        };
         let grid = ThumbnailGrid::new("thumbnails", &media.grid, THUMBNAILS, move |ix| {
-            ThumbnailItem::new(items[ix].clone()).caption(format!("Sheet {:03}", ix + 1))
+            let item = match ix {
+                0 => ThumbnailItem::new(items[ix].clone()).overlay(shown()),
+                3 => ThumbnailItem::pending(),
+                _ => ThumbnailItem::new(items[ix].clone()),
+            };
+            item.caption(format!("Sheet {:03}", ix + 1))
         })
         .size(72.)
         .captions();

@@ -15,6 +15,7 @@ or are reported for you to apply. Catalogue: [2D canvas](../components/canvas-2d
 | Text people edit in place | `Item::editable_text`, `CanvasEvent::TextEdited` |
 | Your own selection look | implement `Decorations`; `CanvasView::set_decorations` |
 | Your own pointer behaviour | implement `Tool<Space2d>`; `tools_mut` |
+| A hand over a link, an I-beam over text | `CanvasEvent::Pointer` and `CanvasView::set_cursor` |
 
 ## Selecting
 
@@ -74,6 +75,7 @@ A double click, Enter or F2 in the `default` and `design` presets opens an
 editor over the item's text (`cad` keeps Enter to activate). The editor is a
 Kit input at the label's size on screen; it follows pan and zoom, and a
 turned label is edited level. Enter or a click away commits, Escape cancels.
+Text still empty, as of a box just placed, is typed at its anchor and size.
 `Label` is editable as it is; your own items name their text:
 
 ```rust
@@ -97,3 +99,10 @@ CanvasEvent::TextEdited { item, part, text } => canvas.update(cx, |canvas, cx| {
 
 `edit_text`, `commit_text_edit` and `cancel_text_edit` drive the editor from
 code. `CanvasView::input` plays pointer and key input for scripted tours.
+
+## Pointer and cursor
+
+Every press, move and release is also reported as `CanvasEvent::Pointer`
+with its world point, before a tool acts; `SheetLayer::sheet_at` turns that
+point into a sheet and a point on it. `set_cursor` shows
+`HandleCursor::Hand` or `Text` wherever no tool or handle sets a pointer.

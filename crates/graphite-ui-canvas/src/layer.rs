@@ -10,6 +10,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Poll, Waker};
@@ -83,7 +84,7 @@ pub struct DrawQuery<'a> {
     /// Logical pixels per world unit.
     pub pixels_per_unit: f64,
     pub lod: &'a LodPolicy,
-    /// Only drawings that hold text are wanted.
+    /// Only drawings that hold text sized in pixels are wanted, for labels.
     pub texts_only: bool,
     /// With `texts_only`, at most this many drawings, higher text priority first.
     pub max_texts: usize,
@@ -282,6 +283,12 @@ pub trait CanvasLayer: Any {
     fn loading(&self) -> Loading {
         Loading::default()
     }
+    /// Items added or replaced since [`Self::take_dirty`] was last called;
+    /// the canvas draws a few of them over the tiles until the tiles hold
+    /// them, so that a stroke just ended never leaves the screen.
+    fn fresh_items(&self) -> Vec<ItemId> {
+        Vec::new()
+    }
     /// An id no item of the layer has, for an item the canvas adds, as a
     /// drawing tool does; `None` when the layer takes no new items.
     fn free_id(&self) -> Option<ItemId> {
@@ -365,6 +372,56 @@ pub struct Change {
     pub dirty: WorldRect,
 }
 
+/// Hashes an item id with one multiplication: ids are hashed for every
+/// item of every draw, and need no defence against chosen keys.
+#[derive(Clone, Copy, Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(self.0 ^ u64::from(*byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(26);
+    }
+}
+
+type Ids<V> = HashMap<ItemId, V, BuildHasherDefault<IdHasher>>;
+
+/// An item's place in draw order, with its bounds.
+#[derive(Clone, Copy)]
+struct Ranked {
+    z: f64,
+    order: u64,
+    id: ItemId,
+    bounds: WorldRect,
+}
+
+impl Ranked {
+    fn of(id: ItemId, entry: &Entry) -> Self {
+        Self {
+            z: entry.placement.z,
+            order: entry.order,
+            id,
+            bounds: entry.bounds,
+        }
+    }
+    fn before(&self, other: &Self) -> bool {
+        self.z
+            .total_cmp(&other.z)
+            .then(self.order.cmp(&other.order))
+            == Ordering::Less
+    }
+}
+
+/// The most items of one change drawn over the tiles until the tiles hold them.
+const MOST_FRESH: usize = 32;
+
 struct Entry {
     item: Arc<dyn Item>,
     placement: Placement,
@@ -415,6 +472,14 @@ fn spread(id: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Takes `rank` out of a draw order it is in.
+fn unrank(ranked: &mut Vec<Ranked>, rank: &Ranked) {
+    let at = ranked.partition_point(|r| r.before(rank));
+    if ranked.get(at).is_some_and(|r| r.id == rank.id) {
+        ranked.remove(at);
+    }
+}
+
 fn envelope(rect: &WorldRect) -> AABB<[f64; 2]> {
     AABB::from_corners(rect.min.to_array(), rect.max.to_array())
 }
@@ -423,7 +488,7 @@ fn envelope(rect: &WorldRect) -> AABB<[f64; 2]> {
 /// each recorded once and cached until it is replaced.
 #[derive(Default)]
 pub struct ItemLayer {
-    entries: HashMap<ItemId, Entry>,
+    entries: Ids<Entry>,
     tree: RTree<Node>,
     /// The largest id ever inserted.
     top_id: u64,
@@ -433,9 +498,12 @@ pub struct ItemLayer {
     unrecorded: Cell<usize>,
     /// The largest text scale recorded; it never shrinks, so stays safe.
     text_scale: Cell<f64>,
-    /// Items with text, highest priority first, built when labels are
+    /// Items with text sized in pixels, highest priority first, built when labels are
     /// wanted over a large area; cleared by any change.
     by_priority: RefCell<Option<Vec<(ItemId, WorldRect)>>>,
+    /// Every item in draw order, built when a draw covers much of the layer
+    /// and kept in step by each edit, so that a zoom never sorts the view.
+    ranked: RefCell<Option<Vec<Ranked>>>,
 }
 
 impl ItemLayer {
@@ -477,7 +545,16 @@ impl ItemLayer {
         let entry = self.entry(item, placement);
         self.change.dirty = self.change.dirty.union(entry.bounds);
         self.tree.insert(node(id, &entry.bounds));
-        match self.entries.insert(id, entry) {
+        let rank = Ranked::of(id, &entry);
+        let old = self.entries.insert(id, entry);
+        if let Some(ranked) = self.ranked.get_mut() {
+            if let Some(old) = &old {
+                unrank(ranked, &Ranked::of(id, old));
+            }
+            let at = ranked.partition_point(|r| r.before(&rank));
+            ranked.insert(at, rank);
+        }
+        match old {
             Some(old) => {
                 self.forget(&old);
                 self.tree.remove(&node(id, &old.bounds));
@@ -490,6 +567,9 @@ impl ItemLayer {
     pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
         let old = self.entries.remove(&id)?;
         self.by_priority.take();
+        if let Some(ranked) = self.ranked.get_mut() {
+            unrank(ranked, &Ranked::of(id, &old));
+        }
         self.forget(&old);
         self.tree.remove(&node(id, &old.bounds));
         self.change.dirty = self.change.dirty.union(old.bounds);
@@ -642,7 +722,8 @@ impl ItemLayer {
                         self.drawing(entry, level);
                     }
                     let priority = entry.priority.get()?;
-                    Some((priority, entry.order, *id, entry.bounds))
+                    let labelled = entry.text_scale.get().is_some_and(f64::is_infinite);
+                    labelled.then_some((priority, entry.order, *id, entry.bounds))
                 })
                 .collect();
             ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -660,6 +741,26 @@ impl ItemLayer {
             }
         }
         (found, over)
+    }
+
+    /// The items touching `region` in draw order, from the kept order:
+    /// one pass and no sort, for a region that holds much of the layer.
+    fn ordered<'a>(&'a self, region: &WorldRect) -> Vec<(ItemId, &'a Entry)> {
+        let mut ranked = self.ranked.borrow_mut();
+        let ranked = ranked.get_or_insert_with(|| {
+            let mut all: Vec<Ranked> = self
+                .entries
+                .iter()
+                .map(|(id, entry)| Ranked::of(*id, entry))
+                .collect();
+            all.sort_unstable_by(|a, b| a.z.total_cmp(&b.z).then(a.order.cmp(&b.order)));
+            all
+        });
+        ranked
+            .iter()
+            .filter(|r| r.bounds.intersects(region))
+            .filter_map(|r| Some((r.id, self.entries.get(&r.id)?)))
+            .collect()
     }
 
     fn sorted<'a>(&'a self, region: &WorldRect, sort: bool) -> Vec<(ItemId, &'a Entry)> {
@@ -688,8 +789,9 @@ impl CanvasLayer for ItemLayer {
         let level = query.level();
         let drop = query.lod.drop_pixels / query.pixels_per_unit;
         let proxy = query.lod.proxy_pixels / query.pixels_per_unit;
-        let legible = |scale: f64| scale * query.pixels_per_unit >= query.lod.legibility_pixels;
-        if query.texts_only && self.unrecorded.get() == 0 && !legible(self.text_scale.get()) {
+        // Only text sized in pixels becomes a label: the rest is in the tiles.
+        let pixel_text = self.unrecorded.get() > 0 || self.text_scale.get().is_infinite();
+        if query.texts_only && !pixel_text {
             return;
         }
         // Over a large share of the layer, labels come from the priority
@@ -704,13 +806,18 @@ impl CanvasLayer for ItemLayer {
             ids.into_iter()
                 .filter_map(|id| Some((id, self.entries.get(&id)?)))
                 .collect()
+        } else if !query.texts_only
+            && area(query.region.intersect(self.bounds())) > area(self.bounds()) / 4.
+        {
+            self.ordered(&query.region)
         } else {
             self.sorted(&query.region, !query.texts_only)
         };
-        let winners = (!query.texts_only).then(|| self.text_winners(query, level));
+        // Only text sized in pixels is thinned; a layer with none skips the pass.
+        let winners = (!query.texts_only && pixel_text).then(|| self.text_winners(query, level));
         for (id, entry) in found {
             if query.is_hidden(id)
-                || query.texts_only && entry.text_scale.get().is_some_and(|s| !legible(s))
+                || query.texts_only && entry.text_scale.get().is_some_and(f64::is_finite)
             {
                 continue;
             }
@@ -788,6 +895,19 @@ impl CanvasLayer for ItemLayer {
         } else {
             Dirty::Region(change.dirty)
         }
+    }
+    fn fresh_items(&self) -> Vec<ItemId> {
+        let fresh = self.change.added.iter().chain(&self.change.replaced);
+        let mut fresh: Vec<ItemId> = fresh
+            .filter(|id| self.entries.contains_key(id))
+            .copied()
+            .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
+        if fresh.len() > MOST_FRESH {
+            fresh.clear();
+        }
+        fresh
     }
     fn item(&self, item: ItemId) -> Option<(Arc<dyn Item>, Placement)> {
         self.entries
@@ -937,6 +1057,36 @@ mod tests {
         let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
         layer.region(big, Containment::Inside, &mut inside);
         assert_eq!(inside, vec![ItemId(2)]);
+    }
+
+    #[test]
+    fn the_kept_draw_order_follows_edits() {
+        let place = |i: u64| Placement::at(DVec2::splat(i as f64 * 7.)).z((i % 3) as f64);
+        let mut layer = ItemLayer::from_items((1..=40).map(|i| (ItemId(i), square(0.), place(i))));
+        let all = WorldRect::new(DVec2::splat(-1e6), DVec2::splat(1e6));
+        let ids = |found: Vec<(ItemId, &Entry)>| found.iter().map(|f| f.0).collect::<Vec<_>>();
+        type Edit = (&'static str, fn(&mut ItemLayer));
+        let edits: [Edit; 4] = [
+            ("as loaded", |_| {}),
+            ("one moved under", |l| {
+                l.insert_placed(ItemId(9), square(3.), Placement::default().z(-1.))
+            }),
+            ("one removed", |l| _ = l.remove(ItemId(20))),
+            ("one added", |l| {
+                l.insert_placed(ItemId(99), square(500.), Placement::default())
+            }),
+        ];
+        for (name, edit) in edits {
+            edit(&mut layer);
+            assert_eq!(
+                ids(layer.ordered(&all)),
+                ids(layer.sorted(&all, true)),
+                "{name}"
+            );
+        }
+        let part = WorldRect::new(DVec2::splat(50.), DVec2::splat(120.));
+        assert_eq!(ids(layer.ordered(&part)), ids(layer.sorted(&part, true)));
+        assert_eq!(layer.fresh_items(), vec![ItemId(9), ItemId(99)]);
     }
 
     #[test]

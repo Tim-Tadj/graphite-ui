@@ -27,7 +27,9 @@ places a point and the shape follows the pointer; a line, rectangle or
 ellipse can also be dragged out in one press. Paths, polygons and clouds
 end on a double click or Enter, Backspace takes the last point back and
 Escape drops the shape. Shift holds a line to steps of 45 degrees
-(`angle_step`) and a rectangle or ellipse to a square.
+(`angle_step`) and a rectangle or ellipse to a square. The canvas's own
+Enter and Backspace commands give way to a shape in progress; where your
+shortcut or focus takes a key first, hand it on with `CanvasView::tool_key`.
 
 ```rust
 let style = ShapeStyle::stroked(Stroke::new(Token::Danger, Length::Pixels(1.5)));

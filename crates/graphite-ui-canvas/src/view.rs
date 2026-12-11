@@ -63,6 +63,14 @@ const FRAME_MS: f64 = 16.;
 /// A live zoom may defer at most this share of the view's items; beyond
 /// it, tiles are stretched instead.
 const MOST_DEFERRED: f64 = 0.75;
+/// What a live raster may take of a frame on the UI thread, to gather its
+/// drawings and to hand its image to GPUI; a view of more items or pixels
+/// than that allows stretches its tiles.
+const LIVE_UI_MS: f64 = 2.;
+/// The most areas, and drawings in one, drawn again over stale tiles;
+/// past either, what a change took away stays until its tiles are redrawn.
+const MOST_PATCHES: usize = 8;
+const MOST_PATCHED: usize = 512;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -90,6 +98,9 @@ pub struct CanvasOptions {
     /// Moves, handle drags and resizes change layers that take
     /// transactions; off, they are only reported for the application to make.
     pub apply_edits: bool,
+    /// Whether a zoom draws the whole view again each frame instead of
+    /// stretching tiles: `None` does while the GPU and the UI thread keep up.
+    pub live_zoom: Option<bool>,
     /// `VelloGpu` where a hardware adapter allows (`Auto`, which the
     /// environment's `GRAPHITE_CANVAS_RASTERIZER` may override), or either
     /// rasteriser forced.
@@ -119,6 +130,7 @@ impl Default for CanvasOptions {
             scale_bar: None,
             minimap: false,
             apply_edits: true,
+            live_zoom: None,
             #[cfg(feature = "raster-gpu")]
             rasterizer: graphite_ui_view::GpuPreference::Auto,
         }
@@ -153,6 +165,10 @@ impl CanvasOptions {
     }
     pub fn background(mut self, paint: impl Into<Paint>) -> Self {
         self.background = paint.into();
+        self
+    }
+    pub fn live_zoom(mut self, live: bool) -> Self {
+        self.live_zoom = Some(live);
         self
     }
     pub fn apply_edits(mut self, apply: bool) -> Self {
@@ -205,8 +221,31 @@ struct TileImage {
 struct Preview {
     view: View2d,
     size: DVec2,
+    /// The newest change it holds.
+    revision: u64,
+    /// Its device pixels while not yet painted: the first paint hands
+    /// the image to GPUI.
+    fresh: Option<f64>,
     image: Option<Arc<RenderImage>>,
     counts: Counts,
+}
+
+/// An item just added or changed, drawn over the tiles until they hold it.
+struct Bridge {
+    key: ItemKey,
+    drawing: Arc<Drawing>,
+    bounds: WorldRect,
+    /// The change that the tiles under it must have been drawn at.
+    revision: u64,
+}
+
+/// Where a change took something out of the tiles, drawn again from the
+/// layers until the tiles are, so that what was removed leaves at once.
+struct Patch {
+    /// The layer that changed; `None` for every tile set.
+    layer: Option<LayerId>,
+    area: WorldRect,
+    revision: u64,
 }
 
 /// A second planned view of the same layers, sharing the tile cache: the
@@ -255,6 +294,11 @@ pub struct CanvasView {
     retry: Option<(f64, Task<()>)>,
     previews: HashMap<u32, Preview>,
     previewing: HashSet<u32>,
+    /// The tiles each tile set last showed whole, stretched under a new
+    /// scale's tiles until those are all drawn.
+    shown: HashMap<u32, (TileGrid, Vec<TileKey>)>,
+    bridges: Vec<Bridge>,
+    patches: Vec<Patch>,
     sprites: HashMap<SpriteKey, Sprite>,
     /// Images of native layers given to GPUI, and whether this frame showed them.
     images: HashMap<u64, (Arc<RenderImage>, bool)>,
@@ -276,11 +320,17 @@ pub struct CanvasView {
     box_start: Option<DVec2>,
     quality: Quality,
     raster_times: (f64, usize),
+    /// Milliseconds this frame took on the UI thread before its paint.
+    frame_work: f64,
     /// Learns how many items a whole-view raster draws per millisecond.
     pacer: Pacer,
     /// Items in view at the last whole-view raster, and how many of them
     /// it left out to fit the frame.
     view_items: (usize, usize),
+    /// Milliseconds the UI thread took per item to gather the last whole-view raster.
+    gather_rate: f64,
+    /// Milliseconds per device pixel the last new whole-view image took to paint.
+    upload_rate: f64,
     minimap: Option<Entity<crate::Minimap>>,
     pointer: Option<DVec2>,
     /// Shared with each [`PointerWatch`]; pointer moves repaint only while one is held.
@@ -293,6 +343,8 @@ pub struct CanvasView {
     window_origin: DVec2,
     /// Buttons held down over the canvas, whoever handled the press.
     pressed: usize,
+    /// The application's pointer, shown where no tool sets one.
+    cursor: Option<HandleCursor>,
     /// The in-place text editor, made at its first use.
     editor: Option<(Entity<InputState>, Subscription)>,
     /// The editor was opened and takes its text and focus at the next render.
@@ -379,6 +431,11 @@ impl CanvasView {
             retry: None,
             previews: HashMap::new(),
             previewing: HashSet::new(),
+            shown: HashMap::new(),
+            bridges: Vec::new(),
+            patches: Vec::new(),
+            gather_rate: 0.,
+            upload_rate: 0.,
             sprites: HashMap::new(),
             images: HashMap::new(),
             inertia: Inertia::default(),
@@ -396,6 +453,7 @@ impl CanvasView {
             box_start: None,
             quality: Quality::default(),
             raster_times: (0., 0),
+            frame_work: 0.,
             pacer: Pacer::new(cautious_pacer()),
             view_items: (0, 0),
             minimap: None,
@@ -405,6 +463,7 @@ impl CanvasView {
             overview: None,
             window_origin: DVec2::ZERO,
             pressed: 0,
+            cursor: None,
             editor: None,
             editor_fresh: false,
             refocus: false,
@@ -648,6 +707,14 @@ impl CanvasView {
             RgbaImage::from_raw(pixels.width, pixels.height, rgba)
         })
     }
+    /// The pointer shown over the canvas where no tool or handle sets one:
+    /// a hand over a link, an I-beam over text; `None` for the usual arrow.
+    pub fn set_cursor(&mut self, cursor: Option<HandleCursor>, cx: &mut Context<Self>) {
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            cx.notify();
+        }
+    }
     /// The pointer's last position over the canvas, relative to its top left.
     pub fn pointer(&self) -> Option<DVec2> {
         self.pointer
@@ -759,6 +826,16 @@ impl CanvasView {
     /// one it does not know. Undo and redo need a window and run through
     /// [`RunCommand`].
     pub fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        // A shortcut wins the key before the canvas sees it, so the tool is
+        // offered what the command's usual key means to a gesture.
+        let key = match id {
+            ids::ACTIVATE | ids::EDIT_TEXT => Some("enter"),
+            ids::DELETE => Some("backspace"),
+            _ => None,
+        };
+        if key.is_some_and(|key| self.tool_key(key, Default::default(), cx)) {
+            return true;
+        }
         let size = self.state.size;
         let keys: Vec<ItemKey> = self.state.selection.rows().iter().copied().collect();
         let nudge = |x: f64, y: f64, far: bool| Some((DVec2::new(x, y), far));
@@ -919,6 +996,28 @@ impl CanvasView {
             }
             _ => None,
         }
+    }
+
+    /// Offers a key to the tools, as Enter ends a path being drawn and
+    /// Backspace takes its last point back; `false` when none took it. For
+    /// an application whose own shortcut or focus keeps the key from the canvas.
+    pub fn tool_key(
+        &mut self,
+        key: &str,
+        modifiers: graphite_ui_view::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let event = ToolEvent {
+            world: None,
+            input: ViewInput::KeyDown {
+                key: key.to_owned().into(),
+                modifiers,
+            },
+            time: self.now(),
+        };
+        let taken = self.tools.dispatch(&event, &mut self.state) != Flow::Pass;
+        self.flush(cx);
+        taken
     }
 
     /// Makes `tool` the active one over the default.
@@ -1261,7 +1360,15 @@ impl CanvasView {
     fn live(&self) -> bool {
         let gpu = matches!(self.backend, Some(RenderBackend::Gpu { .. }));
         let items = self.view_items.0 as f64;
-        gpu && self.pacer.affordable(FRAME_MS) >= items * (1. - MOST_DEFERRED)
+        let affordable = self.pacer.affordable(FRAME_MS) >= items * (1. - MOST_DEFERRED);
+        match self.options.live_zoom {
+            Some(live) => live && gpu,
+            None => {
+                let pixels = self.state.size.element_product() * self.pixel * self.pixel;
+                let ui_ms = items * self.gather_rate + pixels * self.upload_rate;
+                gpu && affordable && ui_ms <= LIVE_UI_MS
+            }
+        }
     }
     /// Plans again at `at`, so failed source tiles are retried on their
     /// backoff even while nothing else changes.
@@ -1293,6 +1400,7 @@ impl CanvasView {
     fn reset_tiles(&mut self) {
         self.tiles = SourceCache::new(self.options.cache);
         self.latest.clear();
+        self.shown.clear();
         self.retired
             .extend(self.painted.drain().map(|(_, image)| image));
         self.retired.extend(
@@ -1307,15 +1415,48 @@ impl CanvasView {
     /// Turns what layers changed into tile revisions.
     fn collect_changes(&mut self) {
         for entry in &mut self.state.layers {
+            let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
             let raster = entry
                 .props
                 .cache
                 .unwrap_or_else(|| entry.layer.default_cache())
                 == LayerCache::Raster;
+            let cx = crate::item::PaintCx::default();
+            let mut bridged = WorldRect::EMPTY;
+            for id in fresh.into_iter().filter(|_| raster && entry.props.visible) {
+                let key = (entry.id, id);
+                self.bridges.retain(|bridge| bridge.key != key);
+                let drawn = entry.layer.item_drawing(id, &cx);
+                if let Some((drawing, bounds)) = drawn.zip(entry.layer.item_bounds(id)) {
+                    bridged = bridged.union(bounds);
+                    self.bridges.push(Bridge {
+                        key,
+                        drawing,
+                        bounds,
+                        // The region below takes the next revision.
+                        revision: self.revisions.latest() + 1,
+                    });
+                }
+            }
+            if dirty != crate::layer::Dirty::None {
+                let (layer, items) = (entry.id, &entry.layer);
+                self.bridges
+                    .retain(|b| b.key.0 != layer || items.item_bounds(b.key.1).is_some());
+            }
             match dirty {
                 crate::layer::Dirty::None => {}
-                crate::layer::Dirty::Region(rect) if raster => self.revisions.region(rect),
+                crate::layer::Dirty::Region(rect) if raster => {
+                    self.revisions.region(rect);
+                    // Beyond what was added lies what was removed or moved away.
+                    if entry.props.visible && rect != bridged {
+                        self.patches.push(Patch {
+                            layer: Some(entry.id),
+                            area: rect,
+                            revision: self.revisions.latest(),
+                        });
+                    }
+                }
                 crate::layer::Dirty::Region(_) => {}
                 crate::layer::Dirty::All if raster => self.revisions.all(),
                 crate::layer::Dirty::All => {}
@@ -1391,6 +1532,11 @@ impl CanvasView {
         self.state.sync_stateful();
         for rect in std::mem::take(&mut self.state.stale) {
             self.revisions.region(rect);
+            self.patches.push(Patch {
+                layer: None,
+                area: rect,
+                revision: self.revisions.latest(),
+            });
             self.plan = None;
         }
         for event in std::mem::take(&mut self.state.events) {
@@ -1450,6 +1596,17 @@ impl CanvasView {
             input,
             ViewInput::KeyDown { .. } | ViewInput::KeyUp { .. } | ViewInput::Modifiers(_)
         );
+        if let (
+            Some(world),
+            ViewInput::Down { .. } | ViewInput::Move { .. } | ViewInput::Up { .. },
+        ) = (event.world, &input)
+        {
+            // Pushed without asking for a repaint: a move alone changes nothing drawn.
+            let input = input.clone();
+            self.state
+                .events
+                .push(CanvasEvent::Pointer { input, world });
+        }
         let passed = self.tools.dispatch(&event, &mut self.state) == Flow::Pass;
         // Held keys reach the bindings even when a tool took them, so that
         // holding a key suspends snapping during a drag.
@@ -1588,6 +1745,12 @@ impl CanvasView {
     }
 
     fn prepaint(&mut self, bounds: Bounds<Pixels>, pixel: f32, cx: &mut Context<Self>) {
+        let began = Instant::now();
+        self.prepare(bounds, pixel, cx);
+        self.frame_work += began.elapsed().as_secs_f64() * 1e3;
+    }
+
+    fn prepare(&mut self, bounds: Bounds<Pixels>, pixel: f32, cx: &mut Context<Self>) {
         let size = DVec2::new(
             f64::from(f32::from(bounds.size.width)),
             f64::from(f32::from(bounds.size.height)),
@@ -1869,6 +2032,7 @@ impl CanvasView {
                 .max(0.05)
         };
         let pixels = (size * q).ceil().min(DVec2::splat(f64::from(u16::MAX)));
+        let area = pixels.element_product();
         let to_pixels = DAffine2::from_scale(DVec2::splat(q)) * view_transform(&view, size);
         let visible = Frame {
             view,
@@ -1877,14 +2041,22 @@ impl CanvasView {
         }
         .visible()
         .inflate(TILE_OVERHANG / view.scale);
-        let budget = self.pacer.affordable(FRAME_MS) as usize;
+        let budget = match self.options.live_zoom {
+            Some(true) => usize::MAX,
+            _ => self.pacer.affordable(FRAME_MS) as usize,
+        };
+        let revision = self.revisions.latest();
         for (set, layers) in sets {
+            let began = Instant::now();
             let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
             let mut counts;
             (job.layers, counts) = self.raster_layers(&layers, visible, view.scale);
             let items = counts.drawn;
             let deferred = defer_smallest(&mut job.layers, budget, &view_transform(&view, size));
             self.view_items = (items, deferred);
+            if items > 0 {
+                self.gather_rate = began.elapsed().as_secs_f64() * 1e3 / items as f64;
+            }
             counts.drawn -= deferred;
             let drawn = (items - deferred) as f64;
             self.previewing.insert(set);
@@ -1906,6 +2078,8 @@ impl CanvasView {
                     let preview = Preview {
                         view,
                         size,
+                        revision,
+                        fresh: Some(area),
                         image,
                         counts,
                     };
@@ -2069,11 +2243,17 @@ impl CanvasView {
         };
         let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
         let mut counts = Counts::default();
+        // What the tiles on screen lack of the newest changes: everything
+        // older than a revision, or the areas of tiles still drawing.
+        let (mut held_from, mut waiting_areas) = (u64::MAX, Vec::new());
+        let mut new_previews: Vec<(u32, f64)> = Vec::new();
         self.stats.sprites = 0;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (index, band) in plan.bands.iter().enumerate() {
                 match band {
-                    Band::Tiles { set, keys, .. } => {
+                    Band::Tiles {
+                        set, keys, visible, ..
+                    } => {
                         let missing = keys.iter().any(|key| self.tiles.get(key).is_none());
                         let preview = self.previews.get(set).filter(|p| {
                             p.size == self.state.size
@@ -2085,6 +2265,7 @@ impl CanvasView {
                             view,
                             size,
                             counts,
+                            ..
                         }) = preview
                         {
                             let frame = image_at(bounds, preview_rect(view, *size, &self.state));
@@ -2101,11 +2282,65 @@ impl CanvasView {
                             {
                                 previews += 1;
                                 shown_preview = Some(*counts);
+                                new_previews
+                                    .extend(preview.and_then(|p| p.fresh).map(|p| (*set, p)));
                             }
                         }
                         pending += usize::from(plan.preview && preview.is_none());
-                        let (shown, waiting, fresh, in_tiles) =
-                            self.paint_tiles(&plan, keys, bounds, window);
+                        if plan.preview {
+                            held_from = held_from.min(preview.map_or(0, |p| p.revision));
+                        }
+                        let seen = &keys[..*visible];
+                        let blank: Vec<IVec2> = seen
+                            .iter()
+                            .filter(|key| {
+                                let stale = self.latest.get(&key.place());
+                                let tile = self.tiles.get(key);
+                                tile.or(stale.and_then(|k| self.tiles.get(k))).is_none()
+                            })
+                            .map(|key| key.at)
+                            .collect();
+                        let kept = self.shown.get(set).filter(|_| !plan.preview);
+                        let whole = blank.is_empty() && !seen.is_empty();
+                        if whole && kept.is_none_or(|(_, old)| old != seen) {
+                            self.shown.insert(*set, (plan.grid, seen.to_vec()));
+                        }
+                        let (stretch, offset) = (plan.stretch, plan.offset);
+                        let (mut shown, waiting, mut fresh, in_tiles) =
+                            self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                        // Where a tile of a new scale is not drawn yet, the
+                        // last scale's tiles stay up, stretched.
+                        let last = self.shown.get(set).filter(|_| !plan.preview);
+                        let last = last.filter(|(grid, _)| plan.grid.rescaled(grid)).cloned();
+                        for (at, (grid, old)) in blank.into_iter().zip(last.iter().cycle()) {
+                            let area = plan.grid.tile_bounds(at);
+                            let under = |key: &&TileKey| grid.tile_bounds(key.at).intersects(&area);
+                            let under: Vec<TileKey> = old.iter().filter(under).copied().collect();
+                            let mask = tile_rect(&plan.grid, stretch, offset, at, bounds);
+                            let (stretch, offset) =
+                                grid.placement(&self.state.view, self.state.size);
+                            window.with_content_mask(
+                                Some(ContentMask { bounds: mask }),
+                                |window| {
+                                    let (more, _, new, _) = self
+                                        .paint_tiles(grid, stretch, offset, &under, bounds, window);
+                                    shown += more;
+                                    fresh += new;
+                                },
+                            );
+                        }
+                        if !plan.preview {
+                            let stale: Vec<WorldRect> = seen
+                                .iter()
+                                .filter(|key| self.tiles.get(key).is_none())
+                                .map(|key| plan.grid.tile_bounds(key.at))
+                                .collect();
+                            self.paint_patches(&plan, index, &stale, bounds, &painting, window, cx);
+                        }
+                        if !self.bridges.is_empty() || !self.patches.is_empty() {
+                            let lacking = keys.iter().filter(|key| self.tiles.get(key).is_none());
+                            waiting_areas.extend(lacking.map(|key| plan.grid.tile_bounds(key.at)));
+                        }
                         // Tiles over a preview show part of what it holds.
                         counts += shown_preview.unwrap_or(in_tiles);
                         drawn += shown;
@@ -2120,24 +2355,21 @@ impl CanvasView {
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
                         window.paint_layer(bounds, |window| {
-                            let mut batch = Batch::new();
-                            for drawing in drawings {
-                                if native::needs_sprite(drawing, &painting) {
-                                    self.paint_sprite(drawing, &painting, bounds, window);
-                                } else {
-                                    native::paint_drawing(
-                                        drawing, &painting, &mut batch, window, cx,
-                                    );
-                                }
-                            }
-                            for (id, image) in std::mem::take(&mut batch.images) {
-                                self.images.insert(id, (image, true));
-                            }
-                            batch.finish(window);
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx)
                         });
                     }
                 }
             }
+            let reach = TILE_OVERHANG / plan.grid.scale;
+            self.patches.truncate(MOST_PATCHES);
+            self.patches.retain(|patch| {
+                let under = patch.area.inflate(reach);
+                patch.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
+            });
+            self.bridges.retain(|bridge| {
+                let under = bridge.bounds.inflate(reach);
+                bridge.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
+            });
             for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
                 self.images.insert(id, (image, true));
             }
@@ -2160,6 +2392,8 @@ impl CanvasView {
         }
         self.plan = Some(plan);
         self.stats.tiles_drawn = drawn;
+        self.stats.items_bridged = self.bridges.len();
+        self.stats.areas_patched = self.patches.len();
         self.stats.items_drawn = counts.drawn;
         self.stats.items_dropped = counts.dropped;
         self.stats.items_simplified = counts.simplified;
@@ -2169,6 +2403,16 @@ impl CanvasView {
         self.stats.tiles_uploaded += uploaded;
         self.stats.previews = previews;
         self.stats.paint_ms = start.elapsed().as_secs_f64() * 1e3;
+        let pixels: f64 = new_previews.iter().map(|(_, pixels)| pixels).sum();
+        if pixels > 0. {
+            self.upload_rate = self.stats.paint_ms / pixels;
+        }
+        for (set, _) in new_previews {
+            if let Some(preview) = self.previews.get_mut(&set) {
+                preview.fresh = None;
+            }
+        }
+        self.stats.frame_ms = std::mem::take(&mut self.frame_work) + self.stats.paint_ms;
     }
 
     /// Shows the canvas on a minimap of `size` logical pixels, or on none.
@@ -2258,21 +2502,13 @@ impl CanvasView {
             for band in &plan.bands {
                 match band {
                     Band::Tiles { keys, .. } => {
-                        self.paint_tiles(&plan, keys, bounds, window);
+                        let (stretch, offset) = (plan.stretch, plan.offset);
+                        self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
                     }
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
-                        let mut batch = Batch::new();
                         // Too small here to need what only a sprite draws.
-                        for drawing in drawings {
-                            if !native::needs_sprite(drawing, &painting) {
-                                native::paint_drawing(drawing, &painting, &mut batch, window, cx);
-                            }
-                        }
-                        for (id, image) in std::mem::take(&mut batch.images) {
-                            self.images.insert(id, (image, true));
-                        }
-                        batch.finish(window);
+                        self.paint_native(drawings, &painting, None, window, cx);
                     }
                 }
             }
@@ -2300,13 +2536,13 @@ impl CanvasView {
     /// and what the drawn ones hold.
     fn paint_tiles(
         &mut self,
-        plan: &Plan,
+        grid: &TileGrid,
+        stretch: f64,
+        offset: DVec2,
         keys: &[TileKey],
         bounds: Bounds<Pixels>,
         window: &mut Window,
     ) -> (usize, usize, usize, Counts) {
-        let side = f64::from(plan.grid.size);
-        let pixel = plan.grid.pixel;
         let (mut drawn, mut pending, mut uploaded) = (0, 0, 0);
         let mut counts = Counts::default();
         for key in keys {
@@ -2323,14 +2559,7 @@ impl CanvasView {
             else {
                 continue;
             };
-            let corner = |offset: IVec2| {
-                let device = (key.at + offset).as_dvec2() * side * plan.stretch + plan.offset;
-                device.round() / pixel
-            };
-            let tile = image_at(
-                bounds,
-                WorldRect::new(corner(IVec2::ZERO), corner(IVec2::ONE)),
-            );
+            let tile = tile_rect(grid, stretch, offset, key.at, bounds);
             if window
                 .paint_image(tile, tile, Corners::default(), image.clone(), 0, false)
                 .is_ok()
@@ -2351,6 +2580,90 @@ impl CanvasView {
         (drawn, pending, uploaded, counts)
     }
 
+    /// Paints drawings at once; with `sprites`, the canvas's bounds, those
+    /// that need one are drawn through a sprite, and otherwise left out.
+    fn paint_native(
+        &mut self,
+        drawings: &[Arc<Drawing>],
+        painting: &Painting,
+        sprites: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut batch = Batch::new();
+        for drawing in drawings {
+            match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
+                Some(bounds) => self.paint_sprite(drawing, painting, bounds, window),
+                None if native::needs_sprite(drawing, painting) => {}
+                None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
+            }
+        }
+        for (id, image) in std::mem::take(&mut batch.images) {
+            self.images.insert(id, (image, true));
+        }
+        batch.finish(window);
+    }
+
+    /// Draws again, from the layers, the patches of tile band `index` that
+    /// lie on a tile of `stale`: the background, the bands below, then the
+    /// band's own items, all within the patch.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_patches<'a>(
+        &mut self,
+        plan: &Plan,
+        index: usize,
+        stale: &[WorldRect],
+        bounds: Bounds<Pixels>,
+        painting: &dyn Fn(f32) -> Painting<'a>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Band::Tiles { layers, .. } = &plan.bands[index] else {
+            return;
+        };
+        let reach = TILE_OVERHANG / plan.grid.scale;
+        let fill = self.options.background.resolve(&self.palette);
+        let mut at = 0;
+        while let Some(patch) = self.patches.get(at) {
+            at += 1;
+            let area = patch.area.inflate(reach);
+            let own = |id| layers.iter().any(|l| self.state.layers[*l].id == id);
+            if !patch.layer.is_none_or(own) || !stale.iter().any(|tile| tile.intersects(&area)) {
+                continue;
+            }
+            let (drawn, _) = self.raster_layers(layers, area, plan.grid.scale);
+            if drawn.iter().map(|l| l.drawings.len()).sum::<usize>() > MOST_PATCHED {
+                at -= 1;
+                self.patches.remove(at);
+                continue;
+            }
+            let on_screen = area.corners().map(|c| plan.to_screen.transform_point2(c));
+            let mask = image_at(bounds, WorldRect::from_points(on_screen)).intersect(&bounds);
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                window.paint_quad(gpui_fill(mask, fill));
+                for (below, band) in plan.bands[..index].iter().enumerate() {
+                    match band {
+                        Band::Tiles { keys, .. } => {
+                            let (stretch, offset) = (plan.stretch, plan.offset);
+                            self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                            for label in plan.labels.iter().filter(|l| l.band == below) {
+                                native::paint_label(label, &painting(1.), window, cx);
+                            }
+                        }
+                        Band::Native { layer, drawings } => {
+                            let painting = painting(self.state.layers[*layer].props.opacity);
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx);
+                        }
+                    }
+                }
+                for layer in &drawn {
+                    let painting = painting(layer.opacity);
+                    self.paint_native(&layer.drawings, &painting, Some(bounds), window, cx);
+                }
+            });
+        }
+    }
+
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
     fn paint_interactive(
         &self,
@@ -2359,6 +2672,12 @@ impl CanvasView {
         cx: &mut App,
     ) -> Vec<(u64, Arc<RenderImage>)> {
         let mut batch = Batch::new();
+        for bridge in &self.bridges {
+            let lifted = self.state.hidden.get(&bridge.key.0);
+            if lifted.is_none_or(|ids| ids.binary_search(&bridge.key.1).is_err()) {
+                native::paint_drawing(&bridge.drawing, painting, &mut batch, window, cx);
+            }
+        }
         let edited = self.state.editing.as_ref().map(|e| &e.lifted);
         let mut gesture: Vec<ItemKey> = self.state.lifted();
         gesture.extend(edited.map(|l| l.key));
@@ -2584,6 +2903,8 @@ fn cursor_style(cursor: HandleCursor) -> CursorStyle {
         HandleCursor::ResizeColumn => CursorStyle::ResizeLeftRight,
         HandleCursor::ResizeDown => CursorStyle::ResizeUpLeftDownRight,
         HandleCursor::ResizeUp => CursorStyle::ResizeUpRightDownLeft,
+        HandleCursor::Hand => CursorStyle::PointingHand,
+        HandleCursor::Text => CursorStyle::IBeam,
         _ => CursorStyle::Crosshair,
     }
 }
@@ -2676,6 +2997,22 @@ fn fit_turned(bounds: WorldRect, size: DVec2, pose: View2d) -> View2d {
     view
 }
 
+/// Where the tile `at` of `grid` lies within `bounds`, on whole device pixels.
+fn tile_rect(
+    grid: &TileGrid,
+    stretch: f64,
+    offset: DVec2,
+    at: IVec2,
+    bounds: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let side = f64::from(grid.size);
+    let corner = |by: IVec2| ((at + by).as_dvec2() * side * stretch + offset).round() / grid.pixel;
+    image_at(
+        bounds,
+        WorldRect::new(corner(IVec2::ZERO), corner(IVec2::ONE)),
+    )
+}
+
 /// A rectangle of logical pixels within `bounds`.
 fn image_at(bounds: Bounds<Pixels>, rect: WorldRect) -> Bounds<Pixels> {
     Bounds::new(
@@ -2765,6 +3102,7 @@ fn listen(view: &Entity<CanvasView>, hitbox: &Hitbox, window: &mut Window) {
 
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let began = Instant::now();
         let current = palette();
         if current != self.palette {
             self.palette = current;
@@ -2827,7 +3165,8 @@ impl Render for CanvasView {
             },
             move |bounds, hitbox, window, cx| {
                 painted.update(cx, |this, cx| this.paint(bounds, window, cx));
-                if let Some(cursor) = painted.read(cx).state.cursor {
+                let shown = painted.read(cx);
+                if let Some(cursor) = shown.state.cursor.or(shown.cursor) {
                     window.set_cursor_style(cursor_style(cursor), &hitbox);
                 }
                 listen(&painted, &hitbox, window);
@@ -2836,6 +3175,7 @@ impl Render for CanvasView {
         .absolute()
         .size_full();
         let editor = self.editor_element(window, cx);
+        self.frame_work = began.elapsed().as_secs_f64() * 1e3;
         if self.options.minimap != self.minimap.is_some() {
             let canvas = cx.entity();
             self.minimap =
@@ -3162,6 +3502,18 @@ mod tests {
         let none = Modifiers::default();
         let key = |id| (LayerId(0), ItemId(id));
 
+        let pressed = Rc::new(std::cell::Cell::new(None));
+        let seen = pressed.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+                if let CanvasEvent::Pointer { input, world } = event
+                    && matches!(input, ViewInput::Down { .. })
+                {
+                    seen.set(Some(*world));
+                }
+            })
+            .detach()
+        });
         let first = screen(DVec2::splat(20.), cx);
         cx.simulate_click(first, none);
         assert_eq!(
@@ -3169,6 +3521,8 @@ mod tests {
             vec![key(1)],
             "a click selects"
         );
+        let world = pressed.get().expect("the press is reported");
+        assert!(world.distance(DVec2::splat(20.)) < 1e-6, "in world units");
         let empty = screen(DVec2::new(70., 100.), cx);
         cx.simulate_click(empty, none);
         assert!(read(cx).1.is_empty(), "a click on nothing clears");
@@ -3757,6 +4111,41 @@ mod tests {
             panic!("no line drawn");
         };
         assert_eq!(drawn.points, [p(300., 300.), p(340., 300.)]);
+
+        // A shortcut that takes Backspace or Enter still reaches the path
+        // being drawn, and the path shows at once, before its tiles do.
+        let corners = [p(40., 200.), p(80., 200.), p(80., 240.)];
+        settle(cx);
+        play(
+            draw(DrawKind::Polyline),
+            &corners.map(|at| (at, none, 1)),
+            cx,
+        );
+        canvas.update(cx, |c, cx| {
+            assert!(c.run_command(ids::DELETE, cx), "a point is taken back");
+            assert!(c.run_command(ids::EDIT_TEXT, cx), "the path ends");
+            assert!(!c.tool_key("enter", none, cx), "no path is left to end");
+        });
+        let Some(CanvasEvent::Drawn(drawn)) = events.borrow().last().cloned() else {
+            panic!("no path drawn");
+        };
+        assert_eq!(drawn.points, corners[..2]);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 1);
+        settle(cx);
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 0);
+
+        // A removed item leaves in the frame of its removal: where it was
+        // is drawn from the layers until its tiles are drawn without it.
+        let (layer, id) = drawn.item.expect("the path is in its layer");
+        canvas.update(cx, |c, cx| {
+            c.apply_transaction(layer, &[ItemOp::remove(id)], cx)
+                .expect("the layer takes edits");
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 1);
+        settle(cx);
+        assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 0);
 
         let half = Calibration::uniform(0.5);
         let measure =

@@ -35,7 +35,8 @@ pub struct RasterJob {
     pub palette: Palette,
     /// The font of text that names none.
     pub family: SharedString,
-    /// Leave out text that is level on screen, as GPUI draws it.
+    /// Leave out text sized in pixels that is level on screen, as GPUI
+    /// draws it; text sized in world units is always drawn.
     pub native_text: bool,
     /// Text below this many logical pixels is drawn as a bar; below one pixel, not at all.
     pub legibility: f64,

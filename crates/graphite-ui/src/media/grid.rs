@@ -38,6 +38,8 @@ pub struct ThumbnailGridState {
     width: f32,
     columns: usize,
     count: usize,
+    /// One click activates, as a pane of pages to go to wants.
+    single_click: bool,
     kept: VecDeque<(u64, u32, ImageSource)>,
 }
 
@@ -52,6 +54,7 @@ impl ThumbnailGridState {
             width: 0.,
             columns: 1,
             count: 0,
+            single_click: false,
             kept: VecDeque::new(),
         }
     }
@@ -70,6 +73,13 @@ impl ThumbnailGridState {
         &self.focus
     }
 
+    /// Scrolls the row of thumbnail `ix` into view.
+    pub fn scroll_to(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.scroll
+            .scroll_to_item(ix / self.columns, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(GridEvent::SelectionChanged);
         cx.notify();
@@ -79,7 +89,7 @@ impl ThumbnailGridState {
         let visible: Vec<usize> = (0..self.count).collect();
         self.selection.click(ix, event, &visible, cx);
         self.changed(cx);
-        if event.click_count() == 2 {
+        if event.click_count() == 2 || (self.single_click && event.click_count() == 1) {
             cx.emit(GridEvent::Activated(ix));
         }
     }
@@ -164,18 +174,35 @@ fn columns_for(width: f32, tile: f32) -> usize {
     ((width / tile).floor() as usize).max(1)
 }
 
-/// One thumbnail: what to show and its caption.
+/// One thumbnail: what to show, its caption and what is laid over it.
 pub struct ThumbnailItem {
-    source: ImageSource,
+    source: Option<ImageSource>,
     caption: Option<SharedString>,
+    overlay: Option<AnyElement>,
 }
 
 impl ThumbnailItem {
     pub fn new(source: impl Into<ImageSource>) -> Self {
         Self {
-            source: source.into(),
-            caption: None,
+            source: Some(source.into()),
+            ..Self::pending()
         }
+    }
+
+    /// A thumbnail whose picture is not made yet: a blank in its place.
+    pub fn pending() -> Self {
+        Self {
+            source: None,
+            caption: None,
+            overlay: None,
+        }
+    }
+
+    /// An element over the picture's square, such as a frame around the
+    /// part on show; position it with `absolute`.
+    pub fn overlay(mut self, overlay: impl IntoElement) -> Self {
+        self.overlay = Some(overlay.into_any_element());
+        self
     }
 
     pub fn caption(mut self, caption: impl Into<SharedString>) -> Self {
@@ -197,6 +224,7 @@ pub struct ThumbnailGrid {
     size: f32,
     fit: Fit,
     captions: bool,
+    single_click: bool,
     scrollbar: ScrollbarStyle,
 }
 
@@ -221,6 +249,7 @@ impl ThumbnailGrid {
             size: DEFAULT_SIZE,
             fit: Fit::default(),
             captions: false,
+            single_click: false,
             scrollbar: ScrollbarStyle::default(),
         }
     }
@@ -241,6 +270,12 @@ impl ThumbnailGrid {
         self.captions = true;
         self
     }
+
+    /// One click reports `GridEvent::Activated`, not only Enter and a double click.
+    pub fn activate_on_click(mut self) -> Self {
+        self.single_click = true;
+        self
+    }
 }
 
 impl RenderOnce for ThumbnailGrid {
@@ -254,6 +289,7 @@ impl RenderOnce for ThumbnailGrid {
             size,
             fit,
             captions,
+            single_click,
             scrollbar,
         } = self;
         let pad = theme::metrics().s6;
@@ -271,6 +307,7 @@ impl RenderOnce for ThumbnailGrid {
         };
         state.update(cx, |state, _| {
             state.count = count;
+            state.single_click = single_click;
             state.selection.retain(|ix| *ix < count);
         });
         let rows = count.div_ceil(columns);
@@ -306,15 +343,34 @@ impl RenderOnce for ThumbnailGrid {
                             (state.selection.contains(ix), state.selection.is_cursor(ix))
                         };
                         let thumb = item(ix);
-                        rows_state.update(cx, |state, cx| state.keep(&thumb.source, edge, cx));
                         let target = rows_state.clone();
                         let focus = focus_of(&rows_state, cx);
-                        let picture = Image::new(("image", ix), thumb.source)
-                            .thumbnail(edge)
-                            .fit(fit)
-                            .w(px(size))
-                            .h(px(size))
-                            .flex_none();
+                        let picture = match thumb.source {
+                            Some(source) => {
+                                rows_state.update(cx, |state, cx| state.keep(&source, edge, cx));
+                                Image::new(("image", ix), source)
+                                    .thumbnail(edge)
+                                    .fit(fit)
+                                    .w(px(size))
+                                    .h(px(size))
+                                    .flex_none()
+                                    .into_any_element()
+                            }
+                            None => div()
+                                .size(px(size))
+                                .flex_none()
+                                .rounded(px(theme::metrics().radius))
+                                .bg(p.hover)
+                                .into_any_element(),
+                        };
+                        let overlay = thumb.overlay.map(|overlay| {
+                            div()
+                                .absolute()
+                                .left(px(pad))
+                                .top(px(pad))
+                                .size(px(size))
+                                .child(overlay)
+                        });
                         let fill = match (selected, active) {
                             (true, true) => Some(p.row_selected),
                             (true, false) => Some(p.row_inactive),
@@ -335,6 +391,7 @@ impl RenderOnce for ThumbnailGrid {
                             .when_some(fill, |tile, fill| tile.bg(fill))
                             .when(!selected, |tile| tile.hover(|style| style.bg(p.hover)))
                             .child(picture)
+                            .children(overlay)
                             .when_some(thumb.caption.filter(|_| captions), |tile, caption| {
                                 tile.child(text::small(caption).w(px(size)).text_center())
                             })
@@ -450,15 +507,21 @@ mod tests {
         assert_eq!(target("down", Some(0), 3, 0), None);
     }
 
-    struct Host(Entity<ThumbnailGridState>);
+    struct Host(Entity<ThumbnailGridState>, bool);
 
     impl gpui_kit::Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let picture = RenderImage::new(vec![Frame::new(RgbaImage::new(8, 8))]);
             let source = ImageSource::render(std::sync::Arc::new(picture));
-            let grid = ThumbnailGrid::new("grid", &self.0, 20, move |_| {
-                ThumbnailItem::new(source.clone())
+            let grid = ThumbnailGrid::new("grid", &self.0, 2_000, move |ix| match ix {
+                1 => ThumbnailItem::pending().overlay(div()),
+                _ => ThumbnailItem::new(source.clone()),
             });
+            let grid = if self.1 {
+                grid.activate_on_click()
+            } else {
+                grid
+            };
             div().size_full().flex().flex_col().child(grid.size(72.))
         }
     }
@@ -466,8 +529,18 @@ mod tests {
     #[gpui_kit::test]
     fn clicks_pick_thumbnails_like_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (host, cx) = cx.add_window_view(|_, cx| Host(cx.new(ThumbnailGridState::new)));
+        let (host, cx) = cx.add_window_view(|_, cx| Host(cx.new(ThumbnailGridState::new), false));
         let state = host.read_with(cx, |host, _| host.0.clone());
+        let activated = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = activated.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&state, move |_, event: &GridEvent, _| {
+                if let GridEvent::Activated(ix) = event {
+                    seen.set(Some(*ix));
+                }
+            })
+            .detach();
+        });
         let draw = |cx: &mut gpui_kit::VisualTestContext| {
             cx.update(|window, cx| window.draw(cx).clear(cx))
         };
@@ -512,5 +585,18 @@ mod tests {
         assert_eq!(click(cx, 0, Modifiers::default()), [0]);
         assert_eq!(click(cx, 2, ctrl), [0, 2]);
         assert_eq!(click(cx, 4, shift), [2, 3, 4]);
+        assert_eq!(activated.get(), None, "one click only selects");
+        host.update(cx, |host, cx| {
+            host.1 = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(click(cx, 1, Modifiers::default()), [1]);
+        assert_eq!(activated.get(), Some(1), "one click activates when asked");
+        state.update(cx, |state, cx| state.scroll_to(1_999, cx));
+        draw(cx);
+        draw(cx);
+        let offset = state.read_with(cx, |state, _| state.scroll.0.borrow().base_handle.offset());
+        assert!(offset.y < px(0.), "the last row was scrolled to");
     }
 }

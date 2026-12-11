@@ -324,8 +324,11 @@ impl Translate<'_> {
                     let (angle, size) =
                         drawing.text_on_screen(style, *transform, &full, job.turn, job.pixel);
                     let logical = size / job.pixel;
-                    if logical < 1. || (native_text && is_level(angle) && logical >= job.legibility)
-                    {
+                    let label = native_text
+                        && drawing.text_in_pixels(style, *transform)
+                        && is_level(angle)
+                        && logical >= job.legibility;
+                    if logical < 1. || label {
                         continue;
                     }
                     let family = style.family.as_deref().unwrap_or(&job.family);
