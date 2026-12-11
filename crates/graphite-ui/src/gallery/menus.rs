@@ -1,11 +1,11 @@
 //! Menu buttons, split buttons, context menus, menu entries and toolbars.
 use super::{FIELD_WIDTH, GalleryPage, said, sample, sample_group, wrap};
+use crate::menu::MenuPopup;
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Button, Glyph, HotkeyInput, HotkeyState, IconButton, InputState, Menu, MenuButton,
     MenuItem, PanelHeader, Segmented, ShortcutSheet, SplitButton, TextExt, Toolbar, text,
 };
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     Styled, WeakEntity, Window, div, px,
@@ -25,7 +25,7 @@ pub struct Menus {
     snap: bool,
     units: usize,
     tool: usize,
-    preview: Option<Entity<PopupMenu>>,
+    preview: Option<Entity<MenuPopup>>,
     filter: Entity<InputState>,
     hotkey: Entity<HotkeyState>,
 }
@@ -49,11 +49,8 @@ impl Menus {
         page: WeakEntity<GalleryPage>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Entity<PopupMenu> {
-        let menu = layer_menu(page, self.snap, self.units);
-        PopupMenu::build(window, cx, |popup, window, cx| {
-            menu.build(popup, window, cx)
-        })
+    ) -> Entity<MenuPopup> {
+        MenuPopup::build(layer_menu(page, self.snap, self.units), None, window, cx)
     }
 }
 

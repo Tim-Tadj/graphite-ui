@@ -19,6 +19,7 @@ mod panes;
 mod picks;
 mod platform;
 mod rulers;
+mod scrollbars;
 mod status;
 mod steps;
 mod surfaces;
@@ -102,7 +103,11 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
     ),
     (
         "Layout",
-        &[(2, "Forms and layout"), (PANES, "Panes and sidebars")],
+        &[
+            (2, "Forms and layout"),
+            (PANES, "Panes and sidebars"),
+            (SCROLLBARS, "Scrollbars"),
+        ],
     ),
     ("Theming", &[(ICONS, "Icons")]),
 ];
@@ -126,9 +131,10 @@ const PLATFORM: usize = 20;
 const MORE: usize = 21;
 const TOOLS: usize = 22;
 const RULERS: usize = 23;
-const PAGES: usize = 24;
+const SCROLLBARS: usize = 24;
+const PAGES: usize = 25;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 24] = [
+pub const OVERLAYS: [(&str, usize); 25] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -153,6 +159,7 @@ pub const OVERLAYS: [(&str, usize); 24] = [
     ("menu-bar", CHROME),
     ("ribbon-collapsed", CHROME),
     ("hover-card", MORE),
+    ("classic-select", SCROLLBARS),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -200,6 +207,7 @@ pub struct GalleryPage {
     panes: panes::Panes,
     platform: platform::Platform,
     more: more::More,
+    scrollbars: scrollbars::Scrollbars,
     task_status: Entity<ui::TaskStatus>,
 }
 
@@ -299,6 +307,7 @@ impl GalleryPage {
             panes: panes::Panes::new(cx),
             platform: platform::Platform::new(window, cx),
             more: more::More::new(window, cx),
+            scrollbars: scrollbars::Scrollbars::new(window, cx),
             task_status: ui::task_status(cx),
         }
     }
@@ -507,6 +516,7 @@ impl Render for GalleryPage {
             PICKS => columns(self.picks(window, cx), window),
             CHARTS => columns(self.charts(), window),
             RULERS => columns(self.rulers(), window),
+            SCROLLBARS => columns(self.scrollbars(), window),
             CHROME => self.chrome(window, cx),
             MEDIA => columns(self.media(cx), window),
             PLATFORM => columns(self.platform(window, cx), window),

@@ -1,11 +1,11 @@
 //! A scrolling column of rows of any height, with section headers that stay
 //! at the top while their section is on screen.
+use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
 use crate::theme::palette;
 use gpui_kit::base::{VirtualListScrollHandle, v_virtual_list};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Render, ScrollStrategy, Size, Styled, Window, div, px, size,
+    AnyElement, App, Context, ElementId, IntoElement, ParentElement, Pixels, Render,
+    ScrollStrategy, Size, Styled, Window, div, px, size,
 };
 use std::rc::Rc;
 
@@ -70,7 +70,14 @@ pub struct VirtualListState {
     rows: Vec<VirtualRow>,
     sizes: Rc<Vec<Size<Pixels>>>,
     tops: Vec<f32>,
-    scroll: VirtualListScrollHandle,
+    pub(crate) scroll: VirtualListScrollHandle,
+    scrollbar: ScrollbarStyle,
+}
+
+impl ScrollbarExt for VirtualListState {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
+    }
 }
 
 impl VirtualListState {
@@ -81,6 +88,7 @@ impl VirtualListState {
             sizes: Rc::default(),
             tops: Vec::new(),
             scroll: VirtualListScrollHandle::new(),
+            scrollbar: ScrollbarStyle::default(),
         }
     }
 
@@ -144,13 +152,13 @@ impl Render for VirtualListState {
         )
         .track_scroll(&self.scroll)
         .size_full();
-        div()
-            .id((self.id.clone(), "frame"))
-            .relative()
-            .size_full()
-            .child(list)
-            .children(pinned)
-            .vertical_scrollbar(&self.scroll)
+        scroll::frame(
+            (self.id.clone(), "frame"),
+            self.scrollbar,
+            div().relative().size_full().child(list).children(pinned),
+            Some(Handle::new(&self.scroll)),
+            None,
+        )
     }
 }
 

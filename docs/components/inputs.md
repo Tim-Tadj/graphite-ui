@@ -20,7 +20,7 @@ Example: [`gallery/controls.rs`](../../crates/graphite-ui/src/gallery/controls.r
 | `Tabs` | Underline tabs for the sub-views of a page, panel or `Dialog`. | [`choice.rs`](../../crates/graphite-ui/src/choice.rs) |
 | `text_field`, `input_state` | A single-line text input on Kit's `InputState`; changes arrive as `InputEvent`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `search_field` | A text field with the search icon and a clear button, for filtering a list. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
-| `select`, `select_state` | A dropdown of fixed options; state is a `SelectModel`, changes are `SelectChange`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
+| `select`, `select_state`, `ChoiceField`, `ChoiceModel`, `Choices` | A dropdown of fixed options; state is a `SelectModel` (a `ChoiceModel`), changes are `SelectChange`. | [`select.rs`](../../crates/graphite-ui/src/select.rs) |
 | `PathField` | A read-only path with the button that chooses another; `browse` opens a file, folder or save dialog and reports the path. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `checkbox`, `switch` | A labelled on/off; `on_click` receives the new value. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `icon`, `Glyph` | An icon at a token size; every icon parameter takes any `IconNamed`. Sets are served by `Assets` as `EmbeddedAsset`s, see the [icons guide](../guides/icons.md). | [`icons.rs`](../../crates/graphite-ui/src/icons.rs) |
@@ -40,7 +40,7 @@ Example: [`gallery/inputs.rs`](../../crates/graphite-ui/src/gallery/inputs.rs).
 | `NumberField`, `number_state`, `NumberRange`, `NumberFormat` | A number with step buttons, a unit and a range it clamps to, written with the locale's decimal and group separators. | [`number.rs`](../../crates/graphite-ui/src/number.rs) |
 | `Slider`, `slider_state` | A value dragged within a range, with an optional readout; Kit's `SliderState` emits `SliderEvent` with a `SliderValue`. | [`number.rs`](../../crates/graphite-ui/src/number.rs) |
 | `RadioGroup` | Exclusive options in a column or a wrapping row. | [`choice.rs`](../../crates/graphite-ui/src/choice.rs) |
-| `combobox`, `combobox_state` | A select that filters as the user types; state is a `ComboboxModel`, changes are `ComboboxChange`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
+| `combobox`, `combobox_state` | A select that filters as the user types; state is a `ComboboxModel`, changes are `ComboboxChange`. | [`select.rs`](../../crates/graphite-ui/src/select.rs) |
 | `color_field`, `color_state` | A swatch and hex value that open Kit's colour picker, offering the application's swatches first; `ColorPickerState` emits `ColorPickerEvent`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `text_area`, `text_area_state` | A multi-line text input on Kit's `TextareaState`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |
 | `validated` | The error ring and message of a form row, for a field outside a form. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |

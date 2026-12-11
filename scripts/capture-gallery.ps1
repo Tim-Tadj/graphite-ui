@@ -28,6 +28,7 @@ param(
         'files-and-clipboard'      = '1280x1040'
         'application-chrome'       = '1280x1120'
         'more-components'          = '1280x1240'
+        'scrollbars'               = '1280x1100'
         'player'                   = '960x600'
         'canvas-gesture'           = '720x400'
     },

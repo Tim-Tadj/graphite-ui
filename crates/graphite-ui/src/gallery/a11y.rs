@@ -28,7 +28,7 @@ const OPERABLE: [Role; 16] = [
 /// Parts of Kit that this crate can neither name nor give a role, as the end of
 /// the element path (`/` between ids, `#` for a number) and why. Delete an
 /// entry when Kit gains the hook.
-const KIT_GAPS: [(&str, &str); 11] = [
+const KIT_GAPS: [(&str, &str); 10] = [
     (
         "gpui_component::input::input::Input/input",
         "the frame of an input; its input-state child has the role",
@@ -47,10 +47,6 @@ const KIT_GAPS: [(&str, &str); 11] = [
         "DatePicker has no name hook",
     ),
     (
-        "gpui_base::select::Select/multi-combo-box",
-        "Combobox has no name hook",
-    ),
-    (
         "gpui_component::button::button::Button/gpui_base::button::Button/prev",
         "Pagination buttons are unnamed",
     ),
@@ -67,8 +63,8 @@ const KIT_GAPS: [(&str, &str); 11] = [
         "Stepper items have no name hook",
     ),
     (
-        "popup-menu",
-        "PopupMenu and its MenuItemElement/# entries have no name hook",
+        "gpui_component::color_picker::ColorSelect/gpui_base::color_picker::ColorPicker/color-select/gpui_component::popover::Popover/gpui_base::popover::Popover/gpui_base::popup::Popup/popover/content/content/gpui_component::input::input::Input/input/input-state",
+        "ColorPicker's hex input has no name hook",
     ),
 ];
 
@@ -96,8 +92,7 @@ fn focusable(element: &ElementSnapshot) -> bool {
 
 fn gap(element: &ElementSnapshot) -> Option<&'static str> {
     let path = path(element);
-    let kit =
-        path.ends_with("MenuItemElement/#") || KIT_GAPS.iter().any(|(end, _)| path.ends_with(end));
+    let kit = KIT_GAPS.iter().any(|(end, _)| path.ends_with(end));
     match element.role() {
         _ if kit => None,
         None if focusable(element) => Some("focusable without a role"),

@@ -1,22 +1,28 @@
-//! Menus on Kit's popup menu, which owns keyboard movement, submenus and
-//! dismissal: one description of a menu for dropdown, split and context use.
+//! Menus: one description of a menu for dropdown, split, context, menu bar and
+//! table use, shown in [`MenuPopup`], which scrolls under the library's bars.
+mod context;
+mod popup;
+
+pub use context::{ContextMenu, context_menu};
+pub(crate) use popup::{MenuPopup, init};
+
 use super::button::{Button, IconButton, Join, Variant};
 use super::display::key_label;
 use super::text::{self, TextExt};
 use crate::commands::{Commands, RunCommand};
 use crate::icons::{Glyph, icon_at};
+use crate::scroll::{ScrollbarExt, ScrollbarStyle};
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::IconNamed;
-use gpui_kit::component::menu::{
-    ContextMenu, ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem,
-};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, App, ClickEvent, Context, ElementId, InteractiveElement, Interactivity, IntoElement,
-    Menu as OsMenu, MenuItem as OsItem, ParentElement, RenderOnce, SharedString, StyleRefinement,
-    Styled, Window, px,
+    Anchor, App, ClickEvent, Context, DismissEvent, ElementId, Focusable, IntoElement,
+    Menu as OsMenu, MenuItem as OsItem, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, px,
 };
 use std::rc::Rc;
 
@@ -140,28 +146,39 @@ enum Entry {
 
 /// The entries of a menu, top to bottom.
 #[derive(Clone, Default)]
-pub struct Menu(Vec<Entry>);
+pub struct Menu {
+    entries: Vec<Entry>,
+    scrollbar: ScrollbarStyle,
+    max_height: Option<f32>,
+}
 
 impl Menu {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn item(mut self, item: MenuItem) -> Self {
-        self.0.push(Entry::Item(item));
+        self.entries.push(Entry::Item(item));
         self
     }
     pub fn separator(mut self) -> Self {
-        self.0.push(Entry::Separator);
+        self.entries.push(Entry::Separator);
         self
     }
     /// A quiet heading over the entries that follow.
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.0.push(Entry::Label(label.into()));
+        self.entries.push(Entry::Label(label.into()));
         self
     }
-    /// `head` supplies the label, icon and disabled state of the entry that opens `menu`.
+    /// `head` supplies the label, icon and disabled state of the entry that
+    /// opens `menu`; `menu` takes this menu's scrollbar unless it sets its own.
     pub fn submenu(mut self, head: MenuItem, menu: Menu) -> Self {
-        self.0.push(Entry::Submenu(head, menu));
+        self.entries.push(Entry::Submenu(head, menu));
+        self
+    }
+    /// Scrolls past `height` pixels at a `ui_scale` of 1; a menu otherwise
+    /// scrolls only where the window ends.
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
         self
     }
     /// One entry per option with `selected` checked, as a radio group.
@@ -190,7 +207,7 @@ impl Menu {
     /// click handler, and a quiet label, have no system form and are left out.
     pub(crate) fn native(&self) -> Vec<OsItem> {
         let mut items: Vec<OsItem> = Vec::new();
-        for entry in &self.0 {
+        for entry in &self.entries {
             match entry {
                 Entry::Item(item) => {
                     if let Some(id) = &item.command {
@@ -224,91 +241,44 @@ impl Menu {
     }
 
     /// Adds the entries to a Kit menu, for a Kit hook that hands one over.
+    /// Kit's menu has neither the library's scrollbars nor `max_height`.
+    #[deprecated(
+        note = "Kit's PopupMenu ignores `scrollbar` and `max_height`; open a Menu with                 MenuButton, SplitButton, context_menu or MenuBar"
+    )]
     pub fn build(
         self,
         popup: PopupMenu,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        self.0.into_iter().fold(popup, |popup, entry| match entry {
-            Entry::Item(item) => popup.item(item.into_kit()),
-            Entry::Separator => popup.separator(),
-            Entry::Label(label) => popup.label(label),
-            Entry::Submenu(head, menu) => {
-                let submenu = PopupMenu::build(window, cx, move |popup, window, cx| {
-                    menu.build(popup, window, cx)
-                });
-                popup.item(
-                    PopupMenuItem::submenu(head.label, submenu)
-                        .disabled(head.disabled)
-                        .when_some(head.glyph, |item, path| {
-                            item.icon(icon_at(path, theme::metrics().icon_sm))
-                        }),
-                )
-            }
-        })
+        self.entries
+            .into_iter()
+            .fold(popup, |popup, entry| match entry {
+                Entry::Item(item) => popup.item(item.into_kit()),
+                Entry::Separator => popup.separator(),
+                Entry::Label(label) => popup.label(label),
+                Entry::Submenu(head, menu) => {
+                    let submenu = PopupMenu::build(window, cx, move |popup, window, cx| {
+                        #[allow(deprecated)]
+                        menu.build(popup, window, cx)
+                    });
+                    popup.item(
+                        PopupMenuItem::submenu(head.label, submenu)
+                            .disabled(head.disabled)
+                            .when_some(head.glyph, |item, path| {
+                                item.icon(icon_at(path, theme::metrics().icon_sm))
+                            }),
+                    )
+                }
+            })
     }
 }
 
-/// The menu a right-click on `element` opens.
-#[track_caller]
-pub fn context_menu<E: InteractiveElement + ParentElement + Styled>(
-    element: E,
-    build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
-) -> ContextMenu<E> {
-    element.context_menu(move |popup, window, cx| build(window, cx).build(popup, window, cx))
-}
-
-/// Gives a library button the surface Kit's dropdown trigger expects; Kit only
-/// reads the element id and the open state from it.
-struct Trigger<T> {
-    button: T,
-    interactivity: Interactivity,
-    style: StyleRefinement,
-}
-
-impl<T> Trigger<T> {
-    fn new(id: ElementId, button: T) -> Self {
-        let mut interactivity = Interactivity::default();
-        interactivity.element_id = Some(id);
-        Self {
-            button,
-            interactivity,
-            style: StyleRefinement::default(),
-        }
+impl ScrollbarExt for Menu {
+    fn scrollbar_style(&mut self) -> &mut ScrollbarStyle {
+        &mut self.scrollbar
     }
 }
-
-impl<T> Styled for Trigger<T> {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-impl<T> InteractiveElement for Trigger<T> {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        &mut self.interactivity
-    }
-}
-
-impl<T: Selectable> Selectable for Trigger<T> {
-    fn selected(mut self, selected: bool) -> Self {
-        self.button = self.button.selected(selected);
-        self
-    }
-    fn is_selected(&self) -> bool {
-        self.button.is_selected()
-    }
-}
-
-impl<T: IntoElement> IntoElement for Trigger<T> {
-    type Element = T::Element;
-    fn into_element(self) -> Self::Element {
-        self.button.into_element()
-    }
-}
-
-impl<T: Selectable + IntoElement + 'static> DropdownMenu for Trigger<T> {}
 
 pub(super) fn dropdown<T: Selectable + IntoElement + 'static>(
     id: ElementId,
@@ -321,13 +291,43 @@ pub(super) fn dropdown<T: Selectable + IntoElement + 'static>(
     } else {
         Anchor::TopLeft
     };
-    Trigger::new(id, button).dropdown_menu_with_anchor(
-        anchor,
-        move |popup, window, cx| match &build {
-            Some(build) => build(window, cx).build(popup, window, cx),
-            None => popup,
-        },
-    )
+    Popover::new(ElementId::Name(format!("dropdown-menu:{id:?}").into()))
+        .appearance(false)
+        .overlay_closable(false)
+        .trigger(button)
+        .anchor(anchor)
+        .content(move |_, window, cx| {
+            let popover = cx.weak_entity();
+            let build = build.clone();
+            // Kept while the popover draws it, so each opening builds afresh.
+            let state = window.use_keyed_state("menu", cx, move |window, cx| {
+                let menu = build.map_or_else(Menu::new, |build| build(window, cx));
+                let menu = MenuPopup::build(menu, None, window, cx);
+                let empty = menu.read(cx).is_empty();
+                if !empty {
+                    menu.focus_handle(cx).focus(window, cx);
+                }
+                let dismiss =
+                    window.subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                        popover
+                            .update(cx, |popover, cx| popover.dismiss(window, cx))
+                            .ok();
+                    });
+                (menu, dismiss, empty)
+            });
+            let (menu, _, empty) = state.read(cx);
+            if !empty {
+                return menu.clone().into_any_element();
+            }
+            // Nothing to show: close again rather than draw an empty box.
+            let popover = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                popover
+                    .update(cx, |popover, cx| popover.dismiss(window, cx))
+                    .ok();
+            });
+            div().into_any_element()
+        })
 }
 
 enum Face {
@@ -574,5 +574,167 @@ mod tests {
             })
             .collect();
         assert_eq!(shape, ["Copy true true", "separator", "submenu Recent 1"]);
+    }
+
+    use gpui_kit::{
+        FocusHandle, InteractiveElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        Render, TestAppContext, VisualTestContext, point,
+    };
+    use std::cell::RefCell;
+
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+
+    fn entries(log: &Log) -> impl Fn(&mut Window, &mut App) -> Menu + 'static {
+        let log = log.clone();
+        move |_, _| {
+            let pick = |name: &'static str| {
+                let log = log.clone();
+                MenuItem::new(name).on_click(move |_, _, _| log.borrow_mut().push(name))
+            };
+            Menu::new()
+                .item(pick("Copy"))
+                .submenu(MenuItem::new("More"), Menu::new().item(pick("Paste")))
+        }
+    }
+
+    /// A focused field, then a right-click target, a menu button and a
+    /// target whose menu is empty, stacked from the top.
+    struct Bench {
+        field: FocusHandle,
+        log: Log,
+    }
+
+    impl Render for Bench {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let block = |id: &'static str| div().id(id).h(px(40.)).w(px(200.));
+            div()
+                .flex()
+                .flex_col()
+                .child(block("field").track_focus(&self.field))
+                .child(context_menu(block("target"), entries(&self.log)))
+                .child(
+                    block("button").child(MenuButton::new("open", "Open").menu(entries(&self.log))),
+                )
+                .child(context_menu(block("empty"), |_, _| Menu::new()))
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    fn right_click(at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut VisualTestContext) {
+        let (button, modifiers) = (MouseButton::Right, Modifiers::default());
+        cx.simulate_event(MouseDownEvent {
+            button,
+            position: at,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button,
+            position: at,
+            modifiers,
+            click_count: 1,
+        });
+    }
+
+    #[gpui_kit::test]
+    fn openers_run_entries_walk_submenus_and_hand_focus_back(cx: &mut TestAppContext) {
+        for (name, steps, picked) in [
+            (
+                "a right-click opens; enter runs",
+                &["right target", "down", "enter"][..],
+                &["Copy"][..],
+            ),
+            (
+                "escape closes",
+                &["right target", "escape", "down", "enter"],
+                &[],
+            ),
+            (
+                "right enters a submenu",
+                &["right target", "down", "down", "right", "enter"],
+                &["Paste"],
+            ),
+            (
+                "left leaves it",
+                &[
+                    "right target",
+                    "down",
+                    "down",
+                    "right",
+                    "left",
+                    "up",
+                    "enter",
+                ],
+                &["Copy"],
+            ),
+            (
+                "a press outside closes",
+                &["right target", "click away", "down", "enter"],
+                &[],
+            ),
+            (
+                "an empty menu stays shut",
+                &["right empty", "down", "enter"],
+                &[],
+            ),
+            (
+                "a menu button opens; enter runs",
+                &["click button", "down", "enter"],
+                &["Copy"],
+            ),
+            (
+                "escape closes a button's menu",
+                &["click button", "escape", "down", "enter"],
+                &[],
+            ),
+            // Enter only reopens the menu from the button.
+            (
+                "focus is back on the button",
+                &["click button", "escape", "enter", "down", "enter"],
+                &["Copy"],
+            ),
+        ] {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                super::init(cx);
+            });
+            let log = Log::default();
+            let (bench, cx) = cx.add_window_view(|window, cx| {
+                let field = cx.focus_handle();
+                field.focus(window, cx);
+                Bench {
+                    field,
+                    log: log.clone(),
+                }
+            });
+            cx.update(|window, _| window.activate_window());
+            draw(cx);
+            let row = |at: f32| point(px(20.), px(40. * at + 20.));
+            for step in steps {
+                match *step {
+                    "right target" => right_click(row(1.), cx),
+                    "right empty" => right_click(row(3.), cx),
+                    "click button" => cx.simulate_click(row(2.), Modifiers::default()),
+                    "click away" => {
+                        cx.simulate_click(point(px(600.), px(400.)), Modifiers::default())
+                    }
+                    keys => cx.simulate_keystrokes(keys),
+                }
+                draw(cx);
+            }
+            assert_eq!(*log.borrow(), picked, "{name}");
+            if steps[0] != "click button" {
+                let field = bench.read_with(cx, |bench, _| bench.field.clone());
+                let focused = cx.update(|window, cx| window.focused(cx));
+                assert_eq!(focused, Some(field), "{name}: focus is back");
+            }
+        }
     }
 }

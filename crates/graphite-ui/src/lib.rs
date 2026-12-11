@@ -55,7 +55,9 @@ mod rating;
 mod ribbon;
 mod row;
 mod ruler;
+mod scroll;
 mod section;
+mod select;
 mod selection;
 mod shell;
 mod shortcuts;
@@ -93,9 +95,8 @@ pub use display::{KeyValue, Stat, kbd, skeleton, skeleton_line};
 pub use drop::{DropState, DropZone, FileDrop};
 pub use expansion::Expansion;
 pub use field::{
-    ComboboxChange, ComboboxModel, DateField, PathField, SelectChange, SelectModel, checkbox,
-    color_field, color_state, combobox, combobox_state, date_field, date_state, input_state,
-    search_field, select, select_state, switch, text_area, text_area_state, text_field,
+    DateField, PathField, checkbox, color_field, color_state, date_field, date_state, input_state,
+    search_field, switch, text_area, text_area_state, text_field,
 };
 pub use form::{FormRow, FormSection, validated};
 pub use form_model::{Form, FormEvent, ValidateOn, Validator, bind_input};
@@ -106,7 +107,7 @@ pub use hover_card::HoverCard;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
 pub use json_view::{JsonPath, JsonSeg, JsonView, JsonViewState, json_path, json_state};
 pub use keymap::{Keymap, KeymapIssue};
-pub use list::{EmptyState, List, ListRow, drag_grip, list_section, scroll_area};
+pub use list::{EmptyState, List, ListRow, drag_grip, list_section};
 pub use load::{LoadView, Loadable};
 pub use log::LogView;
 pub use markdown::Markdown;
@@ -114,7 +115,7 @@ pub use media::{
     Fit, GridEvent, Image, ImageSource, ImageViewer, ImageViewerState, Nav, ThumbnailGrid,
     ThumbnailGridState, ThumbnailItem, ViewerBindings,
 };
-pub use menu::{Menu, MenuButton, MenuItem, SplitButton, context_menu};
+pub use menu::{ContextMenu, Menu, MenuButton, MenuItem, SplitButton, context_menu};
 pub use number::{NumberField, NumberFormat, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
     ButtonOrder, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox, MessageResult,
@@ -150,7 +151,15 @@ pub use rating::Rating;
 pub use ribbon::{Ribbon, RibbonGroup, RibbonTab};
 pub use row::{Check, CheckState};
 pub use ruler::{Ruler, RulerTick};
+pub use scroll::{
+    RenderScrollbar, ScrollArea, ScrollFrame, ScrollbarExt, ScrollbarGutter, ScrollbarHook,
+    ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility, scroll_area,
+};
 pub use section::{Accordion, Section};
+pub use select::{
+    ChoiceField, ChoiceModel, Choices, ComboboxChange, ComboboxModel, SelectChange, SelectModel,
+    combobox, combobox_state, select, select_state,
+};
 pub use selection::{RowSelection, Selection};
 pub use shell::{AppState, DockPlacement, Region, Shell, ShellEvent, ShellPanel, WindowState};
 pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
@@ -191,6 +200,7 @@ pub fn init(cx: &mut gpui_kit::App) {
     theme::init(cx);
     commands::init(cx);
     title_bar::init(cx);
+    menu::init(cx);
     ribbon::init(cx);
     overlay::init(cx);
 }
@@ -201,7 +211,8 @@ pub mod prelude {
     pub use crate::{
         ActionBar, Badge, Banner, Button, Dialog, DialogSize, DialogView, EmptyState, FormRow,
         FormSection, Glyph, IconButton, IconNamed, List, ListRow, LogView, PageBar, PanelHeader,
-        PathField, RowSelection, Section, Segmented, Selection, SplitSizes, StatusBar, Tabs,
-        TextExt, Toast, Tree, TreeEvent, TreeItem, TreeRow, TreeState, Variant, icon, text,
+        PathField, RowSelection, ScrollbarExt, Section, Segmented, Selection, SplitSizes,
+        StatusBar, Tabs, TextExt, Toast, Tree, TreeEvent, TreeItem, TreeRow, TreeState, Variant,
+        icon, text,
     };
 }

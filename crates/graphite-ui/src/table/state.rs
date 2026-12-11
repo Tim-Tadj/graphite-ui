@@ -3,10 +3,9 @@
 use super::column::{CellValue, Column, Sort, Step, column_widths, resized_width, step_cell};
 use crate::clipboard::{self, COPY};
 use crate::commands::{CommandState, Commands};
-use crate::menu::Menu;
+use crate::menu::{Menu, MenuPopup};
 use crate::selection::Selection;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
     App, AppContext, ClickEvent, Context, DismissEvent, Entity, EntityId, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollHandle, ScrollStrategy, SharedString,
@@ -74,7 +73,7 @@ struct Draft<K> {
 pub(crate) struct OpenMenu<K> {
     pub row: K,
     pub column: usize,
-    pub menu: Entity<PopupMenu>,
+    pub menu: Entity<MenuPopup>,
     _dismissed: Subscription,
 }
 
@@ -84,7 +83,7 @@ pub struct TableState<K> {
     pub(crate) selection: Selection<K>,
     pub(super) sort: Option<Sort>,
     pub(crate) scroll: UniformListScrollHandle,
-    pub(super) h_scroll: ScrollHandle,
+    pub(crate) h_scroll: ScrollHandle,
     pub(crate) active_column: Option<usize>,
     pub(crate) editing: Option<Editing<K>>,
     pub(crate) pending: Option<Pending<K>>,
@@ -238,12 +237,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.host = Some(host);
         self.columns = columns;
         self.keys = keys;
-        let resized: Vec<Option<f32>> = self
-            .columns
-            .iter()
-            .map(|column| self.resized.get(&column.id).copied())
-            .collect();
-        self.widths = column_widths(&self.columns, &resized, self.viewport).into();
+        self.widths = column_widths(&self.columns, &self.resized(), self.viewport).into();
         if let Some((row, id)) = self.requested.take()
             && let Some(column) = self.columns.iter().position(|column| column.id == id)
         {
@@ -264,6 +258,20 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             None => {}
         }
         self.widths.clone()
+    }
+
+    fn resized(&self) -> Vec<Option<f32>> {
+        self.columns
+            .iter()
+            .map(|column| self.resized.get(&column.id).copied())
+            .collect()
+    }
+
+    /// The columns' width before flexible ones stretch to fill the viewport.
+    pub(super) fn fit_width(&self) -> f32 {
+        column_widths(&self.columns, &self.resized(), 0.)
+            .iter()
+            .sum()
     }
 
     pub(super) fn viewport(&self) -> f32 {
@@ -582,22 +590,21 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         cx: &mut Context<Self>,
     ) {
         self.activate(row.clone(), column, cx);
+        if options.is_empty() {
+            return;
+        }
         let table = cx.weak_entity();
         let focus = self.focus.clone();
         let chosen = row.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-            let (table, row) = (table.clone(), chosen.clone());
-            let selected = options.iter().position(|option| *option == current);
-            Menu::new()
-                .choice(options.iter().cloned(), selected, move |index, _, cx| {
-                    table
-                        .update(cx, |table, cx| {
-                            table.commit(row.clone(), column, CellValue::Choice(*index), cx)
-                        })
-                        .ok();
+        let selected = options.iter().position(|option| *option == current);
+        let choices = Menu::new().choice(options.iter().cloned(), selected, move |index, _, cx| {
+            table
+                .update(cx, |table, cx| {
+                    table.commit(chosen.clone(), column, CellValue::Choice(*index), cx)
                 })
-                .build(menu.action_context(focus), window, cx)
+                .ok();
         });
+        let menu = MenuPopup::build(choices, Some(focus), window, cx);
         let _dismissed = cx.subscribe(&menu, |table, _, _: &DismissEvent, cx| {
             table.menu = None;
             table.changed(cx);
