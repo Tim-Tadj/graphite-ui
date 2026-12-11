@@ -1,6 +1,7 @@
 use crate::bitmap::{CanvasImage, ImageSampling};
 use crate::geom::{WorldRect, linear_scale};
 use crate::paint::{Blend, Fill, Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
+use crate::text::GlyphRun;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
 use std::sync::Arc;
@@ -89,6 +90,11 @@ pub(crate) enum Op {
         blend: Blend,
     },
     PopGroup,
+    Glyphs {
+        run: Arc<GlyphRun>,
+        at: DVec2,
+        transform: u32,
+    },
     Symbol {
         symbol: Symbol,
         transform: u32,
@@ -443,6 +449,23 @@ impl Painter {
             text,
             at,
             style: Arc::new(style.clone()),
+            transform,
+        });
+    }
+
+    /// Glyphs of an embedded font by id, anchored at `at` and placed by the
+    /// transform in force like any shape: they scale and turn with it, are
+    /// always drawn by the rasteriser, and take no part in label thinning.
+    pub fn glyphs(&mut self, run: &GlyphRun, at: DVec2) {
+        if run.glyphs.is_empty() || run.size <= 0. {
+            return;
+        }
+        let reach = run.glyphs.iter().map(|(_, offset)| at + *offset);
+        self.grow(WorldRect::from_points(reach).inflate(run.size));
+        let transform = self.current;
+        self.drawing.ops.push(Op::Glyphs {
+            run: Arc::new(run.clone()),
+            at,
             transform,
         });
     }

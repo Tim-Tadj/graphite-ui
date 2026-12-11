@@ -14,6 +14,10 @@ impl SnapKind {
     pub const MIDPOINT: Self = Self(Cow::Borrowed("midpoint"));
     pub const CENTER: Self = Self(Cow::Borrowed("center"));
     pub const INTERSECTION: Self = Self(Cow::Borrowed("intersection"));
+    /// The foot of a perpendicular from the point a gesture started at.
+    pub const PERPENDICULAR: Self = Self(Cow::Borrowed("perpendicular"));
+    /// The closest point of a line or curve.
+    pub const NEAREST: Self = Self(Cow::Borrowed("nearest"));
     pub const GUIDE: Self = Self(Cow::Borrowed("guide"));
 }
 

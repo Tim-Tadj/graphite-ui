@@ -5,15 +5,17 @@ use crate::commands::{ids, presets};
 use crate::drawing::{Drawing, Painter};
 use crate::edit::{Decorations, EditKind, EditRequest};
 use crate::geom::WorldRect;
-use crate::item::{HandleCursor, Part};
+use crate::item::{HandleCursor, Item, ItemId, Part};
 use crate::layer::{
-    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx, Wake,
+    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx, Placement,
+    Wake,
 };
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::plan::{Band, CanvasStats, Frame, LayerEntry, Plan, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels};
 use crate::ruler::RulerAxis;
+use crate::segments::{Placed, SegmentIndex};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 use crate::text_edit::editor_box;
 use crate::tiles::{Revisions, TileGrid, TileKey};
@@ -1116,25 +1118,97 @@ impl CanvasView {
             return false;
         }
         inverse.reverse();
-        if let Some(history) = &self.history {
-            let (redo, undo): (Steps, Steps) = (Rc::new(forward), Rc::new(inverse));
-            let (on_undo, on_redo) = (cx.weak_entity(), cx.weak_entity());
-            let mut edit = Edit::new(
-                request.label.clone(),
-                move |_, cx| {
-                    on_undo.update(cx, |this, cx| this.replay(&undo, cx)).ok();
-                },
-                move |_, cx| {
-                    on_redo.update(cx, |this, cx| this.replay(&redo, cx)).ok();
-                },
-            );
-            if let Some(key) = &request.merge {
-                edit = edit.merge_key(key.clone());
-            }
-            history.update(cx, |stack, cx| stack.push(edit, cx));
-        }
+        self.record(
+            request.label.clone(),
+            request.merge.clone(),
+            forward,
+            inverse,
+            cx,
+        );
         self.state.emit(CanvasEvent::Edited(request.clone()));
         true
+    }
+
+    /// Pushes applied transactions and their inverses as one history step.
+    fn record(
+        &mut self,
+        label: SharedString,
+        merge: Option<SharedString>,
+        forward: Vec<(LayerId, Vec<ItemOp>)>,
+        inverse: Vec<(LayerId, Vec<ItemOp>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let (redo, undo): (Steps, Steps) = (Rc::new(forward), Rc::new(inverse));
+        let (on_undo, on_redo) = (cx.weak_entity(), cx.weak_entity());
+        let mut edit = Edit::new(
+            label,
+            move |_, cx| {
+                on_undo.update(cx, |this, cx| this.replay(&undo, cx)).ok();
+            },
+            move |_, cx| {
+                on_redo.update(cx, |this, cx| this.replay(&redo, cx)).ok();
+            },
+        );
+        if let Some(key) = merge {
+            edit = edit.merge_key(key);
+        }
+        history.update(cx, |stack, cx| stack.push(edit, cx));
+    }
+
+    /// Adds an item to a layer that takes transactions under an id the
+    /// layer has free, as one history step named `label`; `None` when the
+    /// layer takes no new items.
+    pub fn insert_item(
+        &mut self,
+        layer: LayerId,
+        item: Arc<dyn Item>,
+        placement: Placement,
+        label: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Option<ItemId> {
+        let id = self.state.layer(layer)?.layer.free_id()?;
+        let ops = vec![ItemOp::set(id, item, placement)];
+        let undo = self.apply_transaction(layer, &ops, cx)?;
+        self.record(
+            label.into(),
+            None,
+            vec![(layer, ops)],
+            vec![(layer, undo)],
+            cx,
+        );
+        Some(id)
+    }
+
+    /// Gives snapping the line work of a sheet, replacing what the sheet
+    /// had: an index in the sheet's own coordinates and the transform that
+    /// places the sheet in the world. `SegmentSnap` looks in every sheet.
+    pub fn set_segments(&mut self, sheet: u64, index: Arc<SegmentIndex>, to_world: DAffine2) {
+        self.state.segments.retain(|placed| placed.sheet != sheet);
+        self.state.segments.push(Placed {
+            sheet,
+            index,
+            to_world,
+        });
+        self.regather_snaps();
+    }
+    /// Forgets a sheet's line work; `false` when it had none.
+    pub fn remove_segments(&mut self, sheet: u64) -> bool {
+        let before = self.state.segments.len();
+        self.state.segments.retain(|placed| placed.sheet != sheet);
+        self.regather_snaps();
+        self.state.segments.len() != before
+    }
+    /// Providers gather as a gesture starts, so line work that changes
+    /// under a tool already up would otherwise wait for its next point.
+    fn regather_snaps(&mut self) {
+        self.state.prepare_snapping(self.state.snap_anchor());
+    }
+    /// The size of the canvas in logical pixels, as last laid out.
+    pub fn viewport_size(&self) -> DVec2 {
+        self.state.size
     }
 
     fn replay(&mut self, steps: &[(LayerId, Vec<ItemOp>)], cx: &mut Context<Self>) {
@@ -1199,7 +1273,7 @@ impl CanvasView {
         if self.retry.as_ref().is_some_and(|(due, _)| *due == at) {
             return;
         }
-        let delay = Duration::from_secs_f64((at - self.now()).max(0.05));
+        let delay = Duration::from_secs_f64(retry_delay(at, self.now()));
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             this.update(cx, |this, cx| {
@@ -1296,6 +1370,14 @@ impl CanvasView {
         }
         if let Some(rect) = self.state.fit_request.take() {
             self.fit_rect(rect, cx);
+        }
+        for (mut drawn, item, layer) in std::mem::take(&mut self.state.drawn) {
+            if let Some(layer) = layer.filter(|_| self.options.apply_edits) {
+                let label = Text::CanvasDraw.fill(&[("shape", &drawn.kind.label().get())]);
+                let id = self.insert_item(layer, item, Placement::default(), label, cx);
+                drawn.item = id.map(|id| (layer, id));
+            }
+            self.state.emit(CanvasEvent::Drawn(drawn));
         }
         for request in std::mem::take(&mut self.state.requests) {
             let applies = matches!(
@@ -2955,6 +3037,15 @@ impl RenderOnce for CanvasPane {
     }
 }
 
+/// Seconds to wait before planning again for a layer that asked at `at`.
+/// A time still ahead is kept to within a few milliseconds, so a short
+/// settle holds. One already past was due in the plan that reported it:
+/// a layer that keeps reporting it would otherwise spin the canvas.
+fn retry_delay(at: f64, now: f64) -> f64 {
+    let wait = at - now;
+    if wait > 0. { wait.max(0.004) } else { 0.05 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3511,6 +3602,214 @@ mod tests {
         }
         cx.update(|window, cx| UndoStack::redo(&history, window, cx));
         assert_eq!(bounds(&canvas, 1, cx).min.x, 30., "redo moves again");
+    }
+
+    #[test]
+    fn a_wake_already_due_does_not_spin() {
+        // (due, now, seconds waited)
+        for (at, now, wait) in [
+            (1.1, 1., 0.1),
+            (1.002, 1., 0.004),
+            (1., 1., 0.05),
+            (0.5, 1., 0.05),
+        ] {
+            assert!((retry_delay(at, now) - wait).abs() < 1e-9, "{at} at {now}");
+        }
+    }
+
+    #[gpui::test]
+    fn shapes_and_measurements_land_on_snapped_points(cx: &mut TestAppContext) {
+        use crate::draw::{DrawKind, DrawTool};
+        use crate::measure::{Calibration, MeasureKind, MeasureTool};
+        let (canvas, cx) = scene(cx);
+        let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+                if matches!(event, CanvasEvent::Drawn(_) | CanvasEvent::Measured(_)) {
+                    seen.borrow_mut().push(event.clone());
+                }
+            })
+            .detach()
+        });
+        let p = DVec2::new;
+        // One wall under the two squares of the scene, crossed by another.
+        let walls = [[p(0., 60.), p(100., 60.)], [p(80., 50.), p(80., 90.)]];
+        canvas.update(cx, |c, _| {
+            c.set_history(Some(history.clone()));
+            let index = Arc::new(SegmentIndex::new(walls));
+            c.set_segments(7, index, DAffine2::IDENTITY);
+        });
+        settle(cx);
+        let none = graphite_ui_view::Modifiers::NONE;
+        let shift = graphite_ui_view::Modifiers::SHIFT;
+        let alt = graphite_ui_view::Modifiers::ALT;
+        type Step = (DVec2, graphite_ui_view::Modifiers, usize);
+        // Presses and releases at world points; a release far from its
+        // press is a drag. `clicks` of zero is the Enter key.
+        let play =
+            |tool: Option<Box<dyn Tool<Space2d>>>, steps: &[Step], cx: &mut VisualTestContext| {
+                canvas.update(cx, |c, cx| {
+                    if let Some(tool) = tool {
+                        c.set_tool(tool, cx);
+                    }
+                    for &(world, modifiers, clicks) in steps {
+                        let position = c.world_to_screen(world);
+                        if clicks == 0 {
+                            let key = "enter".into();
+                            c.input(ViewInput::KeyDown { key, modifiers }, cx);
+                            continue;
+                        }
+                        c.input(
+                            ViewInput::Move {
+                                position,
+                                modifiers,
+                            },
+                            cx,
+                        );
+                        let button = graphite_ui_view::Button::Left;
+                        c.input(
+                            ViewInput::Down {
+                                button,
+                                position,
+                                modifiers,
+                                clicks,
+                            },
+                            cx,
+                        );
+                        c.input(
+                            ViewInput::Up {
+                                button,
+                                position,
+                                modifiers,
+                            },
+                            cx,
+                        );
+                    }
+                });
+                events.borrow().last().cloned()
+            };
+        let draw =
+            |kind| Some(Box::new(DrawTool::new(kind).layer(LayerId(0))) as Box<dyn Tool<Space2d>>);
+        // (kind, steps, points drawn)
+        let shapes: Vec<(DrawKind, Vec<Step>, Vec<DVec2>)> = vec![
+            (
+                DrawKind::Line,
+                vec![(p(1., 61.), none, 1), (p(50.5, 61.), none, 1)],
+                vec![p(0., 60.), p(50., 60.)],
+            ),
+            (
+                DrawKind::Line,
+                vec![(p(79., 61.), none, 1), (p(60., 90.), shift, 1)],
+                vec![p(80., 60.), p(55., 85.)],
+            ),
+            (
+                DrawKind::Polygon,
+                vec![
+                    (p(10., 100.), none, 1),
+                    (p(90., 100.), none, 1),
+                    (p(90., 130.), none, 1),
+                    (p(90., 130.), none, 2),
+                ],
+                vec![p(10., 100.), p(90., 100.), p(90., 130.)],
+            ),
+            (
+                DrawKind::Rectangle,
+                vec![(p(120., 100.), none, 1), (p(160., 70.), shift, 1)],
+                vec![p(120., 100.), p(160., 60.)],
+            ),
+        ];
+        for (i, (kind, steps, points)) in shapes.into_iter().enumerate() {
+            let key = (LayerId(0), ItemId(3 + i as u64));
+            let Some(CanvasEvent::Drawn(drawn)) = play(draw(kind), &steps, cx) else {
+                panic!("{kind:?}: no shape drawn");
+            };
+            assert_eq!((drawn.kind, drawn.item), (kind, Some(key)));
+            let off = drawn
+                .points
+                .iter()
+                .zip(&points)
+                .map(|(a, b)| a.distance(*b));
+            assert!(
+                drawn.points.len() == points.len() && off.fold(0., f64::max) < 1e-9,
+                "{kind:?}: {:?}",
+                drawn.points
+            );
+            let found = canvas.read_with(cx, |c, _| c.state.item_bounds(key));
+            assert_eq!(found, Some(WorldRect::from_points(points)), "{kind:?}");
+        }
+        assert_eq!(history.read_with(cx, |h, _| h.position()), 4);
+        let last = (LayerId(0), ItemId(6));
+        cx.update(|window, cx| UndoStack::undo(&history, window, cx));
+        assert!(canvas.read_with(cx, |c, _| c.state.item(last).is_none()));
+        cx.update(|window, cx| UndoStack::redo(&history, window, cx));
+        assert!(canvas.read_with(cx, |c, _| c.state.item(last).is_some()));
+
+        // Line work that arrives while a tool is up snaps its next point.
+        canvas.update(cx, |c, cx| {
+            c.set_tool(draw(DrawKind::Line).expect("a tool"), cx);
+            let late = Arc::new(SegmentIndex::new([[p(300., 300.), p(340., 300.)]]));
+            c.set_segments(8, late, DAffine2::IDENTITY);
+        });
+        let steps = [(p(301., 301.), none, 1), (p(339.5, 301.), none, 1)];
+        let Some(CanvasEvent::Drawn(drawn)) = play(None, &steps, cx) else {
+            panic!("no line drawn");
+        };
+        assert_eq!(drawn.points, [p(300., 300.), p(340., 300.)]);
+
+        let half = Calibration::uniform(0.5);
+        let measure =
+            |kind| Some(Box::new(MeasureTool::new(kind).scale(half)) as Box<dyn Tool<Space2d>>);
+        let ring = |x: f64, y: f64, side: f64, close: graphite_ui_view::Modifiers| {
+            vec![
+                (p(x, y), none, 1),
+                (p(x + side, y), none, 1),
+                (p(x + side, y + side), none, 1),
+                (p(x, y + side), none, 1),
+                (p(x, y + side), close, 0),
+            ]
+        };
+        // (kind, steps, points measured, holes, value)
+        let measured: Vec<(MeasureKind, Vec<Step>, usize, usize, f64)> = vec![
+            (
+                MeasureKind::Length,
+                vec![(p(1., 59.), none, 1), (p(80.6, 60.7), none, 1)],
+                2,
+                0,
+                40.,
+            ),
+            (
+                MeasureKind::Area,
+                [ring(200., 200., 40., alt), ring(210., 210., 20., none)].concat(),
+                4,
+                1,
+                300.,
+            ),
+            (
+                MeasureKind::Count,
+                vec![
+                    (p(200., 300.), none, 1),
+                    (p(210., 300.), none, 1),
+                    (p(210., 300.), none, 0),
+                ],
+                2,
+                0,
+                2.,
+            ),
+        ];
+        for (kind, steps, points, holes, value) in measured {
+            let Some(CanvasEvent::Measured(m)) = play(measure(kind), &steps, cx) else {
+                panic!("{kind:?}: nothing measured");
+            };
+            assert_eq!(
+                (m.kind, m.points.len(), m.holes.len()),
+                (kind, points, holes)
+            );
+            let got = m.value(&half).unwrap_or(f64::NAN);
+            assert!((got - value).abs() < 1e-9, "{kind:?}: {got}");
+        }
+        canvas.update(cx, |c, _| assert!(c.state().overlay.is_none()));
     }
 
     #[gpui::test]

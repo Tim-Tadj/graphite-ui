@@ -13,8 +13,8 @@ use gpui_kit::base::dock::{
 };
 use gpui_kit::component::dock::{DockSkin, DockToggleEvent};
 use gpui_kit::{
-    AnyView, App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
-    Render, Result, SharedString, Styled, Subscription, WeakEntity, Window, div,
+    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, IntoElement, ParentElement,
+    Pixels, Render, Result, SharedString, Styled, Subscription, WeakEntity, Window, div,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,12 +32,16 @@ pub enum ShellEvent {
     /// discard, then call [`Shell::close_document_now`], or do nothing to
     /// keep it.
     CloseRequested(Entity<ShellPanel>),
+    /// [`Shell::active_document`] is now another document, or none.
+    ActiveDocumentChanged(Option<Entity<ShellPanel>>),
 }
 
 pub struct Shell {
     area: Entity<DockArea>,
     regions: Vec<Region>,
-    _changed: [Subscription; 2],
+    /// The active document last reported.
+    active: Option<EntityId>,
+    _changed: [Subscription; 3],
 }
 
 impl EventEmitter<ShellEvent> for Shell {}
@@ -61,10 +65,14 @@ impl Shell {
             cx.subscribe(&area, |_, _, _: &DockToggleEvent, cx| {
                 cx.emit(ShellEvent::Changed)
             }),
+            // A tab chosen in a group draws the shell again, which is where
+            // the active document is compared.
+            cx.observe(&area, |_, _, cx| cx.notify()),
         ];
         let mut shell = Self {
             area,
             regions: Vec::new(),
+            active: None,
             _changed: changed,
         };
         for (placement, order, id, label) in [
@@ -178,9 +186,15 @@ impl Shell {
         }
     }
 
-    fn document(&self, window: &Window, cx: &App) -> Option<Entity<ShellPanel>> {
+    /// The document on show in the group that holds focus, or else in the
+    /// first group; `None` when no document is open.
+    pub fn active_document(&self, window: &Window, cx: &App) -> Option<Entity<ShellPanel>> {
         let panel = shown(self.area.read(cx), DockPlacement::Center, Some(window), cx)?;
-        let document = panel.view().downcast::<ShellPanel>().ok()?;
+        panel.view().downcast::<ShellPanel>().ok()
+    }
+
+    fn document(&self, window: &Window, cx: &App) -> Option<Entity<ShellPanel>> {
+        let document = self.active_document(window, cx)?;
         document.read(cx).is_closable().then_some(document)
     }
 
@@ -331,7 +345,15 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus moving between groups draws the window again without
+        // telling the dock, so the change is found here.
+        let active = self.active_document(window, cx);
+        let id = active.as_ref().map(Entity::entity_id);
+        if self.active != id {
+            self.active = id;
+            cx.emit(ShellEvent::ActiveDocumentChanged(active));
+        }
         div().size_full().child(self.area.clone())
     }
 }
@@ -388,6 +410,7 @@ mod tests {
         shell: Entity<Shell>,
         docs: Vec<Entity<ShellPanel>>,
         asked: Rc<RefCell<Vec<SharedString>>>,
+        active: Rc<RefCell<Vec<Option<SharedString>>>>,
         _asks: Subscription,
     }
 
@@ -413,16 +436,21 @@ mod tests {
             })
         });
         let asked = Rc::new(RefCell::new(Vec::new()));
-        let log = asked.clone();
-        let asks = cx.subscribe(&shell, move |_, _, event: &ShellEvent, cx| {
-            if let ShellEvent::CloseRequested(doc) = event {
-                log.borrow_mut().push(doc.read(cx).title().clone());
+        let active = Rc::new(RefCell::new(Vec::new()));
+        let (log, shown) = (asked.clone(), active.clone());
+        let asks = cx.subscribe(&shell, move |_, _, event: &ShellEvent, cx| match event {
+            ShellEvent::CloseRequested(doc) => log.borrow_mut().push(doc.read(cx).title().clone()),
+            ShellEvent::ActiveDocumentChanged(doc) => {
+                let title = doc.as_ref().map(|doc| doc.read(cx).title().clone());
+                shown.borrow_mut().push(title);
             }
+            ShellEvent::Changed => {}
         });
         Host {
             shell,
             docs,
             asked,
+            active,
             _asks: asks,
         }
     }
@@ -439,20 +467,37 @@ mod tests {
         let mut window = testing::open_view(cx, host);
         let (shell, docs, asked) = window
             .update_view(|host, _, _| (host.shell.clone(), host.docs.clone(), host.asked.clone()));
+        let active = window.update_view(|host, _, _| host.active.clone());
         let open = |window: &mut TestWindow<Host>| {
             window.update(|_, cx| {
                 let json = serde_json::to_string(&shell.read(cx).dump(cx)).unwrap();
                 ["\"a\"", "\"b\"", "\"c\""].map(|key| json.contains(key))
             })
         };
-        // (focused document, closed through, asked about, open afterwards)
-        for (focus, now, ask, after) in [
-            (1, false, Some("B"), [true, true, true]),
-            (1, true, None, [true, false, true]),
-            (2, false, None, [true, false, false]),
+        // (focused document, closed through, asked about, open afterwards,
+        // the active document afterwards)
+        for (focus, now, ask, after, left) in [
+            (1, false, Some("B"), [true, true, true], Some("B")),
+            (1, true, None, [true, false, true], Some("C")),
+            (2, false, None, [true, false, false], Some("A")),
         ] {
             window.update(|window, cx| docs[focus].read(cx).focus_handle(cx).focus(window, cx));
             window.settle();
+            let title = |doc: Option<Entity<ShellPanel>>, cx: &App| {
+                doc.map(|doc| doc.read(cx).title().to_string())
+            };
+            let shown = window.update(|w, cx| title(shell.read(cx).active_document(w, cx), cx));
+            let reported = active.borrow().last().cloned().flatten();
+            assert_eq!(
+                shown.as_deref(),
+                Some(["A", "B", "C"][focus]),
+                "focus in {focus}"
+            );
+            assert_eq!(
+                reported.as_deref(),
+                shown.as_deref(),
+                "reported for {focus}"
+            );
             let region = window.update(|window, cx| {
                 let region = shell.read(cx).focused_region(window, cx);
                 region.map(|region| region.id().to_string())
@@ -469,6 +514,8 @@ mod tests {
             let got: Vec<_> = asked.borrow().iter().map(|t| t.to_string()).collect();
             assert_eq!(got, ask.map(String::from).into_iter().collect::<Vec<_>>());
             assert_eq!(open(&mut window), after, "closing {focus}");
+            let reported = active.borrow().last().cloned().flatten();
+            assert_eq!(reported.as_deref(), left, "active after closing {focus}");
         }
     }
 }

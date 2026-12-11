@@ -1,3 +1,6 @@
+use crate::paint::{Paint, Path};
+use glam::DVec2;
+use rustybuzz::ttf_parser;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
@@ -6,6 +9,98 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 pub struct FontBytes {
     pub data: Arc<Vec<u8>>,
     pub index: u32,
+}
+
+impl PartialEq for FontBytes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data) && self.index == other.index
+    }
+}
+
+/// Glyphs of one font by id, as a document that embeds its fonts gives
+/// them: no shaping and no installed font is involved. Each glyph's origin
+/// is on its baseline, from the run's anchor, in the units of `size`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    pub font: FontBytes,
+    /// The em size, in the coordinates the run is painted in.
+    pub size: f64,
+    pub paint: Paint,
+    pub glyphs: Arc<[(u32, DVec2)]>,
+}
+
+impl GlyphRun {
+    pub fn new(
+        font: FontBytes,
+        size: f64,
+        paint: impl Into<Paint>,
+        glyphs: impl Into<Arc<[(u32, DVec2)]>>,
+    ) -> Self {
+        Self {
+            font,
+            size,
+            paint: paint.into(),
+            glyphs: glyphs.into(),
+        }
+    }
+    /// The glyphs of a shaped line, starting at its baseline.
+    pub fn from_shaped(shaped: &ShapedText, paint: impl Into<Paint>) -> Self {
+        let glyphs: Vec<_> = shaped
+            .glyphs
+            .iter()
+            .map(|&(id, x)| (id, DVec2::new(x, 0.)))
+            .collect();
+        Self::new(shaped.font.clone(), shaped.size, paint, glyphs)
+    }
+    /// The outlines of its glyphs, relative to the anchor, as vector
+    /// output writes them; `None` when the font does not parse.
+    pub fn outlines(&self) -> Option<Path> {
+        let face = ttf_parser::Face::parse(&self.font.data, self.font.index).ok()?;
+        let unit = self.size / f64::from(face.units_per_em());
+        let mut pen = Outline {
+            path: Path::new(),
+            at: DVec2::ZERO,
+            unit,
+        };
+        for &(id, at) in self.glyphs.iter() {
+            pen.at = at;
+            face.outline_glyph(ttf_parser::GlyphId(id as u16), &mut pen);
+        }
+        Some(pen.path)
+    }
+}
+
+/// Font outlines, y up in font units, to a path with y down.
+struct Outline {
+    path: Path,
+    at: DVec2,
+    unit: f64,
+}
+
+impl Outline {
+    fn point(&self, x: f32, y: f32) -> DVec2 {
+        self.at + DVec2::new(f64::from(x), -f64::from(y)) * self.unit
+    }
+}
+
+impl ttf_parser::OutlineBuilder for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path = std::mem::take(&mut self.path).move_to(self.point(x, y));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path = std::mem::take(&mut self.path).line_to(self.point(x, y));
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (c, to) = (self.point(x1, y1), self.point(x, y));
+        self.path = std::mem::take(&mut self.path).quad_to(c, to);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (a, b, to) = (self.point(x1, y1), self.point(x2, y2), self.point(x, y));
+        self.path = std::mem::take(&mut self.path).cubic_to(a, b, to);
+    }
+    fn close(&mut self) {
+        self.path = std::mem::take(&mut self.path).close();
+    }
 }
 
 /// One line of text laid out in a single font, in pixels from the start of

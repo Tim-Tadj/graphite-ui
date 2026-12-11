@@ -63,13 +63,14 @@ pub(crate) trait Target {
 /// zooms, not a tile.
 const SPLIT: usize = 2048;
 
-/// Fonts as vello holds them, kept by the address of their bytes.
+/// Fonts as vello holds them, kept by the address of their bytes and the
+/// face among them.
 #[derive(Default)]
-pub(crate) struct Fonts(Mutex<HashMap<usize, FontData>>);
+pub(crate) struct Fonts(Mutex<HashMap<(usize, u32), FontData>>);
 
 impl Fonts {
     pub fn get(&self, bytes: &FontBytes) -> FontData {
-        let key = Arc::as_ptr(&bytes.data) as usize;
+        let key = (Arc::as_ptr(&bytes.data) as usize, bytes.index);
         let mut fonts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         fonts
             .entry(key)
@@ -163,7 +164,16 @@ pub(crate) fn blend_mode(blend: Blend) -> BlendMode {
         Blend::Overlay => Mix::Overlay,
         Blend::Darken => Mix::Darken,
         Blend::Lighten => Mix::Lighten,
+        Blend::ColorDodge => Mix::ColorDodge,
+        Blend::ColorBurn => Mix::ColorBurn,
+        Blend::HardLight => Mix::HardLight,
+        Blend::SoftLight => Mix::SoftLight,
         Blend::Difference => Mix::Difference,
+        Blend::Exclusion => Mix::Exclusion,
+        Blend::Hue => Mix::Hue,
+        Blend::Saturation => Mix::Saturation,
+        Blend::Color => Mix::Color,
+        Blend::Luminosity => Mix::Luminosity,
     }
     .into()
 }
@@ -356,6 +366,18 @@ impl Translate<'_> {
                     let c = self.paint(&style.paint, recolor, 1.);
                     target.glyphs(&font, size as f32, place, c, &run);
                 }
+                Op::Glyphs { run, at, transform } => {
+                    let full = drawing.to_output(*transform, to_pixels, job.pixel);
+                    let place = affine(&(full * DAffine2::from_translation(*at)));
+                    let glyphs: Vec<(u32, f32, f32)> = run
+                        .glyphs
+                        .iter()
+                        .map(|&(id, offset)| (id, offset.x as f32, offset.y as f32))
+                        .collect();
+                    let font = self.fonts.get(&run.font);
+                    let c = self.paint(&run.paint, recolor, 1.);
+                    target.glyphs(&font, run.size as f32, place, c, &glyphs);
+                }
                 Op::Clip { shape, transform } => {
                     let full = drawing.to_output(*transform, to_pixels, job.pixel);
                     target.push(
@@ -504,4 +526,20 @@ pub(crate) fn affine(t: &DAffine2) -> Affine {
         t.translation.x,
         t.translation.y,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_of_one_file_are_kept_apart() {
+        let data = Arc::new(vec![0u8; 4]);
+        let fonts = Fonts::default();
+        let face = |index| {
+            let data = data.clone();
+            fonts.get(&FontBytes { data, index }).index
+        };
+        assert_eq!([face(0), face(1), face(0)], [0, 1, 0]);
+    }
 }

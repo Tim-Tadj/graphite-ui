@@ -1,0 +1,109 @@
+# Drawing, measuring and snapping on the 2D canvas
+
+Three tools place points by clicks on a [canvas](canvas-2d.md): `DrawTool`
+makes shapes, `MeasureTool` reads lengths, areas and angles, and both snap
+to the line work of your content through `SegmentSnap`. The canvas keeps no
+document of its own: shapes go into an `ItemLayer` you name and
+measurements are reported for you to keep. The
+[`drafting`](../../crates/graphite-ui-canvas/examples/drafting.rs) example
+does all three on a floor plan. Catalogue: [2D canvas](../components/canvas-2d.md).
+
+| Need | Use |
+| --- | --- |
+| Lines, paths, boxes, ellipses, arcs, revision clouds, freehand | `DrawTool::new(DrawKind::..)` |
+| The same shape from stored points | `DrawKind::item`, `arc_through`, `cloud_path` |
+| A length, path, area, perimeter, angle, radius or count | `MeasureTool::new(MeasureKind::..)` |
+| A drawing scale, a calibration from a known length | `Calibration::uniform`, `::new`, `::from_known` |
+| Feet and inches, or any other units | your `UnitFormat`; `DecimalUnits` is the default |
+| Snapping to content with millions of segments | `CanvasView::set_segments` with a `SegmentIndex` |
+| Adding an item with undo yourself | `CanvasView::insert_item` |
+
+## Drawing
+
+![A cloud drawn on a plan and a polyline snapping to a wall's end](../images/canvas-draw-light.png)
+
+Set the tool with the kind, a style and the layer to draw into. A click
+places a point and the shape follows the pointer; a line, rectangle or
+ellipse can also be dragged out in one press. Paths, polygons and clouds
+end on a double click or Enter, Backspace takes the last point back and
+Escape drops the shape. Shift holds a line to steps of 45 degrees
+(`angle_step`) and a rectangle or ellipse to a square.
+
+```rust
+let style = ShapeStyle::stroked(Stroke::new(Token::Danger, Length::Pixels(1.5)));
+let tool = DrawTool::new(DrawKind::Cloud).style(style).layer(markup);
+canvas.update(cx, |canvas, cx| canvas.set_tool(Box::new(tool), cx));
+cx.subscribe(&canvas, |_, _, event: &CanvasEvent, _| {
+    if let CanvasEvent::Drawn(drawn) = event {
+        // drawn.kind, drawn.points and, once added, drawn.item
+    }
+})
+.detach();
+```
+
+Each finished shape is added to the layer as one step of the canvas's
+[history](canvas-2d-editing.md), under an id the layer has free, and then
+reported as `CanvasEvent::Drawn` with its points and its `ItemKey`. Without
+a layer, or with `CanvasOptions::apply_edits` off, it is only reported:
+build the item with `DrawKind::item` from the points when you add it
+yourself. The built-in items carry handles, so a drawn line or rectangle
+reshapes with `SelectTool` at once.
+
+## Measuring
+
+![An area being measured over rooms of a plan, with its reading](../images/canvas-measure-light.png)
+
+A `Measurement` is a kind and its points in canvas coordinates; its
+readings take the scale. `Calibration` is real units per canvas unit, one
+factor or one per axis for a sheet stretched one way, and
+`Calibration::from_known` makes it from two points a known length apart.
+`UnitFormat` writes lengths, areas, angles and counts.
+
+```rust
+let scale = Calibration::uniform(0.02); // 50 canvas units to the metre
+let format: Arc<dyn UnitFormat> = Arc::new(DecimalUnits::new("m", 2));
+let tool = MeasureTool::new(MeasureKind::Area).scale(scale).format(format);
+canvas.update(cx, |canvas, cx| canvas.set_tool(Box::new(tool), cx));
+// On CanvasEvent::Measured(measurement):
+let square_metres = measurement.value(&scale);
+```
+
+| Kind | Points | Reads |
+| --- | --- | --- |
+| `Length` | two | the distance |
+| `Polyline` | any, ended by hand | the length along the path |
+| `Area`, `Perimeter` | a loop, ended by hand | inside the loop less its holes; around the loop and its holes |
+| `Angle` | three | the angle at the middle one |
+| `Radius` | three | the radius of the circle through them |
+| `Count` | any, ended by hand | how many |
+
+End a loop with Alt held (Alt and Enter, or Alt and a double click) to go
+on with a hole in the same measurement. The tool shows the reading as the
+pointer moves and reports the result as `CanvasEvent::Measured`; nothing is
+added to a layer. To keep one on the canvas, wrap it in an `Item` whose
+`paint` calls `Measurement::paint`, as the example's `Dimension` does.
+
+## Snapping to content
+
+Items snap by their `snap_points`, which suits hundreds of them. For the
+line work of a whole sheet, give the canvas its segments once: a
+`SegmentIndex` is built off the UI thread if you like, shared by `Arc`, and
+placed in the world by a transform, so the same index serves a sheet
+wherever it lies. One sheet's segments replace what that sheet had.
+
+```rust
+let index = SegmentIndex::new(segments).centers(circle_centres);
+canvas.update(cx, |canvas, _| {
+    canvas.set_segments(sheet_id, Arc::new(index), sheet_to_world);
+});
+```
+
+`SegmentSnap` is among the default providers and looks only at the
+segments near the pointer, so a million of them cost microseconds a move.
+Within the snap radius it prefers an endpoint, a crossing, a midpoint or a
+centre; then the foot of the perpendicular from the point placed before;
+then the nearest point of a segment. The draw and measure tools show which
+with a mark: a square, a cross, a triangle, a circle, a guide line and a
+diamond. Limit the kinds with a `SnapQuery`'s `kinds` and `SEGMENT_KINDS`,
+or ask the index yourself with `CanvasState::snap_to_segments` or
+`SegmentIndex::snap`.

@@ -2,18 +2,18 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md), [streamed, plotted and live content](../guides/canvas-2d-content.md), [sheets drawn by the application](../guides/canvas-2d-sheets.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md), [streamed, plotted and live content](../guides/canvas-2d-content.md), [drawing, measuring and snapping](../guides/canvas-2d-drawing.md), [sheets drawn by the application](../guides/canvas-2d-sheets.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
-the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs) and [`sheets.rs`](../../crates/graphite-ui-canvas/examples/sheets.rs).
+the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs), [`drafting.rs`](../../crates/graphite-ui-canvas/examples/drafting.rs) and [`sheets.rs`](../../crates/graphite-ui-canvas/examples/sheets.rs).
 
 ## The canvas
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo; fits its content once sized. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
+| `CanvasEvent` | Hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -32,6 +32,17 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `Handle`, `HandleKind`, `HandleCursor`, `Proposal`, `ItemState`, `VERTEX_PART` | Item handles, what a gesture proposes to `Item::constrain`, and the state `paint` receives. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
 | `GridSnap2d`, `EdgeSnap`, `SpacingSnap`, `AngleSnap`, `PointSnap`, `default_providers`, `EDGE`, `SPACING`, `ANGLE` | Snap providers for the grid, edges and centres, equal spacing, angles and `Item::snap_points`. | [`snapping.rs`](../../crates/graphite-ui-canvas/src/snapping.rs) |
 
+## Drawing, measuring and snapping
+
+| Component | For | Module |
+| --- | --- | --- |
+| `DrawTool`, `DrawKind`, `Drawn` | Rubber-bands a line, polyline, polygon, rectangle, ellipse, arc, cloud or freehand path on snapped points, Shift holding angles and squares; the shape joins an `ItemLayer` as one history step and is reported. | [`draw.rs`](../../crates/graphite-ui-canvas/src/draw.rs) |
+| `arc_through`, `cloud_path` | The path of an arc through three points and of a revision cloud around a loop. | [`draw.rs`](../../crates/graphite-ui-canvas/src/draw.rs) |
+| `MeasureTool`, `MeasureKind`, `Measurement` | Places a length, polyline length, area with holes, perimeter, angle, radius or count with a live reading, and reports it as plain data that paints itself. | [`measure.rs`](../../crates/graphite-ui-canvas/src/measure.rs) |
+| `Calibration`, `UnitFormat`, `DecimalUnits` | Real units per canvas unit, per axis if need be, or from a known length; how readings are written, by the application or as decimals. | [`measure.rs`](../../crates/graphite-ui-canvas/src/measure.rs) |
+| `SegmentIndex`, `SegmentHit` | An immutable spatial index of a sheet's segments and circle centres, answering the best snap near a point whatever the sheet's size. | [`segments.rs`](../../crates/graphite-ui-canvas/src/segments.rs) |
+| `SegmentSnap`, `SEGMENT_KINDS` | The provider for indexes given with `CanvasView::set_segments`: endpoint, intersection, midpoint, centre, perpendicular, nearest. | [`segments.rs`](../../crates/graphite-ui-canvas/src/segments.rs) |
+
 ## Layers and items
 
 | Component | For | Module |
@@ -49,11 +60,11 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Painter`, `Drawing` | Records shapes, paths, text, transforms, rectangle and path clips, groups with opacity and blend, and pixel-sized marks into an immutable drawing. |
+| `Painter`, `Drawing` | Records shapes, paths, text, glyph runs, transforms, rectangle and path clips, groups with opacity and blend, and pixel-sized marks into an immutable drawing. |
 | `Symbol` | A drawing recorded once and placed many times with a transform and a paint override. | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) | [`drawing.rs`](../../crates/graphite-ui-canvas/src/drawing.rs) |
 | `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. |
 | `Dash`, `Marker` | Dashes of up to four lengths in pixels or world units; arrows, diamonds, circles, bars or a path at stroke ends. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
-| `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; group blend modes. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; the sixteen group blend modes, separable and not. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `TextStyle`, `Align`, `Baseline` | Text size, paint, anchor, angle, upright, turning with the view and label priority. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `WorldRect` | An axis-aligned world rectangle in `f64`. | [`geom.rs`](../../crates/graphite-ui-canvas/src/geom.rs) |
 
@@ -65,6 +76,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `VelloGpu`, `RASTERIZER_VAR` | The default rasteriser (feature `raster-gpu`, on by default): vello on the shared GPU device, falling back to `VelloCpu` with a badge and an event; the variable forces `gpu` or `cpu`. | [`gpu.rs`](../../crates/graphite-ui-canvas/src/gpu.rs) |
 | `VelloCpu` | vello_cpu: no GPU, the same pixels everywhere; the test reference and the fallback. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
 | `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `GlyphRun` | Glyphs by id from the bytes of an embedded font for `Painter::glyphs`, and their outlines as a path. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
 | `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |
 
 ## Streamed, plotted and live content
@@ -73,7 +85,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | --- | --- | --- |
 | `TileSource`, `TilePyramid`, `SourceTile`, `TileContent` | A pyramid of image or vector tiles loaded on demand, bounded or wrapping, levels of any ratio. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
 | `TileLayer` | Draws the tiles a view needs, nearest the pointer first, from an ancestor until they load; failures reported. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
-| `SheetLayer`, `Sheet` | Many sheets in one canvas, in a column, rows or placed freely: an overview each, then tiles at the exact scale the view rests at; only sheets in view cost anything. | [`sheets.rs`](../../crates/graphite-ui-canvas/src/sheets.rs) |
+| `SheetLayer`, `Sheet` | Many sheets in one canvas, in a column, rows or placed freely: an overview each, then tiles at the exact scale the view rests at, with an optional `prefetch` margin; only sheets in view cost anything. | [`sheets.rs`](../../crates/graphite-ui-canvas/src/sheets.rs) |
 | `SheetSource`, `SheetRequest`, `SheetReply` | The application's renderer for a `SheetLayer`: requests queued on its own scheduler, answered from any thread with a draft, the pixels or an error; cancelled when no longer shown. | [`sheets.rs`](../../crates/graphite-ui-canvas/src/sheets.rs) |
 | `CanvasImage`, `ImageSampling` | Shared pixels for `Painter::image`, linear or nearest: RGBA, or BGRA, premultiplied or opaque pixels painted without another copy. | [`bitmap.rs`](../../crates/graphite-ui-canvas/src/bitmap.rs) |
 | `CanvasSvg` | A monochrome SVG for `Painter::svg`: its paths, tinted by one paint, sharp at any zoom. | [`svg.rs`](../../crates/graphite-ui-canvas/src/svg.rs) |

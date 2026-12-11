@@ -95,6 +95,9 @@ pub struct SheetRequest {
     /// Logical pixels from the pointer, or the middle of the view, when it
     /// was asked for: the nearest is wanted first.
     pub distance: f64,
+    /// Outside the view, within the layer's prefetch margin: wanted only
+    /// once everything in view is drawn.
+    pub prefetch: bool,
     /// Counts the scales the view has rested at; a request of an older
     /// generation is for a scale no longer shown.
     pub generation: u64,
@@ -228,6 +231,7 @@ pub struct SheetLayer {
     tile_pixels: u32,
     overview_pixels: u32,
     settle: f64,
+    prefetch: f64,
     paper: Option<ShapeStyle>,
     /// The scale tiles are asked for, and the one before it.
     rested: Option<Level>,
@@ -266,6 +270,7 @@ impl SheetLayer {
             tile_pixels: 512,
             overview_pixels: 192,
             settle: 0.12,
+            prefetch: 0.,
             paper: None,
             rested: None,
             previous: None,
@@ -294,6 +299,13 @@ impl SheetLayer {
     /// Seconds the scale must rest before tiles are asked for at it.
     pub fn settle(mut self, seconds: f64) -> Self {
         self.settle = seconds.max(0.);
+        self
+    }
+    /// Logical pixels around the view whose sheets and tiles are asked for
+    /// as well, after those in view, so the next scroll or page shows at
+    /// once; none unless set.
+    pub fn prefetch(mut self, pixels: f64) -> Self {
+        self.prefetch = pixels.max(0.);
         self
     }
     /// Drawn under each sheet, so one shows before its pixels arrive.
@@ -519,7 +531,7 @@ impl SheetLayer {
         self.dirty = Dirty::All;
         cx.wake.wake();
     }
-    fn ask(&self, key: Key, distance: f64, cancel: Cancel, wake: &Wake) {
+    fn ask(&self, key: Key, (prefetch, distance): (bool, f64), cancel: Cancel, wake: &Wake) {
         let (rect, width, height) = self.extent(&key);
         let request = SheetRequest {
             sheet: key.sheet as usize,
@@ -529,6 +541,7 @@ impl SheetLayer {
             scale: f64::from(width) / rect.size().x,
             overview: key.scale == 0,
             distance,
+            prefetch,
             generation: self.generation,
         };
         let reply = SheetReply {
@@ -647,35 +660,43 @@ impl CanvasLayer for SheetLayer {
         };
         self.follow(shown, cx);
         let rested = self.rested.unwrap_or(shown);
-        // Overviews first, as they stand in for the rest; then the nearest.
-        let mut wanted: Vec<(bool, f64, Key)> = Vec::new();
+        // What is in view before the margin around it; of each, overviews
+        // first, as they stand in for the rest; then the nearest.
+        let mut wanted: Vec<((bool, bool), f64, Key)> = Vec::new();
         for &(region, pixels_per_unit) in &seen {
             let focus = cx.pointer.filter(|at| region.contains(*at));
             let focus = focus.unwrap_or(region.center());
-            for index in self.visible(region) {
+            let around = region.inflate(self.prefetch / pixels_per_unit);
+            for index in self.visible(around) {
                 let sheet = &self.sheets[index];
                 let across = sheet.size.max_element() * linear_scale(&sheet.transform);
                 if across * pixels_per_unit < MIN_PIXELS {
                     continue;
                 }
                 let distance = sheet.bounds().distance(focus) * pixels_per_unit;
-                wanted.push((false, distance, self.overview(index)));
+                let ahead = !sheet.bounds().intersects(&region);
+                wanted.push(((ahead, false), distance, self.overview(index)));
                 let cells = (pixels_per_unit == rested.pixels_per_unit)
                     .then(|| self.scale(sheet, rested))
                     .flatten()
                     .and_then(|scale| {
-                        let cells = self.cells(sheet, scale, Self::local(sheet, region))?;
+                        let cells = self.cells(sheet, scale, Self::local(sheet, around))?;
                         (count(cells) <= MAX_CELLS).then_some((scale, cells))
                     });
                 let Some((scale, cells)) = cells else {
                     continue;
                 };
+                let shown = self.cells(sheet, scale, Self::local(sheet, region));
                 for row in cells.1..=cells.3 {
                     for column in cells.0..=cells.2 {
                         let key = self.key(index, scale, column, row);
                         let center = self.extent(&key).0.center();
                         let center = sheet.transform.transform_point2(center);
-                        wanted.push((true, center.distance(focus) * pixels_per_unit, key));
+                        let ahead = !shown.is_some_and(|(left, top, right, bottom)| {
+                            (left..=right).contains(&column) && (top..=bottom).contains(&row)
+                        });
+                        let distance = center.distance(focus) * pixels_per_unit;
+                        wanted.push(((ahead, true), distance, key));
                     }
                 }
             }
@@ -685,7 +706,8 @@ impl CanvasLayer for SheetLayer {
         wanted.retain(|(_, _, key)| unique.insert(*key));
         wanted.truncate(MAX_WANTED);
         let keys: Vec<Key> = wanted.iter().map(|(_, _, key)| *key).collect();
-        let distances: HashMap<Key, f64> = wanted.iter().map(|w| (w.2, w.1)).collect();
+        let distances: HashMap<Key, (bool, f64)> =
+            wanted.iter().map(|w| (w.2, (w.0.0, w.1))).collect();
         for load in self.cache.plan(&keys, cx.now) {
             self.ask(load.key, distances[&load.key], load.cancel, &cx.wake);
         }
@@ -837,6 +859,25 @@ mod tests {
         assert_eq!(
             layer.sheet_at(DVec2::new(30., 850.)),
             Some((1, DVec2::new(30., 30.)))
+        );
+
+        // A margin also asks for what lies just outside the view, last:
+        // the lower half of the sheet and the sheet after it.
+        let sheets = Sheet::column((0..3).map(|_| DVec2::new(600., 800.)), 20.);
+        let mut ahead = SheetLayer::new(source.clone(), sheets).prefetch(450.);
+        source.0.lock().unwrap().clear();
+        frame(&mut ahead, view(0., 1.), 1., 0.);
+        let asked = source.0.lock().unwrap();
+        let order: Vec<(bool, bool)> = asked
+            .iter()
+            .map(|(request, _)| (request.prefetch, request.overview))
+            .collect();
+        let expected = [(false, true), (false, false), (true, true), (true, false)];
+        let counts = expected.map(|kind| order.iter().filter(|k| **k == kind).count());
+        assert_eq!(counts, [1, 2, 1, 4], "{order:?}");
+        assert!(
+            order.is_sorted_by_key(|(prefetch, _)| *prefetch),
+            "{order:?}"
         );
     }
 }
