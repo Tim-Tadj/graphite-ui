@@ -73,6 +73,80 @@ pub(crate) fn chosen(selected: &[u32], id: u32) -> bool {
         .is_some_and(|word| word >> (id & 31) & 1 == 1)
 }
 
+/// Samples a side of each pixel when antialiasing: its colour is their mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Supersample {
+    Off,
+    #[default]
+    X2,
+    X3,
+    X4,
+}
+
+impl Supersample {
+    pub fn side(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X3 => 3,
+            Self::X4 => 4,
+        }
+    }
+}
+
+/// Which frames the CPU renderer antialiases; the GPU antialiases all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuAntialias {
+    Never,
+    /// Frames of a view at rest, so moving frames stay interactive.
+    #[default]
+    AtRest,
+    Always,
+}
+
+/// Edge smoothing by supersampling. Picks come from one sample per pixel,
+/// so picking stays exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Antialias {
+    pub samples: Supersample,
+    pub cpu: CpuAntialias,
+}
+
+impl Antialias {
+    pub const OFF: Self = Self {
+        samples: Supersample::Off,
+        cpu: CpuAntialias::Never,
+    };
+}
+
+/// Surface shading: what a face keeps of its colour is `ambient`, more on
+/// faces turned up, plus `headlight` by how squarely it faces the eye.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lighting {
+    pub ambient: f32,
+    pub headlight: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            ambient: 0.3,
+            headlight: 0.7,
+        }
+    }
+}
+
+impl Lighting {
+    /// How much of its colour a surface keeps, from its normal `seen` in
+    /// camera space, x right, y up and z away from the eye.
+    #[inline(always)]
+    pub(crate) fn of(&self, seen: glam::Vec3) -> f32 {
+        let seen = seen.normalize_or(glam::Vec3::NEG_Z);
+        let seen = if seen.z > 0. { -seen } else { seen };
+        self.ambient * (0.5 + 0.5 * seen.y) + self.headlight * -seen.z
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
     pub background: Rgb,
@@ -86,13 +160,9 @@ pub struct RenderSettings {
     pub memory_bytes: usize,
     /// How the list's selected ids are drawn.
     pub highlight: Highlight,
-    /// Smooths edges: each pixel is the mean of a 2 by 2 grid of samples.
-    /// The CPU renderer smooths only frames of a view at rest.
-    pub antialias: bool,
+    pub antialias: Antialias,
+    pub lighting: Lighting,
 }
-
-/// Samples a side of an antialiased pixel.
-const SUPERSAMPLE: u32 = 2;
 
 impl RenderSettings {
     pub fn new(background: Rgb, eye_dome: Option<EyeDome>) -> Self {
@@ -103,13 +173,23 @@ impl RenderSettings {
             upload_bytes: usize::MAX,
             memory_bytes: usize::MAX,
             highlight: Highlight::default(),
-            antialias: true,
+            antialias: Antialias::default(),
+            lighting: Lighting::default(),
         }
     }
 
-    /// Samples a side of each pixel.
-    pub(crate) fn samples(&self) -> u32 {
-        if self.antialias { SUPERSAMPLE } else { 1 }
+    /// Samples a side of each pixel the CPU renderer draws of `list`.
+    pub(crate) fn cpu_samples(&self, list: &DrawList) -> u32 {
+        let smooth = match self.antialias.cpu {
+            CpuAntialias::Never => false,
+            CpuAntialias::AtRest => list.stats.rested,
+            CpuAntialias::Always => true,
+        };
+        if smooth {
+            self.antialias.samples.side()
+        } else {
+            1
+        }
     }
 }
 
@@ -318,6 +398,8 @@ pub struct FrameStats {
     /// Rays marched per pixel a ray-marched volume covers: one, a quarter
     /// when each ray spans two pixels a side, zero with no march.
     pub march_share: f32,
+    /// Samples a side of each pixel: one when not antialiased.
+    pub samples: u32,
 }
 
 /// [`FrameStats::march_share`] of a list.

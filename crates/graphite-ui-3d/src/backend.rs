@@ -8,8 +8,12 @@ use graphite_ui_view::{CpuReason, GpuPreference, RenderBackend};
 /// adapter.
 pub const RENDERER_VAR: &str = "GRAPHITE_3D_RENDERER";
 
-pub(crate) fn preference() -> GpuPreference {
-    GpuPreference::from_env(RENDERER_VAR)
+/// What `asked` comes to: `Auto` defers to [`RENDERER_VAR`].
+pub(crate) fn preference(asked: GpuPreference) -> GpuPreference {
+    match asked {
+        GpuPreference::Auto => GpuPreference::from_env(RENDERER_VAR),
+        forced => forced,
+    }
 }
 
 /// Logs a move to the CPU: a choice is news, anything else is a warning.
@@ -29,11 +33,16 @@ pub(crate) fn report(reason: CpuReason) {
 /// The default renderer: it opens the GPU on its first frame, off the UI
 /// thread; the [`WgpuRenderer`] then moves itself to the CPU if it must.
 #[derive(Default)]
-pub(crate) struct AutoRenderer(Option<WgpuRenderer>);
+pub(crate) struct AutoRenderer(GpuPreference, Option<WgpuRenderer>);
 
 impl AutoRenderer {
+    pub(crate) fn new(preference: GpuPreference) -> Self {
+        Self(preference, None)
+    }
+
     fn active(&mut self) -> &mut WgpuRenderer {
-        self.0.get_or_insert_with(WgpuRenderer::auto)
+        let preference = self.0;
+        self.1.get_or_insert_with(|| WgpuRenderer::auto(preference))
     }
 }
 
@@ -51,13 +60,13 @@ impl Renderer for AutoRenderer {
     }
 
     fn backend(&self) -> RenderBackend {
-        self.0
+        self.1
             .as_ref()
             .map_or(RenderBackend::Undecided, WgpuRenderer::backend)
     }
 
     fn capabilities(&self) -> graphite_ui_view::Capabilities {
-        self.0
+        self.1
             .as_ref()
             .map(WgpuRenderer::capabilities)
             .unwrap_or_default()
@@ -70,7 +79,10 @@ mod tests {
 
     #[test]
     fn the_default_renderer_reports_what_it_has_chosen() {
-        let cpu = |reason| AutoRenderer(Some(WgpuRenderer::cpu(GpuPreference::Auto, reason)));
+        let cpu = |reason| {
+            let renderer = WgpuRenderer::cpu(GpuPreference::Auto, reason);
+            AutoRenderer(GpuPreference::Auto, Some(renderer))
+        };
         for (renderer, expected) in [
             (AutoRenderer::default(), RenderBackend::Undecided),
             (

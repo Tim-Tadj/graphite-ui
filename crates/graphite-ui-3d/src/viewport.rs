@@ -14,8 +14,8 @@ use crate::plan::{Coloring, Pass as DrawPass};
 use crate::plan::{DrawList, NodeKey, NodeLookup, PlanView, Planner};
 use crate::render::item_cuts;
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, Highlight, Picks, RenderRequest, RenderSettings, Renderer,
-    elapsed_ms, span_of,
+    Antialias, Cancel, CpuAntialias, EyeDome, Frame, FrameStats, Highlight, Lighting, Picks,
+    RenderRequest, RenderSettings, Renderer, elapsed_ms, span_of,
 };
 use crate::scene::{Content, Layer, LayerId, Mesh, Rgb, Scene};
 use crate::section::Section;
@@ -43,9 +43,9 @@ use graphite_ui::theme::palette;
 use graphite_ui_view::{
     Action, ActionParams, BudgetPolicy, CachePolicy, CameraController, CancelStep, Capabilities,
     Cause, Clock, Containment, DefaultClassifier, Degraded, DeviceClassifier, Flow, FrameHook,
-    Inertia, InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget, Pacer, Phase,
-    PlanMode, Quality, QualityBadge, RenderBackend, ScaleBar, SelectGesture, SelectOp,
-    SelectionPolicy, Snap, SnapKind, SnapQuery, Snapping, SnapshotOptions, SourceCache,
+    GpuPreference, Inertia, InputPreset, InputRouter, Job, ModifierPolicy, Modifiers, PacedBudget,
+    Pacer, Phase, PlanMode, Quality, QualityBadge, RenderBackend, ScaleBar, SelectGesture,
+    SelectOp, SelectionPolicy, Snap, SnapKind, SnapQuery, Snapping, SnapshotOptions, SourceCache,
     StatsOverlay, Tool, ToolEvent, ToolStack, Transition, ViewInfo, ViewInput, ViewQueries,
     ZoomControl, actions, easing, run_hooks,
 };
@@ -59,8 +59,6 @@ const PICK_RADIUS: f32 = 4.;
 const SNAP_RADIUS: f64 = 10.;
 /// What a move command run once moves, in sixtieths of a second of a held key.
 const MOVE_STEP: f64 = 6.;
-/// How long the view rests before a thinned frame is drawn in full.
-const REFINE_DELAY: Duration = Duration::from_millis(120);
 /// Commands that ease to their view rather than jump.
 const EASED: [&str; 11] = [
     actions::FIT,
@@ -168,9 +166,18 @@ pub struct ViewportOptions {
     /// What the GPU keeps of the scene's data; the least recently drawn
     /// goes first.
     pub gpu_memory_bytes: usize,
+    /// How long the view stays still before a frame that was thinned,
+    /// left anything out or drawn rough is drawn again in full.
+    pub rest_ms: f32,
+    /// The GPU where a hardware adapter allows (`Auto`, which the
+    /// environment's [`RENDERER_VAR`](crate::RENDERER_VAR) may override),
+    /// or either backend forced; for the default renderer only.
+    pub renderer: GpuPreference,
     pub eye_dome: Option<EyeDome>,
-    /// Smooths the edges of what the frames draw.
-    pub antialias: bool,
+    pub antialias: Antialias,
+    pub lighting: Lighting,
+    /// How the selection is drawn; `None` follows the theme's accent.
+    pub highlight: Option<Highlight>,
     /// `None` follows the theme.
     pub background: Option<Rgb>,
     /// The view cube in the top right corner.
@@ -200,8 +207,12 @@ impl Default for ViewportOptions {
             max_pixels: 3_000_000,
             frame_budget_ms: 25.,
             gpu_memory_bytes: 1 << 30,
+            rest_ms: 120.,
+            renderer: GpuPreference::Auto,
             eye_dome: Some(EyeDome::default()),
-            antialias: true,
+            antialias: Antialias::default(),
+            lighting: Lighting::default(),
+            highlight: None,
             background: None,
             gizmo: true,
             axis_labels: None,
@@ -218,13 +229,21 @@ impl Default for ViewportOptions {
     }
 }
 
-/// The selection's look in theme tokens.
-fn highlight() -> Highlight {
-    let accent = rgb(palette().accent);
-    Highlight {
-        tint: accent,
-        outline: accent,
-        ..Highlight::default()
+impl ViewportOptions {
+    /// What frames are drawn with, around a background.
+    fn settings(&self, background: Rgb) -> RenderSettings {
+        let accent = rgb(palette().accent);
+        let highlight = self.highlight.unwrap_or(Highlight {
+            tint: accent,
+            outline: accent,
+            ..Highlight::default()
+        });
+        RenderSettings {
+            highlight,
+            antialias: self.antialias,
+            lighting: self.lighting,
+            ..RenderSettings::new(background, self.eye_dome)
+        }
     }
 }
 
@@ -576,6 +595,9 @@ pub struct Viewport3d {
     camera: Camera,
     options: ViewportOptions,
     renderer: Arc<Mutex<Box<dyn Renderer>>>,
+    /// Whether `renderer` is the default one, which follows
+    /// `ViewportOptions::renderer`.
+    auto_renderer: bool,
     focus: FocusHandle,
     extent: Option<Extent>,
     fit_pending: bool,
@@ -675,7 +697,10 @@ impl Viewport3d {
     /// by the [`SoftwareRenderer`](crate::SoftwareRenderer) when there is no
     /// usable GPU; see [`Self::backend`].
     pub fn new(scene: Scene, cx: &mut Context<Self>) -> Self {
-        Self::with_renderer(scene, Box::new(AutoRenderer::default()), cx)
+        Self {
+            auto_renderer: true,
+            ..Self::with_renderer(scene, Box::new(AutoRenderer::default()), cx)
+        }
     }
 
     pub fn with_renderer(
@@ -696,6 +721,7 @@ impl Viewport3d {
             camera: Camera::default(),
             options: ViewportOptions::default(),
             renderer: Arc::new(Mutex::new(renderer)),
+            auto_renderer: false,
             focus: cx.focus_handle(),
             extent: None,
             fit_pending: true,
@@ -793,7 +819,13 @@ impl Viewport3d {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut ViewportOptions),
     ) {
+        let asked = self.options.renderer;
         change(&mut self.options);
+        if self.auto_renderer && self.options.renderer != asked {
+            let renderer = AutoRenderer::new(self.options.renderer);
+            self.renderer = Arc::new(Mutex::new(Box::new(renderer)));
+            self.spare = None;
+        }
         self.extent = self
             .extent
             .and_then(|extent| Extent::new(extent.logical, extent.scale, self.options.max_pixels));
@@ -1171,9 +1203,7 @@ impl Viewport3d {
         });
         let settings = RenderSettings {
             transparent: options.transparent,
-            highlight: highlight(),
-            antialias: self.options.antialias,
-            ..RenderSettings::new(self.background, self.options.eye_dome)
+            ..self.options.settings(self.background)
         };
         let renderer = self.renderer.clone();
         Job::spawn(cx.background_executor(), move |_| {
@@ -1871,9 +1901,7 @@ impl Viewport3d {
         let settings = RenderSettings {
             upload_bytes: budgets.upload_bytes,
             memory_bytes: self.options.gpu_memory_bytes,
-            highlight: highlight(),
-            antialias: self.options.antialias,
-            ..RenderSettings::new(self.background, self.options.eye_dome)
+            ..self.options.settings(self.background)
         };
         let request = RenderRequest {
             pointer: self.pointer.map(|at| at * extent.ratio()),
@@ -2039,13 +2067,19 @@ impl Viewport3d {
         self.resume(cx);
         // A frame that thinned or left anything out is drawn in full
         // once the view rests.
+        let wanted = self.rest_samples();
         let partial = self.shown.as_ref().is_some_and(|shown| {
             let (plan, points) = (&shown.stats.plan, &shown.stats.plan.points);
-            plan.deferred_cost > 0. || points.planned < points.elements || shown.stats.waiting > 0
+            let rough = (1..wanted).contains(&shown.stats.samples);
+            plan.deferred_cost > 0.
+                || points.planned < points.elements
+                || shown.stats.waiting > 0
+                || rough
         });
         if current && !rested && self.job.is_none() && self.reading == 0 && partial {
+            let rest = Duration::from_secs_f32(self.options.rest_ms.max(0.) / 1e3);
             self.refine = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(REFINE_DELAY).await;
+                cx.background_executor().timer(rest).await;
                 this.update(cx, |this, cx| {
                     if this.job.is_none() && this.reading < IN_FLIGHT {
                         this.start(true, cx);
@@ -2053,6 +2087,18 @@ impl Viewport3d {
                 })
                 .ok();
             }));
+        }
+    }
+
+    /// Samples a side the renderer draws a view at rest with; frames report
+    /// zero when they do not say.
+    fn rest_samples(&self) -> u32 {
+        let antialias = self.options.antialias;
+        let cpu = self.backend.as_ref().is_some_and(RenderBackend::is_cpu);
+        if cpu && antialias.cpu == CpuAntialias::Never {
+            1
+        } else {
+            antialias.samples.side()
         }
     }
 

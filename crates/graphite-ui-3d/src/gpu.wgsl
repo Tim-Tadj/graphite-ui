@@ -23,9 +23,7 @@ const BRICK: u32 = 32u;
 const MAX_STEPS: u32 = 4096u;
 const SHADE_FLAT: u32 = 0u;
 const SHADE_UNLIT: u32 = 2u;
-const AMBIENT: f32 = 0.3;
-const HEADLIGHT: f32 = 0.7;
-const MAX_SPLAT: f32 = 64.0;
+const MAX_SPLAT: f32 = 128.0;
 const LINE_BIAS: f32 = 2e-3;
 const WORLD_WIDTH: u32 = 1u;
 const WORLD_DASHES: u32 = 2u;
@@ -55,6 +53,8 @@ struct View {
     outline: vec4<f32>,
     // Samples a side of each pixel the downsampling writes.
     factor: u32,
+    ambient: f32,
+    headlight: f32,
 }
 
 struct Draw {
@@ -762,7 +762,7 @@ fn light(normal: vec3<f32>) -> f32 {
     if seen.z > 0.0 {
         seen = -seen;
     }
-    return AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z;
+    return view.ambient * (0.5 + 0.5 * seen.y) + view.headlight * -seen.z;
 }
 
 fn surface_color(in: Corner) -> vec4<f32> {

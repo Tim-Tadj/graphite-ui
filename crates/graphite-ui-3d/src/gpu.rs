@@ -1519,7 +1519,12 @@ fn view_words(request: &RenderRequest, view: &FrameView, lit_below: u32, factor:
         words.extend(color.map(|channel| (f32::from(channel) / 255.).to_bits()));
         words.push(1_f32.to_bits());
     }
-    words.push(factor);
+    let lighting = request.settings.lighting;
+    words.extend([
+        factor,
+        lighting.ambient.to_bits(),
+        lighting.headlight.to_bits(),
+    ]);
     words.resize(VIEW_WORDS, 0);
     words
 }
@@ -1845,12 +1850,9 @@ impl Frames {
         }
         let started = Instant::now();
         let size = (request.width, request.height);
-        let fits = |side: u32| side * request.settings.samples() <= kit.max_side;
-        let factor = if fits(size.0) && fits(size.1) {
-            request.settings.samples()
-        } else {
-            1
-        };
+        let fits = |factor: &u32| size.0.max(size.1) * factor <= kit.max_side;
+        let samples = request.settings.antialias.samples.side();
+        let factor = (1..=samples).rev().find(fits).unwrap_or(1);
         let fine_request = request.supersampled(factor);
         let fine = (fine_request.width, fine_request.height);
         let view = FrameView::new(&fine_request);
@@ -2265,6 +2267,7 @@ impl Frames {
                     cache_bytes,
                     waiting,
                     march_share,
+                    samples: factor,
                 },
                 quality,
             })
@@ -2311,9 +2314,9 @@ impl WgpuRenderer {
         })
     }
 
-    /// The GPU the environment allows, or the CPU and why.
-    pub(crate) fn auto() -> Self {
-        let preference = preference();
+    /// The GPU `asked` and the environment allow, or the CPU and why.
+    pub(crate) fn auto(asked: GpuPreference) -> Self {
+        let preference = preference(asked);
         let opened = match preference {
             GpuPreference::Cpu => Err(CpuReason::Forced),
             preference => Self::open(preference),
@@ -2779,37 +2782,62 @@ mod tests {
 
     #[test]
     #[ignore = "needs a hardware GPU adapter; run with --ignored"]
-    fn both_renderers_antialias_edges_when_asked() {
+    fn both_renderers_antialias_and_light_as_asked() {
+        use crate::render::{Antialias, CpuAntialias, Lighting, Supersample};
         let Some((mut gpu, mut cpu)) = renderers() else {
             return;
         };
         let corners = [[-1., -1.], [1., -0.6], [-0.3, 1.]].map(|[x, y]| glam::Vec3::new(x, y, 0.));
         let mesh = Mesh::new(corners.to_vec(), vec![[0, 1, 2]]);
-        let style = MeshStyle::new(ColorBy::Uniform([0; 3]), crate::scene::Shading::Unlit);
+        let style = MeshStyle::new(ColorBy::Uniform([200; 3]), Shading::Flat);
         let scene = Scene::new().with(Layer::mesh("triangle", mesh, style));
         let mut camera = Camera::default();
         camera.set_axes(turntable(0., std::f64::consts::FRAC_PI_2));
         camera.fit(DVec3::ZERO, 1.5, DVec2::splat(f64::from(SIZE)));
         let list = crate::plan::rested(&scene, camera, (SIZE, SIZE));
-        for antialias in [false, true] {
+        // Facing the eye, the triangle keeps half its ambient and all its
+        // headlight: 200 * 0.6.
+        let lighting = Lighting {
+            ambient: 0.2,
+            headlight: 0.5,
+        };
+        for samples in [
+            Supersample::Off,
+            Supersample::X2,
+            Supersample::X3,
+            Supersample::X4,
+        ] {
             let settings = RenderSettings {
-                antialias,
+                antialias: Antialias {
+                    samples,
+                    cpu: CpuAntialias::Always,
+                },
+                lighting,
                 ..RenderSettings::new([255; 3], None)
             };
             let request = RenderRequest::new(list.clone(), settings);
-            for renderer in [&mut gpu as &mut dyn Renderer, &mut cpu] {
-                let frame = renderer
-                    .render(&request, &Cancel::default())
-                    .expect("a frame");
-                let between = frame.bgra.chunks(4).filter(|pixel| pixel[0] % 255 != 0);
-                let between = between.count();
-                let backend = renderer.backend();
-                assert_eq!(
-                    between > 0,
-                    antialias,
-                    "{backend:?}, antialias {antialias}: {between}"
-                );
+            let frames = [&mut gpu as &mut dyn Renderer, &mut cpu].map(|renderer| {
+                let frame = renderer.render(&request, &Cancel::default());
+                (renderer.backend(), frame.expect("a frame"))
+            });
+            for (backend, frame) in &frames {
+                let shades: std::collections::HashSet<u8> =
+                    frame.bgra.chunks(4).map(|pixel| pixel[0]).collect();
+                let case = format!("{backend:?}, {samples:?}");
+                assert!(shades.contains(&120), "{case}: {shades:?}");
+                assert_eq!(shades.len() > 2, samples != Supersample::Off, "{case}");
+                assert_eq!(frame.stats.samples, samples.side(), "{case}");
             }
+            let [(_, drawn), (_, reference)] = &frames;
+            let pixels = reference.bgra.chunks(4).zip(drawn.bgra.chunks(4));
+            let differ =
+                pixels.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > CHANNEL));
+            let share = differ.count() as f32 / (SIZE * SIZE) as f32;
+            assert!(
+                share < PIXELS,
+                "{samples:?}: {:.2}% of pixels differ",
+                share * 100.
+            );
         }
         on_gpu(&gpu, "antialiased");
     }
