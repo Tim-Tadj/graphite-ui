@@ -262,6 +262,9 @@ impl VideoPlayerState {
     fn fail(&mut self, error: MediaError, cx: &mut Context<Self>) {
         self.playing = false;
         self.clock.hold();
+        if let Some(audio) = &mut self.audio {
+            audio.pause();
+        }
         self.status = Status::Failed(error.clone());
         cx.emit(PlayerEvent::Failed(error));
     }
@@ -739,6 +742,51 @@ mod tests {
     use crate::TestPattern;
     use graphite_ui::gpui_kit::{self, AppContext, TestAppContext};
     use graphite_ui::testing;
+
+    struct Broken;
+
+    impl VideoSource for Broken {
+        fn open(&mut self) -> Result<MediaInfo, MediaError> {
+            Ok(MediaInfo {
+                width: 16,
+                height: 9,
+                duration: None,
+                has_audio: true,
+            })
+        }
+        fn seek(&mut self, _: Duration) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+            Err(MediaError::new("decode failed"))
+        }
+    }
+
+    struct Sink(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl AudioSink for Sink {
+        fn play(&mut self) {}
+        fn pause(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn seek(&mut self, _: Duration) {}
+        fn set_volume(&mut self, _: f32) {}
+    }
+
+    #[gpui_kit::test]
+    fn a_decode_error_pauses_the_audio(cx: &mut TestAppContext) {
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink = Sink(paused.clone());
+        let state = cx.update(|cx| cx.new(|cx| VideoPlayerState::new(Broken, cx).audio(sink)));
+        let shown = state.clone();
+        let mut window = testing::open_element(cx, move |_, _| VideoPlayer::new("player", &shown));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !paused.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the audio pauses");
+            std::thread::sleep(Duration::from_millis(10));
+            window.draw();
+        }
+    }
 
     #[gpui_kit::test]
     fn tab_reaches_the_seek_slider_and_right_seeks(cx: &mut TestAppContext) {
