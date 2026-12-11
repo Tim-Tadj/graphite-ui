@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Captures every gallery page, every openable overlay, the 3D example, the 2D
-canvas with its gestures staged and the video player, in the light and the dark theme, into docs/images.
+canvas with its gestures staged, the sheets example and the video player, in the light and the dark theme, into docs/images.
 
 .DESCRIPTION
 Each image is one launch of an example, set up through its environment
@@ -97,6 +97,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The video example did not build.' }
     cargo build --locked -p graphite-ui-canvas --example canvas
     if ($LASTEXITCODE -ne 0) { throw 'The canvas example did not build.' }
+    cargo build --locked -p graphite-ui-canvas --example sheets
+    if ($LASTEXITCODE -ne 0) { throw 'The sheets example did not build.' }
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 }
 finally { Pop-Location }
@@ -167,6 +169,8 @@ foreach ($gesture in 'select', 'box', 'move', 'reshape', 'snap', 'edit') {
     $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
         Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
 }
+$shots += @{ Name = 'sheets'; File = 'sheets'; Exe = 'sheets.exe'; Page = 'sheets'
+    Environment = @{ GRAPHITE_SHEETS_COLUMNS = '4'; GRAPHITE_SHEETS_SCALE = '0.26' }; Settle = $ViewportSettleSeconds }
 $shots += @{ Name = 'player'; File = 'player'; Exe = 'player.exe'; Page = 'player'
     Environment = @{ GRAPHITE_VIDEO_AT = '12.3' }; Settle = $SettleSeconds }
 

@@ -1,6 +1,8 @@
 use crate::work::Cancel;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A key of a [`SourceCache`]; a coarser key may stand in while a finer one loads.
 pub trait CacheKey: Clone + Eq + Hash {
@@ -54,6 +56,31 @@ impl Default for CachePolicy {
             max_in_flight: 8,
             retry: RetryPolicy::default(),
         }
+    }
+}
+
+/// One byte limit over several caches, such as every tile layer of every
+/// view. A cache over the limit gives up what it no longer shows at its
+/// next plan or finished load; what a view shows is never given up.
+#[derive(Clone, Debug)]
+pub struct SharedBudget {
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+impl SharedBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            limit: bytes,
+            used: Arc::default(),
+        }
+    }
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+    /// The bytes held by every cache that shares it.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
     }
 }
 
@@ -118,7 +145,25 @@ pub struct SourceCache<K, V> {
     plan: u64,
     bytes: usize,
     policy: CachePolicy,
+    shared: Option<SharedBudget>,
     eviction: Box<dyn Eviction>,
+}
+
+impl<K, V> Drop for SourceCache<K, V> {
+    fn drop(&mut self) {
+        self.held(0);
+    }
+}
+
+impl<K, V> SourceCache<K, V> {
+    /// Sets the bytes held, here and in the shared budget.
+    fn held(&mut self, bytes: usize) {
+        if let Some(shared) = &self.shared {
+            shared.used.fetch_add(bytes, Ordering::Relaxed);
+            shared.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+    }
 }
 
 impl<K: CacheKey, V> Default for SourceCache<K, V> {
@@ -135,6 +180,7 @@ impl<K: CacheKey, V> SourceCache<K, V> {
             plan: 0,
             bytes: 0,
             policy,
+            shared: None,
             eviction: Box::new(LeastRecentlyDrawn),
         }
     }
@@ -143,6 +189,15 @@ impl<K: CacheKey, V> SourceCache<K, V> {
     }
     pub fn set_policy(&mut self, policy: CachePolicy) {
         self.policy = policy;
+        self.evict();
+    }
+    /// Counts this cache's bytes against `budget` too, with every other
+    /// cache that shares it.
+    pub fn share(&mut self, budget: SharedBudget) {
+        let bytes = self.bytes;
+        self.held(0);
+        self.shared = Some(budget);
+        self.held(bytes);
         self.evict();
     }
     pub fn set_eviction(&mut self, eviction: Box<dyn Eviction>) {
@@ -191,7 +246,7 @@ impl<K: CacheKey, V> SourceCache<K, V> {
     /// it again; a load on its way is cancelled.
     pub fn invalidate(&mut self, key: &K) {
         match self.entries.remove(key).map(|entry| entry.slot) {
-            Some(Slot::Loaded(_, bytes)) => self.bytes -= bytes,
+            Some(Slot::Loaded(_, bytes)) => self.held(self.bytes - bytes),
             Some(Slot::Pending(cancel)) => cancel.cancel(),
             _ => {}
         }
@@ -206,7 +261,7 @@ impl<K: CacheKey, V> SourceCache<K, V> {
         }
         self.entries.clear();
         self.protected.clear();
-        self.bytes = 0;
+        self.held(0);
     }
     pub fn status(&self, key: &K) -> Option<LoadStatus> {
         self.entries.get(key).map(|e| match &e.slot {
@@ -284,10 +339,11 @@ impl<K: CacheKey, V> SourceCache<K, V> {
         if cancel.is_cancelled() {
             return;
         }
+        let mut added = 0;
         entry.slot = match result {
             Ok((value, bytes)) => {
                 entry.failures = 0;
-                self.bytes += bytes;
+                added = bytes;
                 Slot::Loaded(value, bytes)
             }
             Err(reason) => {
@@ -300,11 +356,16 @@ impl<K: CacheKey, V> SourceCache<K, V> {
                 }
             }
         };
+        self.held(self.bytes + added);
         self.evict();
     }
 
     fn evict(&mut self) {
-        while self.bytes > self.policy.budget_bytes {
+        let over = |cache: &Self| {
+            let shared = cache.shared.as_ref();
+            cache.bytes > cache.policy.budget_bytes || shared.is_some_and(|s| s.used() > s.limit)
+        };
+        while over(self) {
             let victim = self
                 .entries
                 .iter()
@@ -327,7 +388,7 @@ impl<K: CacheKey, V> SourceCache<K, V> {
                 ..
             }) = self.entries.remove(&victim)
             {
-                self.bytes -= bytes;
+                self.held(self.bytes - bytes);
             }
         }
     }
@@ -410,5 +471,35 @@ mod tests {
         cache.finish(&deep, Ok((2, 8)), 0.);
         assert_eq!(cache.status(&right), None, "least recently drawn goes");
         assert_eq!(cache.status(&root), Some(LoadStatus::Loaded));
+    }
+
+    #[test]
+    fn caches_sharing_a_budget_give_up_what_they_no_longer_show() {
+        let budget = SharedBudget::new(20);
+        let mut caches = [(); 2].map(|_| {
+            let mut cache = SourceCache::<u64, u32>::default();
+            cache.share(budget.clone());
+            cache
+        });
+        // (cache, key wanted and loaded with 8 bytes, bytes then held by each, why)
+        for (at, key, held, why) in [
+            (0, 1, [8, 0], "under the limit"),
+            (0, 2, [16, 0], "under the limit"),
+            (
+                1,
+                1,
+                [16, 8],
+                "over, but the first cache gives up nothing until it plans",
+            ),
+            (0, 3, [8, 8], "only what it shows stays"),
+        ] {
+            caches[at].plan(&[key], 0.);
+            caches[at].finish(&key, Ok((0, 8)), 0.);
+            assert_eq!(caches.each_ref().map(SourceCache::bytes), held, "{why}");
+            assert_eq!(budget.used(), held[0] + held[1]);
+        }
+        let [first, _second] = caches;
+        drop(first);
+        assert_eq!(budget.used(), 8, "a dropped cache holds nothing");
     }
 }

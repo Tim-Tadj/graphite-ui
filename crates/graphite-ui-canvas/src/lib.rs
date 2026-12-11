@@ -23,6 +23,7 @@ mod render;
 mod ruler;
 mod scale;
 mod series;
+mod sheets;
 mod snapping;
 mod source;
 mod state;
@@ -50,7 +51,7 @@ pub use item::{
 };
 pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
-    LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement,
+    LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
 };
 pub use minimap::Minimap;
 pub use paint::{
@@ -62,6 +63,7 @@ pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 pub use ruler::{CanvasRuler, RulerAxis, RulerEvent};
 pub use scale::{LinearScale, LogScale, Scale, Scales, Tick, TimeScale};
 pub use series::SampledLine;
+pub use sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
 pub use snapping::{
     ANGLE, AngleSnap, EDGE, EdgeSnap, GridSnap2d, PointSnap, SPACING, SpacingSnap,
     default_providers,

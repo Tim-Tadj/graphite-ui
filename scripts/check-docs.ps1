@@ -67,7 +67,7 @@ foreach ($doc in $docs) {
 $gallery = Get-GalleryIndex
 $shots = @($gallery.Pages | ForEach-Object { "gallery/$($_.Slug)" })
 $shots += @($gallery.Overlays | ForEach-Object { "gallery/overlay-$($_.Name)" })
-$shots += 'viewport', 'player', 'canvas', 'canvas-rotated'
+$shots += 'viewport', 'player', 'canvas', 'canvas-rotated', 'sheets'
 $shots += 'select', 'box', 'move', 'reshape', 'snap', 'edit' | ForEach-Object { "canvas-$_" }
 foreach ($shot in $shots) {
     foreach ($theme in 'light', 'dark') {

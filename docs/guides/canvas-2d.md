@@ -79,6 +79,7 @@ legibility size it becomes a bar, and under a pixel it is left out.
 Selecting, dragging, handles, snapping, commands, undo and editing text in
 place: [editing on the 2D canvas](canvas-2d-editing.md). Map tiles, images,
 plots and ink: [streamed, plotted and live content](canvas-2d-content.md).
+Pages drawn by your own renderer: [sheets](canvas-2d-sheets.md).
 Rulers, minimap, zoom control, scale bar, statistics, snapshots and SVG:
 [rulers, controls and export](canvas-2d-output.md).
 

@@ -2,9 +2,9 @@
 
 `graphite-ui-canvas` is a zoomable, rotatable 2D canvas of application
 layers and items, drawn from cached raster tiles with a GPUI-native
-interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md) and [streamed, plotted and live content](../guides/canvas-2d-content.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
+interactive layer and labels. How to wire it: [2D canvas guide](../guides/canvas-2d.md), [editing](../guides/canvas-2d-editing.md), [styling](../guides/canvas-2d-styling.md), [streamed, plotted and live content](../guides/canvas-2d-content.md), [sheets drawn by the application](../guides/canvas-2d-sheets.md) and [rulers, controls and export](../guides/canvas-2d-output.md).
 Modules are under [`crates/graphite-ui-canvas/src`](../../crates/graphite-ui-canvas/src);
-the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs).
+the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.rs) and [`sheets.rs`](../../crates/graphite-ui-canvas/examples/sheets.rs).
 
 ## The canvas
 
@@ -37,7 +37,7 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | Component | For | Module |
 | --- | --- | --- |
 | `CanvasLayer`, `DrawQuery`, `DrawSink`, `LayerHit`, `Dirty` | A layer: bounds, drawings for a region, picks, box selection and what changed. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
-| `LayerLoad`, `LoadCx`, `Loading` | Work a layer runs off the UI thread, such as a tile load, and what its last draw lacked. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `LayerLoad`, `LoadCx`, `Loading`, `Wake` | Work a layer runs off the UI thread, such as a tile load, what its last draw lacked, and a handle that draws the canvas again from any thread. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
@@ -73,7 +73,9 @@ the example is [`examples/canvas.rs`](../../crates/graphite-ui-canvas/examples/c
 | --- | --- | --- |
 | `TileSource`, `TilePyramid`, `SourceTile`, `TileContent` | A pyramid of image or vector tiles loaded on demand, bounded or wrapping, levels of any ratio. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
 | `TileLayer` | Draws the tiles a view needs, nearest the pointer first, from an ancestor until they load; failures reported. | [`source.rs`](../../crates/graphite-ui-canvas/src/source.rs) |
-| `CanvasImage`, `ImageSampling` | Shared RGBA pixels for `Painter::image`, linear or nearest. | [`bitmap.rs`](../../crates/graphite-ui-canvas/src/bitmap.rs) |
+| `SheetLayer`, `Sheet` | Many sheets in one canvas, in a column, rows or placed freely: an overview each, then tiles at the exact scale the view rests at; only sheets in view cost anything. | [`sheets.rs`](../../crates/graphite-ui-canvas/src/sheets.rs) |
+| `SheetSource`, `SheetRequest`, `SheetReply` | The application's renderer for a `SheetLayer`: requests queued on its own scheduler, answered from any thread with a draft, the pixels or an error; cancelled when no longer shown. | [`sheets.rs`](../../crates/graphite-ui-canvas/src/sheets.rs) |
+| `CanvasImage`, `ImageSampling` | Shared pixels for `Painter::image`, linear or nearest: RGBA, or BGRA, premultiplied or opaque pixels painted without another copy. | [`bitmap.rs`](../../crates/graphite-ui-canvas/src/bitmap.rs) |
 | `CanvasSvg` | A monochrome SVG for `Painter::svg`: its paths, tinted by one paint, sharp at any zoom. | [`svg.rs`](../../crates/graphite-ui-canvas/src/svg.rs) |
 | `Scale`, `LinearScale`, `LogScale`, `TimeScale`, `Tick` | Data to axis coordinates, with ticks and labels: nice steps, decades, calendar boundaries. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
 | `Scales` | A scale per axis; maps points and bends polylines where a scale does. | [`scale.rs`](../../crates/graphite-ui-canvas/src/scale.rs) |
