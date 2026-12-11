@@ -282,13 +282,13 @@ pub trait CanvasLayer: Any {
     fn loading(&self) -> Loading {
         Loading::default()
     }
-    /// The item after (or before) `from` in draw order, or the first (or
-    /// last) one; for keyboard traversal.
     /// An id no item of the layer has, for an item the canvas adds, as a
     /// drawing tool does; `None` when the layer takes no new items.
     fn free_id(&self) -> Option<ItemId> {
         None
     }
+    /// The item after (or before) `from` in draw order, or the first (or
+    /// last) one; for keyboard traversal.
     fn next_item(&self, _from: Option<ItemId>, _forward: bool) -> Option<ItemId> {
         None
     }
@@ -820,7 +820,7 @@ impl CanvasLayer for ItemLayer {
         Some(inverse)
     }
     fn free_id(&self) -> Option<ItemId> {
-        Some(ItemId(self.top_id + 1))
+        self.top_id.checked_add(1).map(ItemId)
     }
     fn next_item(&self, from: Option<ItemId>, forward: bool) -> Option<ItemId> {
         let current = from.and_then(|id| self.entries.get(&id));
@@ -907,6 +907,9 @@ mod tests {
                 Placement::at(DVec2::new(100., 0.)).z(-1.),
             ),
         ]);
+        assert_eq!(layer.free_id(), Some(ItemId(4)));
+        let full = ItemLayer::from_items([(ItemId(u64::MAX), square(0.), Placement::default())]);
+        assert_eq!(full.free_id(), None, "no id is left above the last");
         for (at, expected) in [
             (DVec2::splat(2.), vec![1]),
             (DVec2::splat(7.), vec![2, 1]),
