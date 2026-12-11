@@ -40,7 +40,7 @@ pub use cloud::{CHUNK_POINTS, PointChunk, PointCloud};
 pub use gizmo::SectionTool;
 pub use glyph::{GlyphDraw, GlyphSet, GlyphShape, GlyphStyle};
 pub use gpu::WgpuRenderer;
-pub use graphite_ui_view::{CpuReason, RenderBackend};
+pub use graphite_ui_view::{CpuReason, GpuPreference, RenderBackend};
 pub use grid::Grid;
 pub use layers::{LayerKey, LayerPanel, LayerPanelEvent};
 pub use lines::{Arrows, CHUNK_SEGMENTS, Dashes, LineSet, LineStyle, LineUnit, Polyline};
@@ -52,8 +52,8 @@ pub use plan::{
     Pass, PlanStats, PlanView, Planner, RAY_MARCH, kind,
 };
 pub use render::{
-    Cancel, EyeDome, Frame, FrameStats, Highlight, Hit, Pending, PickBuffer, Picks, RenderRequest,
-    RenderSettings, Renderer, Span,
+    Antialias, Cancel, CpuAntialias, EyeDome, Frame, FrameStats, Highlight, Hit, Lighting, Pending,
+    PickBuffer, Picks, RenderRequest, RenderSettings, Renderer, Span, Supersample,
 };
 pub use scene::{
     Aabb, Attribute, CHUNK_TRIANGLES, ColorBy, Content, Edges, FEATURE_ANGLE, Instance, Layer,

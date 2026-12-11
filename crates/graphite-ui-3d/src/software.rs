@@ -7,8 +7,8 @@ use crate::glyph::{GlyphDraw, Instance, TemplateCorner, local_eye, template};
 use crate::lines::{CHUNK_SEGMENTS, ENDS_RUN, STARTS_RUN};
 use crate::plan::{Coloring, DrawItem, LineDraw, RAY_MARCH};
 use crate::render::{
-    Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, PickBuffer, Picks,
-    RenderRequest, Renderer, Span, blend_weight, chosen, dash_on, elapsed_ms, item_cuts,
+    Cancel, EyeDome, Frame, FrameStats, FrameView, Highlight, LINE_BIAS, Lighting, PickBuffer,
+    Picks, RenderRequest, Renderer, Span, blend_weight, chosen, dash_on, elapsed_ms, item_cuts,
     march_share,
 };
 use crate::scene::{CHUNK_TRIANGLES, Mesh, NO_COLOR, RAMP_STEPS, Rgb, Shading};
@@ -23,12 +23,13 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError}
 use std::time::Instant;
 
 /// Points examined per unit of work, triangles and glyphs per unit, and
-/// rows shaded per unit.
+/// rows shaded per unit: a multiple of every supersampling factor times
+/// every march step, so no unit splits a pixel or a march block.
 const CHUNK: usize = 1 << 14;
 const TRIANGLES: usize = 1 << 11;
 const GLYPHS: usize = 1 << 6;
-const BAND: usize = 16;
-pub(crate) const MAX_SPLAT: i32 = 32;
+const BAND: usize = 24;
+pub(crate) const MAX_SPLAT: i32 = 128;
 const DOME_GAIN: f32 = 300.;
 const DOME_NEIGHBOURS: [(f32, f32); 8] = [
     (1., 0.),
@@ -42,9 +43,6 @@ const DOME_NEIGHBOURS: [(f32, f32); 8] = [
 ];
 /// Vertices snap to this fraction of a pixel, as GPU rasterisers do.
 const SUBPIXEL: f32 = 256.;
-/// Surface lighting: a hemisphere from the top of the frame and a headlight.
-pub(crate) const AMBIENT: f32 = 0.3;
-pub(crate) const HEADLIGHT: f32 = 0.7;
 
 pub(crate) type Bgr = [u8; 3];
 
@@ -525,18 +523,24 @@ pub(crate) fn normal_axes(placement: DAffine3, basis: [glam::DVec3; 3]) -> [Vec3
     basis.map(|axis| (inverse * axis).as_vec3())
 }
 
-/// How much of its colour a surface keeps, from its normal as seen by
-/// [`normal_axes`]; the face towards the eye is lit.
-#[inline(always)]
-pub(crate) fn light(axes: &[Vec3; 3], normal: Vec3) -> f32 {
-    let seen = Vec3::new(
-        axes[0].dot(normal),
-        axes[1].dot(normal),
-        axes[2].dot(normal),
-    );
-    let seen = seen.normalize_or(Vec3::NEG_Z);
-    let seen = if seen.z > 0. { -seen } else { seen };
-    AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z
+/// The lighting of an item whose normals [`normal_axes`] turns to the eye.
+#[derive(Clone, Copy)]
+struct Light {
+    axes: [Vec3; 3],
+    lighting: Lighting,
+}
+
+impl Light {
+    /// How much of its colour a surface of `normal` keeps.
+    #[inline(always)]
+    fn of(&self, normal: Vec3) -> f32 {
+        let [right, up, forward] = self.axes;
+        (self.lighting).of(Vec3::new(
+            right.dot(normal),
+            up.dot(normal),
+            forward.dot(normal),
+        ))
+    }
 }
 
 /// A triangle's corners in camera space: x right, y up, z the depth.
@@ -601,7 +605,7 @@ struct Surface<'a> {
     /// The chunk's first triangle.
     first: usize,
     projector: Projector,
-    axes: [Vec3; 3],
+    light: Light,
     shading: Shading,
     textures: &'a [TextureDraw],
 }
@@ -638,13 +642,15 @@ impl Surface<'_> {
         }
         let lit = match self.shading {
             Shading::Unlit => 1.,
-            Shading::Flat => light(&self.axes, (local[1] - local[0]).cross(local[2] - local[0])),
+            Shading::Flat => self
+                .light
+                .of((local[1] - local[0]).cross(local[2] - local[0])),
             Shading::Smooth => {
                 let normals = self.mesh.normals();
                 let normal = (0..3).fold(Vec3::ZERO, |sum, k| {
                     sum + normals[corners[k] as usize] * weights[k]
                 });
-                light(&self.axes, normal)
+                self.light.of(normal)
             }
         };
         shaded(base, lit)
@@ -655,7 +661,7 @@ impl Surface<'_> {
 /// and the ray through the pixel finds the nearest of its triangles.
 struct GlyphSurface<'a> {
     job: GlyphJob<'a>,
-    axes: [Vec3; 3],
+    light: Light,
     shading: Shading,
 }
 
@@ -723,11 +729,10 @@ impl GlyphSurface<'_> {
         let at = blend(&|k| placed[k].0);
         let lit = match self.shading {
             Shading::Unlit => 1.,
-            Shading::Flat => light(
-                &self.axes,
-                (placed[1].0 - placed[0].0).cross(placed[2].0 - placed[0].0),
-            ),
-            Shading::Smooth => light(&self.axes, blend(&|k| placed[k].1)),
+            Shading::Flat => {
+                (self.light).of((placed[1].0 - placed[0].0).cross(placed[2].0 - placed[0].0))
+            }
+            Shading::Smooth => self.light.of(blend(&|k| placed[k].1)),
         };
         shaded(paint.at_glyph(slot, at), lit)
     }
@@ -898,7 +903,10 @@ impl<'a> Pass<'a> {
                         mesh,
                         first,
                         projector,
-                        axes: normal_axes(item.eye_relative, basis),
+                        light: Light {
+                            axes: normal_axes(item.eye_relative, basis),
+                            lighting: request.settings.lighting,
+                        },
                         shading: item.style.shading,
                         textures: &item.style.textures,
                     }));
@@ -918,7 +926,10 @@ impl<'a> Pass<'a> {
                     };
                     surface = Some(Surfaced::Glyphs(GlyphSurface {
                         job: job.clone(),
-                        axes: normal_axes(item.eye_relative, basis),
+                        light: Light {
+                            axes: normal_axes(item.eye_relative, basis),
+                            lighting: request.settings.lighting,
+                        },
                         shading: item.style.shading,
                     }));
                     glyphs.push(job);
@@ -1148,6 +1159,8 @@ struct Job {
     /// fragments by cell.
     glass: PickBuffer,
     fragments: OnceLock<Vec<(u32, u64)>>,
+    /// Samples a side of each pixel of `bgra`.
+    factor: usize,
     bgra: Mutex<Vec<u8>>,
     /// The next unit of work, of see-through work and the next band of
     /// rows to take.
@@ -1320,8 +1333,41 @@ impl Job {
                 pixel.copy_from_slice(&[color[0], color[1], color[2], alpha]);
             }
             let mut bgra = self.bgra.lock().unwrap_or_else(PoisonError::into_inner);
-            bgra[first * 4..][..rows.len()].copy_from_slice(rows);
+            let f = self.factor;
+            let out = &mut bgra[first / (f * f) * 4..][..rows.len() / (f * f)];
+            downsample(rows, width, f, out);
         }
+    }
+}
+
+/// Each `factor`-a-side block of straight-alpha `fine` rows, `width`
+/// wide, as one pixel of `out`: the mean, its colour weighted by alpha.
+fn downsample(fine: &[u8], width: usize, factor: usize, out: &mut [u8]) {
+    if factor == 1 {
+        out.copy_from_slice(fine);
+        return;
+    }
+    let (across, samples) = (width / factor, (factor * factor) as u32);
+    for (at, pixel) in out.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (at % across * factor, at / across * factor);
+        let (mut weighted, mut plain, mut alpha) = ([0_u32; 3], [0_u32; 3], 0);
+        for row in y..y + factor {
+            for sample in fine[(row * width + x) * 4..][..factor * 4].chunks_exact(4) {
+                let a = u32::from(sample[3]);
+                for channel in 0..3 {
+                    weighted[channel] += u32::from(sample[channel]) * a;
+                    plain[channel] += u32::from(sample[channel]);
+                }
+                alpha += a;
+            }
+        }
+        for channel in 0..3 {
+            pixel[channel] = match alpha {
+                0 => (plain[channel] + samples / 2) / samples,
+                _ => (weighted[channel] + alpha / 2) / alpha,
+            } as u8;
+        }
+        pixel[3] = ((alpha + samples / 2) / samples) as u8;
     }
 }
 
@@ -1734,6 +1780,8 @@ fn draw_lines(job: &LineJob, splats: &[Splat], picks: &PickBuffer) {
 pub struct SoftwareRenderer {
     crew: Crew,
     spare: PickBuffer,
+    /// The samples of an antialiased frame, which stay here.
+    fine: PickBuffer,
 }
 
 impl Default for SoftwareRenderer {
@@ -1747,6 +1795,16 @@ impl SoftwareRenderer {
         Self {
             crew: Crew::new(threads.saturating_sub(1)),
             spare: PickBuffer::default(),
+            fine: PickBuffer::default(),
+        }
+    }
+
+    /// The buffer a frame of `factor` samples a side draws into.
+    fn buffer(&mut self, factor: u32) -> &mut PickBuffer {
+        if factor == 1 {
+            &mut self.spare
+        } else {
+            &mut self.fine
         }
     }
 }
@@ -1754,8 +1812,10 @@ impl SoftwareRenderer {
 impl Renderer for SoftwareRenderer {
     fn render(&mut self, request: &RenderRequest, cancel: &Cancel) -> Option<Frame> {
         let started = Instant::now();
-        let (width, height) = (request.width as usize, request.height as usize);
-        let mut picks = std::mem::take(&mut self.spare);
+        let factor = request.settings.cpu_samples(&request.list);
+        let fine = request.supersampled(factor);
+        let (width, height) = (fine.width as usize, fine.height as usize);
+        let mut picks = std::mem::take(self.buffer(factor));
         picks.reset(width, height, request.list.spans.iter().copied());
         let mut glass = PickBuffer::logging();
         if request
@@ -1767,13 +1827,15 @@ impl Renderer for SoftwareRenderer {
             glass.reset(width, height, []);
         }
         let threads = self.crew.workers + 1;
+        let factor = factor as usize;
         let job = Arc::new(Job {
-            request: request.clone(),
+            request: fine,
             cancel: cancel.clone(),
             picks,
             glass,
             fragments: OnceLock::new(),
-            bgra: Mutex::new(vec![0; width * height * 4]),
+            factor,
+            bgra: Mutex::new(vec![0; width * height * 4 / (factor * factor)]),
             chunk: AtomicUsize::new(0),
             glass_chunk: AtomicUsize::new(0),
             band: AtomicUsize::new(0),
@@ -1790,9 +1852,17 @@ impl Renderer for SoftwareRenderer {
         self.crew.run(Arc::new(move || work.work()));
         let job = Arc::into_inner(job)?;
         if cancel.is_cancelled() {
-            self.spare = job.picks;
+            *self.buffer(factor as u32) = job.picks;
             return None;
         }
+        let picks = if factor == 1 {
+            job.picks
+        } else {
+            let mut picks = std::mem::take(&mut self.spare);
+            picks.downsample(&job.picks, factor);
+            self.fine = job.picks;
+            picks
+        };
         Some(Frame {
             width: request.width,
             height: request.height,
@@ -1800,13 +1870,14 @@ impl Renderer for SoftwareRenderer {
                 .bgra
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner),
-            picks: Box::new(job.picks),
+            picks: Box::new(picks),
             stats: FrameStats {
                 plan: request.list.stats,
                 drawn: job.drawn.into_inner(),
                 draw_ms: job.points_ms.into_inner().unwrap_or_default(),
                 total_ms: elapsed_ms(started),
                 march_share: march_share(&request.list),
+                samples: factor as u32,
                 ..FrameStats::default()
             },
             quality: request.list.quality.clone(),
@@ -1835,7 +1906,7 @@ mod tests {
     use crate::cloud::PointCloud;
     use crate::lines::{Dashes, LineSet, LineStyle, LineUnit, Polyline};
     use crate::plan::{CostModel, DrawList, PlanView, Planner, rested};
-    use crate::render::RenderSettings;
+    use crate::render::{Antialias, RenderSettings};
     use crate::scene::{ColorBy, Layer, LayerId, MeshStyle, PointStyle, Ramp, Scene};
     use crate::section::Section;
     use glam::DVec3;
@@ -1859,7 +1930,12 @@ mod tests {
     }
 
     fn draw(list: Arc<DrawList>, eye_dome: Option<EyeDome>) -> Frame {
-        let request = RenderRequest::new(list, RenderSettings::new(BACKGROUND, eye_dome));
+        // These check the samples that antialiasing averages.
+        let settings = RenderSettings {
+            antialias: Antialias::OFF,
+            ..RenderSettings::new(BACKGROUND, eye_dome)
+        };
+        let request = RenderRequest::new(list, settings);
         SoftwareRenderer::with_threads(3)
             .render(&request, &Cancel::default())
             .expect("not cancelled")
@@ -2049,7 +2125,7 @@ mod tests {
             Mesh::new(positions, vec![[0, 1, 3], [0, 3, 2]])
         };
         let lit = |light: f32| base.map(|c| (f32::from(c) * light + 0.5) as u8);
-        let facing = HEADLIGHT + AMBIENT * 0.5;
+        let facing = Lighting::default().headlight + Lighting::default().ambient * 0.5;
         let far = DVec3::new(500_000., 6_000_000., 100.);
         for (projection, shading, ground, expected) in [
             (
@@ -2207,6 +2283,36 @@ mod tests {
                 .render(&request, &cancel)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_cpu_antialiases_the_frames_its_policy_names() {
+        use crate::render::{CpuAntialias, Supersample};
+        let camera = top_down(Projection::Orthographic, DVec3::ZERO);
+        let still = rested(&Scene::new(), camera, (8, 8));
+        let mut moving = (*still).clone();
+        moving.stats.rested = false;
+        let moving = Arc::new(moving);
+        for (cpu, samples, at_rest, in_motion) in [
+            (CpuAntialias::Never, Supersample::X4, 1, 1),
+            (CpuAntialias::AtRest, Supersample::X3, 3, 1),
+            (CpuAntialias::Always, Supersample::X2, 2, 2),
+            (CpuAntialias::Always, Supersample::Off, 1, 1),
+        ] {
+            let settings = RenderSettings {
+                antialias: Antialias { samples, cpu },
+                ..RenderSettings::new(BACKGROUND, None)
+            };
+            for (list, expected) in [(&still, at_rest), (&moving, in_motion)] {
+                let request = RenderRequest::new(list.clone(), settings);
+                let frame = SoftwareRenderer::with_threads(2)
+                    .render(&request, &Cancel::default())
+                    .expect("not cancelled");
+                let case = format!("{cpu:?} {samples:?}, rested {}", list.stats.rested);
+                assert_eq!(frame.stats.samples, expected, "{case}");
+                assert_eq!(frame.bgra.len(), 8 * 8 * 4, "{case}");
+            }
+        }
     }
 
     #[test]

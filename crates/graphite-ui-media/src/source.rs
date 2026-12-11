@@ -55,7 +55,10 @@ pub struct VideoFrame {
 
 impl VideoFrame {
     pub fn new(pts: Duration, width: u32, height: u32, bgra: Vec<u8>) -> Result<Self, MediaError> {
-        if bgra.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        let expected = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if expected != Some(bgra.len() as u64) {
             return Err(MediaError::new("a frame's bytes do not match its size"));
         }
         Ok(Self {
@@ -95,4 +98,22 @@ pub trait AudioSink {
     fn seek(&mut self, to: Duration);
     /// `0.0` to `1.0`; `0.0` while muted.
     fn set_volume(&mut self, volume: f32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_must_match_their_size_without_overflow() {
+        for (width, height, len, ok) in [
+            (2, 3, 24, true),
+            (2, 3, 23, false),
+            (1 << 31, 1 << 31, 0, false),
+            (u32::MAX, u32::MAX, 4, false),
+        ] {
+            let frame = VideoFrame::new(Duration::ZERO, width, height, vec![0; len]);
+            assert_eq!(frame.is_ok(), ok, "{width}x{height}");
+        }
+    }
 }

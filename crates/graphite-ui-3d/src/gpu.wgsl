@@ -23,9 +23,7 @@ const BRICK: u32 = 32u;
 const MAX_STEPS: u32 = 4096u;
 const SHADE_FLAT: u32 = 0u;
 const SHADE_UNLIT: u32 = 2u;
-const AMBIENT: f32 = 0.3;
-const HEADLIGHT: f32 = 0.7;
-const MAX_SPLAT: f32 = 32.0;
+const MAX_SPLAT: f32 = 128.0;
 const LINE_BIAS: f32 = 2e-3;
 const WORLD_WIDTH: u32 = 1u;
 const WORLD_DASHES: u32 = 2u;
@@ -53,6 +51,10 @@ struct View {
     offsets: array<vec4<i32>, 4>,
     tint: vec4<f32>,
     outline: vec4<f32>,
+    // Samples a side of each pixel the downsampling writes.
+    factor: u32,
+    ambient: f32,
+    headlight: f32,
 }
 
 struct Draw {
@@ -118,6 +120,8 @@ struct Draw {
 @group(1) @binding(13) var<storage, read> grid1: array<u32>;
 @group(1) @binding(14) var<storage, read> grid2: array<u32>;
 @group(1) @binding(15) var<storage, read> grid3: array<u32>;
+// The shaded samples, which only the downsampling reads.
+@group(1) @binding(7) var shaded: texture_2d<f32>;
 @group(1) @binding(11) var accum_target: texture_2d<f32>;
 @group(1) @binding(12) var reveal_target: texture_2d<f32>;
 
@@ -758,7 +762,7 @@ fn light(normal: vec3<f32>) -> f32 {
     if seen.z > 0.0 {
         seen = -seen;
     }
-    return AMBIENT * (0.5 + 0.5 * seen.y) + HEADLIGHT * -seen.z;
+    return view.ambient * (0.5 + 0.5 * seen.y) + view.headlight * -seen.z;
 }
 
 fn surface_color(in: Corner) -> vec4<f32> {
@@ -1225,10 +1229,47 @@ fn march_block(which: u32, m: u32, block: vec2<u32>) -> Marched {
     return out;
 }
 
-@vertex
-fn shade_vertex(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+fn whole_frame(vertex: u32) -> vec4<f32> {
     let corner = vec2(f32((vertex << 1u) & 2u), f32(vertex & 2u));
     return vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@vertex
+fn shade_vertex(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    return whole_frame(vertex);
+}
+
+@vertex
+fn downsample_vertex(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    return whole_frame(vertex);
+}
+
+struct Downsampled {
+    @location(0) color: vec4<f32>,
+    @location(1) pick: vec2<u32>,
+}
+
+// The CPU's downsample: the mean of a pixel's samples, colour weighted by
+// alpha, and the pick of the sample `factor / 2` along and down.
+@fragment
+fn downsample_fragment(@builtin(position) position: vec4<f32>) -> Downsampled {
+    let k = i32(view.factor);
+    let first = vec2<i32>(position.xy) * k;
+    var weighted = vec3(0.0);
+    var plain = vec3(0.0);
+    var alpha = 0.0;
+    for (var y = 0; y < k; y++) {
+        for (var x = 0; x < k; x++) {
+            let sample = textureLoad(shaded, first + vec2(x, y), 0);
+            weighted += sample.rgb * sample.a;
+            plain += sample.rgb;
+            alpha += sample.a;
+        }
+    }
+    let samples = f32(k * k);
+    let rgb = select(plain / samples, weighted / alpha, alpha > 0.0);
+    let pick = textureLoad(pick_target, first + vec2(k / 2), 0).xy;
+    return Downsampled(vec4(rgb, alpha / samples), pick);
 }
 
 // log2 from the float's bits, as the CPU renderer computes it.

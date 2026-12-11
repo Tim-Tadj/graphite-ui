@@ -39,8 +39,9 @@ impl CanvasImage {
     pub fn from_rgba(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let rgba = rgba.into();
-        let fits = width > 0 && height > 0 && width <= u32::from(u16::MAX);
-        if !fits || height > u32::from(u16::MAX) || rgba.len() != (width * height * 4) as usize {
+        let max = u32::from(u16::MAX);
+        let fits = width > 0 && height > 0 && width <= max && height <= max;
+        if !fits || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
             return None;
         }
         Some(Self(Arc::new(Pixels {
@@ -155,5 +156,23 @@ impl PartialEq for CanvasImage {
 impl std::fmt::Debug for CanvasImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "CanvasImage({}x{})", self.0.width, self.0.height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_must_match_the_bytes_without_wrapping() {
+        for (width, height, len, ok) in [
+            (2, 3, 24, true),
+            (2, 3, 23, false),
+            (32768, 32768, 0, false),
+            (65536, 1, 0, false),
+        ] {
+            let image = CanvasImage::from_rgba(width, height, vec![0u8; len]);
+            assert_eq!(image.is_some(), ok, "{width}x{height}");
+        }
     }
 }

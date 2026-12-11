@@ -204,16 +204,22 @@ impl SelectionSet {
         changed
     }
 
-    /// Only what both sets hold; whole layers in `other` keep all of their
-    /// elements here.
+    /// Only what both sets hold; a layer selected whole in one set keeps the
+    /// other's elements of it.
     pub fn intersect(&self, other: &Self) -> Self {
-        let elements = (self.elements.iter())
-            .filter_map(|(id, ranges)| {
-                if other.layers.contains(id) {
-                    return Some((*id, ranges.clone()));
-                }
-                let kept = ranges.combine(other.elements.get(id)?, |a, b| a && b);
-                (!kept.is_empty()).then_some((*id, kept))
+        let ids: BTreeSet<LayerId> = (self.elements.keys().chain(other.elements.keys()))
+            .copied()
+            .collect();
+        let elements = ids
+            .into_iter()
+            .filter_map(|id| {
+                let kept = match (self.elements.get(&id), other.elements.get(&id)) {
+                    (Some(a), Some(b)) => a.combine(b, |a, b| a && b),
+                    (Some(a), None) if other.layers.contains(&id) => a.clone(),
+                    (None, Some(b)) if self.layers.contains(&id) => b.clone(),
+                    _ => return None,
+                };
+                (!kept.is_empty()).then_some((id, kept))
             })
             .collect();
         let layers = self.layers.intersection(&other.layers).copied().collect();
@@ -754,6 +760,20 @@ mod tests {
                 whole,
                 matches!(op, SelectOp::Add | SelectOp::Remove | SelectOp::Toggle)
             );
+        }
+    }
+
+    #[test]
+    fn intersect_keeps_elements_of_layers_selected_whole_on_either_side() {
+        let mut whole = SelectionSet::new();
+        whole.insert_layer(LayerId(1));
+        let mut some = SelectionSet::new();
+        some.insert(LayerId(1), [2, 3]);
+        for (a, b) in [(&whole, &some), (&some, &whole)] {
+            let both = a.intersect(b);
+            let found: Vec<_> = both.elements(LayerId(1)).unwrap().indices().collect();
+            assert_eq!(found, [2, 3]);
+            assert!(!both.contains_layer(LayerId(1)));
         }
     }
 

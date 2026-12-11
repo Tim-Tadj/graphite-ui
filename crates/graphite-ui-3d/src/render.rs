@@ -73,6 +73,80 @@ pub(crate) fn chosen(selected: &[u32], id: u32) -> bool {
         .is_some_and(|word| word >> (id & 31) & 1 == 1)
 }
 
+/// Samples a side of each pixel when antialiasing: its colour is their mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Supersample {
+    Off,
+    #[default]
+    X2,
+    X3,
+    X4,
+}
+
+impl Supersample {
+    pub fn side(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X3 => 3,
+            Self::X4 => 4,
+        }
+    }
+}
+
+/// Which frames the CPU renderer antialiases; the GPU antialiases all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpuAntialias {
+    Never,
+    /// Frames of a view at rest, so moving frames stay interactive.
+    #[default]
+    AtRest,
+    Always,
+}
+
+/// Edge smoothing by supersampling. Picks come from one sample per pixel,
+/// so picking stays exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Antialias {
+    pub samples: Supersample,
+    pub cpu: CpuAntialias,
+}
+
+impl Antialias {
+    pub const OFF: Self = Self {
+        samples: Supersample::Off,
+        cpu: CpuAntialias::Never,
+    };
+}
+
+/// Surface shading: what a face keeps of its colour is `ambient`, more on
+/// faces turned up, plus `headlight` by how squarely it faces the eye.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lighting {
+    pub ambient: f32,
+    pub headlight: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            ambient: 0.3,
+            headlight: 0.7,
+        }
+    }
+}
+
+impl Lighting {
+    /// How much of its colour a surface keeps, from its normal `seen` in
+    /// camera space, x right, y up and z away from the eye.
+    #[inline(always)]
+    pub(crate) fn of(&self, seen: glam::Vec3) -> f32 {
+        let seen = seen.normalize_or(glam::Vec3::NEG_Z);
+        let seen = if seen.z > 0. { -seen } else { seen };
+        self.ambient * (0.5 + 0.5 * seen.y) + self.headlight * -seen.z
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderSettings {
     pub background: Rgb,
@@ -86,6 +160,8 @@ pub struct RenderSettings {
     pub memory_bytes: usize,
     /// How the list's selected ids are drawn.
     pub highlight: Highlight,
+    pub antialias: Antialias,
+    pub lighting: Lighting,
 }
 
 impl RenderSettings {
@@ -97,6 +173,22 @@ impl RenderSettings {
             upload_bytes: usize::MAX,
             memory_bytes: usize::MAX,
             highlight: Highlight::default(),
+            antialias: Antialias::default(),
+            lighting: Lighting::default(),
+        }
+    }
+
+    /// Samples a side of each pixel the CPU renderer draws of `list`.
+    pub(crate) fn cpu_samples(&self, list: &DrawList) -> u32 {
+        let smooth = match self.antialias.cpu {
+            CpuAntialias::Never => false,
+            CpuAntialias::AtRest => list.stats.rested,
+            CpuAntialias::Always => true,
+        };
+        if smooth {
+            self.antialias.samples.side()
+        } else {
+            1
         }
     }
 }
@@ -125,6 +217,43 @@ impl RenderRequest {
             list,
             settings,
             pointer: None,
+        }
+    }
+
+    /// The same frame drawn `factor` times as many pixels a side, with
+    /// every length in pixels scaled to match.
+    pub(crate) fn supersampled(&self, factor: u32) -> Self {
+        if factor == 1 {
+            return self.clone();
+        }
+        let k = factor as f32;
+        let mut list = (*self.list).clone();
+        let view = &mut list.view;
+        (view.width, view.height, view.scale) =
+            (view.width * factor, view.height * factor, view.scale * k);
+        for style in list.items.iter_mut().map(|item| &mut item.style) {
+            let pixels = |world: bool| if world { 1. } else { k };
+            style.size *= pixels(style.line.world_width || style.glyph.world);
+            let dashes = pixels(style.line.world_dashes);
+            style.line.dashes = style.line.dashes.map(|length| length * dashes);
+            let glyph = &mut style.glyph;
+            let unit = pixels(glyph.world);
+            (glyph.size, glyph.scale, glyph.min, glyph.max) = (
+                glyph.size * unit,
+                glyph.scale * unit,
+                glyph.min * unit,
+                glyph.max * unit,
+            );
+            glyph.spacing *= k;
+            style.volume.factor = style.volume.factor.max(1) * factor;
+        }
+        Self {
+            list: Arc::new(list),
+            offset: self.offset.map(|at| at * factor),
+            width: self.width * factor,
+            height: self.height * factor,
+            pointer: self.pointer.map(|at| at * k),
+            ..self.clone()
         }
     }
 }
@@ -269,6 +398,8 @@ pub struct FrameStats {
     /// Rays marched per pixel a ray-marched volume covers: one, a quarter
     /// when each ray spans two pixels a side, zero with no march.
     pub march_share: f32,
+    /// Samples a side of each pixel: one when not antialiased.
+    pub samples: u32,
 }
 
 /// [`FrameStats::march_share`] of a list.
@@ -438,6 +569,17 @@ impl PickBuffer {
     pub fn cell(&self, cell: usize) -> Option<(f32, u32)> {
         let key = self.cells[cell].load(Ordering::Relaxed);
         (key != EMPTY).then(|| Self::unkey(key))
+    }
+    /// The sample `factor / 2` along and down each `factor`-a-side block of
+    /// `fine`, as every renderer picks it.
+    pub(crate) fn downsample(&mut self, fine: &PickBuffer, factor: usize) {
+        let (width, height) = (fine.width / factor, fine.height / factor);
+        self.reset(width, height, fine.spans.iter().copied());
+        let middle = factor / 2;
+        for (at, cell) in self.cells.iter_mut().enumerate() {
+            let (x, y) = (at % width * factor + middle, at / width * factor + middle);
+            *cell.get_mut() = fine.raw(x + y * fine.width);
+        }
     }
     /// The raw key at a cell, `u64::MAX` when nothing was drawn there.
     #[inline(always)]
