@@ -40,6 +40,8 @@ pub struct CanvasStats {
     pub items_simplified: usize,
     /// Pixel-sized text left out of the tiles on screen, where it would crowd.
     pub tile_labels_thinned: usize,
+    /// Items just added or changed, drawn over the tiles until the tiles hold them.
+    pub items_bridged: usize,
     pub labels_drawn: usize,
     /// Left out by collision or the label cap.
     pub labels_culled: usize,
@@ -65,6 +67,9 @@ pub struct CanvasStats {
     /// The mean time of the tiles rasterised since the last plan.
     pub raster_ms: f64,
     pub paint_ms: f64,
+    /// The canvas's whole share of the last frame on the UI thread: its
+    /// render, plan, gathering what to rasterise, and paint.
+    pub frame_ms: f64,
     pub cache_bytes: usize,
 }
 
@@ -96,6 +101,8 @@ pub(crate) enum Band {
         layers: Vec<usize>,
         /// Visible tiles nearest the pointer first, then the margin ring.
         keys: Vec<TileKey>,
+        /// How many of `keys` are visible.
+        visible: usize,
     },
     Native {
         layer: usize,
@@ -229,8 +236,8 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     let mut candidates = Vec::new();
 
     let turn = frame.view.screen_turn();
-    let wanted = if preview {
-        Vec::new()
+    let (wanted, visible_tiles) = if preview {
+        (Vec::new(), 0)
     } else {
         wanted_tiles(&grid, stretch, offset, frame, input.pointer)
     };
@@ -287,12 +294,17 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                     &to_screen,
                     turn,
                     input.lod.legibility_pixels,
-                    bands.len(),
+                    (bands.len(), true),
                     &mut candidates,
                 );
             }
         }
-        bands.push(Band::Tiles { set, layers, keys });
+        bands.push(Band::Tiles {
+            set,
+            layers,
+            keys,
+            visible: visible_tiles,
+        });
     }
 
     let labels = if frame.view.scale < input.label_min_scale {
@@ -340,7 +352,7 @@ fn wanted_tiles(
     offset: DVec2,
     frame: &Frame,
     pointer: Option<DVec2>,
-) -> Vec<IVec2> {
+) -> (Vec<IVec2>, usize) {
     let device = WorldRect::new(
         -offset / stretch,
         (frame.size * frame.pixel - offset) / stretch,
@@ -358,19 +370,24 @@ fn wanted_tiles(
         }
     }
     tiles.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    tiles.into_iter().map(|(_, _, at)| at).collect()
+    let visible = tiles.iter().filter(|tile| !tile.0).count();
+    (tiles.into_iter().map(|(_, _, at)| at).collect(), visible)
 }
 
-/// Level, legible text of a drawing, as label candidates.
+/// Level, legible text of a drawing, as label candidates; with
+/// `pixels_only`, only text sized in pixels, as tiles hold the rest.
 pub(crate) fn level_texts(
     drawing: &Drawing,
     to_screen: &DAffine2,
     turn: f64,
     legibility: f64,
-    band: usize,
+    (band, pixels_only): (usize, bool),
     out: &mut Vec<LabelCandidate>,
 ) {
     for (text, at, style, index) in drawing.texts() {
+        if pixels_only && !drawing.text_in_pixels(style, index) {
+            continue;
+        }
         let full = drawing.to_output(index, to_screen, 1.);
         let (angle, size) = drawing.text_on_screen(style, index, &full, turn, 1.);
         if !is_level(angle) || size < legibility {

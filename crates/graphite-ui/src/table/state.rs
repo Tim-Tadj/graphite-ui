@@ -95,6 +95,8 @@ pub struct TableState<K> {
     keys: Rc<[K]>,
     pub(super) widths: Rc<[f32]>,
     requested: Option<(K, SharedString)>,
+    /// A row to scroll into view once this frame's rows are known.
+    reveal: Option<K>,
     drafts: Vec<Draft<K>>,
     resize: Option<(Pixels, f32)>,
     /// The cells of the rows at the given positions, as text, for `edit.copy`.
@@ -144,6 +146,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             keys: Rc::new([]),
             widths: Rc::new([]),
             requested: None,
+            reveal: None,
             drafts: Vec::new(),
             resize: None,
             copy: None,
@@ -209,6 +212,12 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.changed(cx);
     }
 
+    /// Scrolls a row into view at the next render, as after [`Self::select`].
+    pub fn scroll_to(&mut self, row: K, cx: &mut Context<Self>) {
+        self.reveal = Some(row);
+        self.changed(cx);
+    }
+
     /// Re-renders the view that hosts the table along with any observer.
     fn changed(&self, cx: &mut Context<Self>) {
         cx.notify();
@@ -256,6 +265,9 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             Some(Some(index)) => self.scroll.scroll_to_item(index, ScrollStrategy::Nearest),
             Some(None) => self.pending = None,
             None => {}
+        }
+        if let Some(index) = self.reveal.take().and_then(|row| self.position(&row)) {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         }
         self.widths.clone()
     }

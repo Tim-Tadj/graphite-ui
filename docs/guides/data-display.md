@@ -68,7 +68,7 @@ Table::new("sheets", &self.state)
 `path`, `choice(options)`, `checkbox`, `switch`, each with `validate`; a cell
 starts editing on click, Enter, F2 or a typed character. Other events:
 `Browse`, `SelectionChanged`, `Activated`. `striped()`, `grid()` and
-`empty(element)` change the look.
+`empty(element)` change the look; `state.scroll_to(key)` shows a row. Pictures: [`ThumbnailGrid`](media.md).
 
 ## Trees
 

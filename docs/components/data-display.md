@@ -33,7 +33,7 @@ Example: [`gallery/tables.rs`](../../crates/graphite-ui/src/gallery/tables.rs).
 | --- | --- | --- |
 | `Table`, `TableRow`, `Cell` | A virtualised table over the application's rows under a sticky header; zebra and grid variants. | [`table/mod.rs`](../../crates/graphite-ui/src/table/mod.rs), [`table/cell.rs`](../../crates/graphite-ui/src/table/cell.rs) |
 | `Column`, `Align`, `Sort`, `CellValue` | A column's width, alignment, sortability and editor: text, number, path, choice, checkbox or switch, with validation. | [`table/column.rs`](../../crates/graphite-ui/src/table/column.rs) |
-| `TableState`, `TableEvent` | The entity holding selection, sort, widths and the cell being edited; it reports commits, sorts, selection and activation. | [`table/state.rs`](../../crates/graphite-ui/src/table/state.rs) |
+| `TableState`, `TableEvent` | The entity holding selection, sort, widths and the cell being edited; it reports commits, sorts, selection and activation, and `scroll_to` shows a row. | [`table/state.rs`](../../crates/graphite-ui/src/table/state.rs) |
 | `Check`, `CheckState` | A label-less tri-state checkbox for a cell or tree row, from a `bool` or Kit's `CheckboxState`. | [`row.rs`](../../crates/graphite-ui/src/row.rs) |
 
 ## Trees

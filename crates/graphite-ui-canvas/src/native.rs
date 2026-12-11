@@ -378,7 +378,7 @@ pub(crate) fn paint_drawing(
         &painting.to_screen,
         painting.turn,
         1.,
-        0,
+        (0, false),
         &mut labels,
     );
     let (placed, _) = place_labels(labels, usize::MAX, DVec2::splat(f64::INFINITY));

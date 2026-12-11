@@ -29,6 +29,15 @@ impl TileGrid {
             pixel,
         }
     }
+    /// Whether `other` is this grid at another scale: its tiles can stand
+    /// in for this one's, stretched.
+    pub fn rescaled(&self, other: &Self) -> bool {
+        let same = Self {
+            scale: self.scale,
+            ..*other
+        };
+        same == *self && other.scale != self.scale
+    }
     /// The view's rotation as seen on screen, y down.
     pub fn turn(&self) -> f64 {
         if self.y_up {
@@ -153,6 +162,10 @@ impl Revisions {
         }
         self.latest += 1;
         self.log.push_back((self.latest, rect));
+    }
+    /// The newest change.
+    pub fn latest(&self) -> u64 {
+        self.latest
     }
     /// The revision a tile covering `bounds` must be drawn at.
     pub fn of(&self, bounds: &WorldRect) -> u64 {

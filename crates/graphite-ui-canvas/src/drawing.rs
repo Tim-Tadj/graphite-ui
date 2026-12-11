@@ -247,6 +247,12 @@ impl Drawing {
             _ => None,
         })
     }
+    /// Whether text of `style` under space `index` keeps its size on screen
+    /// at any zoom: GPUI draws it as a label where it is level, while text
+    /// sized in world units is drawn into the tiles and zooms with them.
+    pub(crate) fn text_in_pixels(&self, style: &TextStyle, index: u32) -> bool {
+        matches!(style.size, Length::Pixels(_)) || self.is_pixels(index)
+    }
     /// The on-screen angle and size of text under space `index`, through
     /// `full` from [`Self::to_output`], with the view turned by `turn`.
     pub(crate) fn text_on_screen(

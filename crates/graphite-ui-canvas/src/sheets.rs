@@ -207,6 +207,28 @@ fn envelope(rect: WorldRect) -> AABB<[f64; 2]> {
 /// Columns and rows, first and last.
 type Cells = (u32, u32, u32, u32);
 
+/// Cuts requests in priority order to `most`, keeping up to half of it
+/// for tiles so that a view of very many sheets, whose overviews all come
+/// first, cannot starve another view's sharp tiles. The flag says a tile.
+fn cap_wanted<K>(wanted: &mut Vec<((bool, bool), f64, K)>, most: usize) {
+    let tiles = wanted.iter().filter(|w| w.0.1).count();
+    let mut tiles_left = tiles
+        .min(most / 2)
+        .max(most.saturating_sub(wanted.len() - tiles));
+    let mut others_left = most.saturating_sub(tiles_left);
+    wanted.retain(|w| {
+        let left = if w.0.1 {
+            &mut tiles_left
+        } else {
+            &mut others_left
+        };
+        *left > 0 && {
+            *left -= 1;
+            true
+        }
+    });
+}
+
 fn count(cells: Cells) -> u64 {
     u64::from(cells.2 - cells.0 + 1) * u64::from(cells.3 - cells.1 + 1)
 }
@@ -377,11 +399,20 @@ impl SheetLayer {
         self.cache.bytes()
     }
 
-    fn visible(&self, region: WorldRect) -> impl Iterator<Item = usize> + '_ {
-        self.index
+    /// The sheets touching `region`; past [`MAX_SHEETS`], those nearest its centre.
+    fn visible(&self, region: WorldRect) -> Vec<usize> {
+        let mut found: Vec<usize> = self
+            .index
             .locate_in_envelope_intersecting(&envelope(region))
             .map(|node| node.sheet as usize)
-            .take(MAX_SHEETS)
+            .collect();
+        if found.len() > MAX_SHEETS {
+            let center = region.center();
+            let distance = |sheet: &usize| self.sheets[*sheet].bounds().distance(center);
+            found.select_nth_unstable_by(MAX_SHEETS, |a, b| distance(a).total_cmp(&distance(b)));
+            found.truncate(MAX_SHEETS);
+        }
+        found
     }
     fn key(&self, sheet: usize, scale: f64, column: u32, row: u32) -> Key {
         Key {
@@ -704,7 +735,7 @@ impl CanvasLayer for SheetLayer {
         wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let mut unique = HashSet::new();
         wanted.retain(|(_, _, key)| unique.insert(*key));
-        wanted.truncate(MAX_WANTED);
+        cap_wanted(&mut wanted, MAX_WANTED);
         let keys: Vec<Key> = wanted.iter().map(|(_, _, key)| *key).collect();
         let distances: HashMap<Key, (bool, f64)> =
             wanted.iter().map(|w| (w.2, (w.0.0, w.1))).collect();
@@ -793,6 +824,41 @@ mod tests {
             assert_eq!(placed, corners.map(|(x, y)| DVec2::new(x, y)), "{columns}");
         }
         assert_eq!(Sheet::column(sizes, 10.), Sheet::grid(sizes, 1, 10.));
+    }
+
+    #[test]
+    fn caps_keep_the_nearest_sheets_and_room_for_tiles() {
+        // (overviews, tiles, cap, overviews kept, tiles kept)
+        for (overviews, tiles, most, kept, sharp) in [
+            (3, 2, 8, 3, 2),
+            (100, 6, 8, 4, 4),
+            (100, 2, 8, 6, 2),
+            (2, 100, 8, 2, 6),
+            (100, 0, 8, 8, 0),
+        ] {
+            let mut wanted: Vec<((bool, bool), f64, usize)> = (0..overviews)
+                .map(|i| ((false, false), i as f64, i))
+                .chain((0..tiles).map(|i| ((false, true), i as f64, 1000 + i)))
+                .collect();
+            cap_wanted(&mut wanted, most);
+            let tiles_kept: Vec<usize> = wanted.iter().filter(|w| w.0.1).map(|w| w.2).collect();
+            let name = format!("{overviews} overviews and {tiles} tiles");
+            assert_eq!(wanted.len() - tiles_kept.len(), kept, "{name}");
+            assert_eq!(
+                tiles_kept,
+                (1000..1000 + sharp).collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        let sheets = Sheet::grid((0..MAX_SHEETS + 500).map(|_| DVec2::splat(10.)), 100, 2.);
+        let layer = SheetLayer::new(Arc::new(Recorder::default()), sheets);
+        let seen = layer.visible(layer.bounds());
+        let center = layer.bounds().center();
+        let far = |sheet: usize| layer.sheets[sheet].bounds().distance(center);
+        let furthest_kept = seen.iter().map(|s| far(*s)).fold(0., f64::max);
+        let left_out = (0..layer.sheets.len()).filter(|s| !seen.contains(s));
+        assert_eq!(seen.len(), MAX_SHEETS);
+        assert!(left_out.map(far).all(|d| d >= furthest_kept));
     }
 
     #[test]

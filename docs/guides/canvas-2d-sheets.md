@@ -114,7 +114,7 @@ limit gives up what it no longer shows, never what is on screen.
 - Images are painted directly while the view and the sheet are level; a
   turned view or sheet goes through the canvas rasteriser, which is slower.
 - `snapshot` and `export_svg` draw the pixels the layer holds, not new ones.
-- A sheet under two pixels across is not asked for, and one view asks for
-  at most 256 tiles of a sheet: past that it shows the overview.
-- The example is `cargo run --release -p graphite-ui-canvas --example sheets`;
-  its variables are in [contributing](../contributing.md).
+- A sheet under two pixels across is not asked for; one view asks for at most
+  256 tiles of a sheet (past that, its overview), draws the 4096 sheets nearest
+  its centre and has 2048 requests out, up to half of them for sharp tiles.
+- Example: `cargo run --release -p graphite-ui-canvas --example sheets` ([variables](../contributing.md)).

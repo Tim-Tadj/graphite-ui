@@ -95,4 +95,7 @@ Ctrl click and Shift click, arrow keys, Home and End, Ctrl+A and Escape, with
 the row fill and accent bar, never checkboxes. Read it with
 `state.selection()` and replace it with `set_selection`. Subscribe to
 `GridEvent::SelectionChanged` and `GridEvent::Activated(index)` (Enter or a
-double click) to react.
+double click, or one click with `activate_on_click`) to react.
+`state.scroll_to(index)` brings a thumbnail into view,
+`ThumbnailItem::pending()` stands in for a picture not made yet and
+`overlay(element)` lays an element over the picture's square.

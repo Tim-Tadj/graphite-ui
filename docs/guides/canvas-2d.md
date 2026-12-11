@@ -41,7 +41,8 @@ An `Item` reports its bounds in its own coordinates, records itself into a
 `DAffine2` and a z value. Items are immutable behind `Arc`: to change one,
 insert a new one under the same `ItemId`. `ItemLayer::from_items` bulk-loads
 large scenes; `transaction` returns a `Change` with the dirty area, and only
-the tiles it touches are redrawn.
+the tiles it touches are redrawn. An item just added or replaced is drawn
+over the tiles until they hold it, so a stroke shows in the frame it ends.
 
 ```rust
 let style = ShapeStyle::filled(Token::Accent).stroke(Stroke::hairline(Token::Text));
@@ -66,10 +67,10 @@ follows the theme. Widths and text sizes are a `Length`: `Pixels`, constant
 at any zoom, or `World` units. `Painter::push_pixels` draws markers, pins and
 handles in pixels about a world point, the same size at any zoom. A
 `TextStyle` has a size, paint, `Align`, `Baseline`, angle, `upright`,
-`turns_with_view` and a priority. Level text is drawn by GPUI as a label,
-culled by collision (higher priority wins) and capped at
-`LodPolicy::max_labels`. Text at an angle is drawn into the tiles by the
-`TextEngine`, thinned where pixel-sized text would crowd; below the
+`turns_with_view` and a priority. Level text sized in pixels is drawn by GPUI
+as a label, culled by collision (higher priority wins) and capped at
+`LodPolicy::max_labels`. Text sized in world units, or at an angle, is drawn
+into the tiles by the `TextEngine` and zooms with them; below the
 legibility size it becomes a bar, and under a pixel it is left out.
 
 ![The same canvas in a rotated view, labels kept level](../images/canvas-rotated-light.png)
@@ -97,9 +98,9 @@ lost: a warning badge, `CanvasEvent::BackendChanged` and `quality()` say so.
 forces one; `with_rasterizer` installs any. Tiles are 512 device pixels by default, keyed by scale, rotation and the
 revision of the newest change that touched them. A pan reuses them; while
 turning, a whole-view preview shows until the view rests. While zooming,
-tiles stretch, unless the GPU keeps up: then the whole view is drawn again
-each frame, leaving out the smallest items when a frame cannot fit them all
+tiles stretch, and the last scale's stay up until the next one's are all drawn; where the GPU and the UI thread keep up (`CanvasOptions::live_zoom` forces it on or off), the whole view is drawn again
+each frame instead, leaving out the smallest items when a frame cannot fit them all
 (reported as deferred in `quality()`). Native layers' angled text and rotated clips become cached
-sprites. Tiles load through `SourceCache` under a memory budget. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
+sprites. The [`items`](../../crates/graphite-ui-canvas/examples/items.rs) example times a zoom, a pan and edits over ten thousand items. Tiles load through `SourceCache` under a memory budget. `stats()` returns `CanvasStats` (labels, tiles drawn, stretched
 and pending, plan, raster and paint times), `CanvasOptions::stats` shows them
 over the canvas, and `ViewInfo::quality` reports anything reduced or pending.
