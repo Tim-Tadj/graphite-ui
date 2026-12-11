@@ -10,7 +10,9 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
 
 /// A layer's stable id within its canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -162,14 +164,65 @@ impl Dirty {
 /// layer reports its result through [`CanvasLayer::take_dirty`].
 pub type LayerLoad = Box<dyn FnOnce() + Send>;
 
+#[derive(Default)]
+struct WakeState {
+    asked: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+/// Asks the canvas for another frame from any thread: for a layer whose
+/// work the application runs itself, once a result is ready.
+#[derive(Clone, Default)]
+pub struct Wake(Arc<WakeState>);
+
+impl Wake {
+    pub fn wake(&self) {
+        if !self.0.asked.swap(true, AtomicOrdering::AcqRel) {
+            let waker = self.0.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(waker) = waker.as_ref() {
+                waker.wake_by_ref();
+            }
+        }
+    }
+    /// Resolves once [`Self::wake`] was called since it last resolved.
+    pub(crate) fn asked(&self) -> impl Future<Output = ()> + use<> {
+        let state = self.0.clone();
+        std::future::poll_fn(move |cx| {
+            let mut waker = state.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            *waker = Some(cx.waker().clone());
+            if state.asked.swap(false, AtomicOrdering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+}
+
+impl PartialEq for Wake {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
+}
+
 /// What a layer is told when the view starts its loads.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct LoadCx {
     /// Seconds since the view was made.
     pub now: f64,
     /// The pointer in world coordinates, to load nearest it first.
     pub pointer: Option<DVec2>,
+    /// Device pixels per logical pixel; 0 when unknown.
+    pub pixel: f64,
+    /// Draws the canvas again, from any thread.
+    pub wake: Wake,
 }
 
 /// Content a layer's last draw lacked: still loading, or failed.

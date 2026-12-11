@@ -24,7 +24,7 @@ mod work;
 pub use backend::{CpuReason, RenderBackend};
 pub use cache::{
     CacheKey, CachePolicy, EntryStats, Eviction, LeastRecentlyDrawn, Load, LoadStatus, RetryPolicy,
-    SourceCache,
+    SharedBudget, SourceCache,
 };
 pub use controls::{QualityBadge, ScaleBar, StatsOverlay, ZoomControl};
 pub use frame::{Clock, FrameHook, ViewInfo, run_hooks};

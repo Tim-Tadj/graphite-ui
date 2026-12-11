@@ -8,7 +8,7 @@ use crate::layer::{
     CanvasLayer, Dirty, DrawQuery, DrawSink, LayerCache, LayerLoad, LoadCx, Loading,
 };
 use glam::{DAffine2, DVec2};
-use graphite_ui_view::{CacheKey, CachePolicy, Cancel, LoadStatus, SourceCache};
+use graphite_ui_view::{CacheKey, CachePolicy, Cancel, LoadStatus, SharedBudget, SourceCache};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -260,6 +260,11 @@ impl TileLayer {
     /// Tile memory, loads at once and retries.
     pub fn cache_policy(mut self, policy: CachePolicy) -> Self {
         self.cache.set_policy(policy);
+        self
+    }
+    /// Counts tile memory against a budget shared with other layers and views.
+    pub fn budget(mut self, budget: SharedBudget) -> Self {
+        self.cache.share(budget);
         self
     }
     pub fn source(&self) -> &Arc<dyn TileSource> {

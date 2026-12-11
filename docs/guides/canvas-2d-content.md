@@ -8,6 +8,7 @@ ordinary layer, item or tool. Catalogue: [2D canvas](../components/canvas-2d.md)
 | Need | Use |
 | --- | --- |
 | Map imagery, vector tiles, a 100 000 pixel image | a `TileSource` in a `TileLayer` |
+| Pages or sheets drawn by your own renderer | a `SheetLayer`: [sheets](canvas-2d-sheets.md) |
 | One raster image in a drawing | `Painter::image` with a `CanvasImage` |
 | An icon or symbol from SVG, in one colour | `Painter::svg` with a `CanvasSvg` |
 | Log or time axes | `LogScale`, `TimeScale` in `Scales`; their `ticks` |
@@ -50,7 +51,8 @@ failed tile is tried again on that back-off even while nothing moves.
 ## Images
 
 `CanvasImage::from_rgba` (or `from_image`) holds straight-alpha pixels,
-shared by every drawing and converted once per rasteriser. `Painter::image`
+shared by every drawing and converted once per rasteriser; `from_bgra`,
+`from_premultiplied` and `from_opaque` are painted without another copy. `Painter::image`
 stretches one over a world rectangle, its first pixel at `rect.min`, with an
 opacity and `ImageSampling::Linear` or `Nearest`. GPUI samples linearly and
 cannot fade or turn an image, so a native layer draws a magnified nearest,

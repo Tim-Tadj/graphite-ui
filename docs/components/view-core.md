@@ -45,7 +45,7 @@ gallery page: nothing in it draws.
 | --- | --- | --- |
 | `Job`, `JobContext`, `Cancel` | Background work with progress and cooperative cancel; dropping cancels; `into_tracked` shows it in the task list. | [`work.rs`](../../crates/graphite-ui-view/src/work.rs) |
 | `SourceCache`, `CacheKey`, `Load`, `LoadStatus` | Keyed asynchronous values under a byte budget: bounded loads, cancel of the unwanted, retry with back-off, stand-ins. | [`cache.rs`](../../crates/graphite-ui-view/src/cache.rs) |
-| `CachePolicy`, `RetryPolicy`, `Eviction`, `LeastRecentlyDrawn`, `EntryStats` | The cache's numbers and its eviction rule. | [`cache.rs`](../../crates/graphite-ui-view/src/cache.rs) |
+| `CachePolicy`, `RetryPolicy`, `Eviction`, `LeastRecentlyDrawn`, `EntryStats`, `SharedBudget` | The cache's numbers and its eviction rule; one byte limit shared by several caches. | [`cache.rs`](../../crates/graphite-ui-view/src/cache.rs) |
 | `Pacer`, `PacerOptions`, `BudgetPolicy`, `PacedBudget`, `FixedBudget`, `Budgets` | Learns cost per millisecond and turns it, the mode and a target time into frame budgets. | [`quality.rs`](../../crates/graphite-ui-view/src/quality.rs) |
 | `PlanMode`, `RestDelay`, `LodPolicy` | Moving or rested, and every level-of-detail threshold a planner reads. | [`quality.rs`](../../crates/graphite-ui-view/src/quality.rs) |
 | `Quality`, `Degradation`, `Degraded`, `Cause`, `Capabilities`, `Support` | What a frame left out and why; what a renderer can do. | [`quality.rs`](../../crates/graphite-ui-view/src/quality.rs) |

@@ -20,39 +20,84 @@ struct Pixels {
     id: u64,
     width: u32,
     height: u32,
-    /// Straight-alpha RGBA, row 0 at the top.
-    rgba: Arc<[u8]>,
+    opaque: bool,
+    /// Straight-alpha RGBA, row 0 at the top; made from `native` on first
+    /// use when the pixels were given as BGRA.
+    rgba: OnceLock<Arc<[u8]>>,
     pixmap: OnceLock<Arc<Pixmap>>,
     data: OnceLock<peniko::ImageData>,
     native: OnceLock<Arc<RenderImage>>,
 }
 
-/// Pixels for [`Painter::image`](crate::Painter::image): straight-alpha RGBA
-/// shared by every drawing, rasteriser and frame that shows them; cheap to
-/// clone. Each rasteriser converts it once.
+/// Pixels for [`Painter::image`](crate::Painter::image), shared by every
+/// drawing, rasteriser and frame that shows them; cheap to clone. Each
+/// rasteriser converts it once. Pixels given as BGRA, premultiplied or
+/// opaque are painted natively without another copy.
 #[derive(Clone)]
 pub struct CanvasImage(Arc<Pixels>);
 
 impl CanvasImage {
-    /// `None` unless `rgba` holds `width * height` pixels; each side is at
-    /// most 65 535 pixels.
+    /// Straight-alpha RGBA. `None` unless `rgba` holds `width * height`
+    /// pixels; each side is at most 65 535 pixels.
     pub fn from_rgba(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let rgba = rgba.into();
+        let pixels = Self::sized(width, height, rgba.len(), false)?;
+        pixels.rgba.set(rgba).ok();
+        Some(Self(Arc::new(pixels)))
+    }
+    /// Straight-alpha BGRA, kept as given: what GPUI paints, so nothing is
+    /// copied or converted for a native layer.
+    pub fn from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
+        Self::native_pixels(width, height, bgra, false)
+    }
+    /// Premultiplied RGBA, as most renderers draw it, converted in place on
+    /// the calling thread.
+    pub fn from_premultiplied(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Self> {
+        crate::raster::straight_bgra(&mut rgba);
+        Self::native_pixels(width, height, rgba, false)
+    }
+    /// RGBA whose every pixel is opaque: only the channel order changes, in
+    /// place on the calling thread.
+    pub fn from_opaque(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Self> {
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Self::native_pixels(width, height, rgba, true)
+    }
+    fn sized(width: u32, height: u32, len: usize, opaque: bool) -> Option<Pixels> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let max = u32::from(u16::MAX);
         let fits = width > 0 && height > 0 && width <= max && height <= max;
-        if !fits || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        if !fits || len as u64 != u64::from(width) * u64::from(height) * 4 {
             return None;
         }
-        Some(Self(Arc::new(Pixels {
+        Some(Pixels {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             width,
             height,
-            rgba,
+            opaque,
+            rgba: OnceLock::new(),
             pixmap: OnceLock::new(),
             data: OnceLock::new(),
             native: OnceLock::new(),
-        })))
+        })
+    }
+    fn native_pixels(width: u32, height: u32, bgra: Vec<u8>, opaque: bool) -> Option<Self> {
+        let pixels = Self::sized(width, height, bgra.len(), opaque)?;
+        let image = RgbaImage::from_raw(width, height, bgra)?;
+        let native = Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+        pixels.native.set(native).ok();
+        Some(Self(Arc::new(pixels)))
+    }
+    fn rgba(&self) -> &Arc<[u8]> {
+        self.0.rgba.get_or_init(|| {
+            let native = self.0.native.get().and_then(|image| image.as_bytes(0));
+            let mut rgba = native.unwrap_or_default().to_vec();
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            rgba.into()
+        })
     }
     pub fn from_image(image: &RgbaImage) -> Option<Self> {
         Self::from_rgba(image.width(), image.height(), image.as_raw().as_slice())
@@ -64,14 +109,14 @@ impl CanvasImage {
         self.0.height
     }
     pub fn bytes(&self) -> usize {
-        self.0.rgba.len()
+        self.0.width as usize * self.0.height as usize * 4
     }
     /// As PNG in base64, for SVG export.
     pub(crate) fn png_base64(&self) -> String {
         use image::ImageEncoder;
         let mut png = Vec::new();
         let encoded = image::codecs::png::PngEncoder::new(&mut png).write_image(
-            &self.0.rgba,
+            self.rgba(),
             self.0.width,
             self.0.height,
             image::ExtendedColorType::Rgba8,
@@ -105,11 +150,11 @@ impl CanvasImage {
             .pixmap
             .get_or_init(|| {
                 let metadata = vello_cpu::PixelMetadata {
-                    may_have_transparency: true,
+                    may_have_transparency: !self.0.opaque,
                     alpha_type: peniko::ImageAlphaType::Alpha,
                 };
                 Arc::new(Pixmap::from_parts(
-                    self.0.rgba.to_vec(),
+                    self.rgba().to_vec(),
                     self.0.width as u16,
                     self.0.height as u16,
                     metadata,
@@ -122,7 +167,7 @@ impl CanvasImage {
         self.0
             .data
             .get_or_init(|| peniko::ImageData {
-                data: Blob::new(Arc::new(self.0.rgba.clone())),
+                data: Blob::new(Arc::new(self.rgba().clone())),
                 format: peniko::ImageFormat::Rgba8,
                 alpha_type: peniko::ImageAlphaType::Alpha,
                 width: self.0.width,
@@ -135,7 +180,7 @@ impl CanvasImage {
         self.0
             .native
             .get_or_init(|| {
-                let mut bgra = self.0.rgba.to_vec();
+                let mut bgra = self.rgba().to_vec();
                 for pixel in bgra.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                 }

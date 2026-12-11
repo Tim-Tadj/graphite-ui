@@ -7,7 +7,7 @@ use crate::edit::{Decorations, EditKind, EditRequest};
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Part};
 use crate::layer::{
-    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx,
+    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerCache, LayerId, LayerProps, LoadCx, Wake,
 };
 use crate::native::{self, Batch, Painting};
 use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
@@ -301,6 +301,9 @@ pub struct CanvasView {
     clock: Clock,
     /// When hooks last ran while asking for frames.
     hooked: Option<f64>,
+    /// Given to layers, whose own threads ask for a frame through it.
+    wake: Wake,
+    _woken: Task<()>,
 }
 
 impl EventEmitter<CanvasEvent> for CanvasView {}
@@ -336,6 +339,16 @@ impl CanvasView {
         };
         let tools = ToolStack::new(Box::new(SelectTool::new()));
         state.dirty = false;
+        let wake = Wake::default();
+        let asked = wake.clone();
+        let woken = cx.spawn(async move |this, cx| {
+            loop {
+                asked.asked().await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
         let focus = cx.focus_handle();
         let weak = cx.weak_entity();
         let provide = Commands::provide(&focus, cx, move |id, _, cx| {
@@ -396,6 +409,8 @@ impl CanvasView {
             hooks: Vec::new(),
             clock: Clock::default(),
             hooked: None,
+            wake,
+            _woken: woken,
         }
     }
 
@@ -1588,6 +1603,8 @@ impl CanvasView {
             pointer: self
                 .pointer
                 .map(|at| self.state.view.to_world(at, self.state.size)),
+            pixel: self.pixel,
+            wake: self.wake.clone(),
         };
         for entry in &mut self.state.layers {
             for work in entry.layer.loads(&load_cx) {
@@ -3203,6 +3220,55 @@ mod tests {
             assert!(c.quality().is_full(), "{:?}", c.quality());
             let line = c.layer::<SampledLine>(LayerId(1)).expect("the series");
             assert_eq!(line.len(), 5, "frames come while the hook asks");
+        });
+    }
+
+    #[gpui::test]
+    fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppContext) {
+        use crate::bitmap::CanvasImage;
+        use crate::sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
+        use std::sync::Mutex;
+        type Asked = Arc<Mutex<Vec<(SheetRequest, SheetReply)>>>;
+        struct Queue(Asked);
+        impl SheetSource for Queue {
+            fn request(&self, request: SheetRequest, reply: SheetReply) {
+                self.0.lock().unwrap().push((request, reply));
+            }
+        }
+        cx.update(graphite_ui::init);
+        let asked = Asked::default();
+        let sheets = Sheet::column((0..500).map(|_| DVec2::new(400., 300.)), 20.);
+        let layer = SheetLayer::new(Queue(asked.clone()), sheets);
+        let (canvas, cx) = cx.add_window_view(|_, cx| {
+            let view = View2d {
+                center: DVec2::new(200., 150.),
+                ..View2d::default()
+            };
+            CanvasView::new(cx)
+                .with_layer(LayerProps::new("sheets"), layer)
+                .with_view(view)
+        });
+        settle(cx);
+        let pending = canvas.update(cx, |c, _| c.stats().source_pending);
+        let waiting: Vec<_> = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(pending > 0 && waiting.len() < 40, "only sheets in view");
+        // Answered off the UI thread, the canvas draws again by itself.
+        let notified = Rc::new(std::cell::Cell::new(false));
+        let seen = notified.clone();
+        cx.update(|_, cx| cx.observe(&canvas, move |_, _| seen.set(true)).detach());
+        let answers = cx.executor().spawn(async move {
+            for (request, reply) in waiting {
+                let bytes = vec![255; (request.width * request.height * 4) as usize];
+                reply.finish(CanvasImage::from_bgra(request.width, request.height, bytes).unwrap());
+            }
+        });
+        answers.detach();
+        cx.run_until_parked();
+        assert!(notified.get(), "it asked for a frame");
+        settle(cx);
+        canvas.update(cx, |c, _| {
+            assert_eq!(c.stats().source_pending, 0);
+            assert!(c.quality().is_full(), "{:?}", c.quality());
         });
     }
 

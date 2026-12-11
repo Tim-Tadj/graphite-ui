@@ -639,3 +639,46 @@ fn live_zoom(
         "off (no raster-gpu feature)".into()
     }
 }
+
+/// What handing one 512 pixel tile to GPUI costs by the way its pixels are
+/// given: the conversion, and for straight RGBA the copy made on the UI
+/// thread when it is first painted.
+#[test]
+#[ignore = "a benchmark: run explicitly"]
+fn tile_pixels_to_gpui() {
+    use crate::bitmap::CanvasImage;
+    const SIDE: u32 = 512;
+    const RUNS: u32 = 200;
+    let pixels = |alpha: u8| -> Vec<u8> {
+        let bytes = (0..SIDE * SIDE * 4).map(|i| if i % 4 == 3 { alpha } else { (i % 97) as u8 });
+        bytes.collect()
+    };
+    type Make = fn(Vec<u8>) -> Option<CanvasImage>;
+    let ways: [(&str, u8, Make); 5] = [
+        ("from_rgba, then the UI thread's copy", 255, |p| {
+            CanvasImage::from_rgba(SIDE, SIDE, p)
+        }),
+        ("from_premultiplied, translucent", 128, |p| {
+            CanvasImage::from_premultiplied(SIDE, SIDE, p)
+        }),
+        ("from_premultiplied, opaque", 255, |p| {
+            CanvasImage::from_premultiplied(SIDE, SIDE, p)
+        }),
+        ("from_opaque", 255, |p| {
+            CanvasImage::from_opaque(SIDE, SIDE, p)
+        }),
+        ("from_bgra", 255, |p| CanvasImage::from_bgra(SIDE, SIDE, p)),
+    ];
+    for (name, alpha, make) in ways {
+        let pixels = pixels(alpha);
+        let mut total = 0.;
+        for _ in 0..RUNS {
+            let given = pixels.clone();
+            let start = Instant::now();
+            let image = make(given).expect("a tile");
+            std::hint::black_box(image.native());
+            total += ms(start);
+        }
+        println!("{name}: {:.3} ms a tile", total / f64::from(RUNS));
+    }
+}
