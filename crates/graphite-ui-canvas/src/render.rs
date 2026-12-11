@@ -63,13 +63,14 @@ pub(crate) trait Target {
 /// zooms, not a tile.
 const SPLIT: usize = 2048;
 
-/// Fonts as vello holds them, kept by the address of their bytes.
+/// Fonts as vello holds them, kept by the address of their bytes and the
+/// face among them.
 #[derive(Default)]
-pub(crate) struct Fonts(Mutex<HashMap<usize, FontData>>);
+pub(crate) struct Fonts(Mutex<HashMap<(usize, u32), FontData>>);
 
 impl Fonts {
     pub fn get(&self, bytes: &FontBytes) -> FontData {
-        let key = Arc::as_ptr(&bytes.data) as usize;
+        let key = (Arc::as_ptr(&bytes.data) as usize, bytes.index);
         let mut fonts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         fonts
             .entry(key)
@@ -525,4 +526,20 @@ pub(crate) fn affine(t: &DAffine2) -> Affine {
         t.translation.x,
         t.translation.y,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_of_one_file_are_kept_apart() {
+        let data = Arc::new(vec![0u8; 4]);
+        let fonts = Fonts::default();
+        let face = |index| {
+            let data = data.clone();
+            fonts.get(&FontBytes { data, index }).index
+        };
+        assert_eq!([face(0), face(1), face(0)], [0, 1, 0]);
+    }
 }
