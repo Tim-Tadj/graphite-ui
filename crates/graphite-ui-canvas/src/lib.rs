@@ -4,6 +4,7 @@
 //! picking come from `graphite-ui-view`; every behaviour is replaceable.
 mod bitmap;
 mod commands;
+mod draw;
 mod drawing;
 mod edit;
 mod export;
@@ -14,6 +15,7 @@ mod grid;
 mod ink;
 mod item;
 mod layer;
+mod measure;
 mod minimap;
 mod native;
 mod paint;
@@ -22,6 +24,7 @@ mod raster;
 mod render;
 mod ruler;
 mod scale;
+mod segments;
 mod series;
 mod sheets;
 mod snapping;
@@ -37,6 +40,7 @@ mod view;
 
 pub use bitmap::{CanvasImage, ImageSampling};
 pub use commands::{commands, ids, presets};
+pub use draw::{DrawKind, DrawTool, Drawn, arc_through, cloud_path};
 pub use drawing::{Drawing, Painter, Symbol};
 pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
 pub use export::{SvgOptions, export_svg};
@@ -53,6 +57,7 @@ pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
     LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
 };
+pub use measure::{Calibration, DecimalUnits, MeasureKind, MeasureTool, Measurement, UnitFormat};
 pub use minimap::Minimap;
 pub use paint::{
     Align, Baseline, Blend, Cap, Dash, Fill, Join, Length, Marker, Paint, Path, Shadow, ShapeStyle,
@@ -62,6 +67,7 @@ pub use plan::{CanvasStats, LayerEntry};
 pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 pub use ruler::{CanvasRuler, RulerAxis, RulerEvent};
 pub use scale::{LinearScale, LogScale, Scale, Scales, Tick, TimeScale};
+pub use segments::{SEGMENT_KINDS, SegmentHit, SegmentIndex, SegmentSnap};
 pub use series::SampledLine;
 pub use sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
 pub use snapping::{
@@ -71,7 +77,7 @@ pub use snapping::{
 pub use source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
 pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
 pub use svg::CanvasSvg;
-pub use text::{FontBytes, ShapedText, SystemText, TextEngine};
+pub use text::{FontBytes, GlyphRun, ShapedText, SystemText, TextEngine};
 pub use tiles::TileKey;
 pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};
 pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};

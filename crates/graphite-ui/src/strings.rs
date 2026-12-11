@@ -219,6 +219,22 @@ texts! {
     CanvasToolPan, "canvas.tool_pan", "Pan tool";
     CanvasToolZoom, "canvas.tool_zoom", "Zoom to rectangle";
     CanvasToolPoint, "canvas.tool_point", "Pick a point";
+    CanvasDraw, "canvas.draw", "Draw {shape}";
+    CanvasLine, "canvas.line", "Line";
+    CanvasPolyline, "canvas.polyline", "Polyline";
+    CanvasPolygon, "canvas.polygon", "Polygon";
+    CanvasRectangle, "canvas.rectangle", "Rectangle";
+    CanvasEllipse, "canvas.ellipse", "Ellipse";
+    CanvasArc, "canvas.arc", "Arc";
+    CanvasCloud, "canvas.cloud", "Cloud";
+    CanvasFreehand, "canvas.freehand", "Freehand";
+    CanvasLength, "canvas.length", "Length";
+    CanvasPolylineLength, "canvas.polyline_length", "Polyline length";
+    CanvasArea, "canvas.area", "Area";
+    CanvasPerimeter, "canvas.perimeter", "Perimeter";
+    CanvasAngle, "canvas.angle", "Angle";
+    CanvasRadius, "canvas.radius", "Radius";
+    CanvasCount, "canvas.count", "Count";
 }
 
 type Table = BTreeMap<(String, &'static str), String>;

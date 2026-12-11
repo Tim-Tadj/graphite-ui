@@ -284,6 +284,11 @@ pub trait CanvasLayer: Any {
     }
     /// The item after (or before) `from` in draw order, or the first (or
     /// last) one; for keyboard traversal.
+    /// An id no item of the layer has, for an item the canvas adds, as a
+    /// drawing tool does; `None` when the layer takes no new items.
+    fn free_id(&self) -> Option<ItemId> {
+        None
+    }
     fn next_item(&self, _from: Option<ItemId>, _forward: bool) -> Option<ItemId> {
         None
     }
@@ -420,6 +425,8 @@ fn envelope(rect: &WorldRect) -> AABB<[f64; 2]> {
 pub struct ItemLayer {
     entries: HashMap<ItemId, Entry>,
     tree: RTree<Node>,
+    /// The largest id ever inserted.
+    top_id: u64,
     next_order: u64,
     change: Change,
     /// Entries not yet recorded, whose text is unknown.
@@ -440,6 +447,7 @@ impl ItemLayer {
         let mut layer = Self::new();
         let mut nodes = Vec::new();
         for (id, item, placement) in items {
+            layer.top_id = layer.top_id.max(id.0);
             let entry = layer.entry(item, placement);
             nodes.push(node(id, &entry.bounds));
             layer.entries.insert(id, entry);
@@ -465,6 +473,7 @@ impl ItemLayer {
     }
     pub fn insert_placed(&mut self, id: ItemId, item: Arc<dyn Item>, placement: Placement) {
         self.by_priority.take();
+        self.top_id = self.top_id.max(id.0);
         let entry = self.entry(item, placement);
         self.change.dirty = self.change.dirty.union(entry.bounds);
         self.tree.insert(node(id, &entry.bounds));
@@ -809,6 +818,9 @@ impl CanvasLayer for ItemLayer {
         }
         inverse.reverse();
         Some(inverse)
+    }
+    fn free_id(&self) -> Option<ItemId> {
+        Some(ItemId(self.top_id + 1))
     }
     fn next_item(&self, from: Option<ItemId>, forward: bool) -> Option<ItemId> {
         let current = from.and_then(|id| self.entries.get(&id));

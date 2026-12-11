@@ -214,14 +214,14 @@ impl Batch {
 
 /// Whether GPUI cannot draw a drawing as it is: text at an angle on
 /// screen, a clip that is not an axis-aligned rectangle there, gradients,
-/// hatches, shadows, groups, or a symbol with any of them or with text.
+/// hatches, shadows, groups, glyph runs, or a symbol with any of them or with text.
 pub(crate) fn needs_sprite(drawing: &Drawing, painting: &Painting) -> bool {
     drawing.ops.iter().any(|op| match op {
         Op::Clip {
             shape: Shape::Rect { radius, .. },
             transform,
         } => *radius > 0. || !axis_aligned(&drawing.to_output(*transform, &painting.to_screen, 1.)),
-        Op::Clip { .. } | Op::Group { .. } => true,
+        Op::Clip { .. } | Op::Group { .. } | Op::Glyphs { .. } => true,
         Op::Shape { style, .. } => {
             style.shadow.is_some() || style.fill.as_ref().is_some_and(|f| f.solid().is_none())
         }
@@ -333,7 +333,7 @@ pub(crate) fn paint_drawing(
                     }
                 }
             }
-            Op::Text { .. } | Op::Group { .. } | Op::PopGroup => {}
+            Op::Text { .. } | Op::Glyphs { .. } | Op::Group { .. } | Op::PopGroup => {}
             Op::Clip { shape, transform } => {
                 let full = drawing.to_output(*transform, &painting.to_screen, 1.);
                 let clip = painting.bounds(shape.bounds().transform(&full));

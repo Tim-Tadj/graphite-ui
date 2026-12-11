@@ -2,6 +2,7 @@
 //! gathers its targets from the view as a gesture starts. A move asks with
 //! the moving box's minimum, centre and maximum; a handle with one point.
 use crate::geom::WorldRect;
+use crate::segments::SegmentSnap;
 use crate::state::{CanvasState, Space2d};
 use glam::DVec2;
 use graphite_ui_view::{Axes, Snap, SnapKind, SnapProvider, SnapQuery};
@@ -273,6 +274,7 @@ pub fn default_providers() -> Vec<Box<dyn SnapProvider<Space2d>>> {
         Box::new(SpacingSnap::default()),
         Box::new(AngleSnap::default()),
         Box::new(PointSnap::default()),
+        Box::new(SegmentSnap::default()),
     ]
 }
 

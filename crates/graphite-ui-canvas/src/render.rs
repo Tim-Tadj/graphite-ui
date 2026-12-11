@@ -163,7 +163,16 @@ pub(crate) fn blend_mode(blend: Blend) -> BlendMode {
         Blend::Overlay => Mix::Overlay,
         Blend::Darken => Mix::Darken,
         Blend::Lighten => Mix::Lighten,
+        Blend::ColorDodge => Mix::ColorDodge,
+        Blend::ColorBurn => Mix::ColorBurn,
+        Blend::HardLight => Mix::HardLight,
+        Blend::SoftLight => Mix::SoftLight,
         Blend::Difference => Mix::Difference,
+        Blend::Exclusion => Mix::Exclusion,
+        Blend::Hue => Mix::Hue,
+        Blend::Saturation => Mix::Saturation,
+        Blend::Color => Mix::Color,
+        Blend::Luminosity => Mix::Luminosity,
     }
     .into()
 }
@@ -355,6 +364,18 @@ impl Translate<'_> {
                     let font = self.fonts.get(&shaped.font);
                     let c = self.paint(&style.paint, recolor, 1.);
                     target.glyphs(&font, size as f32, place, c, &run);
+                }
+                Op::Glyphs { run, at, transform } => {
+                    let full = drawing.to_output(*transform, to_pixels, job.pixel);
+                    let place = affine(&(full * DAffine2::from_translation(*at)));
+                    let glyphs: Vec<(u32, f32, f32)> = run
+                        .glyphs
+                        .iter()
+                        .map(|&(id, offset)| (id, offset.x as f32, offset.y as f32))
+                        .collect();
+                    let font = self.fonts.get(&run.font);
+                    let c = self.paint(&run.paint, recolor, 1.);
+                    target.glyphs(&font, run.size as f32, place, c, &glyphs);
                 }
                 Op::Clip { shape, transform } => {
                     let full = drawing.to_output(*transform, to_pixels, job.pixel);

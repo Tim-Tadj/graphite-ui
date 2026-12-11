@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Captures every gallery page, every openable overlay, the 3D example, the 2D
-canvas with its gestures staged, the sheets example and the video player, in the light and the dark theme, into docs/images.
+canvas with its gestures staged, the drafting and sheets examples and the video player, in the light and the dark theme, into docs/images.
 
 .DESCRIPTION
 Each image is one launch of an example, set up through its environment
@@ -31,6 +31,7 @@ param(
         'scrollbars'               = '1280x1100'
         'player'                   = '960x600'
         'canvas-gesture'           = '720x400'
+        'drafting'                 = '960x600'
     },
     [int]$SettleSeconds = 2,
     [int]$ViewportSettleSeconds = 10,
@@ -99,6 +100,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'The canvas example did not build.' }
     cargo build --locked -p graphite-ui-canvas --example sheets
     if ($LASTEXITCODE -ne 0) { throw 'The sheets example did not build.' }
+    cargo build --locked -p graphite-ui-canvas --example drafting
+    if ($LASTEXITCODE -ne 0) { throw 'The drafting example did not build.' }
     $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
 }
 finally { Pop-Location }
@@ -168,6 +171,10 @@ $shots += @{ Name = 'canvas-rulers'; File = 'canvas-rulers'; Exe = 'canvas.exe';
 foreach ($gesture in 'select', 'box', 'move', 'reshape', 'snap', 'edit') {
     $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
         Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
+}
+foreach ($stage in 'draw', 'measure') {
+    $shots += @{ Name = "canvas-$stage"; File = "canvas-$stage"; Exe = 'drafting.exe'; Page = 'drafting'
+        Environment = @{ GRAPHITE_DRAFTING_STAGE = $stage }; Settle = $ViewportSettleSeconds }
 }
 $shots += @{ Name = 'sheets'; File = 'sheets'; Exe = 'sheets.exe'; Page = 'sheets'
     Environment = @{ GRAPHITE_SHEETS_COLUMNS = '4'; GRAPHITE_SHEETS_SCALE = '0.26' }; Settle = $ViewportSettleSeconds }

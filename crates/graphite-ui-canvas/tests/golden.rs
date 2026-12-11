@@ -2,9 +2,9 @@
 //! images. `GRAPHITE_GOLDEN_UPDATE=1` rewrites them; a missing one is written.
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, Blend, CanvasImage, CanvasSvg, Dash, Fill, ImageSampling, Length, Marker, Paint,
-    Painter, Path, RasterJob, RasterLayer, Rasterizer, Shadow, ShapeStyle, Stroke, Symbol,
-    SystemText, TextStyle, Token, VelloCpu, WorldRect,
+    Align, Blend, CanvasImage, CanvasSvg, Dash, Fill, GlyphRun, ImageSampling, Length, Marker,
+    Paint, Painter, Path, RasterJob, RasterLayer, Rasterizer, Shadow, ShapeStyle, Stroke, Symbol,
+    SystemText, TextEngine, TextStyle, Token, VelloCpu, WorldRect,
 };
 use graphite_ui_view::Cancel;
 use std::path::PathBuf;
@@ -167,6 +167,42 @@ fn blends(p: &mut Painter) {
     }
 }
 
+/// Every mode in a cell of a four by four grid: a disc over two tones.
+fn blend_modes(p: &mut Painter) {
+    for (i, blend) in Blend::ALL.into_iter().enumerate() {
+        let at = DVec2::new((i % 4) as f64, (i / 4) as f64) * 24.;
+        let half = |x: f64| WorldRect::new(at + DVec2::new(x, 1.), at + DVec2::new(x + 11., 23.));
+        p.rect(half(1.), &ShapeStyle::filled(Token::Warning));
+        p.rect(half(12.), &ShapeStyle::filled(Token::Info));
+        p.push_group(1., blend);
+        let disc = ShapeStyle::filled(Token::Danger);
+        p.ellipse(at + 12., DVec2::splat(8.), &disc);
+        p.pop_group();
+    }
+}
+
+/// Glyphs by id from the bytes of a font, level and under a transform.
+fn glyphs(p: &mut Painter) {
+    let Some(shaped) = SystemText::new().shape("Ag 42", Some(FONT), 18.) else {
+        return;
+    };
+    let run = GlyphRun::from_shaped(&shaped, Token::Text);
+    p.glyphs(&run, DVec2::new(8., 30.));
+    p.push_transform(DAffine2::from_scale_angle_translation(
+        DVec2::splat(1.5),
+        0.5,
+        DVec2::new(14., 48.),
+    ));
+    p.glyphs(
+        &GlyphRun {
+            paint: Token::Accent.into(),
+            ..run
+        },
+        DVec2::ZERO,
+    );
+    p.pop_transform();
+}
+
 fn symbols(p: &mut Painter) {
     let pin = Symbol::record(|p| {
         let style = ShapeStyle::filled(Token::Accent).stroke(Stroke::hairline(Token::Text));
@@ -284,6 +320,14 @@ fn rows() -> Vec<(String, Draw, DAffine2, f64, bool)> {
             turn,
             true,
         ),
+        (
+            "blend-modes",
+            Box::new(blend_modes),
+            DAffine2::IDENTITY,
+            0.,
+            false,
+        ),
+        ("glyphs", Box::new(glyphs), DAffine2::IDENTITY, 0., true),
     ];
     let mut rows: Vec<_> = fixed
         .into_iter()

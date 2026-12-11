@@ -1,3 +1,4 @@
+use crate::draw::Drawn;
 use crate::drawing::{Drawing, Painter};
 use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
 use crate::geom::WorldRect;
@@ -7,7 +8,9 @@ use crate::item::{
     EditableText, HandleCursor, Item, ItemId, ItemState, PaintCx, Part, box_handles,
 };
 use crate::layer::{CanvasLayer, LayerId, LayerProps, Placement};
+use crate::measure::Measurement;
 use crate::plan::LayerEntry;
+use crate::segments::{Placed, SegmentHit, snap_placed};
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
@@ -76,6 +79,10 @@ pub enum CanvasEvent {
         part: Part,
         text: SharedString,
     },
+    /// The draw tool finished a shape; `item` is set when the canvas added it.
+    Drawn(Drawn),
+    /// The measure tool finished a measurement.
+    Measured(Measurement),
     /// The point tool picked a world point, snapped.
     PointPicked(DVec2),
     /// The ink tool received a pointer sample of the stroke being drawn.
@@ -191,6 +198,10 @@ pub struct CanvasState {
     /// Actions tools asked the view to run.
     pub(crate) actions: Vec<Action>,
     pub(crate) requests: Vec<EditRequest>,
+    /// Shapes tools finished, each with its item and the layer to add it to.
+    pub(crate) drawn: Vec<(Drawn, Arc<dyn Item>, Option<LayerId>)>,
+    /// The line work snapping looks in, a sheet each.
+    pub(crate) segments: Vec<Placed>,
     pub(crate) fit_request: Option<WorldRect>,
     pub(crate) lifted: Vec<Lifted>,
     /// Selected or hovered items that paint their own state, drawn above the tiles.
@@ -235,6 +246,8 @@ impl Default for CanvasState {
             nudge: (Nudge::default(), 10.),
             actions: Vec::new(),
             requests: Vec::new(),
+            drawn: Vec::new(),
+            segments: Vec::new(),
             fit_request: None,
             lifted: Vec::new(),
             stateful: Vec::new(),
@@ -415,6 +428,19 @@ impl CanvasState {
     pub fn request_edit(&mut self, request: EditRequest) {
         self.requests.push(request);
         self.dirty = true;
+    }
+    /// Hands a finished shape to the view, which adds `item` to `layer` as
+    /// one history step when it applies edits, and reports the shape.
+    pub fn request_draw(&mut self, drawn: Drawn, item: Arc<dyn Item>, layer: Option<LayerId>) {
+        self.drawn.push((drawn, item, layer));
+        self.dirty = true;
+    }
+    /// The best snap to the indexed line work within the snap radius of a
+    /// world point, whether snapping is on or not; `from` is where a
+    /// perpendicular would start.
+    pub fn snap_to_segments(&self, world: DVec2, from: Option<DVec2>) -> Option<SegmentHit> {
+        let radius = self.snap_radius * self.units_per_pixel();
+        snap_placed(&self.segments, world, radius, from, &|_| true)
     }
     pub fn set_cursor(&mut self, cursor: Option<HandleCursor>) {
         if self.cursor != cursor {

@@ -4,7 +4,7 @@ use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape};
 use crate::geom::{WorldRect, linear_scale};
 use crate::layer::{DrawQuery, DrawSink};
-use crate::paint::{Align, Baseline, Blend, Fill, Paint, Path, Seg, Stops, Stroke};
+use crate::paint::{Align, Baseline, Fill, Paint, Path, Seg, Stops, Stroke};
 use crate::plan::LayerEntry;
 use crate::render::{output_outline, stroke_width};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
@@ -233,6 +233,18 @@ impl Svg {
                         escape(text),
                     );
                 }
+                Op::Glyphs { run, at, transform } => {
+                    let full =
+                        drawing.to_output(*transform, to_svg, 1.) * DAffine2::from_translation(*at);
+                    if let Some(outlines) = run.outlines() {
+                        let (c, a) = self.color(&run.paint, recolor);
+                        let d = path_data(&outlines, &full);
+                        let _ = write!(
+                            self.body,
+                            r#"<path d="{d}" fill="{c}" fill-opacity="{a}"/>"#
+                        );
+                    }
+                }
                 Op::Clip { shape, transform } => {
                     let full = drawing.to_output(*transform, to_svg, 1.);
                     let id = self.id("clip");
@@ -244,15 +256,7 @@ impl Svg {
                     open += 1;
                 }
                 Op::Group { opacity, blend } => {
-                    let blend = match blend {
-                        Blend::Normal => "normal",
-                        Blend::Multiply => "multiply",
-                        Blend::Screen => "screen",
-                        Blend::Overlay => "overlay",
-                        Blend::Darken => "darken",
-                        Blend::Lighten => "lighten",
-                        Blend::Difference => "difference",
-                    };
+                    let blend = blend.name();
                     let _ = write!(
                         self.body,
                         r#"<g opacity="{opacity}" style="mix-blend-mode:{blend}">"#

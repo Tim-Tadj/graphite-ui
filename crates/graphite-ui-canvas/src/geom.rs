@@ -121,6 +121,28 @@ pub(crate) fn segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
     p.distance(a + ab * t)
 }
 
+/// The centre and radius of the circle through three points; `None` when
+/// they lie on a line.
+pub(crate) fn circle_through(a: DVec2, b: DVec2, c: DVec2) -> Option<(DVec2, f64)> {
+    let (ab, ac) = (b - a, c - a);
+    let across = 2. * ab.perp_dot(ac);
+    if across.abs() <= 1e-12 * ab.length() * ac.length() {
+        return None;
+    }
+    let (p, q) = (ab.length_squared(), ac.length_squared());
+    let offset = DVec2::new(ac.y * p - ab.y * q, ab.x * q - ac.x * p) / across;
+    Some((a + offset, offset.length()))
+}
+
+/// The signed area of a closed loop: positive when it turns from +x to +y.
+pub(crate) fn signed_area(points: &[DVec2]) -> f64 {
+    let n = points.len();
+    (0..n)
+        .map(|i| points[i].perp_dot(points[(i + 1) % n]))
+        .sum::<f64>()
+        / 2.
+}
+
 /// Whether `p` is inside the closed polygon, by the even-odd rule.
 pub(crate) fn polygon_contains(points: &[DVec2], p: DVec2) -> bool {
     let mut inside = false;

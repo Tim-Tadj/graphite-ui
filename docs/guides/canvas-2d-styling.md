@@ -2,9 +2,9 @@
 
 Strokes take dashes and end markers, fills take gradients and hatches,
 rectangles take shadows, and any part of a drawing can be clipped to a path
-or drawn as a group with opacity and a blend mode. Everything here draws the
+or drawn as a group with opacity and one of sixteen blend modes. Everything here draws the
 same in tiles and in native layers: dashes and markers are geometry, and
-what GPUI cannot draw (gradients, hatches, shadows, path clips, groups) turns
+what GPUI cannot draw (gradients, hatches, shadows, path clips, groups, glyph runs) turns
 a native drawing into a cached sprite. Catalogue: [2D canvas](../components/canvas-2d.md).
 
 | Need | Use |
@@ -15,6 +15,7 @@ a native drawing into a cached sprite. Catalogue: [2D canvas](../components/canv
 | A drop shadow | `ShapeStyle::shadow` on a rectangle |
 | Clipping to a shape | `Painter::push_clip_path` and `pop_clip` |
 | Faded or multiplied groups | `Painter::push_group` with a `Blend`, then `pop_group` |
+| Text in a font a document embeds | `Painter::glyphs` with a `GlyphRun` |
 | The same mark many times | a `Symbol` placed with `Painter::symbol` |
 | Less detail when small | `PaintCx::lod`, `LodPolicy::proxy_pixels` |
 
@@ -52,7 +53,28 @@ painter.pop_group();
 ```
 
 Shadow offsets and blur are logical pixels on screen, so shadows fall down
-and right in a rotated view.
+and right in a rotated view. `Blend` has the separable modes (`Multiply`,
+`Screen`, `Overlay`, `Darken`, `Lighten`, `ColorDodge`, `ColorBurn`,
+`HardLight`, `SoftLight`, `Difference`, `Exclusion`) and `Hue`,
+`Saturation`, `Color` and `Luminosity`; `Blend::name` is the CSS spelling
+that SVG export writes.
+
+## Glyph runs
+
+`Painter::text` shapes a string in an installed font. Content that brings
+its own fonts and glyph positions, such as a page or a text box of one, is
+drawn with `Painter::glyphs`: a `GlyphRun` is the font's bytes, an em size,
+a paint and glyph ids with their origins on the baseline. It is placed by
+the transform in force like a shape, so it scales and turns with it, and
+SVG export writes its outlines (`GlyphRun::outlines`).
+
+```rust
+let font = FontBytes { data: Arc::new(bytes), index: 0 };
+let glyphs = vec![(36, DVec2::ZERO), (72, DVec2::new(8.7, 0.))];
+painter.glyphs(&GlyphRun::new(font, 12., Token::Text, glyphs), baseline_start);
+```
+
+Keep one `Arc` of the bytes per font: rasterisers cache a font by it.
 
 ## Symbols
 

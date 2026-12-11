@@ -3,6 +3,7 @@ use crate::edit::{EditKind, EditRequest, HandleSpot, box_scale, constrain_world}
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Proposal};
 use crate::paint::{Length, Marker, Paint, ShapeStyle, Stroke, Token};
+use crate::segments::SEGMENT_KINDS;
 use crate::snapping::{ANGLE, EDGE, SPACING};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d};
 use glam::{DAffine2, DVec2};
@@ -47,22 +48,48 @@ pub(crate) fn box_overlay(from: DVec2, to: DVec2, dashed: bool, cx: &CanvasState
     painter.finish()
 }
 
-/// The guides of the snaps used, drawn while they hold.
-fn guides(snapped: &Snapped<DVec2>, painter: &mut Painter) {
+/// The guides and marks of the snaps used, drawn while they hold: a
+/// square on an endpoint, a triangle on a midpoint, a circle on a centre,
+/// a diamond along a segment and a cross elsewhere.
+pub(crate) fn snap_marks(snapped: &Snapped<DVec2>, painter: &mut Painter) {
     // Solid accent at one and a half pixels, with end bars, reads over grids and fills.
     let stroke = Stroke::new(Token::Accent, Length::Pixels(1.5));
     let ended = stroke.clone().start(Marker::Bar).end(Marker::Bar);
+    let outline = ShapeStyle::stroked(stroke.clone());
+    let arm = 5.;
     for snap in snapped.used.iter().flatten() {
-        match snap.guide {
-            Some([a, b]) => painter.line(a, b, &ended),
-            None => {
-                painter.push_pixels(snap.position);
-                let arm = 5.;
+        if let Some([a, b]) = snap.guide {
+            painter.line(a, b, &ended);
+            continue;
+        }
+        painter.push_pixels(snap.position);
+        let corners = |points: &[(f64, f64)]| -> Vec<DVec2> {
+            points
+                .iter()
+                .map(|(x, y)| DVec2::new(*x, *y) * arm)
+                .collect()
+        };
+        match &snap.kind {
+            k if *k == SnapKind::ENDPOINT => painter.rect(
+                WorldRect::from_center(DVec2::ZERO, DVec2::splat(arm * 2.)),
+                &outline,
+            ),
+            k if *k == SnapKind::MIDPOINT => {
+                painter.polygon(&corners(&[(0., -1.), (1., 1.), (-1., 1.)]), &outline)
+            }
+            k if *k == SnapKind::CENTER => {
+                painter.ellipse(DVec2::ZERO, DVec2::splat(arm), &outline)
+            }
+            k if *k == SnapKind::NEAREST => painter.polygon(
+                &corners(&[(0., -1.), (1., 0.), (0., 1.), (-1., 0.)]),
+                &outline,
+            ),
+            _ => {
                 painter.line(DVec2::new(-arm, -arm), DVec2::new(arm, arm), &stroke);
                 painter.line(DVec2::new(-arm, arm), DVec2::new(arm, -arm), &stroke);
-                painter.pop_transform();
             }
         }
+        painter.pop_transform();
     }
 }
 
@@ -259,7 +286,7 @@ impl SelectTool {
                 }
                 *by = moved;
                 cx.set_lift_transform(DAffine2::from_translation(moved));
-                guides(&snapped, &mut painter);
+                snap_marks(&snapped, &mut painter);
             }
             Grab::Handle { to } => {
                 let Some(spot) = press.handle else {
@@ -289,7 +316,7 @@ impl SelectTool {
                 if let Some(reshaped) = item.with_handle(spot.handle.part, local) {
                     *to = target;
                     cx.set_lifted_item(key, reshaped.as_ref(), placement);
-                    guides(&snapped, &mut painter);
+                    snap_marks(&snapped, &mut painter);
                 }
             }
             Grab::Scale { about, factor } => {
@@ -311,7 +338,7 @@ impl SelectTool {
                         "",
                     );
                     cx.set_lift_transform(request.transform().unwrap_or_default());
-                    guides(&snapped, &mut painter);
+                    snap_marks(&snapped, &mut painter);
                 }
             }
         }
@@ -587,7 +614,11 @@ impl PointTool {
         let world = cx.to_world(position);
         let snapped = cx.snap(
             vec![world],
-            vec![SnapKind::GRID, SnapKind::VERTEX, EDGE, SPACING],
+            [
+                &[SnapKind::GRID, SnapKind::VERTEX, EDGE, SPACING][..],
+                &SEGMENT_KINDS,
+            ]
+            .concat(),
         );
         (world + snapped.offset, snapped)
     }
@@ -609,7 +640,7 @@ impl Tool<Space2d> for PointTool {
             ViewInput::Move { position, .. } => {
                 let (at, snapped) = Self::snapped(cx, *position);
                 let mut painter = Painter::new();
-                guides(&snapped, &mut painter);
+                snap_marks(&snapped, &mut painter);
                 painter.push_pixels(at);
                 let style = ShapeStyle::stroked(Stroke::new(Token::Accent, Length::Pixels(1.5)));
                 painter.ellipse(DVec2::ZERO, DVec2::splat(4.), &style);

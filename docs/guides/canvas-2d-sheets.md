@@ -64,12 +64,12 @@ per unit. Each sheet in view is asked for twice over:
   while a sheet is small on screen;
 - tiles at the exact scale of the view, once the zoom has rested for
   `SheetLayer::settle` seconds. A zoom on its way asks for nothing. Until
-  the tiles arrive, the tiles of the scale before and the overview show in
-  their place.
+  the tiles arrive, the tiles of the scale before and the overview show.
 
-Order your queue by `overview`, then `generation` (newest first), then
-`distance`, the logical pixels from the pointer. `generation` counts the
-scales the view has rested at, so a queue can drop a whole older one.
+`SheetLayer::prefetch(pixels)` also asks for what lies that far outside the
+view, marked `prefetch`, so the next page is there when turned to. Order
+your queue by `prefetch` (last), `overview`, `generation` (newest first: it
+counts the scales rested at), then `distance` in pixels from the pointer.
 
 `SheetReply::cancel` is raised when a tile leaves the view, the scale
 changes or the sheet is invalidated: check it before and while drawing.

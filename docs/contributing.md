@@ -67,7 +67,8 @@ and look at both images, then `check-docs.ps1`.
 
 The gallery (`cargo run -p graphite-ui --example gallery --features gallery`),
 the 3D example (`cargo run --release -p graphite-ui-3d --example viewport`),
-the sheets example (`cargo run --release -p graphite-ui-canvas --example sheets`)
+the sheets example (`cargo run --release -p graphite-ui-canvas --example sheets`),
+the drafting example (`cargo run --release -p graphite-ui-canvas --example drafting`)
 and the video example (`cargo run -p graphite-ui-media --example player`)
 read these; the scripts set them to take their screenshots.
 
@@ -81,6 +82,7 @@ read these; the scripts set them to take their screenshots.
 | `GRAPHITE_VIDEO_AT` | `12.3` | video | Open the player paused at that second |
 | `GRAPHITE_SHEETS_COUNT`, `_COLUMNS`, `_SCALE` | `1000`, `5`, `0.3` | sheets | Number of sheets, sheets per row and the zoom |
 | `GRAPHITE_SHEETS_PAN`, `_STEP`, `_DELAY` | `600`, `30`, `40` | sheets | Pan that many frames by that many pixels and print frame, plan, paint and tile times; milliseconds added to each tile |
+| `GRAPHITE_DRAFTING_STAGE` | `draw` | drafting | Stage a gesture mid-way: `draw` or `measure` |
 | `GRAPHITE_3D_POINTS` | `10000000` | 3D | Number of points in the sample cloud |
 | `GRAPHITE_3D_COLOR` | `height` | 3D | Start in a colour mode: `rgb`, `height`, `intensity` or `layer` |
 | `GRAPHITE_3D_ORBIT` | `300` | 3D | Turn the camera that many steps, one per frame, then print the last frame's timings |
