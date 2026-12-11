@@ -190,8 +190,11 @@ impl SegmentIndex {
             for (seg, _) in &near {
                 let foot = closest(from, *seg);
                 let square = (foot - from).dot(seg[1] - seg[0]).abs();
-                // The clamped foot is a true foot only off the ends.
-                if square <= 1e-9 * (foot - from).length() * (seg[1] - seg[0]).length() {
+                // The clamped foot is a true foot only off the ends, and an
+                // anchor on the segment has none.
+                if foot != from
+                    && square <= 1e-9 * (foot - from).length() * (seg[1] - seg[0]).length()
+                {
                     offer(foot, SnapKind::PERPENDICULAR);
                 }
             }
@@ -317,7 +320,7 @@ mod tests {
             &'a [SnapKind],
             Option<(DVec2, SnapKind)>,
         );
-        let rows: [Row; 9] = [
+        let rows: [Row; 10] = [
             (
                 DVec2::new(9.6, 0.3),
                 None,
@@ -353,6 +356,13 @@ mod tests {
                 None,
                 &[],
                 Some((DVec2::new(10., 8.), SnapKind::NEAREST)),
+            ),
+            // An anchor on the segment has no perpendicular to it.
+            (
+                DVec2::new(10.3, 7.2),
+                Some(DVec2::new(10., 7.)),
+                &[],
+                Some((DVec2::new(10., 7.2), SnapKind::NEAREST)),
             ),
             (
                 DVec2::new(9.6, 0.3),
