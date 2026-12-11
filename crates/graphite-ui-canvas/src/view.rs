@@ -4607,6 +4607,18 @@ mod tests {
                 "{name}: the canvas leaves the item to the application"
             );
         }
+        // Until it has rendered, the editor holds the last edit's text: a
+        // commit that early reports nothing.
+        edits.borrow_mut().clear();
+        let changed = canvas.update(cx, |c, cx| {
+            c.edit_text(key, Part::BODY, cx);
+            let changed = c.text_edit_changed(cx);
+            c.commit_text_edit(cx);
+            changed
+        });
+        settle(cx);
+        assert!(!changed, "untouched before its first render");
+        assert_eq!(*edits.borrow(), [], "committed before its first render");
         f2(cx);
         let step = canvas.update(cx, |c, cx| c.cancel(cx));
         assert_eq!(

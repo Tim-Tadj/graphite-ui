@@ -5,7 +5,9 @@
 //! sets the zoom, `GRAPHITE_SHEETS_DELAY=40` makes each tile take that many
 //! milliseconds longer, and `GRAPHITE_SHEETS_PAN=600` pans that many frames,
 //! `GRAPHITE_SHEETS_STEP=30` logical pixels each, and prints frame, plan,
-//! paint and tile times. `GRAPHITE_UI_DARK=1`
+//! paint and tile times; `GRAPHITE_SHEETS_ZOOM=12` zooms in that many steps,
+//! each left to rest until its tiles are drawn, and prints the canvas's time
+//! in the frames of each kind. `GRAPHITE_UI_DARK=1`
 //! starts dark, `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -204,11 +206,14 @@ impl Demo {
         Commands::register(commands(canvas.read(cx).preset()), cx).detach();
         let focus = canvas.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        if let Some(frames) = env::<usize>("GRAPHITE_SHEETS_PAN") {
+        let zoom = env::<usize>("GRAPHITE_SHEETS_ZOOM");
+        if let Some(frames) = zoom.or(env("GRAPHITE_SHEETS_PAN")) {
             let pan = Pan {
                 canvas: canvas.clone(),
                 queue,
                 left: frames,
+                zoom: zoom.map(|_| (0, 0)),
+                rows: Vec::new(),
                 pixels: env("GRAPHITE_SHEETS_STEP").unwrap_or(30.),
                 last: Instant::now(),
                 drawn: 0,
@@ -230,6 +235,11 @@ struct Pan {
     last: Instant,
     drawn: u64,
     frames: Vec<(f64, f64, f64, u64)>,
+    /// A zoom instead: the frames into the step under way and those it has
+    /// rested for; and of each frame, whether the view moved, the canvas's
+    /// time and the tiles that arrived.
+    zoom: Option<(usize, usize)>,
+    rows: Vec<(bool, f64, u64)>,
 }
 
 impl Pan {
@@ -239,6 +249,34 @@ impl Pan {
         let interval = self.last.elapsed().as_secs_f64() * 1e3;
         self.frames
             .push((interval, stats.plan_ms, stats.paint_ms, drawn - self.drawn));
+        if let Some((moved, rested)) = self.zoom {
+            self.rows
+                .push((moved <= Self::MOVES, stats.frame_ms, drawn - self.drawn));
+            self.drawn = drawn;
+            if self.left == 0 {
+                return self.report_zoom();
+            }
+            // In for one half of the steps and out for the other.
+            let factor = if self.left % 12 < 6 { 1.07 } else { 1. / 1.07 };
+            let still = stats.source_pending == 0 && stats.tiles_pending == 0;
+            self.zoom = Some(match (moved < Self::MOVES, still && rested >= 20) {
+                (true, _) => (moved + 1, 0),
+                (false, true) => {
+                    self.left -= 1;
+                    (0, 0)
+                }
+                (false, false) => (moved + 1, if still { rested + 1 } else { 0 }),
+            });
+            if moved < Self::MOVES {
+                self.canvas.update(cx, |canvas, cx| {
+                    let mut view = *canvas.view();
+                    view.scale *= factor;
+                    canvas.set_view(view, cx);
+                });
+            }
+            self.canvas.update(cx, |_, cx| cx.notify());
+            return window.on_next_frame(move |window, cx| self.step(window, cx));
+        }
         (self.last, self.drawn) = (Instant::now(), drawn);
         if self.left == 0 {
             return self.report(stats.source_pending);
@@ -250,6 +288,29 @@ impl Pan {
             canvas.set_view(view, cx);
         });
         window.on_next_frame(move |window, cx| self.step(window, cx));
+    }
+    /// The frames of a zoom step that move the view.
+    const MOVES: usize = 8;
+
+    fn report_zoom(&self) {
+        let tiles: u64 = self.rows.iter().map(|row| row.2).sum();
+        println!("tiles drawn {tiles}");
+        for (name, moving) in [("zooming", true), ("resting", false)] {
+            let rows = self.rows.iter().skip(10).filter(|row| row.0 == moving);
+            let mut ms: Vec<f64> = rows.clone().map(|row| row.1).collect();
+            ms.sort_by(f64::total_cmp);
+            let at = |q: usize| ms[(ms.len() * q / 100).min(ms.len() - 1)];
+            println!(
+                "{name}: frames {} · canvas ms p50 {:.2} p99 {:.2} max {:.2}, {} over 16.7 · most tiles in a frame {}",
+                ms.len(),
+                at(50),
+                at(99),
+                at(100),
+                ms.iter().filter(|ms| **ms > 1e3 / 60.).count(),
+                rows.map(|row| row.2).max().unwrap_or(0),
+            );
+        }
+        std::process::exit(0);
     }
     fn report(&self, pending: usize) {
         // The first frames open the window and draw the first tiles.

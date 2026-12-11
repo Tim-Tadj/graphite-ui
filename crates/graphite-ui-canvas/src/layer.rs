@@ -1109,8 +1109,23 @@ mod tests {
             layer.remove(ItemId(i - 99));
         }
         assert!(layer.ranked.get_mut().is_none());
+        // A pick reads the items, so it is right with no kept order and
+        // between the edits that follow one.
+        let top = |layer: &ItemLayer| {
+            let mut hits = Vec::new();
+            layer.pick(DVec2::splat(145.), 0., &mut hits);
+            hits.iter()
+                .max_by(|a, b| a.order.total_cmp(&b.order))
+                .map(|h| h.item.0)
+        };
+        assert_eq!(top(&layer), Some(140));
         assert_eq!(ids(layer.ordered(&all)), ids(layer.sorted(&all, true)));
-        assert!(layer.ranked.get_mut().is_some());
+        layer.insert_placed(ItemId(7), square(140.), Placement::default().z(1.));
+        assert_eq!(top(&layer), Some(7), "replaced, so drawn last");
+        layer.remove(ItemId(7));
+        assert_eq!(top(&layer), Some(140));
+        assert!(layer.ranked.get_mut().is_some(), "followed again");
+        assert_eq!(ids(layer.ordered(&all)), ids(layer.sorted(&all, true)));
     }
 
     #[test]
