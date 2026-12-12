@@ -16,6 +16,7 @@ mod display;
 mod drop;
 mod expansion;
 mod field;
+mod filter_bar;
 mod form;
 mod form_model;
 #[cfg(feature = "gallery")]
@@ -101,6 +102,7 @@ pub use field::{
     DateField, PathField, checkbox, color_field, color_state, date_field, date_state, input_state,
     search_field, switch, text_area, text_area_state, text_field,
 };
+pub use filter_bar::FilterBar;
 pub use form::{FormRow, FormSection, validated};
 pub use form_model::{Form, FormEvent, ValidateOn, Validator, bind_input};
 pub use gauge::Gauge;
@@ -155,8 +157,9 @@ pub use ribbon::{Ribbon, RibbonGroup, RibbonRow, RibbonRows, RibbonTab};
 pub use row::{Check, CheckState};
 pub use ruler::{Ruler, RulerTick};
 pub use scroll::{
-    RenderScrollbar, ScrollArea, ScrollFrame, ScrollbarExt, ScrollbarGutter, ScrollbarHook,
-    ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility, scroll_area,
+    Markers, RenderScrollbar, ScrollArea, ScrollFrame, ScrollbarExt, ScrollbarGutter,
+    ScrollbarHook, ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility,
+    scroll_area,
 };
 pub use section::{Accordion, Section};
 pub use select::{
@@ -173,7 +176,9 @@ pub use sidebar::{Sidebar, SidebarGroup, SidebarItem};
 pub use split::{Pane, PaneGroup, SplitSizes, split};
 pub use status::{Badge, Banner, count_badge, progress_bar, spinner, tag, tone_glyph, tone_icon};
 pub use swatch::{Swatch, SwatchGrid};
-pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRow, TableState};
+pub use table::{
+    Align, Cell, CellValue, Column, Group, Sort, Table, TableEvent, TableRow, TableState,
+};
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;

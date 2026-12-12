@@ -94,6 +94,21 @@ impl<K: Ord + Clone> Selection<K> {
         self.rows = rows;
     }
 
+    /// Adds rows, keeping the anchor and the cursor where they are.
+    pub fn add(&mut self, rows: impl IntoIterator<Item = K>) {
+        self.rows.extend(rows);
+    }
+
+    /// Removes rows, keeping the anchor and the cursor where they are.
+    pub fn remove<'a>(&mut self, rows: impl IntoIterator<Item = &'a K>)
+    where
+        K: 'a,
+    {
+        for row in rows {
+            self.rows.remove(row);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.set(BTreeSet::new());
     }

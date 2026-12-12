@@ -56,6 +56,11 @@ texts! {
     RemoveTag, "tags.remove", "Remove {tag}";
     NoActivity, "log.empty", "No activity yet";
     MoreOptions, "menu.more_options", "More {label} options";
+    SelectGroup, "table.select_group", "Select {group}";
+    GroupSummary, "table.group_summary", "{group}, {count} rows";
+    RemoveFilter, "filter.remove", "Remove filter {filter}";
+    AddFilter, "filter.add", "Add filter";
+    Filters, "filter.bar", "Filters";
     PinRibbon, "ribbon.pin", "Pin the ribbon";
     CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
     Increase, "field.increase", "Increase";

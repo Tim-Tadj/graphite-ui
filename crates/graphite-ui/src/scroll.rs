@@ -2,7 +2,7 @@
 //! per-component override through [`ScrollbarExt`], and the one frame every
 //! scrolling component draws its bars through. The bar itself is the Kit's.
 use crate::EmbeddedAsset;
-use crate::theme::{self, palette};
+use crate::theme::{self, Tone, palette};
 use gpui_kit::base::{
     InteractiveElementExt, ScrollBounce, Scrollbar, ScrollbarHandle, ScrollbarMode,
     ScrollbarThumbStyle, StyledExt,
@@ -224,6 +224,54 @@ pub trait ScrollbarExt: Sized {
     }
 }
 
+/// Ticks along the vertical track, such as search hits: where each lies as a
+/// fraction of the scrollable length, 0 at the top and 1 at the end.
+#[derive(Clone)]
+pub struct Markers {
+    buckets: Vec<usize>,
+    tone: Tone,
+}
+
+impl Markers {
+    /// The ticks as distinct buckets of the track, so thousands of hits
+    /// draw as many marks as the track has room for.
+    pub fn new(at: impl IntoIterator<Item = f32>, tone: Tone) -> Self {
+        let mut buckets: Vec<usize> = at
+            .into_iter()
+            .filter(|at| at.is_finite())
+            .map(|at| (at.clamp(0., 1.) * (MARKER_BUCKETS - 1) as f32).round() as usize)
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        Self { buckets, tone }
+    }
+
+    fn layer(&self, top: Pixels, thickness: f32) -> Div {
+        let color = palette().tone(self.tone).solid;
+        let inset = theme::metrics().s2;
+        div()
+            .absolute()
+            .top(top)
+            .bottom_0()
+            .right_0()
+            .w(px(thickness))
+            .children(self.buckets.iter().map(|bucket| {
+                div()
+                    .absolute()
+                    .left(px(inset))
+                    .right(px(inset))
+                    .top(gpui_kit::relative(*bucket as f32 / MARKER_BUCKETS as f32))
+                    .h(px(MARKER_HEIGHT))
+                    .rounded(px(1.))
+                    .bg(color)
+            }))
+    }
+}
+
+/// How finely a track is divided for ticks, and a tick's height.
+const MARKER_BUCKETS: usize = 200;
+const MARKER_HEIGHT: f32 = 2.;
+
 /// A Kit scroll handle behind one shared type, so a frame can hold either axis.
 #[derive(Clone)]
 pub(crate) struct Handle {
@@ -231,6 +279,7 @@ pub(crate) struct Handle {
     top: Pixels,
     width: Option<Pixels>,
     step: Option<Pixels>,
+    markers: Option<Markers>,
 }
 
 impl Handle {
@@ -240,7 +289,13 @@ impl Handle {
             top: px(0.),
             width: None,
             step: None,
+            markers: None,
         }
+    }
+
+    /// Ticks drawn along a vertical bar.
+    pub fn markers(self, markers: Option<Markers>) -> Self {
+        Self { markers, ..self }
     }
 
     /// The viewport starts `top` below the frame, under a fixed header, so
@@ -316,7 +371,11 @@ pub(crate) fn frame(
     let render = style.render.or(themed.render);
     let id = id.into();
     let root = div().relative().size_full();
-    match r.placement {
+    let ticks = vertical.as_ref().and_then(|h| {
+        let thickness = r.thickness.unwrap_or(OVERLAY_THICKNESS);
+        Some(h.markers.as_ref()?.layer(h.top, thickness))
+    });
+    let framed = match r.placement {
         ScrollbarPlacement::Hidden => root.child(content),
         ScrollbarPlacement::Overlay => {
             let t = px(r.thickness.unwrap_or(OVERLAY_THICKNESS));
@@ -354,7 +413,8 @@ pub(crate) fn frame(
             vertical,
             horizontal,
         }),
-    }
+    };
+    framed.children(ticks)
 }
 
 /// The ids of an axis' gutter and bar.
@@ -771,6 +831,7 @@ pub struct ScrollFrame {
     vertical: Option<Handle>,
     horizontal: Option<Handle>,
     step: Option<Pixels>,
+    markers: Option<(Rc<dyn Fn(&App) -> Vec<f32>>, Tone)>,
     scrollbar: ScrollbarStyle,
 }
 
@@ -782,6 +843,7 @@ impl ScrollFrame {
             vertical: None,
             horizontal: None,
             step: None,
+            markers: None,
             scrollbar: ScrollbarStyle::default(),
         }
     }
@@ -789,6 +851,13 @@ impl ScrollFrame {
     /// A bar for `handle`, which scrolls the content up and down.
     pub fn vertical(mut self, handle: &(impl ScrollbarHandle + Clone + 'static)) -> Self {
         self.vertical = Some(Handle::new(handle));
+        self
+    }
+
+    /// Ticks along the vertical bar, such as search hits, from `at` on each
+    /// render.
+    pub fn markers(mut self, at: impl Fn(&App) -> Vec<f32> + 'static, tone: Tone) -> Self {
+        self.markers = Some((Rc::new(at), tone));
         self
     }
 
@@ -812,17 +881,19 @@ impl ScrollbarExt for ScrollFrame {
 }
 
 impl RenderOnce for ScrollFrame {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let step = self.step;
+        let markers = self.markers.map(|(at, tone)| Markers::new(at(cx), tone));
         let with_step = |h: Handle| match step {
             Some(step) => h.step(step),
             None => h,
         };
+        let vertical = self.vertical.map(|h| h.markers(markers));
         frame(
             self.id,
             self.scrollbar,
             self.content,
-            self.vertical.map(with_step),
+            vertical.map(with_step),
             self.horizontal.map(with_step),
         )
     }
@@ -924,6 +995,20 @@ mod tests {
     const W: f32 = 400.;
     const H: f32 = 300.;
     const ROW: f32 = 20.;
+
+    #[test]
+    fn markers_clamp_to_the_track_and_share_a_bucket_when_close() {
+        let buckets = |at: Vec<f32>| Markers::new(at, Tone::Warning).buckets;
+        let last = MARKER_BUCKETS - 1;
+        for (at, expected) in [
+            (vec![], vec![]),
+            (vec![0., 0.0001, 0.0002], vec![0]),
+            (vec![1., -3., 7., f32::NAN], vec![0, last]),
+            (vec![0.5, 0.25, 0.5], vec![50, 100]),
+        ] {
+            assert_eq!(buckets(at.clone()), expected, "{at:?}");
+        }
+    }
 
     #[test]
     fn styles_resolve_over_the_theme() {
