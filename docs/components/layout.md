@@ -40,7 +40,8 @@ in the [forms guide](../guides/forms.md).
 | `PageBar` | The band under the top bar: back, title, leading context, trailing actions. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `ActionBar` | The bottom band: summary at the start, actions at the end; stacks when narrow. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `StatusBar` | A thin band with a toned status and a trailing note. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
-| `panel`, `PanelHeader`, `panel_toolbar`, `panel_body` | A bordered surface, its title row with a count and actions, a filter row, and padded content. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
+| `panel`, `PanelHeader`, `panel_toolbar`, `panel_body` | A bordered surface, its title row with a count, actions and an overflow menu, a filter row, and padded content. |
+| `PanelFooter` | The line under a panel body: small text and trailing controls. | [`panel.rs`](../../crates/graphite-ui/src/panel.rs) |
 | `split`, `SplitSizes` | Two resizable panes on either axis, with bounds, on Kit's `ResizableState`. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
 | `PaneGroup`, `Pane` | Any number of panes with starting size, minimum, maximum, collapse and saved sizes. | [`split.rs`](../../crates/graphite-ui/src/split.rs) |
 | `theme::scope`, `Scoped`, `theme::set_window` | A subtree or a whole window under its own palette, density, typography, contrast or component tokens; scopes nest. Shown on the Icons page. | [`theme/scope.rs`](../../crates/graphite-ui/src/theme/scope.rs) |

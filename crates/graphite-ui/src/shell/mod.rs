@@ -1,15 +1,18 @@
 //! The application shell: a dock of left, right and bottom panels around a
 //! tabbed document area, one saveable [`AppState`], and F6 cycling through
 //! focus regions. Wraps Kit's dock; the look is Graphite's.
+mod arrange;
 mod panel;
+mod rail;
 mod regions;
 mod state;
 mod tabs;
 
 use crate::Command;
 use crate::strings::Text;
+use gpui_kit::InteractiveElement;
 use gpui_kit::base::dock::{
-    DockArea, DockEvent, DockLayout, PaneNode, PaneRef, PaneTree, PanelId, PanelView,
+    DockArea, DockEvent, DockLayout, NodeId, PaneNode, PaneRef, PaneTree, PanelId, PanelView,
 };
 use gpui_kit::component::dock::{DockSkin, DockToggleEvent};
 use gpui_kit::{
@@ -20,10 +23,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use gpui_kit::base::dock::{DockAreaState, DockPlacement};
-pub use panel::ShellPanel;
+pub use panel::{RailPanel, ShellPanel};
+pub use rail::DockTabs;
 pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
 
+#[non_exhaustive]
 pub enum ShellEvent {
     /// The layout changed, so the application can save its state.
     Changed,
@@ -34,6 +39,12 @@ pub enum ShellEvent {
     CloseRequested(Entity<ShellPanel>),
     /// [`Shell::active_document`] is now another document, or none.
     ActiveDocumentChanged(Option<Entity<ShellPanel>>),
+    /// A panel was moved to another dock, by dragging its rail icon, from its
+    /// context menu or with [`Shell::move_panel`].
+    PanelMoved {
+        panel: Entity<ShellPanel>,
+        to: DockPlacement,
+    },
 }
 
 pub struct Shell {
@@ -41,6 +52,8 @@ pub struct Shell {
     regions: Vec<Region>,
     /// The active document last reported.
     active: Option<EntityId>,
+    shared: Rc<rail::Shared>,
+    presets: Vec<arrange::Preset>,
     _changed: [Subscription; 3],
 }
 
@@ -50,11 +63,14 @@ impl Shell {
     pub fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         panel::register(cx);
         let shell = cx.weak_entity();
+        let shared = Rc::new(rail::Shared::default());
+        let rails = shared.clone();
         let area = cx.new(|cx| {
             let renderer = Rc::new(tabs::Skin {
                 inner: DockSkin::new(cx),
                 area: cx.weak_entity(),
                 shell,
+                shared: rails,
             });
             DockArea::new(id, Some(1), window, cx).with_renderer(renderer)
         });
@@ -73,6 +89,8 @@ impl Shell {
             area,
             regions: Vec::new(),
             active: None,
+            shared,
+            presets: Vec::new(),
             _changed: changed,
         };
         for (placement, order, id, label) in [
@@ -125,6 +143,8 @@ impl Shell {
         if placement == DockPlacement::Center {
             return self.set_documents(panels, window, cx);
         }
+        let panels: Vec<_> = panels.into_iter().collect();
+        self.remember(placement, panels.clone(), size);
         let layout = tabs_of(panels);
         self.area.update(cx, |area, cx| {
             area.set_dock(placement, layout, window, cx);
@@ -262,7 +282,8 @@ impl Shell {
         let Some(dock) = state.dock.clone() else {
             return Ok(());
         };
-        cx.set_global(panel::Restoring(Rc::new(restore)));
+        let pinned = self.presets.iter().flat_map(|preset| preset.panels.clone());
+        cx.set_global(panel::Restoring(Rc::new(restore), pinned.collect()));
         let loaded = self.area.update(cx, |area, cx| area.load(dock, window, cx));
         cx.remove_global::<panel::Restoring>();
         loaded
@@ -290,8 +311,8 @@ impl Shell {
         }
     }
 
-    /// `view.next_region`, `view.previous_region`, `window.close_document` and
-    /// `view.toggle_{left,right,bottom}_panel`, for
+    /// `view.next_region`, `view.previous_region`, `window.close_document`,
+    /// `view.reset_layout` and `view.toggle_{left,right,bottom}_panel`, for
     /// [`Commands::register_in`](crate::Commands::register_in).
     pub fn commands(this: &Entity<Self>) -> Vec<Command> {
         let mut commands = vec![
@@ -313,6 +334,10 @@ impl Shell {
                 .on_run(Self::run_on(this, |s, w, cx| {
                     s.close_document(w, cx);
                 })),
+        );
+        commands.push(
+            Command::new("view.reset_layout", Text::ResetLayout.get())
+                .on_run(Self::run_on(this, |s, w, cx| s.reset_layout(w, cx))),
         );
         let toggles = [
             (
@@ -354,7 +379,23 @@ impl Render for Shell {
             self.active = id;
             cx.emit(ShellEvent::ActiveDocumentChanged(active));
         }
-        div().size_full().child(self.area.clone())
+        let shared = self.shared.clone();
+        let left = self.rail(DockPlacement::Left, window, cx);
+        let right = self.rail(DockPlacement::Right, window, cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            // Escape drops an icon that is being dragged.
+            .capture_key_down(move |event, window, cx| {
+                let cancel = event.keystroke.key == "escape" && shared.take_drag();
+                if cancel && cx.stop_active_drag(window) {
+                    cx.stop_propagation();
+                }
+            })
+            .children(left)
+            .child(div().flex_1().min_w_0().h_full().child(self.area.clone()))
+            .children(right)
     }
 }
 
@@ -369,11 +410,9 @@ fn shown(
     if placement != DockPlacement::Center && !area.is_dock_open(placement) {
         return None;
     }
-    let mut groups = Vec::new();
-    collect(area.layout(placement)?, &mut groups);
-    let panels: Vec<Arc<dyn PanelView>> = groups
+    let panels: Vec<Arc<dyn PanelView>> = groups(area.layout(placement)?)
         .into_iter()
-        .filter_map(|(panels, at)| area.panel(*panels.get(at)?).cloned())
+        .filter_map(|group| area.panel(*group.panels.get(group.active)?).cloned())
         .collect();
     let focused = window.and_then(|window| {
         panels
@@ -389,14 +428,31 @@ fn tabs_of(panels: impl IntoIterator<Item = Entity<ShellPanel>>) -> DockLayout {
         .fold(DockLayout::tabs(), |layout, panel| layout.panel(panel))
 }
 
-fn collect(tree: &PaneTree, out: &mut Vec<(Vec<PanelId>, usize)>) {
-    fn walk(node: &PaneNode, out: &mut Vec<(Vec<PanelId>, usize)>) {
+/// One tab group of a dock.
+struct Group {
+    node: NodeId,
+    panels: Vec<PanelId>,
+    active: usize,
+}
+
+fn groups(tree: &PaneTree) -> Vec<Group> {
+    fn walk(node: &PaneNode, out: &mut Vec<Group>) {
         match node.kind() {
             PaneRef::Split { children, .. } => children.iter().for_each(|child| walk(child, out)),
-            PaneRef::Tabs { panels, active_ix } => out.push((panels.to_vec(), active_ix)),
+            PaneRef::Tabs { panels, active_ix } => out.push(Group {
+                node: node.id(),
+                panels: panels.to_vec(),
+                active: active_ix,
+            }),
         }
     }
-    walk(tree.root(), out);
+    let mut out = Vec::new();
+    walk(tree.root(), &mut out);
+    out
+}
+
+fn first_group(tree: &PaneTree) -> Option<Group> {
+    groups(tree).into_iter().next()
 }
 
 #[cfg(test)]
@@ -444,7 +500,7 @@ mod tests {
                 let title = doc.as_ref().map(|doc| doc.read(cx).title().clone());
                 shown.borrow_mut().push(title);
             }
-            ShellEvent::Changed => {}
+            ShellEvent::Changed | ShellEvent::PanelMoved { .. } => {}
         });
         Host {
             shell,

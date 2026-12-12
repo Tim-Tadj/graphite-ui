@@ -131,8 +131,8 @@ pub use overlay::{
     TaskStatus, cancel_task, retry_task, task_centre, task_status,
 };
 pub use panel::{
-    ActionBar, PageBar, PanelHeader, StatusBar, is_compact, page, panel, panel_body, panel_toolbar,
-    workspace,
+    ActionBar, PageBar, PanelFooter, PanelHeader, StatusBar, is_compact, page, panel, panel_body,
+    panel_toolbar, workspace,
 };
 pub use paths::{FileTypes, PickKind, PickOptions, pick_path};
 #[cfg(feature = "phosphor")]
@@ -162,7 +162,10 @@ pub use select::{
     combobox, combobox_state, select, select_state,
 };
 pub use selection::{RowSelection, Selection};
-pub use shell::{AppState, DockPlacement, Region, Shell, ShellEvent, ShellPanel, WindowState};
+pub use shell::{
+    AppState, DockPlacement, DockTabs, RailPanel, Region, Shell, ShellEvent, ShellPanel,
+    WindowState,
+};
 pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
 pub use sidebar::{Sidebar, SidebarGroup, SidebarItem};
 pub use split::{Pane, PaneGroup, SplitSizes, split};
