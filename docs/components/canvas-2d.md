@@ -12,7 +12,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | --- | --- | --- |
 | `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_cursor` and `cursor`, `text_edit_changed`; fits its content once sized and reports each size as `CanvasEvent::Resized`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser, `live_zoom`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
-| `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view/element.rs`](../../crates/graphite-ui-canvas/src/view/element.rs) |
 | `CanvasEvent` | Pointer presses, moves and releases with their world point, hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |

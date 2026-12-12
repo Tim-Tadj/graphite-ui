@@ -1,0 +1,657 @@
+use super::*;
+use crate::drawing::{Drawing, Painter};
+use crate::geom::WorldRect;
+use crate::native::{self, Batch, Painting};
+use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
+use crate::plan::{Band, Frame, Plan, PlanInput, RasterPose, plan};
+use crate::ruler::RulerAxis;
+use crate::state::ItemKey;
+use crate::text_edit::editor_box;
+use crate::tiles::{TileGrid, TileKey};
+use glam::{DVec2, IVec2};
+use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use graphite_ui::gpui_kit::{
+    AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Pixels, RenderImage, SharedString, Styled,
+    TextRun, Window, div, fill as gpui_fill, point, px,
+};
+use graphite_ui::strings::Text;
+use graphite_ui_view::View2d;
+use std::sync::Arc;
+use std::time::Instant;
+
+impl CanvasView {
+    pub(super) fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let start = Instant::now();
+        self.window_origin = DVec2::new(
+            f32::from(bounds.origin.x).into(),
+            f32::from(bounds.origin.y).into(),
+        );
+        for image in self.retired.drain(..) {
+            window.drop_image(image).ok();
+        }
+        self.refresh = window.refresh_interval(cx);
+        let Some(plan) = self.plan.take() else {
+            return;
+        };
+        let palette = self.palette;
+        let min_dash = self.options.lod.min_dash_pixels;
+        let painting = |opacity| Painting {
+            to_screen: plan.to_screen,
+            turn: plan.turn,
+            origin: bounds.origin,
+            palette: &palette,
+            opacity,
+            min_dash,
+            recolor: None,
+        };
+        let (mut drawn, mut stretched, mut pending, mut uploaded, mut previews) = (0, 0, 0, 0, 0);
+        let mut counts = Counts::default();
+        // What the tiles on screen lack of the newest changes: everything
+        // older than a revision, or the areas of tiles still drawing.
+        let (mut held_from, mut waiting_areas) = (u64::MAX, Vec::new());
+        let mut new_previews: Vec<(u32, f64)> = Vec::new();
+        self.stats.sprites = 0;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (index, band) in plan.bands.iter().enumerate() {
+                match band {
+                    Band::Tiles {
+                        set, keys, visible, ..
+                    } => {
+                        let missing = keys.iter().any(|key| self.tiles.get(key).is_none());
+                        let preview = self.previews.get(set).filter(|p| {
+                            p.size == self.state.size
+                                && (plan.preview || (missing && p.view == self.state.view))
+                        });
+                        let mut shown_preview = None;
+                        if let Some(Preview {
+                            image: Some(image),
+                            view,
+                            size,
+                            counts,
+                            ..
+                        }) = preview
+                        {
+                            let frame = image_at(bounds, preview_rect(view, *size, &self.state));
+                            if window
+                                .paint_image(
+                                    frame,
+                                    frame,
+                                    Corners::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                )
+                                .is_ok()
+                            {
+                                previews += 1;
+                                shown_preview = Some(*counts);
+                                new_previews
+                                    .extend(preview.and_then(|p| p.fresh).map(|p| (*set, p)));
+                            }
+                        }
+                        pending += usize::from(plan.preview && preview.is_none());
+                        if plan.preview {
+                            held_from = held_from.min(preview.map_or(0, |p| p.revision));
+                        }
+                        let seen = &keys[..*visible];
+                        let blank: Vec<IVec2> = seen
+                            .iter()
+                            .filter(|key| {
+                                let stale = self.latest.get(&key.place());
+                                let tile = self.tiles.get(key);
+                                tile.or(stale.and_then(|k| self.tiles.get(k))).is_none()
+                            })
+                            .map(|key| key.at)
+                            .collect();
+                        let kept = self.shown.get(set).filter(|_| !plan.preview);
+                        let whole = blank.is_empty() && !seen.is_empty();
+                        if whole && kept.is_none_or(|(_, old)| old != seen) {
+                            self.shown.insert(*set, (plan.grid, seen.to_vec()));
+                        }
+                        let (stretch, offset) = (plan.stretch, plan.offset);
+                        let (mut shown, waiting, mut fresh, in_tiles) =
+                            self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                        // Where a tile of a new scale is not drawn yet, the
+                        // last scale's tiles stay up, stretched.
+                        let last = self.shown.get(set).filter(|_| !plan.preview);
+                        let last = last.filter(|(grid, _)| plan.grid.rescaled(grid)).cloned();
+                        for (at, (grid, old)) in blank.into_iter().zip(last.iter().cycle()) {
+                            let area = plan.grid.tile_bounds(at);
+                            let under = |key: &&TileKey| grid.tile_bounds(key.at).intersects(&area);
+                            let under: Vec<TileKey> = old.iter().filter(under).copied().collect();
+                            let mask = tile_rect(&plan.grid, stretch, offset, at, bounds);
+                            let (stretch, offset) =
+                                grid.placement(&self.state.view, self.state.size);
+                            window.with_content_mask(
+                                Some(ContentMask { bounds: mask }),
+                                |window| {
+                                    let (more, _, new, _) = self
+                                        .paint_tiles(grid, stretch, offset, &under, bounds, window);
+                                    shown += more;
+                                    fresh += new;
+                                },
+                            );
+                        }
+                        if !plan.preview {
+                            let stale: Vec<WorldRect> = seen
+                                .iter()
+                                .filter(|key| self.tiles.get(key).is_none())
+                                .map(|key| plan.grid.tile_bounds(key.at))
+                                .collect();
+                            self.paint_patches(&plan, index, &stale, bounds, &painting, window, cx);
+                        }
+                        if !self.bridges.is_empty() || !self.patches.is_empty() {
+                            let lacking = keys.iter().filter(|key| self.tiles.get(key).is_none());
+                            waiting_areas.extend(lacking.map(|key| plan.grid.tile_bounds(key.at)));
+                        }
+                        // Tiles over a preview show part of what it holds.
+                        counts += shown_preview.unwrap_or(in_tiles);
+                        drawn += shown;
+                        stretched += if plan.stretch != 1. { shown } else { 0 };
+                        pending += waiting;
+                        uploaded += fresh;
+                        // A tile set's labels sit above it and below what follows.
+                        for label in plan.labels.iter().filter(|l| l.band == index) {
+                            native::paint_label(label, &painting(1.), window, cx);
+                        }
+                    }
+                    Band::Native { layer, drawings } => {
+                        let painting = painting(self.state.layers[*layer].props.opacity);
+                        window.paint_layer(bounds, |window| {
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx)
+                        });
+                    }
+                }
+            }
+            let reach = TILE_OVERHANG / plan.grid.scale;
+            self.patches.truncate(MOST_PATCHES);
+            self.patches.retain(|patch| {
+                let under = patch.area.inflate(reach);
+                patch.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
+            });
+            self.bridges.retain(|bridge| {
+                let under = bridge.bounds.inflate(reach);
+                bridge.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
+            });
+            for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
+                self.images.insert(id, (image, true));
+            }
+        });
+        let retired = &mut self.retired;
+        self.images.retain(|_, (image, shown)| {
+            std::mem::take(shown) || {
+                retired.push(image.clone());
+                false
+            }
+        });
+        let unused: Vec<SpriteKey> = self
+            .sprites
+            .iter_mut()
+            .filter_map(|(key, sprite)| (!std::mem::take(&mut sprite.used)).then_some(*key))
+            .collect();
+        for key in unused {
+            self.retired
+                .extend(self.sprites.remove(&key).map(|s| s.image));
+        }
+        self.plan = Some(plan);
+        self.stats.tiles_drawn = drawn;
+        self.stats.items_bridged = self.bridges.len();
+        self.stats.areas_patched = self.patches.len();
+        self.stats.items_drawn = counts.drawn;
+        self.stats.items_dropped = counts.dropped;
+        self.stats.items_simplified = counts.simplified;
+        self.stats.tile_labels_thinned = counts.thinned;
+        self.stats.tiles_stretched = stretched;
+        self.stats.tiles_pending = pending;
+        self.stats.tiles_uploaded += uploaded;
+        let usual = self.upload_ms.0;
+        let spent = std::mem::take(&mut self.upload_ms.1);
+        let tiles = std::mem::take(&mut self.upload_ms.2);
+        if tiles > 0. {
+            // One slow upload does not hold back the frames after it.
+            let each = (spent / tiles).min(usual * 4.);
+            self.upload_ms.0 = usual + (each - usual) * 0.2;
+        }
+        self.stats.previews = previews;
+        self.stats.paint_ms = start.elapsed().as_secs_f64() * 1e3;
+        let pixels: f64 = new_previews.iter().map(|(_, pixels)| pixels).sum();
+        if pixels > 0. {
+            self.upload_rate = self.stats.paint_ms / pixels;
+        }
+        for (set, _) in new_previews {
+            if let Some(preview) = self.previews.get_mut(&set) {
+                preview.fresh = None;
+            }
+        }
+        self.stats.frame_ms = std::mem::take(&mut self.frame_work) + self.stats.paint_ms;
+    }
+
+    /// Shows the canvas on a minimap of `size` logical pixels, or on none.
+    pub(crate) fn set_overview_size(&mut self, size: Option<DVec2>, cx: &mut Context<Self>) {
+        if self.overview.as_ref().map(|o| o.size) == size {
+            return;
+        }
+        self.overview = size.map(|size| Overview {
+            size: size.max(DVec2::ONE),
+            view: View2d::default(),
+            plan: None,
+        });
+        cx.notify();
+    }
+    pub(crate) fn overview_size(&self) -> Option<DVec2> {
+        self.overview.as_ref().map(|o| o.size)
+    }
+    /// The minimap's view of the whole extent, once planned.
+    pub(crate) fn overview_view(&self) -> Option<View2d> {
+        let overview = self.overview.as_ref()?;
+        overview.plan.as_ref().map(|_| overview.view)
+    }
+    /// Plans the minimap: every visible layer's extent at its size, turned
+    /// as the tiles are, without labels.
+    pub(super) fn plan_overview(&mut self) {
+        if self.overview.as_ref().is_none_or(|o| o.plan.is_some()) {
+            return;
+        }
+        let mut extent = self.state.bounds();
+        if extent.is_empty() {
+            // Nothing drawn yet: the view itself, so the outline has a place.
+            extent = WorldRect::from_points(self.view_corners());
+        }
+        let Some(overview) = &mut self.overview else {
+            return;
+        };
+        let pose = View2d {
+            rotation: self.raster.rotation,
+            aspect: self.raster.aspect,
+            ..self.state.view
+        };
+        overview.view = fit_turned(extent, overview.size, pose);
+        overview.plan = Some(plan(&PlanInput {
+            layers: &self.state.layers,
+            frame: Frame {
+                view: overview.view,
+                size: overview.size,
+                pixel: self.pixel,
+            },
+            raster: RasterPose::of(&overview.view),
+            tile_size: self.options.tile_size,
+            revisions: &self.revisions,
+            lod: &self.options.lod,
+            label_min_scale: f64::INFINITY,
+            pointer: None,
+            live: false,
+            hidden: &self.state.hidden,
+        }));
+    }
+    /// Paints the minimap's tiles and native layers into `bounds`, then the
+    /// outline of the canvas's view.
+    pub(crate) fn paint_overview(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(overview) = self.overview.as_mut() else {
+            return;
+        };
+        let Some(plan) = overview.plan.take() else {
+            return;
+        };
+        let (palette, min_dash) = (self.palette, self.options.lod.min_dash_pixels);
+        let fill = self.options.background.resolve(&palette);
+        let painting = |opacity| Painting {
+            to_screen: plan.to_screen,
+            turn: plan.turn,
+            origin: bounds.origin,
+            palette: &palette,
+            opacity,
+            min_dash,
+            recolor: None,
+        };
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            window.paint_quad(gpui_fill(bounds, fill));
+            for band in &plan.bands {
+                match band {
+                    Band::Tiles { keys, .. } => {
+                        let (stretch, offset) = (plan.stretch, plan.offset);
+                        self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                    }
+                    Band::Native { layer, drawings } => {
+                        let painting = painting(self.state.layers[*layer].props.opacity);
+                        // Too small here to need what only a sprite draws.
+                        self.paint_native(drawings, &painting, None, window, cx);
+                    }
+                }
+            }
+            let corners = self.view_corners();
+            let mut painter = Painter::new();
+            let outline = ShapeStyle::filled(Paint::Faded(Token::Accent, 0.12))
+                .stroke(Stroke::new(Token::Accent, Length::Pixels(1.5)));
+            painter.polygon(&corners, &outline);
+            let mut batch = Batch::new();
+            native::paint_drawing(&painter.finish(), &painting(1.), &mut batch, window, cx);
+            batch.finish(window);
+        });
+        if let Some(overview) = self.overview.as_mut() {
+            overview.plan = Some(plan);
+        }
+    }
+    /// The corners of the canvas's view, in world units.
+    pub(crate) fn view_corners(&self) -> [DVec2; 4] {
+        let size = self.state.size;
+        [DVec2::ZERO, size.with_y(0.), size, size.with_x(0.)].map(|c| self.state.to_world(c))
+    }
+
+    /// Paints the tiles of `keys`, each from the newest at its place while
+    /// it draws: how many were drawn, are pending and were new to GPUI,
+    /// and what the drawn ones hold.
+    pub(super) fn paint_tiles(
+        &mut self,
+        grid: &TileGrid,
+        stretch: f64,
+        offset: DVec2,
+        keys: &[TileKey],
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) -> (usize, usize, usize, Counts) {
+        let (mut drawn, mut pending, mut uploaded) = (0, 0, 0);
+        let mut counts = Counts::default();
+        for key in keys {
+            let exact = self.tiles.get(key);
+            let shown = exact.or_else(|| {
+                let stale = self.latest.get(&key.place())?;
+                self.tiles.get(stale)
+            });
+            pending += usize::from(exact.is_none());
+            let Some(TileImage {
+                image: Some(image),
+                counts: held,
+            }) = shown
+            else {
+                continue;
+            };
+            let tile = tile_rect(grid, stretch, offset, key.at, bounds);
+            let key = if exact.is_some() {
+                *key
+            } else {
+                self.latest[&key.place()]
+            };
+            let began = Instant::now();
+            if window
+                .paint_image(tile, tile, Corners::default(), image.clone(), 0, false)
+                .is_ok()
+            {
+                drawn += 1;
+                counts += *held;
+                if self.painted.insert(key, image.clone()).is_none() {
+                    uploaded += 1;
+                    self.upload_ms.1 += began.elapsed().as_secs_f64() * 1e3;
+                    self.upload_ms.2 += 1.;
+                }
+            }
+        }
+        (drawn, pending, uploaded, counts)
+    }
+
+    /// Paints drawings at once; with `sprites`, the canvas's bounds, those
+    /// that need one are drawn through a sprite, and otherwise left out.
+    pub(super) fn paint_native(
+        &mut self,
+        drawings: &[Arc<Drawing>],
+        painting: &Painting,
+        sprites: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let began = Instant::now();
+        let mut batch = Batch::new();
+        for drawing in drawings {
+            match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
+                Some(bounds) => self.paint_sprite(drawing, painting, bounds, window),
+                None if native::needs_sprite(drawing, painting) => {}
+                None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
+            }
+        }
+        // New images time GPUI's uploads too, the rest of the drawing with them.
+        let mut fresh = 0.;
+        for (id, image) in std::mem::take(&mut batch.images) {
+            let size = image.size(0);
+            if self.images.insert(id, (image, true)).is_none() {
+                fresh += f64::from(size.width.0) * f64::from(size.height.0);
+            }
+        }
+        if fresh > 0. {
+            self.upload_ms.1 += began.elapsed().as_secs_f64() * 1e3;
+            self.upload_ms.2 += fresh / f64::from(self.options.tile_size).powi(2);
+        }
+        batch.finish(window);
+    }
+
+    /// Draws again, from the layers, the patches of tile band `index` that
+    /// lie on a tile of `stale`: the background, the bands below, then the
+    /// band's own items, all within the patch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_patches<'a>(
+        &mut self,
+        plan: &Plan,
+        index: usize,
+        stale: &[WorldRect],
+        bounds: Bounds<Pixels>,
+        painting: &dyn Fn(f32) -> Painting<'a>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Band::Tiles { layers, .. } = &plan.bands[index] else {
+            return;
+        };
+        let reach = TILE_OVERHANG / plan.grid.scale;
+        let fill = self.options.background.resolve(&self.palette);
+        let mut at = 0;
+        while let Some(patch) = self.patches.get(at) {
+            at += 1;
+            let area = patch.area.inflate(reach);
+            let own = |id| layers.iter().any(|l| self.state.layers[*l].id == id);
+            if !patch.layer.is_none_or(own) || !stale.iter().any(|tile| tile.intersects(&area)) {
+                continue;
+            }
+            let (drawn, _) = self.raster_layers(layers, area, plan.grid.scale);
+            if drawn.iter().map(|l| l.drawings.len()).sum::<usize>() > MOST_PATCHED {
+                at -= 1;
+                self.patches.remove(at);
+                continue;
+            }
+            let on_screen = area.corners().map(|c| plan.to_screen.transform_point2(c));
+            let mask = image_at(bounds, WorldRect::from_points(on_screen)).intersect(&bounds);
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                window.paint_quad(gpui_fill(mask, fill));
+                for (below, band) in plan.bands[..index].iter().enumerate() {
+                    match band {
+                        Band::Tiles { keys, .. } => {
+                            let (stretch, offset) = (plan.stretch, plan.offset);
+                            self.paint_tiles(&plan.grid, stretch, offset, keys, bounds, window);
+                            for label in plan.labels.iter().filter(|l| l.band == below) {
+                                native::paint_label(label, &painting(1.), window, cx);
+                            }
+                        }
+                        Band::Native { layer, drawings } => {
+                            let painting = painting(self.state.layers[*layer].props.opacity);
+                            self.paint_native(drawings, &painting, Some(bounds), window, cx);
+                        }
+                    }
+                }
+                for layer in &drawn {
+                    let painting = painting(layer.opacity);
+                    self.paint_native(&layer.drawings, &painting, Some(bounds), window, cx);
+                }
+            });
+        }
+    }
+
+    /// Lifted items, the selection overlay and handles, then the active tool's overlay.
+    pub(super) fn paint_interactive(
+        &self,
+        painting: &Painting,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<(u64, Arc<RenderImage>)> {
+        let mut batch = Batch::new();
+        for bridge in &self.bridges {
+            let lifted = self.state.hidden.get(&bridge.key.0);
+            if lifted.is_none_or(|ids| ids.binary_search(&bridge.key.1).is_err()) {
+                native::paint_drawing(&bridge.drawing, painting, &mut batch, window, cx);
+            }
+        }
+        let edited = self.state.editing.as_ref().map(|e| &e.lifted);
+        let mut gesture: Vec<ItemKey> = self.state.lifted();
+        gesture.extend(edited.map(|l| l.key));
+        let stateful = self.state.stateful.iter().map(|(l, _)| l);
+        for lifted in stateful
+            .filter(|l| !gesture.contains(&l.key))
+            .chain(&self.state.lifted)
+            .chain(edited)
+        {
+            let moved = Painting {
+                to_screen: painting.to_screen * lifted.transform,
+                ..*painting
+            };
+            native::paint_drawing(&lifted.drawing, &moved, &mut batch, window, cx);
+        }
+        let mut painter = Painter::new();
+        self.state
+            .decorations
+            .paint(&self.state.decoration_cx(), &mut painter);
+        native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+        if let Some(overlay) = &self.state.overlay {
+            native::paint_drawing(overlay, painting, &mut batch, window, cx);
+        }
+        if let Some((axis, at)) = self.guide {
+            let seen = self.state.visible();
+            let [a, b] = match axis {
+                RulerAxis::X => [DVec2::new(seen.min.x, at.y), DVec2::new(seen.max.x, at.y)],
+                RulerAxis::Y => [DVec2::new(at.x, seen.min.y), DVec2::new(at.x, seen.max.y)],
+            };
+            let mut painter = Painter::new();
+            painter.line(a, b, &Stroke::new(Token::Accent, Length::Pixels(1.)));
+            native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+        }
+        let images = std::mem::take(&mut batch.images);
+        batch.finish(window);
+        images
+    }
+
+    /// The text editor over the label it edits, at the label's size on
+    /// screen; it follows the view and grows with what is typed.
+    pub(super) fn editor_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let editing_key = self.text_editing().map(|(key, _)| key);
+        if editing_key.is_some_and(|key| self.state.item(key).is_none()) {
+            self.cancel_text_edit(cx);
+        }
+        if std::mem::take(&mut self.refocus)
+            && let Some((input, _)) = &self.editor
+            && input.focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
+        let editing = self.state.editing.as_ref()?;
+        let (text, placement) = (editing.text.clone(), editing.placement);
+        let input = match &self.editor {
+            Some((input, _)) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx));
+                let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                    // Only a real loss of focus commits, not one the editor regains.
+                    if matches!(event, InputEvent::Blur)
+                        && !input.focus_handle(cx).is_focused(window)
+                    {
+                        this.commit_text_edit(cx);
+                    } else if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.editor = Some((input.clone(), events));
+                input
+            }
+        };
+        if std::mem::take(&mut self.editor_fresh) {
+            input.update(cx, |state, cx| {
+                state.set_value(text.text.clone(), window, cx);
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            });
+        }
+        let value = input.read(cx).value();
+        let to_screen = self.plan.as_ref().map_or_else(
+            || view_transform(&self.state.view, self.state.size),
+            |p| p.to_screen,
+        );
+        let turn = self.state.view.screen_turn();
+        let size = editor_box(&text, &placement, &to_screen, turn, 0.).size;
+        let font = native::font(text.style.family.as_ref(), window);
+        let color = text.style.paint.resolve(&self.palette);
+        let run = TextRun {
+            len: value.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(value, px(size as f32), &[run], None);
+        let width = f64::from(f32::from(shaped.width));
+        let line = editor_box(&text, &placement, &to_screen, turn, width);
+        let ring = vec![BoxShadow {
+            color: self.palette.accent,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        }];
+        let (commit, cancel) = (cx.entity(), cx.entity());
+        let field = Styled::h(
+            Input::new(&input).appearance(false),
+            px(line.line_height as f32),
+        )
+        .w_full()
+        .p(px(0.))
+        .font_family(font.family)
+        .text_size(px(line.size as f32))
+        .line_height(px(line.line_height as f32))
+        .text_color(color);
+        Some(
+            div()
+                .absolute()
+                .left(px(line.origin.x as f32))
+                .top(px(line.origin.y as f32))
+                .w(px((width + line.size) as f32))
+                .h(px(line.line_height as f32))
+                .bg(self.palette.surface)
+                .shadow(ring)
+                .occlude()
+                .on_action(move |_: &Enter, _, cx| {
+                    commit.update(cx, |this, cx| this.commit_text_edit(cx));
+                })
+                .on_action(move |_: &Escape, _, cx| {
+                    cancel.update(cx, |this, cx| this.cancel_text_edit(cx));
+                })
+                .child(field)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn stats_line(&self) -> SharedString {
+        let s = &self.stats;
+        Text::CanvasStats.fill(&[
+            ("items", &s.items_drawn),
+            ("tiles", &format!("{}/{}", s.tiles_drawn, s.tiles_wanted)),
+            ("labels", &s.labels_drawn),
+            ("ms", &format!("{:.1}", s.plan_ms + s.paint_ms)),
+        ])
+    }
+}

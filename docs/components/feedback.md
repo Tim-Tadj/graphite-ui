@@ -16,7 +16,7 @@ Example: [`gallery/status.rs`](../../crates/graphite-ui/src/gallery/status.rs).
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Tone` | The five status tones every component below takes. | [`theme.rs`](../../crates/graphite-ui/src/theme.rs) |
+| `Tone` | The five status tones every component below takes. | [`theme/palette.rs`](../../crates/graphite-ui/src/theme/palette.rs) |
 | `Badge` | A toned pill with an optional dot or icon. | [`status.rs`](../../crates/graphite-ui/src/status.rs) |
 | `count_badge` | A neutral pill for a count. | [`status.rs`](../../crates/graphite-ui/src/status.rs) |
 | `tag` | A small outlined label. | [`status.rs`](../../crates/graphite-ui/src/status.rs) |
