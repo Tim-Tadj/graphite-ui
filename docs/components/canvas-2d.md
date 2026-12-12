@@ -17,8 +17,10 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `CanvasState`, `Space2d` | What tools act on (pick, region, select, overlay, emit) and the canvas's `ViewSpace`. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `Pick`, `ItemKey` | An item under a point: layer, item, part and world point; an item across layers. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
 | `ViewConstraint`, `ViewLimits` | Corrects a proposed view: zoom limits, extent, locked or stepped rotation. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
-| `SelectTool` | The default tool: click to select, drag items, handles or the selection box, Alt-drag to duplicate, a box on empty space selects. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
+| `SelectTool` | The default tool: click to select, drag items, handles or the selection box, Alt-drag to duplicate, a box or lasso on empty space selects, with a live preview. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
 | `PanTool`, `ZoomTool`, `PointTool` | Left drag pans; a dragged box zooms; one snapped point is picked and reported. | [`tools.rs`](../../crates/graphite-ui-canvas/src/tools.rs) |
+| `SelectRegion`, `RegionCx`, `Cover` | A box or lasso outline and how it covers what an item draws. | [`region.rs`](../../crates/graphite-ui-canvas/src/region.rs) |
+| `ItemFilter` | Which items selection may take and which go together as a unit. | [`sweep.rs`](../../crates/graphite-ui-canvas/src/sweep.rs) |
 | `CanvasStats`, `LayerEntry` | What the last plan and paint did; a layer with its settings as the canvas keeps it. | [`plan.rs`](../../crates/graphite-ui-canvas/src/plan.rs) |
 
 ## Interaction

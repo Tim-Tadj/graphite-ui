@@ -140,7 +140,8 @@ impl Decorations for Outlines {
     fn paint(&self, cx: &DecorationCx, painter: &mut Painter) {
         let outline = |painter: &mut Painter, rect: &WorldRect, paint: Paint, width: f64| {
             let style = ShapeStyle::stroked(Stroke::new(paint, Length::Pixels(width)));
-            painter.polygon(&rect.corners(), &style);
+            // A rectangle, so that an unturned view paints each as one quad.
+            painter.rect(*rect, &style);
         };
         for (_, rect) in &cx.selected {
             outline(painter, rect, Paint::Token(Token::Accent), 2.);

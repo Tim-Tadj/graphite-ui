@@ -11,6 +11,7 @@ use crate::layer::{CanvasLayer, LayerId, LayerProps, Placement};
 use crate::measure::Measurement;
 use crate::plan::LayerEntry;
 use crate::segments::{Placed, SegmentHit, snap_placed};
+use crate::sweep::{ItemFilter, Sweep};
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
@@ -65,6 +66,8 @@ pub enum CanvasEvent {
         position: DVec2,
     },
     SelectionChanged,
+    /// What a box or lasso drag would select changed: `CanvasState::preview`.
+    PreviewChanged,
     ViewChanged(View2d),
     /// The canvas was laid out at a new size in logical pixels, the first
     /// time included: from then on `viewport_size` and fits are real.
@@ -200,6 +203,9 @@ pub struct CanvasState {
     pub pick_policy: Box<dyn PickPolicy<Space2d>>,
     pub selection_policy: Box<dyn SelectionPolicy>,
     pub containment: Containment,
+    /// Which items selection may take and which go together.
+    pub item_filter: Box<dyn ItemFilter>,
+    pub(crate) sweep: Option<Sweep>,
     pub decorations: Box<dyn Decorations>,
     /// Something tools changed needs a repaint.
     pub(crate) dirty: bool,
@@ -251,6 +257,8 @@ impl Default for CanvasState {
             pick_policy: Box::new(NearestPick::default()),
             selection_policy: Box::new(ModifierPolicy::default()),
             containment: Containment::Directional,
+            item_filter: Box::new(|_: ItemKey| true),
+            sweep: None,
             decorations: Box::new(Outlines),
             dirty: false,
             bindings: InputBindings::default(),
@@ -303,6 +311,21 @@ impl CanvasState {
         let entry = self.layers.iter_mut().find(|l| l.id == id)?;
         (entry.layer.as_mut() as &mut dyn std::any::Any).downcast_mut()
     }
+    /// With `layer` added under `id`: for driving tools without a view,
+    /// as tests and benchmarks do.
+    pub fn with_layer(mut self, id: LayerId, props: LayerProps, layer: impl CanvasLayer) -> Self {
+        self.layers.push(LayerEntry {
+            id,
+            props,
+            layer: Box::new(layer),
+        });
+        self
+    }
+    /// With the view and the size in logical pixels, as [`Self::with_layer`].
+    pub fn with_view(mut self, view: View2d, size: DVec2) -> Self {
+        (self.view, self.size) = (view, size);
+        self
+    }
     pub fn selection(&self) -> &Selection<ItemKey> {
         &self.selection
     }
@@ -342,7 +365,7 @@ impl CanvasState {
             .collect();
         self.pick_policy.choose(&candidates).map(|c| c.pick)
     }
-    /// Selectable items in or touching a world rectangle.
+    /// Selectable items in or touching a world rectangle, by their bounds.
     pub fn region(&self, rect: WorldRect, containment: Containment) -> Vec<ItemKey> {
         let mut keys = Vec::new();
         for entry in self.layers.iter().filter(|e| selectable(&e.props)) {
@@ -350,13 +373,14 @@ impl CanvasState {
             entry.layer.region(rect, containment, &mut ids);
             keys.extend(ids.into_iter().map(|id| (entry.id, id)));
         }
+        keys.retain(|k| self.item_filter.selectable(*k));
         keys
     }
-    /// Applies `op` to the selection; `true` and an event when it changed.
+    /// Applies `op` to the selectable `hits`; `true` and an event when it changed.
     pub fn select(&mut self, op: SelectOp, hits: &[ItemKey]) -> bool {
         let hits: Vec<_> = hits
             .iter()
-            .filter(|(layer, _)| self.layer(*layer).is_some_and(|e| selectable(&e.props)))
+            .filter(|k| self.is_selectable(**k))
             .copied()
             .collect();
         let changed = self.selection.apply(op, &hits);
@@ -696,6 +720,10 @@ impl CanvasState {
             .map(|(_, spot)| spot)
     }
     pub(crate) fn decoration_cx(&self) -> DecorationCx {
+        if self.preview().is_some() {
+            // The preview is drawn instead, from `preview_drawing`.
+            return DecorationCx::default();
+        }
         let edited = self.editing.as_ref().map(|e| e.lifted.key);
         let plain = |key: &ItemKey| {
             !self.item(*key).is_some_and(|(item, _)| item.paints_state())

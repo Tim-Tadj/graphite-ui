@@ -14,6 +14,8 @@ or are reported for you to apply. Catalogue: [2D canvas](../components/canvas-2d
 | A minimum size, a fixed aspect, a port kept on its edge | `Item::constrain` |
 | Text people edit in place | `Item::editable_text`, `CanvasEvent::TextEdited` |
 | Your own selection look | implement `Decorations`; `CanvasView::set_decorations` |
+| Locked or hidden items, groups selected whole | implement `ItemFilter`; `CanvasView::set_item_filter` |
+| Your own item shape for boxes and lassos | `Item::cover` with `RegionCx::cover` |
 | Your own pointer behaviour | implement `Tool<Space2d>`; `tools_mut` |
 | A hand over a link, an I-beam over text | `CanvasEvent::Pointer` and `CanvasView::set_cursor` |
 
@@ -26,10 +28,15 @@ Ctrl and Shift click. One selected item shows its own handles.
 ![A node selected, with its eight handles](../images/canvas-select-light.png)
 
 A box on empty space selects several: dragged rightwards it is solid and
-takes what is inside, leftwards it is dashed and takes what it touches. Each
-preset chooses its containment; `map` and `plot` box-select with Ctrl.
+takes what is inside, leftwards it is dashed and takes what it touches, by
+what items draw (stroke included), not their bounds. `SelectTool::lasso(Modifiers::ALT)`
+draws a freehand lasso by the same rule, and `preview(true)` tints live
+what a release would select (`CanvasState::preview`, `CanvasEvent::PreviewChanged`).
+Each preset chooses its containment; `map` and `plot` box-select with Ctrl.
 
 ![A box dragged rightwards over two nodes](../images/canvas-box-light.png)
+
+![A lasso dragged leftwards, what it touches tinted](../images/canvas-lasso-light.png)
 
 ## Moving, reshaping and snapping
 

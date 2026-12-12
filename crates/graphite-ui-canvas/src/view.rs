@@ -810,6 +810,10 @@ impl CanvasView {
     pub fn add_snap_provider(&mut self, provider: impl SnapProvider<Space2d> + 'static) {
         self.state.snapping.providers.push(Box::new(provider));
     }
+    /// Sets which items selection may take and which go together.
+    pub fn set_item_filter(&mut self, filter: Box<dyn crate::ItemFilter>) {
+        self.state.item_filter = filter;
+    }
     /// Replaces the overlay of selection, hover and handles.
     pub fn set_decorations(&mut self, decorations: Box<dyn Decorations>, cx: &mut Context<Self>) {
         self.state.decorations = decorations;

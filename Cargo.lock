@@ -3032,6 +3032,7 @@ dependencies = [
 name = "graphite-ui-canvas"
 version = "0.6.1"
 dependencies = [
+ "criterion",
  "fontdb",
  "glam",
  "gpui-pre",

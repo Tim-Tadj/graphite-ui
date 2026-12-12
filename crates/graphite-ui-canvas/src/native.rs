@@ -178,6 +178,31 @@ impl Batch {
         self.flush_buffers(color, mask);
     }
 
+    /// A rectangle's border `width` thick inside its edge, as a quad draws
+    /// it, merged into the path of its colour.
+    fn frame(&mut self, rect: WorldRect, width: f64, color: Hsla, mask: Option<Bounds<Pixels>>) {
+        self.buffers.vertices.clear();
+        self.buffers.indices.clear();
+        let w = width.min(rect.size().min_element() / 2.);
+        let (a, b) = (rect.min, rect.max);
+        let sides = [
+            (a, DVec2::new(b.x, a.y + w)),
+            (DVec2::new(a.x, b.y - w), b),
+            (DVec2::new(a.x, a.y + w), DVec2::new(a.x + w, b.y - w)),
+            (DVec2::new(b.x - w, a.y + w), DVec2::new(b.x, b.y - w)),
+        ];
+        for (lo, hi) in sides {
+            let n = self.buffers.vertices.len() as u32;
+            self.buffers
+                .vertices
+                .extend([lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)]);
+            self.buffers
+                .indices
+                .extend([n, n + 1, n + 2, n, n + 2, n + 3]);
+        }
+        self.flush_buffers(color, mask);
+    }
+
     fn flush_buffers(&mut self, color: Hsla, mask: Option<Bounds<Pixels>>) {
         let Some(first) = self.buffers.vertices.first() else {
             return;
@@ -283,6 +308,17 @@ pub(crate) fn paint_drawing(
                     && !stroke.as_ref().is_some_and(Stroke::is_styled)
                     && let Some(rect) = quad_bounds(shape, &full)
                 {
+                    if fill.is_none()
+                        && let (Some(stroke), Some(width), Shape::Rect { radius, .. }) =
+                            (stroke, width, shape)
+                        && *radius == 0.
+                    {
+                        // One merged path, not a quad each: GPUI's scene costs per primitive.
+                        let offset = painting_offset(painting);
+                        let rect = WorldRect::new(rect.min + offset, rect.max + offset);
+                        batch.frame(rect, width, painting.color(&stroke.paint), mask);
+                        continue;
+                    }
                     let radius = match shape {
                         Shape::Rect { radius, .. } => *radius * linear_scale(&full),
                         Shape::Ellipse { .. } => rect.size().min_element() / 2.,

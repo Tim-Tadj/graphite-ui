@@ -3,6 +3,7 @@ use crate::edit::{EditKind, EditRequest, HandleSpot, box_scale, constrain_world}
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Proposal};
 use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
+use crate::region::SelectRegion;
 use crate::segments::SEGMENT_KINDS;
 use crate::snapping::{ANGLE, EDGE, SPACING};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d};
@@ -10,39 +11,57 @@ use glam::{DAffine2, DVec2};
 use graphite_ui::strings::Text;
 use graphite_ui_view::{
     Button, Containment, Flow, Modifiers, Phase, SelectGesture, SelectOp, SnapKind, Snapped, Tool,
-    ToolEvent, TriggerKind, ViewInput, actions,
+    ToolEvent, TriggerKind, View2d, ViewInput, actions,
 };
 
 /// The id of the binding that duplicates what an Alt-drag moves.
 pub const DUPLICATE: &str = "canvas.duplicate";
 
+/// The corners of a box dragged from `from` to `to`, in drag order.
+fn box_corners(from: DVec2, to: DVec2) -> [DVec2; 4] {
+    [from, DVec2::new(to.x, from.y), to, DVec2::new(from.x, to.y)]
+}
+
 /// The rubber band of a box drag: solid rightwards, dashed leftwards when
 /// containment is directional.
 pub(crate) fn box_overlay(from: DVec2, to: DVec2, dashed: bool, cx: &CanvasState) -> Drawing {
-    let screen = [from, DVec2::new(to.x, from.y), to, DVec2::new(from.x, to.y)];
-    let corners = screen.map(|c| cx.to_world(c));
+    region_overlay(&box_corners(from, to), dashed, cx)
+}
+
+/// A box or lasso outline of screen points, closed back to the first: an
+/// accent line, solid or dashed, over an accent fill at 8%.
+pub(crate) fn region_overlay(screen: &[DVec2], dashed: bool, cx: &CanvasState) -> Drawing {
+    let world: Vec<DVec2> = screen.iter().map(|p| cx.to_world(*p)).collect();
     let mut painter = Painter::new();
-    painter.polygon(
-        &corners,
-        &ShapeStyle::filled(Paint::Faded(Token::Accent, 0.1)),
-    );
     let stroke = Stroke::new(Token::Accent, Length::Pixels(1.));
-    for i in 0..4 {
-        let (a, b) = (screen[i], screen[(i + 1) % 4]);
-        if !dashed {
-            painter.line(cx.to_world(a), cx.to_world(b), &stroke);
-            continue;
-        }
-        let (dash, length) = (4., a.distance(b));
+    let fill = ShapeStyle::filled(Paint::Faded(Token::Accent, 0.08));
+    if !dashed {
+        painter.polygon(&world, &fill.stroke(stroke));
+        return painter.finish();
+    }
+    painter.polygon(&world, &fill);
+    // The dashes run on around corners, as one pattern along the outline.
+    let dash = 4.;
+    let mut phase = 0f64;
+    for i in 0..screen.len() {
+        let (a, b) = (screen[i], screen[(i + 1) % screen.len()]);
+        let length = a.distance(b);
         let mut at = 0.;
         while at < length {
-            let end = (at + dash).min(length);
-            painter.line(
-                cx.to_world(a.lerp(b, at / length)),
-                cx.to_world(a.lerp(b, end / length)),
-                &stroke,
-            );
-            at += dash * 2.;
+            let into = phase % (dash * 2.);
+            let end = (at
+                + if into < dash {
+                    dash - into
+                } else {
+                    dash * 2. - into
+                })
+            .min(length);
+            if into < dash {
+                let lerp = |t: f64| cx.to_world(a.lerp(b, t / length));
+                painter.line(lerp(at), lerp(end), &stroke);
+            }
+            phase += end - at;
+            at = end;
         }
     }
     painter.finish()
@@ -56,6 +75,7 @@ enum Grab {
     /// Not yet past the threshold.
     Waiting,
     Box,
+    Lasso,
     Move {
         by: DVec2,
     },
@@ -79,19 +99,31 @@ struct Press {
     duplicate: bool,
     /// A marquee binding started it: these modifiers chose it, not the policy.
     marquee: Option<Modifiers>,
+    /// The lasso's modifiers, when it started on empty space holding them.
+    lasso: Option<Modifiers>,
     grab: Grab,
+    /// The screen points of a lasso so far, from the press.
+    outline: Vec<DVec2>,
+    /// Where a box or lasso was last swept to, the view then and the
+    /// world area it covered.
+    swept: Option<(DVec2, View2d, WorldRect)>,
 }
 
 /// Click to select, drag items, handles or the selection box, Alt-drag to
 /// duplicate, and drag on empty space for a box, with the canvas's selection
-/// policy and containment. A drag the preset binds to something else (Space
-/// to pan, a map's left drag) is left to the bindings.
+/// policy and containment; with [`Self::lasso`], a modifier drag on empty
+/// space draws a lasso instead. Boxes and lassos select by what items draw
+/// and, with [`Self::preview`], show live what a release would select. A
+/// drag the preset binds to something else (a map's left drag) is left to
+/// the bindings.
 pub struct SelectTool {
     press: Option<Press>,
     /// Pixels a press moves before it becomes a drag.
     pub threshold: f64,
     /// Items move when dragged; off leaves drags on items to the bindings.
     pub move_items: bool,
+    lasso: Option<Modifiers>,
+    preview: bool,
 }
 
 impl Default for SelectTool {
@@ -106,7 +138,21 @@ impl SelectTool {
             press: None,
             threshold: 3.,
             move_items: true,
+            lasso: None,
+            preview: false,
         }
+    }
+    /// A drag from empty space holding `modifiers` (and maybe the policy's)
+    /// draws a freehand lasso, closed back to the press point.
+    pub fn lasso(mut self, modifiers: Modifiers) -> Self {
+        self.lasso = Some(modifiers);
+        self
+    }
+    /// Keeps `CanvasState::preview` as the selection a box or lasso release
+    /// would leave, drawn as the selection tint without handles.
+    pub fn preview(mut self, preview: bool) -> Self {
+        self.preview = preview;
+        self
     }
 
     fn down(
@@ -126,13 +172,16 @@ impl SelectTool {
                     b.trigger.modifiers,
                 )
             });
-        let pick = cx.pick(position).filter(|p| cx.is_editable(p.key()));
+        let pick = cx.pick(position).filter(|p| cx.is_selectable(p.key()));
         let marquee = match &binding {
             Some((id, _, mods)) if id == actions::MARQUEE => Some(*mods),
             _ => None,
         };
         let duplicate = matches!(&binding, Some((id, _, _)) if id == DUPLICATE);
-        if handle.is_none() && marquee.is_none() && !duplicate {
+        let lasso = self.lasso.filter(|m| {
+            handle.is_none() && pick.is_none() && without(*m, modifiers) == Modifiers::NONE
+        });
+        if handle.is_none() && marquee.is_none() && !duplicate && lasso.is_none() {
             let on_item = pick.is_some() && self.move_items && modifiers == Modifiers::NONE;
             if let Some((_, held, _)) = &binding
                 && (*held || !on_item)
@@ -149,14 +198,17 @@ impl SelectTool {
             selected: false,
             duplicate,
             marquee,
+            lasso,
             grab: Grab::Waiting,
+            outline: vec![position],
+            swept: None,
         };
         if handle.is_none()
             && let Some(pick) = press.pick
             && !cx.selection().contains(pick.key())
         {
             let op = cx.selection_policy.op(modifiers, &SelectGesture::Click);
-            cx.select(op, &[pick.key()]);
+            cx.select(op, &cx.unit(pick.key()));
             press.selected = true;
         }
         let lifts = match (handle, press.pick) {
@@ -208,8 +260,13 @@ impl SelectTool {
                     cx.drop_lift();
                     return;
                 }
+                _ if press.lasso.is_some() => Grab::Lasso,
                 _ => Grab::Box,
             };
+        }
+        if matches!(press.grab, Grab::Box | Grab::Lasso) {
+            sweep_to(press, position, self.preview, cx);
+            return;
         }
         let start = cx.to_world(press.start);
         let world = cx.to_world(position);
@@ -220,14 +277,7 @@ impl SelectTool {
             .fold(WorldRect::EMPTY, WorldRect::union);
         let mut painter = Painter::new();
         match &mut press.grab {
-            Grab::Waiting => {}
-            Grab::Box => {
-                let dashed = press.marquee.is_none()
-                    && cx.containment == Containment::Directional
-                    && position.x < press.start.x;
-                cx.set_overlay(Some(box_overlay(press.start, position, dashed, cx)));
-                return;
-            }
+            Grab::Waiting | Grab::Box | Grab::Lasso => {}
             Grab::Move { by } => {
                 let proposed = world - start;
                 let b = lifted_bounds;
@@ -307,28 +357,14 @@ impl SelectTool {
         let Some(press) = self.press.take() else {
             return;
         };
-        cx.set_overlay(None);
+        let mut press = press;
         let items = cx.lifted();
         match press.grab {
-            Grab::Box => {
-                let gesture = SelectGesture::Box {
-                    from: press.start,
-                    to: position,
-                };
-                let containment = cx.containment.resolve(&gesture);
-                let corners = [
-                    press.start,
-                    position,
-                    DVec2::new(press.start.x, position.y),
-                    DVec2::new(position.x, press.start.y),
-                ];
-                let rect = WorldRect::from_points(corners.map(|c| cx.to_world(c)));
-                let hits = cx.region(rect, containment);
-                let modifiers = match press.marquee {
-                    Some(chosen) => without(press.modifiers, chosen),
-                    None => press.modifiers,
-                };
-                let op = cx.selection_policy.op(modifiers, &gesture);
+            Grab::Box | Grab::Lasso => {
+                let preview = self.preview;
+                let op = sweep_to(&mut press, position, preview, cx);
+                cx.set_overlay(None);
+                let hits = cx.end_sweep().unwrap_or_default();
                 cx.select(op, &hits);
             }
             Grab::Move { by } if by != DVec2::ZERO => {
@@ -360,6 +396,7 @@ impl SelectTool {
             Grab::Waiting => self.click(&press, cx),
             _ => {}
         }
+        cx.set_overlay(None);
         cx.drop_lift();
     }
 
@@ -370,13 +407,14 @@ impl SelectTool {
         let op = cx
             .selection_policy
             .op(press.modifiers, &SelectGesture::Click);
-        match press
-            .pick
-            .or_else(|| cx.pick(press.start).filter(|_| press.marquee.is_none()))
-        {
+        let pick = press.pick.or_else(|| {
+            cx.pick(press.start)
+                .filter(|p| press.marquee.is_none() && cx.is_selectable(p.key()))
+        });
+        match pick {
             Some(pick) => {
                 if !press.selected {
-                    cx.select(op, &[pick.key()]);
+                    cx.select(op, &cx.unit(pick.key()));
                 }
                 if press.clicks >= 2 {
                     cx.emit(CanvasEvent::DoubleClicked(pick));
@@ -404,6 +442,83 @@ impl SelectTool {
             None => {}
         }
     }
+}
+
+/// Sweeps a box or lasso drag to `position`: the region, the items it
+/// selects and its overlay; returns the operation a release applies.
+fn sweep_to(press: &mut Press, position: DVec2, preview: bool, cx: &mut CanvasState) -> SelectOp {
+    let lasso = press.grab == Grab::Lasso;
+    let corner = *press.outline.last().unwrap_or(&press.start);
+    let gesture = if lasso {
+        if press
+            .outline
+            .last()
+            .is_none_or(|p| p.distance(position) >= 1.)
+        {
+            press.outline.push(position);
+        }
+        SelectGesture::Lasso {
+            from: press.start,
+            to: position,
+        }
+    } else {
+        SelectGesture::Box {
+            from: press.start,
+            to: position,
+        }
+    };
+    let screen = if lasso {
+        press.outline.clone()
+    } else {
+        box_corners(press.start, position).to_vec()
+    };
+    let region = SelectRegion::new(
+        screen.iter().map(|p| cx.to_world(*p)).collect(),
+        cx.units_per_pixel(),
+    );
+    let world = |points: &[DVec2]| WorldRect::from_points(points.iter().map(|p| cx.to_world(*p)));
+    // Where the region changed since the last sweep, from which only the
+    // items there are tested again.
+    let changed = match press.swept {
+        Some((last, view, _)) if view == *cx.view() => {
+            let p = press.start;
+            if lasso {
+                // A new vertex flips what lies in the triangle it adds.
+                let added = *press.outline.last().unwrap_or(&p);
+                vec![world(&[p, corner, added])]
+            } else {
+                let (lo, hi) = (last.min(position), last.max(position));
+                vec![
+                    world(&[
+                        DVec2::new(lo.x, p.y.min(lo.y)),
+                        DVec2::new(hi.x, p.y.max(hi.y)),
+                    ]),
+                    world(&[
+                        DVec2::new(p.x.min(lo.x), lo.y),
+                        DVec2::new(p.x.max(hi.x), hi.y),
+                    ]),
+                ]
+            }
+        }
+        Some((_, _, covered)) => vec![covered.union(region.bounds())],
+        None => vec![region.bounds()],
+    };
+    press.swept = Some((position, *cx.view(), region.bounds()));
+    let mut modifiers = press.modifiers;
+    if let Some(chosen) = press.marquee {
+        modifiers = without(modifiers, chosen);
+    }
+    if lasso && let Some(chosen) = press.lasso {
+        modifiers = without(modifiers, chosen);
+    }
+    let op = cx.selection_policy.op(modifiers, &gesture);
+    let containment = cx.containment.resolve(&gesture);
+    cx.sweep(&region, &changed, containment, op, preview);
+    let dashed = press.marquee.is_none()
+        && cx.containment == Containment::Directional
+        && containment == Containment::Touching;
+    cx.set_overlay(Some(region_overlay(&screen, dashed, cx)));
+    op
 }
 
 /// `modifiers` without those in `chosen`.
@@ -452,6 +567,7 @@ impl Tool<Space2d> for SelectTool {
 
     fn cancel(&mut self, cx: &mut CanvasState) -> bool {
         let had = self.press.take().is_some();
+        cx.end_sweep();
         cx.set_overlay(None);
         cx.drop_lift();
         had
