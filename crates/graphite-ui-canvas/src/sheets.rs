@@ -264,6 +264,8 @@ pub struct SheetLayer {
     /// The regions and scales drawn since the last loads.
     seen: RefCell<Vec<(WorldRect, f64)>>,
     inbox: Inbox,
+    /// The pixels of arrived images the view takes in before the next loads.
+    room: Option<u64>,
     dirty: Dirty,
     loading: Cell<(usize, usize)>,
     error: RefCell<Option<String>>,
@@ -300,6 +302,7 @@ impl SheetLayer {
             generation: 0,
             seen: RefCell::new(Vec::new()),
             inbox: Arc::default(),
+            room: None,
             dirty: Dirty::None,
             loading: Cell::new((0, 0)),
             error: RefCell::new(None),
@@ -653,8 +656,28 @@ impl CanvasLayer for SheetLayer {
         self.loading.set(counts);
     }
     fn take_dirty(&mut self) -> Dirty {
-        let arrived =
-            std::mem::take(&mut *self.inbox.lock().unwrap_or_else(PoisonError::into_inner));
+        let inbox = self.inbox.clone();
+        let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        // As many images as there is room for, and always one; those no
+        // longer wanted cost nothing.
+        let (mut taken, mut end) = (0, 0);
+        for (key, arrived) in inbox.iter() {
+            let pixels = match arrived {
+                Arrived::Draft(image) | Arrived::Done(Ok(image))
+                    if self.cache.status(key) == Some(LoadStatus::Pending) =>
+                {
+                    u64::from(image.width()) * u64::from(image.height())
+                }
+                _ => 0,
+            };
+            if taken > 0 && self.room.is_some_and(|room| taken + pixels > room) {
+                break;
+            }
+            (taken, end) = (taken + pixels, end + 1);
+        }
+        self.room = self.room.map(|room| room.saturating_sub(taken));
+        let arrived: Vec<(Key, Arrived)> = inbox.drain(..end).collect();
+        drop(inbox);
         for (key, arrived) in arrived {
             let Some(sheet) = self.sheets.get(key.sheet as usize) else {
                 continue;
@@ -681,6 +704,15 @@ impl CanvasLayer for SheetLayer {
     }
     fn loads(&mut self, cx: &LoadCx) -> Vec<LayerLoad> {
         self.now = cx.now;
+        self.room = cx.image_pixels;
+        if !self
+            .inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            cx.wake.wake();
+        }
         let seen = std::mem::take(self.seen.get_mut());
         let Some(finest) = seen.iter().map(|(_, scale)| *scale).reduce(f64::max) else {
             return Vec::new();
@@ -789,6 +821,19 @@ mod tests {
     /// One frame of a 600 by 400 view of `region` at `scale`: draws, loads
     /// at `now`, and returns the drawings and what is pending.
     fn frame(layer: &mut SheetLayer, region: WorldRect, scale: f64, now: f64) -> (usize, usize) {
+        let cx = LoadCx {
+            now,
+            pixel: 1.,
+            ..LoadCx::default()
+        };
+        frame_in(layer, region, scale, &cx)
+    }
+    fn frame_in(
+        layer: &mut SheetLayer,
+        region: WorldRect,
+        scale: f64,
+        cx: &LoadCx,
+    ) -> (usize, usize) {
         layer.take_dirty();
         let lod = LodPolicy::default();
         let mut sink = DrawSink::default();
@@ -802,13 +847,53 @@ mod tests {
         };
         layer.draw(&query, &mut sink);
         let pending = layer.loading().pending;
-        let cx = LoadCx {
-            now,
-            pixel: 1.,
-            ..LoadCx::default()
-        };
-        assert!(layer.loads(&cx).is_empty(), "the source runs the work");
+        assert!(layer.loads(cx).is_empty(), "the source runs the work");
         (sink.len(), pending)
+    }
+
+    /// Images that arrive together reach the view a frame's pixels at a
+    /// time and at least one a frame; a frame that leaves some wakes the canvas.
+    #[test]
+    fn arrivals_are_taken_a_frame_s_pixels_at_a_time() {
+        // The overview is 144 by 192 pixels, the tiles 512 by 512 and 88 by 512.
+        // (pixels a frame takes, what is pending after each frame)
+        for (room, pending) in [
+            (None, vec![0]),
+            (Some(300_000), vec![1, 0]),
+            (Some(1), vec![2, 1, 0]),
+        ] {
+            let source = Arc::new(Recorder::default());
+            let sheets = Sheet::column([DVec2::new(600., 800.)], 20.);
+            let mut layer = SheetLayer::new(source.clone(), sheets);
+            let view = WorldRect::new(DVec2::ZERO, DVec2::new(600., 400.));
+            let wake = Wake::default();
+            let cx = LoadCx {
+                pixel: 1.,
+                wake: wake.clone(),
+                image_pixels: room,
+                ..LoadCx::default()
+            };
+            let mut asked = Box::pin(wake.asked());
+            let mut woken = || {
+                let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+                asked.as_mut().poll(&mut task).is_ready()
+            };
+            frame_in(&mut layer, view, 1., &cx);
+            for (request, reply) in source.0.lock().unwrap().drain(..) {
+                reply.finish(image(&request));
+            }
+            assert!(woken(), "{room:?}: answers wake the canvas");
+            let mut seen = Vec::new();
+            loop {
+                let left = frame_in(&mut layer, view, 1., &cx).1;
+                assert_eq!(woken(), left > 0, "{room:?}: woken for what is left");
+                seen.push(left);
+                if left == 0 || seen.len() > 5 {
+                    break;
+                }
+            }
+            assert_eq!(seen, pending, "{room:?}");
+        }
     }
 
     #[test]
