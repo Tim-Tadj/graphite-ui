@@ -89,7 +89,7 @@ impl Layout {
                     range
                 })
                 .collect(),
-            None => vec![0..rows],
+            None => std::iter::once(0..rows).collect(),
         };
         let mut items = Vec::with_capacity(rows + ranges.len());
         let mut headers = Vec::new();
