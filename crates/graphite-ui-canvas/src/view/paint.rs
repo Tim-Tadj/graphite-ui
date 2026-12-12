@@ -699,10 +699,12 @@ impl CanvasView {
                 let world = match text.style.size {
                     Length::World(size) | Length::Pixels(size) => size,
                 };
-                let width = wrap * size / world.max(f64::EPSILON);
+                // The text area keeps 10 pixels clear at its right, and fonts
+                // on screen measure a little apart: an em to spare.
+                let width = wrap * size / world.max(f64::EPSILON) + size + 10.;
                 let field = Textarea::new(area)
                     .appearance(false)
-                    .w_full()
+                    .w(px(width as f32))
                     .p(px(0.))
                     .font_family(font.family)
                     .text_size(px(size as f32))
@@ -710,6 +712,8 @@ impl CanvasView {
                     .text_color(color);
                 let ending = commit.clone();
                 shell
+                    .text_size(px(size as f32))
+                    .line_height(px((pitch * size) as f32))
                     .left(px(at.x as f32))
                     .top(px(at.y as f32))
                     .w(px(width as f32))

@@ -634,7 +634,10 @@ impl CanvasState {
         };
         let lifted = Lifted {
             key,
-            drawing: Arc::new(drawing.without_run(&text.text, text.at)),
+            drawing: Arc::new(match text.wrap {
+                Some(_) => drawing.without_lines(text.at),
+                None => drawing.without_run(&text.text, text.at),
+            }),
             bounds,
             transform: DAffine2::IDENTITY,
         };
