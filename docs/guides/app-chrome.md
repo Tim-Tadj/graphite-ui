@@ -80,14 +80,14 @@ double-click collapses the ribbon.
 let ribbon = cx.new(|cx| {
     Ribbon::new(window, cx).tab(
         RibbonTab::new("home", "Home").group(
-            RibbonGroup::new("Drawing").large("file.new").small("file.save").split("file.open", open_menu),
+            RibbonGroup::new("Drawing").large("file.new").small("file.save").small_split("file.open", open_menu),
         ),
     )
 });
 ```
 
-Group buttons: `large`, `small`, `split` (a default plus a menu), `large_menu`,
-`icons` (toggles), `control` (any element) and `launcher` (the corner button).
+Group buttons: `large`, `small`, `small_split` (`split_swatch` adds a colour bar),
+`small_menu`, `large_menu`, `icons`, `control`, `rows`, `launcher` and `visible_when`.
 
 ## 4. Toolbar and palette
 

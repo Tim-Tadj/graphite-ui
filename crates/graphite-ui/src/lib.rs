@@ -151,7 +151,7 @@ pub use phosphor_light::PhosphorLight;
 pub use phosphor_thin::PhosphorThin;
 pub use ramp::{ColorRamp, RampEditor, RampEvent, RampState, Stop, ramp_state};
 pub use rating::Rating;
-pub use ribbon::{Ribbon, RibbonGroup, RibbonTab};
+pub use ribbon::{Ribbon, RibbonGroup, RibbonRow, RibbonRows, RibbonTab};
 pub use row::{Check, CheckState};
 pub use ruler::{Ruler, RulerTick};
 pub use scroll::{
