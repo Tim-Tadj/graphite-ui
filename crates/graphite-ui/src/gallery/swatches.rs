@@ -49,7 +49,7 @@ fn faces() -> impl IntoElement {
         .child(Swatch::none().selected(true))
 }
 
-fn chips(page: &GalleryPage, cx: &mut Context<GalleryPage>) -> impl IntoElement {
+fn chips(cx: &mut Context<GalleryPage>) -> impl IntoElement {
     let p = palette();
     let (blue, orange) = (p.categorical[0], p.categorical[1]);
     let full = |id: &'static str| {
@@ -66,7 +66,6 @@ fn chips(page: &GalleryPage, cx: &mut Context<GalleryPage>) -> impl IntoElement 
             Chip::flash("chip-live", 3, cx);
             page_id.update(cx, |_, cx| cx.notify());
         });
-    let _ = page;
     text::column()
         .items_start()
         .gap(px(theme::metrics().s16))
@@ -160,7 +159,7 @@ impl GalleryPage {
             ),
         ];
         let second = vec![
-            sample("Style chip", chips(self, cx)),
+            sample("Style chip", chips(cx)),
             sample(
                 "In menus",
                 sample_group("Menu::swatches and Menu::gallery").child(
