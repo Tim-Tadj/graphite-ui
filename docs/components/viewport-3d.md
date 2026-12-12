@@ -33,7 +33,7 @@ flowchart LR
 | Component | For | Module |
 | --- | --- | --- |
 | `Viewport3d`, `ViewportOptions` | The entity that owns the camera, routes input through tools and bindings to its controller, keeps renders in flight off the UI thread and shows the latest frame with its view cube, legend, scale bar and statistics; `fly_to`, `look_from` and `perform` move it from code. It implements `ViewInfo`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
-| `ViewportPane` | The element that shows a viewport with GPUI children laid over it, and a "CPU rendering" badge, with the reason as a tooltip, unless `ViewportOptions::backend_badge` is off. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
+| `ViewportPane` | The element that shows a viewport with GPUI children laid over it, and a "CPU rendering" badge, with the reason as a tooltip, unless `ViewportOptions::backend_badge` is off. | [`viewport/element.rs`](../../crates/graphite-ui-3d/src/viewport/element.rs) |
 | `ViewportEvent`, `Pick`, `Element` | Camera changes, picked and hovered elements (layer id, source node, instance, point, segment, triangle, glyph, a volume's grid point or a solid's cap, world position and a face's normal), presented frames, quality changes, unbound actions, the renderer chosen or lost, the clock's time, measurements, selection and section changes. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `rgb` | A palette colour as a layer or background `Rgb`. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |
 | `axis_colors` | The theme's X, Y and Z tones, for `LineSet::axes` and the view cube. | [`viewport.rs`](../../crates/graphite-ui-3d/src/viewport.rs) |

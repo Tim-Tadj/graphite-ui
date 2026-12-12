@@ -1,0 +1,1267 @@
+use super::*;
+use crate::commands::{ids, presets};
+use crate::drawing::{Drawing, Painter};
+use crate::geom::WorldRect;
+use crate::item::Rect;
+use crate::item::{HandleCursor, ItemId, Part};
+use crate::layer::ItemLayer;
+use crate::layer::{ItemOp, LayerId, LayerProps};
+use crate::paint::{ShapeStyle, Stroke, Token};
+use crate::plan::Band;
+use crate::raster::{RasterLayer, TilePixels};
+use crate::segments::SegmentIndex;
+use crate::state::{CanvasEvent, CanvasState, ItemKey, Space2d};
+use crate::tiles::TileKey;
+use glam::{DAffine2, DVec2};
+use graphite_ui::gpui_kit::{
+    AppContext, Bounds, Context, Entity, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    point, px, size,
+};
+use graphite_ui::gpui_kit::{
+    Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
+};
+use graphite_ui::theme::{self};
+use graphite_ui::{Commands, UndoStack};
+use graphite_ui_view::{
+    Cancel, CancelStep, Clock, FrameHook, LoadStatus, SelectOp, SnapshotOptions, Tool, View2d,
+    ViewInfo, ViewInput, actions,
+};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[test]
+fn live_frames_defer_the_smallest_and_previews_follow_the_view() {
+    let square = |side: f64| {
+        let mut painter = Painter::new();
+        let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(side));
+        painter.rect(rect, &ShapeStyle::filled(Token::Accent));
+        Arc::new(painter.finish())
+    };
+    let layer = |sides: &[f64]| RasterLayer {
+        opacity: 1.,
+        drawings: sides.iter().map(|s| square(*s)).collect(),
+    };
+    let sides = |layers: &[RasterLayer]| -> Vec<Vec<f64>> {
+        let side = |d: &Arc<Drawing>| d.bounds().size().x;
+        layers
+            .iter()
+            .map(|l| l.drawings.iter().map(side).collect())
+            .collect()
+    };
+    // (layers, budget, then what is left and how many were deferred)
+    type Case = (Vec<Vec<f64>>, usize, Vec<Vec<f64>>, usize);
+    let cases: [Case; 3] = [
+        (vec![vec![1., 5.]], 5, vec![vec![1., 5.]], 0),
+        (
+            vec![vec![4., 1., 9.], vec![2., 8.]],
+            3,
+            vec![vec![4., 9.], vec![8.]],
+            2,
+        ),
+        (vec![vec![3., 3., 3.]], 2, vec![vec![3., 3.]], 1),
+    ];
+    for (i, (given, budget, left, deferred)) in cases.into_iter().enumerate() {
+        let mut layers: Vec<RasterLayer> = given.iter().map(|s| layer(s)).collect();
+        let cut = defer_smallest(&mut layers, budget, &DAffine2::IDENTITY);
+        assert_eq!((sides(&layers), cut), (left, deferred), "case {i}");
+    }
+
+    let state = CanvasState {
+        size: DVec2::new(200., 100.),
+        view: View2d {
+            scale: 2.,
+            ..View2d::default()
+        },
+        ..CanvasState::default()
+    };
+    let size = state.size;
+    // (the view a preview was drawn for, then where it lies now)
+    let cases = [
+        (state.view, WorldRect::new(DVec2::ZERO, size)),
+        (
+            View2d::default(),
+            WorldRect::new(DVec2::new(-100., -50.), DVec2::new(300., 150.)),
+        ),
+        (
+            View2d {
+                rotation: 0.4,
+                ..View2d::default()
+            },
+            WorldRect::new(DVec2::ZERO, size),
+        ),
+    ];
+    for (view, expected) in cases {
+        assert_eq!(preview_rect(&view, size, &state), expected, "{view:?}");
+    }
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn input_selects_zooms_and_pans(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let mut layer = ItemLayer::new();
+    for (id, x) in [(1, 0.), (2, 100.)] {
+        let rect = WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 40., 40.));
+        layer.insert(
+            ItemId(id),
+            Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+        );
+    }
+    let view = View2d {
+        center: DVec2::new(70., 20.),
+        ..View2d::default()
+    };
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
+            .with_view(view)
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    settle(cx);
+    let read = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| (c.state.view, c.selection().rows().clone()))
+    };
+    let screen = |world: DVec2, cx: &mut VisualTestContext| {
+        let at = canvas.read_with(cx, |c, _| c.world_to_screen(world));
+        point(px(at.x as f32), px(at.y as f32))
+    };
+    let none = Modifiers::default();
+    let key = |id| (LayerId(0), ItemId(id));
+
+    let pressed = Rc::new(std::cell::Cell::new(None));
+    let seen = pressed.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if let CanvasEvent::Pointer { input, world } = event
+                && matches!(input, ViewInput::Down { .. })
+            {
+                seen.set(Some(*world));
+            }
+        })
+        .detach()
+    });
+    let first = screen(DVec2::splat(20.), cx);
+    cx.simulate_click(first, none);
+    assert_eq!(
+        read(cx).1.iter().copied().collect::<Vec<_>>(),
+        vec![key(1)],
+        "a click selects"
+    );
+    let world = pressed.get().expect("the press is reported");
+    assert!(world.distance(DVec2::splat(20.)) < 1e-6, "in world units");
+    let empty = screen(DVec2::new(70., 100.), cx);
+    cx.simulate_click(empty, none);
+    assert!(read(cx).1.is_empty(), "a click on nothing clears");
+
+    let (from, to) = (
+        screen(DVec2::new(-10., -10.), cx),
+        screen(DVec2::new(150., 50.), cx),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    assert_eq!(read(cx).1.len(), 2, "a box selects both");
+
+    let anchor = DVec2::new(120., 30.);
+    let at = screen(anchor, cx);
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Lines(point(0., 1.)),
+        ..ScrollEvent::default()
+    });
+    settle(cx);
+    let zoomed = read(cx).0;
+    assert!(zoomed.scale > 1., "the wheel zooms in");
+    let held = screen(anchor, cx);
+    let slip = DVec2::new(
+        f32::from(held.x - at.x).into(),
+        f32::from(held.y - at.y).into(),
+    )
+    .length();
+    assert!(slip < 0.5, "the point under the cursor moved {slip} px");
+
+    let start = point(px(200.), px(200.));
+    let end = point(px(230.), px(190.));
+    cx.simulate_mouse_down(start, MouseButton::Middle, none);
+    cx.simulate_mouse_move(end, MouseButton::Middle, none);
+    cx.simulate_mouse_up(end, MouseButton::Middle, none);
+    settle(cx);
+    let panned = read(cx).0;
+    let moved = (zoomed.center - panned.center) * zoomed.scale;
+    assert!(
+        moved.distance(DVec2::new(30., -10.)) < 1e-6,
+        "middle drag pans {moved}"
+    );
+    let stats = canvas.read_with(cx, |c, _| c.stats());
+    assert!(stats.tiles_wanted > 0 && stats.bands == 1, "{stats:?}");
+    assert!(stats.items_drawn >= 2, "{stats:?}");
+    // Past a tile's width only empty tiles start; the count is still
+    // what is on screen.
+    canvas.update(cx, |c, cx| {
+        let mut next = *c.view();
+        next.pan(DVec2::new(600., 0.));
+        c.set_view(next, cx);
+    });
+    settle(cx);
+    let stats = canvas.read_with(cx, |c, _| c.stats());
+    assert!(stats.items_drawn >= 2, "{stats:?}");
+}
+
+#[gpui::test]
+fn corner_overlays_never_overlap(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let options = CanvasOptions::default()
+        .stats(true)
+        .zoom_control(true)
+        .scale_bar("mm")
+        .minimap(true);
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_options(options)
+            .with_layer(LayerProps::new("items"), ItemLayer::new())
+    });
+    let names = [
+        "canvas-zoom",
+        "canvas-scale-bar",
+        "canvas-minimap",
+        "canvas-stats",
+    ];
+    for (width, height) in [(1280., 960.), (480., 260.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        settle(cx);
+        let bounds = names.map(|name| cx.debug_bounds(name).expect(name));
+        for (i, a) in bounds.iter().enumerate() {
+            for (j, b) in bounds.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !a.intersects(b),
+                    "{} and {} at {width}x{height}: {a:?} {b:?}",
+                    names[i],
+                    names[j]
+                );
+            }
+        }
+    }
+}
+
+/// Two 40 unit squares at x 0 and 100 in an editable layer, at scale 1.
+#[gpui::test]
+fn sources_load_off_the_ui_thread_and_hooks_run_while_they_ask(cx: &mut TestAppContext) {
+    use crate::bitmap::{CanvasImage, ImageSampling};
+    use crate::series::SampledLine;
+    use crate::source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
+    struct White(TilePyramid);
+    impl TileSource for White {
+        fn pyramid(&self) -> &TilePyramid {
+            &self.0
+        }
+        fn load(&self, _: SourceTile, _: &Cancel) -> Result<TileContent, String> {
+            let image = CanvasImage::from_rgba(2, 2, vec![255; 16]).ok_or("size")?;
+            Ok(TileContent::Image(image, ImageSampling::Linear))
+        }
+    }
+    struct Grow(LayerId);
+    impl FrameHook<Space2d> for Grow {
+        fn before_plan(&mut self, _: &Clock, state: &mut CanvasState) -> bool {
+            let Some(line) = state.layer_mut::<SampledLine>(self.0) else {
+                return false;
+            };
+            let n = line.len();
+            if n < 5 {
+                line.extend([DVec2::new(n as f64, 0.)]);
+            }
+            line.len() < 5
+        }
+    }
+    cx.update(graphite_ui::init);
+    let extent = WorldRect::new(DVec2::ZERO, DVec2::splat(1024.));
+    let tiles = TileLayer::new(White(TilePyramid::halving(extent, 3, 256)));
+    let line = SampledLine::new(Stroke::hairline(Token::Accent));
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_layer(LayerProps::new("imagery"), tiles)
+            .with_layer(LayerProps::new("series"), line)
+    });
+    canvas.update(cx, |c, cx| c.add_frame_hook(Grow(LayerId(1)), cx));
+    for _ in 0..4 {
+        settle(cx);
+    }
+    canvas.update(cx, |c, _| {
+        let stats = c.stats();
+        assert_eq!((stats.source_pending, stats.source_failed), (0, 0));
+        assert!(c.quality().is_full(), "{:?}", c.quality());
+        let line = c.layer::<SampledLine>(LayerId(1)).expect("the series");
+        assert_eq!(line.len(), 5, "frames come while the hook asks");
+    });
+}
+
+#[gpui::test]
+fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppContext) {
+    use crate::bitmap::CanvasImage;
+    use crate::sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
+    use std::sync::Mutex;
+    type Asked = Arc<Mutex<Vec<(SheetRequest, SheetReply)>>>;
+    struct Queue(Asked);
+    impl SheetSource for Queue {
+        fn request(&self, request: SheetRequest, reply: SheetReply) {
+            self.0.lock().unwrap().push((request, reply));
+        }
+    }
+    cx.update(graphite_ui::init);
+    let asked = Asked::default();
+    let sheets = Sheet::column((0..500).map(|_| DVec2::new(400., 300.)), 20.);
+    let layer = SheetLayer::new(Queue(asked.clone()), sheets);
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        let view = View2d {
+            center: DVec2::new(200., 150.),
+            ..View2d::default()
+        };
+        CanvasView::new(cx)
+            .with_layer(LayerProps::new("sheets"), layer)
+            .with_view(view)
+    });
+    settle(cx);
+    let pending = canvas.update(cx, |c, _| c.stats().source_pending);
+    let waiting: Vec<_> = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(pending > 0 && waiting.len() < 40, "only sheets in view");
+    // Answered off the UI thread, the canvas draws again by itself.
+    let notified = Rc::new(std::cell::Cell::new(false));
+    let seen = notified.clone();
+    cx.update(|_, cx| cx.observe(&canvas, move |_, _| seen.set(true)).detach());
+    let answers = cx.executor().spawn(async move {
+        for (request, reply) in waiting {
+            let bytes = vec![255; (request.width * request.height * 4) as usize];
+            reply.finish(CanvasImage::from_bgra(request.width, request.height, bytes).unwrap());
+        }
+    });
+    answers.detach();
+    cx.run_until_parked();
+    assert!(notified.get(), "it asked for a frame");
+    settle(cx);
+    canvas.update(cx, |c, _| {
+        assert_eq!(c.stats().source_pending, 0);
+        assert!(c.quality().is_full(), "{:?}", c.quality());
+    });
+}
+
+#[gpui::test]
+fn ink_reports_timed_samples_and_commits_on_release(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if matches!(
+                event,
+                CanvasEvent::InkSample(_) | CanvasEvent::InkCommitted(_)
+            ) {
+                seen.borrow_mut().push(event.clone());
+            }
+        })
+        .detach()
+    });
+    canvas.update(cx, |c, cx| {
+        c.set_tool(Box::new(crate::ink::InkTool::default()), cx)
+    });
+    let none = Modifiers::none();
+    let path = [(10., 60.), (30., 70.), (50., 65.)].map(|(x, y)| point(px(x), px(y)));
+    cx.simulate_mouse_down(path[0], MouseButton::Left, none);
+    cx.simulate_mouse_move(path[1], MouseButton::Left, none);
+    cx.simulate_mouse_move(path[2], MouseButton::Left, none);
+    cx.simulate_mouse_up(path[2], MouseButton::Left, none);
+    let events = events.borrow();
+    let samples = events
+        .iter()
+        .filter(|e| matches!(e, CanvasEvent::InkSample(_)))
+        .count();
+    let Some(CanvasEvent::InkCommitted(stroke)) = events.last() else {
+        panic!("committed last: {events:?}");
+    };
+    assert_eq!(
+        (samples, stroke.len()),
+        (4, 3),
+        "the release repeats the last point"
+    );
+    assert!(stroke.windows(2).all(|w| w[0].time <= w[1].time));
+    canvas.update(cx, |c, _| assert!(c.state().overlay.is_none()));
+}
+
+fn scene(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext) {
+    cx.update(graphite_ui::init);
+    let mut layer = ItemLayer::new();
+    for (id, x) in [(1, 0.), (2, 100.)] {
+        let rect = WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 40., 40.));
+        layer.insert(
+            ItemId(id),
+            Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+        );
+    }
+    let view = View2d {
+        center: DVec2::new(70., 20.),
+        ..View2d::default()
+    };
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_view(view)
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    settle(cx);
+    (canvas, cx)
+}
+
+#[gpui::test]
+fn snapshots_draw_a_region_at_any_size(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let origin = canvas.read_with(cx, |c, _| c.world_to_screen(DVec2::ZERO));
+    let accent = theme::palette().accent.to_rgb();
+    // (transparent, then the alpha between the items)
+    for (transparent, gap) in [(false, 255), (true, 0)] {
+        let mut options = SnapshotOptions::default();
+        options.region = Some([origin.x, origin.y, 140., 40.]);
+        (options.size, options.scale, options.transparent) = (Some((70, 20)), 4., transparent);
+        let job = cx.update(|_, cx| canvas.read(cx).snapshot(&options, cx));
+        let taken = Rc::new(std::cell::RefCell::new(None));
+        let into = taken.clone();
+        cx.update(|_, cx| {
+            cx.spawn(async move |_| *into.borrow_mut() = job.await)
+                .detach()
+        });
+        cx.run_until_parked();
+        let image = taken.borrow_mut().take().expect("a snapshot");
+        assert_eq!(image.dimensions(), (280, 80));
+        // World (20, 20) is inside the first item; (70, 20) is between them.
+        let item = image.get_pixel(40, 40).0;
+        let expected = [accent.r, accent.g, accent.b].map(|c| (c * 255.).round() as u8);
+        assert!(
+            item[..3]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 2)
+        );
+        assert_eq!(image.get_pixel(140, 40).0[3], gap, "{transparent}");
+    }
+}
+
+fn at(canvas: &Entity<CanvasView>, world: DVec2, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let p = canvas.read_with(cx, |c, _| c.world_to_screen(world));
+    point(px(p.x as f32), px(p.y as f32))
+}
+
+fn bounds(canvas: &Entity<CanvasView>, id: u64, cx: &mut VisualTestContext) -> WorldRect {
+    canvas.read_with(cx, |c, _| {
+        c.state.item_bounds((LayerId(0), ItemId(id))).unwrap()
+    })
+}
+
+#[gpui::test]
+fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if matches!(
+                event,
+                CanvasEvent::Edited(_) | CanvasEvent::EditRequested(_)
+            ) {
+                seen.borrow_mut().push(event.clone());
+            }
+        })
+        .detach()
+    });
+    canvas.update(cx, |c, _| {
+        c.set_history(Some(history.clone()));
+        c.state.snap_enabled = false;
+    });
+    let none = Modifiers::default();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let square =
+        |x: f64, y: f64, side: DVec2| WorldRect::new(DVec2::new(x, y), DVec2::new(x, y) + side);
+    let side = DVec2::splat(40.);
+    // (name, select first, press, release, modifiers, item, its bounds after, event)
+    type Case = (
+        &'static str,
+        Vec<u64>,
+        DVec2,
+        DVec2,
+        Modifiers,
+        u64,
+        WorldRect,
+        &'static str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "drag an item moves it",
+            vec![],
+            DVec2::new(20., 20.),
+            DVec2::new(50., 27.),
+            none,
+            1,
+            square(30., 7., side),
+            "edited",
+        ),
+        (
+            "a corner handle reshapes it",
+            vec![1],
+            DVec2::new(70., 47.),
+            DVec2::new(90., 60.),
+            none,
+            1,
+            WorldRect::new(DVec2::new(30., 7.), DVec2::new(90., 60.)),
+            "edited",
+        ),
+        (
+            "the box of two resizes both",
+            vec![1, 2],
+            DVec2::new(140., 60.),
+            DVec2::new(250., 60.),
+            none,
+            2,
+            square(170., 0., DVec2::new(80., 40.)),
+            "edited",
+        ),
+        (
+            "alt drag asks for copies",
+            vec![],
+            DVec2::new(240., 20.),
+            DVec2::new(240., 120.),
+            alt,
+            2,
+            square(170., 0., DVec2::new(80., 40.)),
+            "requested",
+        ),
+    ];
+    for (name, select, from, to, modifiers, id, expected, event) in cases {
+        canvas.update(cx, |c, cx| {
+            let keys: Vec<ItemKey> = select.iter().map(|i| (LayerId(0), ItemId(*i))).collect();
+            c.select(SelectOp::Replace, &keys, cx);
+        });
+        settle(cx);
+        let (a, b) = (at(&canvas, from, cx), at(&canvas, to, cx));
+        cx.simulate_mouse_down(a, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(b, MouseButton::Left, modifiers);
+        let lifted = canvas.read_with(cx, |c, _| {
+            c.state.hidden.values().map(Vec::len).sum::<usize>()
+        });
+        assert!(lifted > 0, "{name}: lifted out of the tiles while dragged");
+        cx.simulate_mouse_up(b, MouseButton::Left, modifiers);
+        settle(cx);
+        assert!(
+            canvas.read_with(cx, |c, _| c.state.hidden.is_empty()),
+            "{name}: back in the tiles"
+        );
+        let found = bounds(&canvas, id, cx);
+        assert!(
+            (found.min - expected.min).length() < 1e-6
+                && (found.max - expected.max).length() < 1e-6,
+            "{name}: {found:?}"
+        );
+        let last = events.borrow().last().cloned();
+        let kind = match last {
+            Some(CanvasEvent::Edited(_)) => "edited",
+            Some(CanvasEvent::EditRequested(_)) => "requested",
+            _ => "none",
+        };
+        assert_eq!(kind, event, "{name}");
+    }
+    // Two nudges are one step; undo walks back gesture by gesture.
+    canvas.update(cx, |c, cx| {
+        c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+        c.run_command(ids::NUDGE_RIGHT, cx);
+        c.run_command(ids::NUDGE_RIGHT_FAR, cx);
+    });
+    assert_eq!(bounds(&canvas, 1, cx).min, DVec2::new(41., 7.));
+    let steps = history.read_with(cx, |h, _| h.position());
+    assert_eq!(steps, 4, "move, reshape, resize and one nudge step");
+    for (undone, x) in [(1, 30.), (2, 30.), (3, 30.), (4, 0.)] {
+        cx.update(|window, cx| UndoStack::undo(&history, window, cx));
+        assert_eq!(bounds(&canvas, 1, cx).min.x, x, "after {undone} undos");
+    }
+    cx.update(|window, cx| UndoStack::redo(&history, window, cx));
+    assert_eq!(bounds(&canvas, 1, cx).min.x, 30., "redo moves again");
+}
+
+/// Tiles that finish together reach GPUI a few a frame, each frame
+/// asking for the next, so no frame uploads a whole view of them; once
+/// the view rests, a slow display's frames take more of them.
+#[gpui::test]
+fn finished_tiles_are_uploaded_within_the_frame_budget(cx: &mut TestAppContext) {
+    let hz = |hz: f64| Some(Duration::from_secs_f64(1. / hz));
+    // (display, seconds the view has been still, milliseconds a new
+    // tile costs, paced milliseconds, tiles a frame)
+    for (interval, still, each, paced, tiles) in [
+        (None, 0., 1., 3.2, 3),
+        (hz(360.), 0., 0.5, 1.5, 3),
+        (hz(360.), 0., 9., 1.5, 1),
+        (hz(30.), 0., 0.25, 4., 16),
+        (hz(30.), 0.04, 0.5, 4., 8),
+        (hz(30.), 0.06, 0.5, 8., 16),
+        (hz(360.), 1., 9., 8., 1),
+        (None, 1., 1., 8., 8),
+    ] {
+        assert_eq!(paced_ms(interval, still), paced, "{interval:?} {still} s");
+        assert_eq!(admitted(paced, each), tiles, "{interval:?} at {each} ms");
+    }
+    cx.update(graphite_ui::init);
+    let mut layer = ItemLayer::new();
+    let sheet = WorldRect::new(DVec2::ZERO, DVec2::splat(4000.));
+    layer.insert(
+        ItemId(1),
+        Rect::new(sheet, ShapeStyle::filled(Token::Accent)),
+    );
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        let mut options = CanvasOptions::default().tile_size(256);
+        options.cache.max_in_flight = 16;
+        CanvasView::new(cx)
+            .with_options(options)
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    settle(cx);
+    let before = canvas.read_with(cx, |c, _| c.stats().tiles_uploaded);
+    canvas.update(cx, |c, cx| {
+        let mut view = *c.view();
+        view.scale *= 3.;
+        c.set_view(view, cx);
+        c.upload_ms.0 = 1.;
+        let area = c.state.size;
+        let bounds = Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(area.x as f32), px(area.y as f32)),
+        );
+        c.prepare(bounds, c.pixel as f32, cx);
+        // Moving for as long as the test takes.
+        c.moved.1 = f64::INFINITY;
+        let asked: Vec<TileKey> = (c.plan.iter().flat_map(|plan| &plan.bands))
+            .flat_map(|band| match band {
+                Band::Tiles { keys, .. } => keys.clone(),
+                Band::Native { .. } => Vec::new(),
+            })
+            .filter(|key| c.tiles.status(key) == Some(LoadStatus::Pending))
+            .collect();
+        assert!(asked.len() > 6, "{} tiles in flight", asked.len());
+        for key in asked {
+            let pixels = TilePixels {
+                width: 256,
+                height: 256,
+                bgra: vec![255; 256 * 256 * 4],
+            };
+            c.finish_tile(key, Some(pixels), Counts::default(), 0., cx);
+        }
+    });
+    let (stats, held) = canvas.read_with(cx, |c, _| (c.stats(), c.tiles.bytes()));
+    assert_eq!(stats.tiles_uploaded - before, 3, "one frame's share");
+    let waiting = canvas.read_with(cx, |c, _| c.finished.len());
+    assert!(waiting > 0);
+    assert_eq!(
+        stats.cache_bytes,
+        held + waiting * 256 * 256 * 4,
+        "tiles waiting count as held"
+    );
+    cx.run_until_parked();
+    let stats = canvas.read_with(cx, |c, _| c.stats());
+    assert!(stats.tiles_uploaded - before > 6 && stats.tiles_pending == 0);
+}
+
+/// The canvas reports each size it is laid out at, the first included,
+/// with no frame callback, and shows a tool's pointer before the
+/// application's.
+#[gpui::test]
+fn sizes_are_reported_and_the_cursor_shown_can_be_read(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let sizes = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = sizes.clone();
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        cx.subscribe(&cx.entity(), move |_, _, event: &CanvasEvent, _| {
+            if let CanvasEvent::Resized(size) = event {
+                seen.borrow_mut().push(*size);
+            }
+        })
+        .detach();
+        CanvasView::new(cx)
+    });
+    cx.run_until_parked();
+    let first = canvas.read_with(cx, |c, _| c.viewport_size());
+    assert_eq!(*sizes.borrow(), [first]);
+    cx.simulate_resize(size(px(640.), px(480.)));
+    cx.run_until_parked();
+    assert_eq!(*sizes.borrow(), [first, DVec2::new(640., 480.)]);
+
+    use HandleCursor::{Hand, Move, Text};
+    // (the application's, the tool's, shown)
+    for (given, tool, shown) in [
+        (None, None, None),
+        (Some(Text), None, Some(Text)),
+        (Some(Hand), Some(Move), Some(Move)),
+        (None, Some(Move), Some(Move)),
+    ] {
+        canvas.update(cx, |c, cx| {
+            c.set_cursor(given, cx);
+            c.tools_mut().1.set_cursor(tool);
+        });
+        let cursor = canvas.read_with(cx, |c, _| c.cursor());
+        assert_eq!(cursor, shown, "{given:?} under {tool:?}");
+    }
+}
+
+#[test]
+fn a_wake_already_due_does_not_spin() {
+    // (due, now, seconds waited)
+    for (at, now, wait) in [
+        (1.1, 1., 0.1),
+        (1.002, 1., 0.004),
+        (1., 1., 0.05),
+        (0.5, 1., 0.05),
+    ] {
+        assert!((retry_delay(at, now) - wait).abs() < 1e-9, "{at} at {now}");
+    }
+}
+
+#[gpui::test]
+fn shapes_and_measurements_land_on_snapped_points(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::measure::{Calibration, MeasureKind, MeasureTool};
+    let (canvas, cx) = scene(cx);
+    let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if matches!(event, CanvasEvent::Drawn(_) | CanvasEvent::Measured(_)) {
+                seen.borrow_mut().push(event.clone());
+            }
+        })
+        .detach()
+    });
+    let p = DVec2::new;
+    // One wall under the two squares of the scene, crossed by another.
+    let walls = [[p(0., 60.), p(100., 60.)], [p(80., 50.), p(80., 90.)]];
+    canvas.update(cx, |c, _| {
+        c.set_history(Some(history.clone()));
+        let index = Arc::new(SegmentIndex::new(walls));
+        c.set_segments(7, index, DAffine2::IDENTITY);
+    });
+    settle(cx);
+    let none = graphite_ui_view::Modifiers::NONE;
+    let shift = graphite_ui_view::Modifiers::SHIFT;
+    let alt = graphite_ui_view::Modifiers::ALT;
+    type Step = (DVec2, graphite_ui_view::Modifiers, usize);
+    // Presses and releases at world points; a release far from its
+    // press is a drag. `clicks` of zero is the Enter key.
+    let play =
+        |tool: Option<Box<dyn Tool<Space2d>>>, steps: &[Step], cx: &mut VisualTestContext| {
+            canvas.update(cx, |c, cx| {
+                if let Some(tool) = tool {
+                    c.set_tool(tool, cx);
+                }
+                for &(world, modifiers, clicks) in steps {
+                    let position = c.world_to_screen(world);
+                    if clicks == 0 {
+                        let key = "enter".into();
+                        c.input(ViewInput::KeyDown { key, modifiers }, cx);
+                        continue;
+                    }
+                    c.input(
+                        ViewInput::Move {
+                            position,
+                            modifiers,
+                        },
+                        cx,
+                    );
+                    let button = graphite_ui_view::Button::Left;
+                    c.input(
+                        ViewInput::Down {
+                            button,
+                            position,
+                            modifiers,
+                            clicks,
+                        },
+                        cx,
+                    );
+                    c.input(
+                        ViewInput::Up {
+                            button,
+                            position,
+                            modifiers,
+                        },
+                        cx,
+                    );
+                }
+            });
+            events.borrow().last().cloned()
+        };
+    let draw =
+        |kind| Some(Box::new(DrawTool::new(kind).layer(LayerId(0))) as Box<dyn Tool<Space2d>>);
+    // (kind, steps, points drawn)
+    let shapes: Vec<(DrawKind, Vec<Step>, Vec<DVec2>)> = vec![
+        (
+            DrawKind::Line,
+            vec![(p(1., 61.), none, 1), (p(50.5, 61.), none, 1)],
+            vec![p(0., 60.), p(50., 60.)],
+        ),
+        (
+            DrawKind::Line,
+            vec![(p(79., 61.), none, 1), (p(60., 90.), shift, 1)],
+            vec![p(80., 60.), p(55., 85.)],
+        ),
+        (
+            DrawKind::Polygon,
+            vec![
+                (p(10., 100.), none, 1),
+                (p(90., 100.), none, 1),
+                (p(90., 130.), none, 1),
+                (p(90., 130.), none, 2),
+            ],
+            vec![p(10., 100.), p(90., 100.), p(90., 130.)],
+        ),
+        (
+            DrawKind::Rectangle,
+            vec![(p(120., 100.), none, 1), (p(160., 70.), shift, 1)],
+            vec![p(120., 100.), p(160., 60.)],
+        ),
+    ];
+    for (i, (kind, steps, points)) in shapes.into_iter().enumerate() {
+        let key = (LayerId(0), ItemId(3 + i as u64));
+        let Some(CanvasEvent::Drawn(drawn)) = play(draw(kind), &steps, cx) else {
+            panic!("{kind:?}: no shape drawn");
+        };
+        assert_eq!((drawn.kind, drawn.item), (kind, Some(key)));
+        let off = drawn
+            .points
+            .iter()
+            .zip(&points)
+            .map(|(a, b)| a.distance(*b));
+        assert!(
+            drawn.points.len() == points.len() && off.fold(0., f64::max) < 1e-9,
+            "{kind:?}: {:?}",
+            drawn.points
+        );
+        let found = canvas.read_with(cx, |c, _| c.state.item_bounds(key));
+        assert_eq!(found, Some(WorldRect::from_points(points)), "{kind:?}");
+    }
+    assert_eq!(history.read_with(cx, |h, _| h.position()), 4);
+    let last = (LayerId(0), ItemId(6));
+    cx.update(|window, cx| UndoStack::undo(&history, window, cx));
+    assert!(canvas.read_with(cx, |c, _| c.state.item(last).is_none()));
+    cx.update(|window, cx| UndoStack::redo(&history, window, cx));
+    assert!(canvas.read_with(cx, |c, _| c.state.item(last).is_some()));
+
+    // Line work that arrives while a tool is up snaps its next point.
+    canvas.update(cx, |c, cx| {
+        c.set_tool(draw(DrawKind::Line).expect("a tool"), cx);
+        let late = Arc::new(SegmentIndex::new([[p(300., 300.), p(340., 300.)]]));
+        c.set_segments(8, late, DAffine2::IDENTITY);
+    });
+    let steps = [(p(301., 301.), none, 1), (p(339.5, 301.), none, 1)];
+    let Some(CanvasEvent::Drawn(drawn)) = play(None, &steps, cx) else {
+        panic!("no line drawn");
+    };
+    assert_eq!(drawn.points, [p(300., 300.), p(340., 300.)]);
+
+    // A shortcut that takes Backspace or Enter still reaches the path
+    // being drawn, and the path shows at once, before its tiles do.
+    let corners = [p(40., 200.), p(80., 200.), p(80., 240.)];
+    settle(cx);
+    play(
+        draw(DrawKind::Polyline),
+        &corners.map(|at| (at, none, 1)),
+        cx,
+    );
+    canvas.update(cx, |c, cx| {
+        assert!(c.run_command(ids::DELETE, cx), "a point is taken back");
+        assert!(c.run_command(ids::EDIT_TEXT, cx), "the path ends");
+        assert!(!c.tool_key("enter", none, cx), "no path is left to end");
+    });
+    let Some(CanvasEvent::Drawn(drawn)) = events.borrow().last().cloned() else {
+        panic!("no path drawn");
+    };
+    assert_eq!(drawn.points, corners[..2]);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 1);
+    settle(cx);
+    assert_eq!(canvas.read_with(cx, |c, _| c.stats().items_bridged), 0);
+
+    // A removed item leaves in the frame of its removal: where it was
+    // is drawn from the layers until its tiles are drawn without it.
+    let (layer, id) = drawn.item.expect("the path is in its layer");
+    canvas.update(cx, |c, cx| {
+        c.apply_transaction(layer, &[ItemOp::remove(id)], cx)
+            .expect("the layer takes edits");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 1);
+    settle(cx);
+    assert_eq!(canvas.read_with(cx, |c, _| c.stats().areas_patched), 0);
+
+    let half = Calibration::uniform(0.5);
+    let measure =
+        |kind| Some(Box::new(MeasureTool::new(kind).scale(half)) as Box<dyn Tool<Space2d>>);
+    let ring = |x: f64, y: f64, side: f64, close: graphite_ui_view::Modifiers| {
+        vec![
+            (p(x, y), none, 1),
+            (p(x + side, y), none, 1),
+            (p(x + side, y + side), none, 1),
+            (p(x, y + side), none, 1),
+            (p(x, y + side), close, 0),
+        ]
+    };
+    // (kind, steps, points measured, holes, value)
+    let measured: Vec<(MeasureKind, Vec<Step>, usize, usize, f64)> = vec![
+        (
+            MeasureKind::Length,
+            vec![(p(1., 59.), none, 1), (p(80.6, 60.7), none, 1)],
+            2,
+            0,
+            40.,
+        ),
+        (
+            MeasureKind::Area,
+            [ring(200., 200., 40., alt), ring(210., 210., 20., none)].concat(),
+            4,
+            1,
+            300.,
+        ),
+        (
+            MeasureKind::Count,
+            vec![
+                (p(200., 300.), none, 1),
+                (p(210., 300.), none, 1),
+                (p(210., 300.), none, 0),
+            ],
+            2,
+            0,
+            2.,
+        ),
+    ];
+    for (kind, steps, points, holes, value) in measured {
+        let Some(CanvasEvent::Measured(m)) = play(measure(kind), &steps, cx) else {
+            panic!("{kind:?}: nothing measured");
+        };
+        assert_eq!(
+            (m.kind, m.points.len(), m.holes.len()),
+            (kind, points, holes)
+        );
+        let got = m.value(&half).unwrap_or(f64::NAN);
+        assert!((got - value).abs() < 1e-9, "{kind:?}: {got}");
+    }
+    canvas.update(cx, |c, _| assert!(c.state().overlay.is_none()));
+}
+
+#[gpui::test]
+fn moves_snap_and_cancel_walks_back(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    canvas.update(cx, |c, cx| {
+        c.add_layer(
+            LayerProps::new("grid"),
+            crate::grid::GridLayer::default(),
+            cx,
+        );
+    });
+    settle(cx);
+    let step = canvas
+        .read_with(cx, |c, _| c.state.grid_step())
+        .expect("a grid");
+    let none = Modifiers::default();
+    let (a, b) = (
+        at(&canvas, DVec2::splat(20.), cx),
+        at(&canvas, DVec2::new(20. + step + 2., 20.), cx),
+    );
+    cx.simulate_mouse_down(a, MouseButton::Left, none);
+    cx.simulate_mouse_move(b, MouseButton::Left, none);
+    cx.simulate_mouse_up(b, MouseButton::Left, none);
+    settle(cx);
+    assert_eq!(
+        bounds(&canvas, 1, cx).min,
+        DVec2::new(step, 0.),
+        "snapped to the grid"
+    );
+
+    // (setup, expected step, then selected, then tools pushed)
+    let middle = at(&canvas, DVec2::new(300., 300.), cx);
+    let start = canvas.read_with(cx, |c, _| c.state.view);
+    cx.simulate_mouse_down(middle, MouseButton::Middle, none);
+    cx.simulate_mouse_move(
+        point(middle.x + px(40.), middle.y),
+        MouseButton::Middle,
+        none,
+    );
+    assert_ne!(
+        canvas.read_with(cx, |c, _| c.state.view),
+        start,
+        "a middle drag pans"
+    );
+    canvas.update(cx, |c, cx| {
+        c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+        c.run_command(ids::TOOL_ZOOM, cx);
+    });
+    for (step, view_back, tool, selected) in [
+        (CancelStep::Gesture, true, "canvas.zoom", true),
+        (CancelStep::Tool, true, "canvas.select", true),
+        (CancelStep::Selection, true, "canvas.select", false),
+    ] {
+        let done = canvas.update(cx, |c, cx| c.cancel(cx));
+        let (view, active, any) = canvas.read_with(cx, |c, _| {
+            (
+                c.state.view,
+                c.tools.active().id().to_owned(),
+                !c.state.selection.is_empty(),
+            )
+        });
+        assert_eq!(done, step);
+        assert_eq!(view == start, view_back, "{step:?}");
+        assert_eq!((active.as_str(), any), (tool, selected), "{step:?}");
+    }
+    cx.simulate_mouse_up(middle, MouseButton::Middle, none);
+}
+
+#[gpui::test]
+fn text_edits_in_place_and_reports_commits(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let label = DVec2::new(20., 80.);
+    let mut labels = ItemLayer::new();
+    labels.insert(
+        ItemId(7),
+        crate::item::Label::new("Valve", label, Default::default()),
+    );
+    let key = canvas.update(cx, |c, cx| {
+        (
+            c.add_layer(LayerProps::new("labels"), labels, cx),
+            ItemId(7),
+        )
+    });
+    settle(cx);
+    let edits = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = edits.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if let CanvasEvent::TextEdited { item, text, .. } = event {
+                seen.borrow_mut().push((*item, text.to_string()));
+            }
+        })
+        .detach()
+    });
+    let none = Modifiers::default();
+    let double_click = |cx: &mut VisualTestContext| {
+        let position = at(&canvas, label, cx);
+        for click_count in [1, 2] {
+            let (button, modifiers) = (MouseButton::Left, none);
+            cx.simulate_event(MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+            });
+        }
+    };
+    let f2 = |cx: &mut VisualTestContext| {
+        canvas.update(cx, |c, cx| {
+            c.select(SelectOp::Replace, &[key], cx);
+            c.run_command(ids::EDIT_TEXT, cx);
+        });
+    };
+    let elsewhere = |cx: &mut VisualTestContext| {
+        let position = at(&canvas, DVec2::new(160., 120.), cx);
+        cx.simulate_click(position, none);
+    };
+    // (name, how it opens, what is typed, how it closes, the text reported)
+    type Case = (
+        &'static str,
+        bool,
+        Option<&'static str>,
+        &'static str,
+        Option<&'static str>,
+    );
+    let cases: [Case; 4] = [
+        (
+            "double click, type, Enter",
+            true,
+            Some("Gate valve"),
+            "enter",
+            Some("Gate valve"),
+        ),
+        ("F2 then Escape", false, Some("Check valve"), "escape", None),
+        ("Enter on the same text", false, None, "enter", None),
+        (
+            "a click away commits",
+            true,
+            Some("Relief valve"),
+            "click",
+            Some("Relief valve"),
+        ),
+    ];
+    for (name, by_mouse, typed, close, reported) in cases {
+        edits.borrow_mut().clear();
+        if by_mouse {
+            double_click(cx);
+        } else {
+            f2(cx);
+        }
+        settle(cx);
+        let (open, hidden) = canvas.read_with(cx, |c, _| {
+            (
+                c.text_editing().map(|(k, _)| k),
+                c.state.hidden.contains_key(&key.0),
+            )
+        });
+        assert_eq!(open, Some(key), "{name}: the editor opens");
+        assert!(hidden, "{name}: the label leaves the plan");
+        let changed =
+            |cx: &mut VisualTestContext| canvas.read_with(cx, |c, cx| c.text_edit_changed(cx));
+        assert!(!changed(cx), "{name}: untouched as it opens");
+        if let Some(text) = typed {
+            cx.simulate_input(text);
+        }
+        assert_eq!(
+            changed(cx),
+            typed.is_some(),
+            "{name}: changed once typed in"
+        );
+        match close {
+            "click" => elsewhere(cx),
+            keys => cx.simulate_keystrokes(keys),
+        }
+        settle(cx);
+        let (open, hidden) = canvas.read_with(cx, |c, _| {
+            (c.text_editing(), c.state.hidden.contains_key(&key.0))
+        });
+        assert!(open.is_none() && !hidden, "{name}: closed and back");
+        let expected: Vec<_> = reported.map(|t| (key, t.to_owned())).into_iter().collect();
+        assert_eq!(*edits.borrow(), expected, "{name}");
+        assert_eq!(
+            canvas.read_with(cx, |c, _| c
+                .state
+                .item(key)
+                .map(|(i, _)| { i.editable_text(Part::BODY).map(|t| t.text) })),
+            Some(Some("Valve".into())),
+            "{name}: the canvas leaves the item to the application"
+        );
+    }
+    // Until it has rendered, the editor holds the last edit's text: a
+    // commit that early reports nothing.
+    edits.borrow_mut().clear();
+    let changed = canvas.update(cx, |c, cx| {
+        c.edit_text(key, Part::BODY, cx);
+        let changed = c.text_edit_changed(cx);
+        c.commit_text_edit(cx);
+        changed
+    });
+    settle(cx);
+    assert!(!changed, "untouched before its first render");
+    assert_eq!(*edits.borrow(), [], "committed before its first render");
+    f2(cx);
+    let step = canvas.update(cx, |c, cx| c.cancel(cx));
+    assert_eq!(
+        step,
+        CancelStep::Gesture,
+        "view.cancel closes the editor first"
+    );
+    assert!(canvas.read_with(cx, |c, _| c.text_editing().is_none()));
+}
+
+/// What the focused canvas tells menus and toolbars of each command, as
+/// the selection, the history, snapping and the tool change.
+#[gpui::test]
+fn command_state_follows_the_canvas(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+    cx.update(|window, cx| {
+        Commands::register(crate::commands(&presets::default()), cx).detach();
+        let focus = canvas.read(cx).focus.clone();
+        window.focus(&focus, cx);
+    });
+    let one = [(LayerId(0), ItemId(1))];
+    type Step = fn(&mut CanvasView, &[ItemKey], &mut Context<CanvasView>);
+    let nothing: Step = |_, _, _| {};
+    let select: Step = |c, keys, cx| c.select(SelectOp::Replace, keys, cx);
+    let nudge: Step = |c, _, cx| _ = c.run_command(ids::NUDGE_RIGHT, cx);
+    let snap_off: Step = |c, _, cx| _ = c.run_command(actions::TOGGLE_SNAP, cx);
+    let pan: Step = |c, _, cx| _ = c.run_command(ids::TOOL_PAN, cx);
+    // (after, command, enabled, checked)
+    let rows: [(Step, &str, bool, Option<bool>); 12] = [
+        (nothing, ids::DELETE, false, None),
+        (nothing, ids::EDIT_TEXT, false, None),
+        (nothing, ids::UNDO, false, None),
+        (nothing, actions::TOGGLE_SNAP, true, Some(true)),
+        (nothing, ids::TOOL_SELECT, true, Some(true)),
+        (select, ids::DELETE, true, None),
+        (select, ids::NUDGE_LEFT, true, None),
+        (nudge, ids::UNDO, true, None),
+        (nudge, ids::REDO, false, None),
+        (snap_off, actions::TOGGLE_SNAP, true, Some(false)),
+        (pan, ids::TOOL_PAN, true, Some(true)),
+        (pan, ids::TOOL_SELECT, true, Some(false)),
+    ];
+    canvas.update(cx, |c, _| c.set_history(Some(history.clone())));
+    for (step, id, enabled, checked) in rows {
+        canvas.update(cx, |c, cx| step(c, &one, cx));
+        let state = cx.update(|window, cx| {
+            let focus = canvas.read(cx).focus.clone();
+            Commands::state(id, Some(&focus), window, cx)
+        });
+        assert_eq!(
+            state.map(|s| (s.enabled, s.checked)),
+            Some((enabled, checked)),
+            "{id}"
+        );
+    }
+}
+
+#[gpui::test]
+fn traversal_and_glide_under_reduced_motion(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    for (command, expected) in [(ids::NEXT, 1), (ids::NEXT, 2), (ids::PREVIOUS, 1)] {
+        canvas.update(cx, |c, cx| c.run_command(command, cx));
+        let rows = canvas.read_with(cx, |c, _| c.selection().rows().clone());
+        assert_eq!(
+            rows.into_iter().collect::<Vec<_>>(),
+            vec![(LayerId(0), ItemId(expected))],
+            "{command}"
+        );
+    }
+    canvas.update(cx, |c, _| c.set_preset(presets::map()));
+    let none = Modifiers::default();
+    for reduced in [false, true] {
+        cx.update(|_, cx| cx.set_reduce_motion(reduced));
+        let from = point(px(300.), px(300.));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        for i in 1..=5 {
+            cx.simulate_mouse_move(
+                point(px(300. + 30. * i as f32), px(300.)),
+                MouseButton::Left,
+                none,
+            );
+        }
+        cx.simulate_mouse_up(point(px(450.), px(300.)), MouseButton::Left, none);
+        let gliding = canvas.read_with(cx, |c, _| c.glide.is_some());
+        assert_eq!(
+            gliding, !reduced,
+            "a map pan glides unless motion is reduced"
+        );
+        canvas.update(cx, |c, cx| {
+            c.cancel(cx);
+            let target = View2d {
+                center: DVec2::new(500., 0.),
+                ..c.state.view
+            };
+            c.zoom_to(target, cx);
+            assert_eq!(c.transition.is_some(), !reduced, "eases unless reduced");
+            assert_eq!(c.state.view == target, reduced, "jumps when reduced");
+        });
+    }
+}
