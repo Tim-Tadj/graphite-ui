@@ -128,6 +128,8 @@ pub enum DropPosition {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Row {
     pub node: usize,
+    /// The row of the parent, which always comes first.
+    pub parent: Option<usize>,
     pub expandable: bool,
     pub open: bool,
 }
@@ -136,6 +138,47 @@ pub(super) struct Row {
 pub(super) struct Flat<K> {
     pub rows: Vec<Row>,
     pub keys: Rc<[K]>,
+}
+
+/// The most levels of branch header that stay pinned above a scrolled tree.
+pub(super) const STICKY_LEVELS: usize = 4;
+
+/// Reports each branch header pinned over a tree scrolled `top` rows: its
+/// level, which is also its slot from the top, and its row. A header is
+/// pinned once its own row has scrolled above that slot. The stack is as
+/// tall as the headers of the first row left uncovered under it need.
+pub(super) fn sticky(
+    rows: &[Row],
+    depth: impl Fn(usize) -> usize,
+    top: usize,
+    mut pin: impl FnMut(usize, usize),
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let last = rows.len() - 1;
+    let needed = |under: usize| {
+        let mut at = under;
+        while let Some(parent) = rows[at].parent {
+            let level = depth(rows[parent].node);
+            if parent < top + level {
+                return level + 1;
+            }
+            at = parent;
+        }
+        0
+    };
+    let height = (0..STICKY_LEVELS)
+        .find(|height| needed((top + height).min(last)) <= *height)
+        .unwrap_or(STICKY_LEVELS);
+    let mut at = (top + height).min(last);
+    while let Some(parent) = rows[at].parent {
+        let level = depth(rows[parent].node);
+        if level < STICKY_LEVELS && parent < top + level {
+            pin(level, parent);
+        }
+        at = parent;
+    }
 }
 
 /// What an arrow key does from a row.
@@ -296,6 +339,20 @@ impl<K: Ord + Clone> Model<K> {
         Some(node)
     }
 
+    /// Adds `items` as children of `parent`, or as roots, from child index `at`.
+    pub fn extend(&mut self, parent: Option<usize>, at: usize, items: Vec<TreeItem<K>>) {
+        let added = self.insert(parent, items);
+        let list = match parent {
+            Some(parent) => &mut self.nodes[parent].children,
+            None => &mut self.roots,
+        };
+        let at = at.min(list.len());
+        list.splice(at..at, added);
+        if let Some(parent) = parent {
+            self.nodes[parent].load = Load::Loaded;
+        }
+    }
+
     /// Every node under `node`, parents before their children.
     pub fn descendants(&self, node: usize) -> Vec<usize> {
         let mut found = Vec::new();
@@ -342,7 +399,8 @@ impl<K: Ord + Clone> Model<K> {
             kept
         });
         let shown = |at: &usize| kept.as_ref().is_none_or(|kept| kept[*at]);
-        let mut rows = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut row_of = vec![0; self.nodes.len()];
         let mut stack: Vec<usize> = self.roots.iter().rev().copied().filter(&shown).collect();
         while let Some(at) = stack.pop() {
             let node = &self.nodes[at];
@@ -354,8 +412,10 @@ impl<K: Ord + Clone> Model<K> {
                 None => (node.expandable(), expanded.is_open(&node.key)),
             };
             let open = expandable && open;
+            row_of[at] = rows.len();
             rows.push(Row {
                 node: at,
+                parent: node.parent.map(|parent| row_of[parent]),
                 expandable,
                 open,
             });
@@ -772,5 +832,51 @@ mod tests {
             branch("Frozen", [branch("Group", [leaf("Layer")])]).disabled(true),
         ]);
         assert!(model.nodes.iter().all(|node| node.disabled));
+    }
+
+    #[test]
+    fn extending_inserts_children_in_order_and_resolves_a_lazy_parent() {
+        let mut model = project();
+        let xrefs = model.get(&"Xrefs").unwrap();
+        model.extend(Some(xrefs), 0, vec![leaf("b"), leaf("d")]);
+        model.extend(Some(xrefs), 1, vec![leaf("c")]);
+        model.extend(Some(xrefs), usize::MAX, vec![leaf("e")]);
+        model.extend(None, 0, vec![leaf("First")]);
+        let keys = |nodes: &[usize]| nodes.iter().map(|at| *model.key(*at)).collect::<Vec<_>>();
+        assert_eq!(keys(&model.nodes[xrefs].children), ["b", "c", "d", "e"]);
+        assert_eq!(keys(&model.roots), ["First", "Project"]);
+        assert_eq!(model.nodes[xrefs].load, Load::Loaded);
+        assert_eq!(model.nodes[model.get(&"c").unwrap()].depth, 2);
+    }
+
+    #[test]
+    fn headers_pin_once_their_rows_scroll_above_their_slot() {
+        let all: Expansion<&str> = ["Project", "Sheets", "Details", "Standards"]
+            .into_iter()
+            .collect();
+        let model = project();
+        let flat = model.flatten(&all, "", &BTreeSet::new());
+        let depth = |node: usize| model.nodes[node].depth;
+        let pinned = |top: usize| {
+            let mut pins = Vec::new();
+            sticky(&flat.rows, depth, top, |slot, row| pins.push((slot, row)));
+            pins.sort();
+            pins.iter()
+                .map(|(slot, row)| (*slot, *model.key(flat.rows[*row].node)))
+                .collect::<Vec<_>>()
+        };
+        // Project, Sheets, A-101, A-201, Details, A-501, A-502, Xrefs, Standards, Layers, Plot
+        for (top, expected) in [
+            (0, vec![]),
+            (1, vec![(0, "Project"), (1, "Sheets")]),
+            (3, vec![(0, "Project"), (1, "Sheets"), (2, "Details")]),
+            (5, vec![(0, "Project")]),
+            (7, vec![(0, "Project")]),
+            (9, vec![(0, "Project"), (1, "Standards")]),
+            (99, vec![(0, "Project"), (1, "Standards")]),
+        ] {
+            assert_eq!(pinned(top), expected, "top {top}");
+        }
+        sticky(&[], depth, 3, |_, _| unreachable!());
     }
 }

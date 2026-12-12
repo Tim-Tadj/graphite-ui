@@ -37,6 +37,15 @@ pub fn body(text: impl Into<SharedString>) -> Div {
 
 /// A body line with the bytes of `mark` tinted, as a filter match is.
 pub fn marked(text: impl Into<SharedString>, mark: Option<Range<usize>>) -> Div {
+    marked_all(text, mark)
+}
+
+/// A body line with every range of bytes tinted. Ranges that are empty, past
+/// the end, inside a character or overlap an earlier one are skipped.
+pub fn marked_all(
+    text: impl Into<SharedString>,
+    marks: impl IntoIterator<Item = Range<usize>>,
+) -> Div {
     let p = palette();
     let style = HighlightStyle {
         color: Some(p.accent),
@@ -44,7 +53,23 @@ pub fn marked(text: impl Into<SharedString>, mark: Option<Range<usize>>) -> Div 
         background_color: Some(p.accent.opacity(p.alpha.mark)),
         ..HighlightStyle::default()
     };
-    let text = StyledText::new(text).with_highlights(mark.map(|mark| (mark, style)));
+    let text: SharedString = text.into();
+    let mut marks: Vec<Range<usize>> = marks
+        .into_iter()
+        .filter(|mark| {
+            mark.start < mark.end
+                && text.is_char_boundary(mark.start)
+                && text.is_char_boundary(mark.end)
+        })
+        .collect();
+    marks.sort_by_key(|mark| mark.start);
+    let mut end = 0;
+    marks.retain(|mark| {
+        let kept = mark.start >= end;
+        end = end.max(mark.end);
+        kept
+    });
+    let text = StyledText::new(text).with_highlights(marks.into_iter().map(|mark| (mark, style)));
     line(
         text,
         theme::typography().body,

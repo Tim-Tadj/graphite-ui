@@ -44,7 +44,7 @@ Example: [`gallery/trees.rs`](../../crates/graphite-ui/src/gallery/trees.rs).
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Tree`, `TreeRow` | A virtualised tree: outline, checkbox tree, explorer with rename and drag, filtered tree, tree table, inspector. | [`tree/mod.rs`](../../crates/graphite-ui/src/tree/mod.rs), [`tree/row.rs`](../../crates/graphite-ui/src/tree/row.rs) |
+| `Tree`, `TreeRow` | A virtualised tree: outline, checkbox tree, explorer with rename and drag, search hits with gutter and sticky headers, filtered tree, tree table, inspector. | [`tree/mod.rs`](../../crates/graphite-ui/src/tree/mod.rs), [`tree/row.rs`](../../crates/graphite-ui/src/tree/row.rs) |
 | `TreeItem`, `DropPosition` | A node as the application describes it; where a dragged node lands. | [`tree/model.rs`](../../crates/graphite-ui/src/tree/model.rs) |
 | `TreeState`, `TreeEvent` | The entity holding nodes, open, selected and checked keys, the filter and lazy loads; it reports each change. | [`tree/state.rs`](../../crates/graphite-ui/src/tree/state.rs) |
 | `Section`, `Accordion` | A collapsible header over its body; sections stacked with one or several open. | [`section.rs`](../../crates/graphite-ui/src/section.rs) |
