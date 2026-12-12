@@ -84,7 +84,15 @@ try {
     Run 'clippy' { cargo clippy --locked @scope @features --all-targets -- -D warnings }
     Run 'build tests' { cargo nextest run --locked @scope @features --lib --tests --no-run }
 } finally { $slot.Dispose() }
-if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --lib --tests --no-tests=pass } }
+# Each test is its own process; opening a GPU device in each stalls the driver past the timeout.
+# Views under test draw on the CPU; tests that check the GPU open it themselves (group `gpu`).
+# Restored after, so an app run later from this shell still picks the GPU.
+$renderers = 'GRAPHITE_CANVAS_RASTERIZER', 'GRAPHITE_3D_RENDERER'
+$saved = $renderers | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }
+$renderers | ForEach-Object { [Environment]::SetEnvironmentVariable($_, 'cpu') }
+try {
+    if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --lib --tests --no-tests=pass } }
+} finally { foreach ($i in 0..1) { [Environment]::SetEnvironmentVariable($renderers[$i], $saved[$i]) } }
 
 $slow = @($log | Where-Object { $_ -match '\bSLOW\b' } | ForEach-Object { $_ -replace '\[> [\d.]+s\]', '[>2s]' } | Sort-Object -Unique)
 $slow | ForEach-Object { Write-Host $_ }
