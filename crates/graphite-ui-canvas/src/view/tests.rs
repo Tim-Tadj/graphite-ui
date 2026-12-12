@@ -1433,3 +1433,411 @@ fn ui_sh_103_117_a_pan_mid_drag_keeps_the_box_and_esc_ends_a_pan(cx: &mut TestAp
         assert_eq!(ids, vec![selected], "pan {pan}, lost release {lost}");
     }
 }
+
+/// Presses `button` at the first world point, moves through the rest and
+/// releases at the last.
+fn drag_through(
+    c: &mut CanvasView,
+    button: graphite_ui_view::Button,
+    path: &[DVec2],
+    modifiers: graphite_ui_view::Modifiers,
+    cx: &mut Context<CanvasView>,
+) {
+    let at: Vec<DVec2> = path.iter().map(|w| c.world_to_screen(*w)).collect();
+    let (first, last) = (at[0], at[at.len() - 1]);
+    c.input(
+        ViewInput::Down {
+            button,
+            position: first,
+            modifiers,
+            clicks: 1,
+        },
+        cx,
+    );
+    for position in &at[1..] {
+        c.input(
+            ViewInput::Move {
+                position: *position,
+                modifiers,
+            },
+            cx,
+        );
+    }
+    c.input(
+        ViewInput::Up {
+            button,
+            position: last,
+            modifiers,
+        },
+        cx,
+    );
+}
+
+fn key(c: &mut CanvasView, name: &'static str, down: bool, cx: &mut Context<CanvasView>) {
+    let input = match down {
+        true => ViewInput::KeyDown {
+            key: name.into(),
+            modifiers: graphite_ui_view::Modifiers::NONE,
+        },
+        false => ViewInput::KeyUp { key: name.into() },
+    };
+    c.input(input, cx);
+}
+
+/// The canvas events `run` leads to.
+fn events_of(
+    canvas: &Entity<CanvasView>,
+    cx: &mut VisualTestContext,
+    run: impl FnOnce(&mut CanvasView, &mut Context<CanvasView>),
+) -> Vec<CanvasEvent> {
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let into = seen.clone();
+    let subscription = cx.update(|_, cx| {
+        cx.subscribe(canvas, move |_, event: &CanvasEvent, _| {
+            into.borrow_mut().push(event.clone())
+        })
+    });
+    canvas.update(cx, run);
+    cx.run_until_parked();
+    drop(subscription);
+    seen.take()
+}
+
+#[gpui::test]
+fn ui_mk_201_202_205_once_and_sticky_tools_and_arming_again(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::tools::{PanTool, ToolMode};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let box_path = [DVec2::new(200., 0.), DVec2::new(240., 40.)];
+    // (mode, the tool active after a shape, the shape selected)
+    for (mode, active, selected) in [
+        (ToolMode::Once, "canvas.select", true),
+        (ToolMode::Sticky, "canvas.draw", false),
+    ] {
+        let events = events_of(&canvas, cx, |c, cx| {
+            c.select(SelectOp::Replace, &[], cx);
+            let tool = DrawTool::new(DrawKind::Rectangle).layer(LayerId(0));
+            c.set_tool(Box::new(tool), cx);
+            c.set_tool_mode(mode);
+            drag_through(c, Button::Left, &box_path, Mods::NONE, cx);
+        });
+        let finished: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                CanvasEvent::ToolFinished { item } => Some(*item),
+                _ => None,
+            })
+            .collect();
+        let [Some(item)] = finished[..] else {
+            panic!("{mode:?}: finished {finished:?}");
+        };
+        canvas.read_with(cx, |c, _| {
+            assert_eq!(c.tools.active().id(), active, "{mode:?}");
+            assert_eq!(c.selection().contains(item), selected, "{mode:?}");
+        });
+    }
+    canvas.update(cx, |c, cx| {
+        // Esc puts the sticky tool away; a pointer mode does not replace it.
+        assert_eq!(c.cancel(cx), CancelStep::Tool);
+        c.set_tool(Box::new(PanTool::new()), cx);
+        assert!(c.rearm_last_tool(cx), "arms the rectangle again");
+        assert_eq!(
+            (c.tools.active().id(), c.tool_mode()),
+            ("canvas.draw", ToolMode::Sticky)
+        );
+        assert!(!c.rearm_last_tool(cx), "not while a tool is armed");
+    });
+}
+
+#[gpui::test]
+fn ui_mk_305_110_strokes_within_the_join_time_are_one_markup_and_one_step(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+    canvas.update(cx, |c, _| c.set_history(Some(history.clone())));
+    let strokes = [
+        [
+            DVec2::new(200., 0.),
+            DVec2::new(220., 10.),
+            DVec2::new(240., 0.),
+        ],
+        [
+            DVec2::new(200., 30.),
+            DVec2::new(220., 40.),
+            DVec2::new(240., 30.),
+        ],
+    ];
+    // (join time, items and history steps the two strokes leave)
+    for (within, made) in [(Duration::from_secs(60), 1), (Duration::ZERO, 2)] {
+        let (items, steps) = canvas.update(cx, |c, cx| {
+            let items = |c: &CanvasView| c.layer::<ItemLayer>(LayerId(0)).map_or(0, |l| l.len());
+            let (items_before, steps_before) = (items(c), history.read(cx).position());
+            let tool = DrawTool::new(DrawKind::Freehand)
+                .layer(LayerId(0))
+                .join_within(within);
+            c.set_tool(Box::new(tool), cx);
+            for stroke in &strokes {
+                drag_through(c, Button::Left, stroke, Mods::NONE, cx);
+            }
+            (
+                items(c) - items_before,
+                history.read(cx).position() - steps_before,
+            )
+        });
+        assert_eq!((items, steps), (made, made), "join within {within:?}");
+    }
+}
+
+#[gpui::test]
+fn issue_67_lost_releases_abandon_gestures(cx: &mut TestAppContext) {
+    use crate::tools::SelectTool;
+    let (canvas, cx) = scene(cx);
+    let none = Modifiers::default();
+    let screen = |cx: &mut VisualTestContext, x: f64, y: f64| {
+        let at = canvas.read_with(cx, |c, _| c.world_to_screen(DVec2::new(x, y)));
+        point(px(at.x as f32), px(at.y as f32))
+    };
+    // (how the release is lost, Space held through it)
+    for (lost, space) in [("capture", false), ("window", false), ("window", true)] {
+        canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(SelectTool::new()), cx);
+            c.select(SelectOp::Replace, &[], cx);
+            if space {
+                key(c, "space", true, cx);
+            }
+        });
+        let (from, to) = (screen(cx, -10., -10.), screen(cx, 60., 60.));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        match lost {
+            // A move with no button down: the release went elsewhere.
+            "capture" => cx.simulate_mouse_move(to, None, none),
+            _ => cx.deactivate_window(),
+        }
+        cx.run_until_parked();
+        canvas.read_with(cx, |c, _| {
+            let held = c.router.held().len();
+            let state = (
+                c.pressed,
+                c.navigating.is_some(),
+                held,
+                c.state.overlay.is_some(),
+            );
+            assert_eq!(state, (0, false, 0, false), "{lost}, space {space}");
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        // The next drag is a box from scratch: Space is no longer held.
+        let view = canvas.read_with(cx, |c, _| c.state.view);
+        let (from, to) = (screen(cx, -10., -10.), screen(cx, 45., 45.));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        let selected = canvas.read_with(cx, |c, _| {
+            assert_eq!(c.state.view, view, "{lost}, space {space}: panned");
+            c.selection().rows().len()
+        });
+        assert_eq!(selected, 1, "{lost}, space {space}");
+    }
+}
+
+#[gpui::test]
+fn ui_sh_103_a_box_follows_the_pointer_as_the_view_moves_under_it(cx: &mut TestAppContext) {
+    use crate::tools::SelectTool;
+    use graphite_ui_view::{Button, Modifiers as Mods, ScrollDelta as Delta, ScrollSample};
+    let (canvas, cx) = scene(cx);
+    canvas.update(cx, |c, cx| {
+        c.set_tool(Box::new(SelectTool::new().preview(true)), cx);
+        let (from, pointer) = (
+            c.world_to_screen(DVec2::new(-10., -10.)),
+            c.world_to_screen(DVec2::new(60., 50.)),
+        );
+        c.input(
+            ViewInput::Down {
+                button: Button::Left,
+                position: from,
+                modifiers: Mods::NONE,
+                clicks: 1,
+            },
+            cx,
+        );
+        c.input(
+            ViewInput::Move {
+                position: pointer,
+                modifiers: Mods::NONE,
+            },
+            cx,
+        );
+        // Shift and the wheel pan the content 100 pixels left under the still pointer.
+        c.input(
+            ViewInput::Scroll(ScrollSample {
+                position: pointer,
+                delta: Delta::Lines(DVec2::new(0., -2.5)),
+                touch_phase: None,
+                modifiers: Mods::SHIFT,
+            }),
+            cx,
+        );
+        let under = c.screen_to_world(pointer);
+        assert!(under.x > 100., "the view panned: {under}");
+        let reach = c.state.overlay.as_ref().map(|o| o.bounds().max.x);
+        assert!(
+            reach.is_some_and(|x| (x - under.x).abs() < 2.),
+            "the box reaches {reach:?}, the pointer is over {under}"
+        );
+        // The preview now takes the second item, under the box's new reach.
+        let previewed = c.state.preview().map(|p| p.len());
+        assert_eq!(previewed, Some(2));
+    });
+}
+
+#[gpui::test]
+fn ui_sh_102_104_mk_206_space_up_ends_the_pan_and_a_pan_is_never_a_tap(cx: &mut TestAppContext) {
+    use crate::tools::SelectTool;
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let tapped = |events: &[CanvasEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::KeyTapped { key, .. } if key == "space"))
+    };
+    // (seconds Space is held, tapped)
+    for (held, tap) in [(0.1, true), (0.6, false)] {
+        let events = events_of(&canvas, cx, |c, cx| {
+            c.frozen = Some(10.);
+            key(c, "space", true, cx);
+            c.frozen = Some(10. + held);
+            key(c, "space", false, cx);
+            c.frozen = None;
+        });
+        assert_eq!(tapped(&events), tap, "held {held} s");
+    }
+    let mut moved = (DVec2::ZERO, DVec2::ZERO);
+    let events = events_of(&canvas, cx, |c, cx| {
+        c.set_tool(Box::new(SelectTool::new()), cx);
+        let start = c.state.view.center;
+        let at = |c: &CanvasView, x: f64| c.world_to_screen(DVec2::new(x, 100.));
+        let (from, mid) = (at(c, 70.), at(c, 100.));
+        key(c, "space", true, cx);
+        c.input(
+            ViewInput::Down {
+                button: Button::Left,
+                position: from,
+                modifiers: Mods::NONE,
+                clicks: 1,
+            },
+            cx,
+        );
+        c.input(
+            ViewInput::Move {
+                position: mid,
+                modifiers: Mods::NONE,
+            },
+            cx,
+        );
+        let panned = c.state.view.center;
+        key(c, "space", false, cx);
+        // The rest of the press neither pans nor selects.
+        let end = mid + DVec2::new(40., 40.);
+        for position in [mid + DVec2::new(20., 20.), end] {
+            c.input(
+                ViewInput::Move {
+                    position,
+                    modifiers: Mods::NONE,
+                },
+                cx,
+            );
+        }
+        c.input(
+            ViewInput::Up {
+                button: Button::Left,
+                position: end,
+                modifiers: Mods::NONE,
+            },
+            cx,
+        );
+        moved = (start - panned, panned - c.state.view.center);
+        assert!(c.state.overlay.is_none() && c.selection().rows().is_empty());
+    });
+    assert!(moved.0.length() > 1., "Space and the left button pan");
+    assert_eq!(moved.1, DVec2::ZERO, "no pan once Space is up");
+    assert!(!tapped(&events), "a pan is never a tap");
+}
+
+#[gpui::test]
+fn issue_67_focus_loss_keeps_placed_points_and_drops_a_held_drag(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let press = |c: &mut CanvasView, at: DVec2, down: bool, cx: &mut Context<CanvasView>| {
+        let (position, modifiers) = (c.world_to_screen(at), Mods::NONE);
+        c.input(
+            match down {
+                true => ViewInput::Down {
+                    button: Button::Left,
+                    position,
+                    modifiers,
+                    clicks: 1,
+                },
+                false => ViewInput::Up {
+                    button: Button::Left,
+                    position,
+                    modifiers,
+                },
+            },
+            cx,
+        );
+    };
+    let p = DVec2::new;
+    // (kind, presses (point, down) before and after the window loses focus, points drawn)
+    type Row = (
+        DrawKind,
+        Vec<(DVec2, bool)>,
+        Vec<(DVec2, bool)>,
+        Option<usize>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            DrawKind::Polyline,
+            vec![
+                (p(200., 0.), true),
+                (p(200., 0.), false),
+                (p(220., 20.), true),
+                (p(220., 20.), false),
+            ],
+            vec![(p(240., 0.), true), (p(240., 0.), false)],
+            Some(3),
+        ),
+        (
+            DrawKind::Rectangle,
+            vec![(p(200., 0.), true)],
+            vec![(p(240., 40.), false)],
+            None,
+        ),
+    ];
+    for (kind, before, after, made) in rows {
+        canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(DrawTool::new(kind)), cx);
+            for (at, down) in before {
+                press(c, at, down, cx);
+            }
+        });
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let events = events_of(&canvas, cx, |c, cx| {
+            for (at, down) in after {
+                press(c, at, down, cx);
+            }
+            key(c, "enter", true, cx);
+        });
+        let drawn = events.iter().find_map(|e| match e {
+            CanvasEvent::Drawn(d) => Some(d.points.len()),
+            _ => None,
+        });
+        assert_eq!(drawn, made, "{kind:?}");
+    }
+}

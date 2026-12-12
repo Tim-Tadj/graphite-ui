@@ -68,8 +68,8 @@ impl<S: ViewSpace> ToolStack<S> {
     pub fn active(&self) -> &dyn Tool<S> {
         self.stack.last().unwrap_or(&self.default).as_ref()
     }
-    fn active_mut(&mut self) -> &mut Box<dyn Tool<S>> {
-        self.stack.last_mut().unwrap_or(&mut self.default)
+    pub fn active_mut(&mut self) -> &mut dyn Tool<S> {
+        self.stack.last_mut().unwrap_or(&mut self.default).as_mut()
     }
     pub fn depth(&self) -> usize {
         self.stack.len()

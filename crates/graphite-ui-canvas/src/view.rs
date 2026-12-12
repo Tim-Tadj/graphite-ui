@@ -36,11 +36,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 mod commands;
 mod element;
+mod lifecycle;
 mod paint;
 mod pipeline;
 #[cfg(test)]
 mod tests;
 pub use self::element::CanvasPane;
+#[cfg(test)]
+pub(crate) use self::lifecycle::KeyTap;
 
 /// World pixels drawn around each tile so strokes and text that overhang an
 /// item's bounds are not cut at tile edges.
@@ -280,6 +283,14 @@ struct Sprite {
 
 type SpriteKey = (usize, [u64; 6], u32);
 
+/// A drag that navigates above the tools: its button, the key its binding
+/// holds, and whether that key came up, which ends the pan but not the press.
+struct Navigation {
+    button: graphite_ui_view::Button,
+    key: Option<std::borrow::Cow<'static, str>>,
+    ended: bool,
+}
+
 pub struct CanvasView {
     state: CanvasState,
     tools: ToolStack<Space2d>,
@@ -332,6 +343,9 @@ pub struct CanvasView {
     palette: Palette,
     fit_pending: bool,
     started: Instant,
+    /// Seconds `now` reads in tests that must not race the wall clock.
+    #[cfg(test)]
+    frozen: Option<f64>,
     transition: Option<Transition<View2d>>,
     stats: CanvasStats,
     history: Option<Entity<UndoStack>>,
@@ -365,8 +379,16 @@ pub struct CanvasView {
     window_origin: DVec2,
     /// Buttons held down over the canvas, whoever handled the press.
     pressed: usize,
-    /// The button of a middle or held-key drag that navigates above the tools.
-    navigating: Option<graphite_ui_view::Button>,
+    /// A middle or held-key drag that navigates above the tools.
+    navigating: Option<Navigation>,
+    /// How the armed tool behaves, and the last tool put away, to arm again.
+    armed: lifecycle::Armed,
+    last_tool: Option<(Box<dyn graphite_ui_view::Tool<Space2d>>, lifecycle::Armed)>,
+    tap: lifecycle::KeyTap,
+    /// The pointer is over the canvas, where a tool cursor shows.
+    hovered: bool,
+    /// Focus and window activation, whose loss abandons input.
+    _focus_watch: Option<[Subscription; 2]>,
     /// The application's pointer, shown where no tool sets one.
     cursor: Option<HandleCursor>,
     /// The in-place text editor, made at its first use.
@@ -474,6 +496,8 @@ impl CanvasView {
             palette: palette(),
             fit_pending: true,
             started: Instant::now(),
+            #[cfg(test)]
+            frozen: None,
             transition: None,
             stats: CanvasStats::default(),
             history: None,
@@ -493,6 +517,11 @@ impl CanvasView {
             window_origin: DVec2::ZERO,
             pressed: 0,
             navigating: None,
+            armed: lifecycle::Armed::default(),
+            last_tool: None,
+            tap: lifecycle::KeyTap::default(),
+            hovered: false,
+            _focus_watch: None,
             cursor: None,
             editor: None,
             editor_fresh: false,

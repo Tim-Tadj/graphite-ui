@@ -10,7 +10,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_cursor` and `cursor`, `text_edit_changed`; fits its content once sized and reports each size as `CanvasEvent::Resized`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_tool_mode` (`ToolMode`), `rearm_last_tool`, `set_tool_cursor` (`ToolCursor`), `lose_input`, `set_cursor` and `cursor`, `text_edit_changed`; fits its content once sized and reports each size as `CanvasEvent::Resized`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser, `live_zoom`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view/element.rs`](../../crates/graphite-ui-canvas/src/view/element.rs) |
 | `CanvasEvent` | Pointer presses, moves and releases with their world point, hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -39,7 +39,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 
 | Component | For | Module |
 | --- | --- | --- |
-| `DrawTool`, `DrawKind`, `Drawn` | Rubber-bands a line, polyline, polygon, rectangle, ellipse, arc, cloud or freehand path on snapped points, Shift holding angles and squares; the shape joins an `ItemLayer` as one history step and is reported. | [`draw.rs`](../../crates/graphite-ui-canvas/src/draw.rs) |
+| `DrawTool`, `DrawKind`, `Drawn`, `Gesture` | Rubber-bands a line, polyline, polygon, rectangle, ellipse, arc, cloud or freehand path on snapped points by click, drag or both, Shift holding angles and squares, Alt from the centre, a ring closing loops, Space moving a shape mid-drag, a freehand click a dot; the shape joins an `ItemLayer` as one history step and is reported. | [`draw.rs`](../../crates/graphite-ui-canvas/src/draw.rs) |
 | `arc_through`, `cloud_path` | The path of an arc through three points and of a revision cloud around a loop. | [`draw.rs`](../../crates/graphite-ui-canvas/src/draw.rs) |
 | `MeasureTool`, `MeasureKind`, `Measurement` | Places a length, polyline length, area with holes, perimeter, angle, radius or count with a live reading, and reports it as plain data that paints itself. | [`measure.rs`](../../crates/graphite-ui-canvas/src/measure.rs) |
 | `Calibration`, `UnitFormat`, `DecimalUnits` | Real units per canvas unit, per axis if need be, or from a known length; how readings are written, by the application or as decimals. | [`measure.rs`](../../crates/graphite-ui-canvas/src/measure.rs) |

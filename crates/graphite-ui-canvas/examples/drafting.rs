@@ -1,8 +1,10 @@
 //! A floor plan to draw and measure on: the plan's walls are given to the
 //! canvas as segments to snap to, shapes are drawn into a layer of their
 //! own with undo, and measurements read in metres at the plan's scale.
-//! `GRAPHITE_DRAFTING_STAGE=draw` (or `measure`) stages that gesture
-//! mid-way, for captures. `GRAPHITE_UI_DARK=1` starts dark,
+//! Shape tools return to Select after each shape unless Sticky is on; a
+//! Space tap arms the last one again, and Space held mid-drag moves the
+//! shape. `GRAPHITE_DRAFTING_STAGE=draw` (or `measure`, `close`, `centre`)
+//! stages that gesture mid-way, for captures. `GRAPHITE_UI_DARK=1` starts dark,
 //! `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -17,7 +19,7 @@ use graphite_ui_canvas::{
     Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind, DrawTool, Ellipse,
     GridLayer, GridStyle, Item, ItemId, ItemLayer, LayerId, LayerProps, Length, MeasureKind,
     MeasureTool, Measurement, Paint, PaintCx, Painter, Placement, Polyline, SegmentIndex,
-    SelectTool, ShapeStyle, Stroke, Token, UnitFormat, WorldRect, commands,
+    SelectTool, ShapeStyle, Stroke, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, View2d, ViewInput};
 use std::sync::Arc;
@@ -69,6 +71,7 @@ enum Mode {
 struct Demo {
     canvas: Entity<CanvasView>,
     mode: Mode,
+    sticky: bool,
     reading: SharedString,
 }
 
@@ -112,8 +115,22 @@ impl Demo {
         });
         Commands::register(commands(canvas.read(cx).preset()), cx).detach();
         cx.subscribe(&canvas, |this, canvas, event: &CanvasEvent, cx| {
-            let CanvasEvent::Measured(measurement) = event else {
-                return;
+            let measurement = match event {
+                CanvasEvent::KeyTapped { key, .. } if key == "space" => {
+                    canvas.update(cx, |canvas, cx| canvas.rearm_last_tool(cx));
+                    return;
+                }
+                CanvasEvent::ToolFinished { .. } => {
+                    // A once tool has gone back to Select by now.
+                    let tool = canvas.update(cx, |c, _| c.tools_mut().0.active().id().to_owned());
+                    if tool == "canvas.select" {
+                        this.mode = Mode::Select;
+                        cx.notify();
+                    }
+                    return;
+                }
+                CanvasEvent::Measured(measurement) => measurement,
+                _ => return,
             };
             let scale = Calibration::uniform(SCALE);
             let label = measurement.kind.label().get();
@@ -131,6 +148,7 @@ impl Demo {
         let mut demo = Self {
             canvas,
             mode: Mode::Select,
+            sticky: false,
             reading: SharedString::default(),
         };
         if let Ok(stage) = std::env::var("GRAPHITE_DRAFTING_STAGE") {
@@ -144,17 +162,33 @@ impl Demo {
         let fill = ShapeStyle::filled(Paint::Faded(Token::Danger, 0.12))
             .stroke(Stroke::new(Token::Danger, Length::Pixels(1.5)));
         let format: Arc<dyn UnitFormat> = Arc::new(DecimalUnits::new("m", 2));
-        self.canvas.update(cx, |canvas, cx| match mode {
-            Mode::Select => canvas.set_tool(Box::new(SelectTool::default()), cx),
-            Mode::Draw(kind) => {
-                let tool = DrawTool::new(kind).style(fill).layer(MARKUP);
-                canvas.set_tool(Box::new(tool), cx)
+        // Freehand and measuring stay armed, as markup tools usually do.
+        let sticky =
+            self.sticky || matches!(mode, Mode::Draw(DrawKind::Freehand) | Mode::Measure(_));
+        self.canvas.update(cx, |canvas, cx| {
+            match mode {
+                Mode::Select => canvas.set_tool(Box::new(SelectTool::default()), cx),
+                Mode::Draw(kind) => {
+                    let tool = DrawTool::new(kind)
+                        .style(fill)
+                        .layer(MARKUP)
+                        .reposition_key("space")
+                        .join_within(Duration::from_millis(600));
+                    canvas.set_tool(Box::new(tool), cx);
+                    canvas.set_tool_cursor(Some(ToolCursor::dot(Token::Danger)), cx);
+                }
+                Mode::Measure(kind) => {
+                    let scale = Calibration::uniform(SCALE);
+                    let tool = MeasureTool::new(kind).scale(scale).format(format);
+                    canvas.set_tool(Box::new(tool), cx)
+                }
             }
-            Mode::Measure(kind) => {
-                let scale = Calibration::uniform(SCALE);
-                let tool = MeasureTool::new(kind).scale(scale).format(format);
-                canvas.set_tool(Box::new(tool), cx)
-            }
+            let once = if sticky {
+                ToolMode::Sticky
+            } else {
+                ToolMode::Once
+            };
+            canvas.set_tool_mode(once);
         });
         cx.notify();
     }
@@ -177,6 +211,19 @@ impl Demo {
                         Mode::Measure(MeasureKind::Area),
                         vec![p(1., 241.), p(399., 241.), p(399., 399.), p(1., 399.)],
                     ),
+                    "close" => (
+                        Mode::Draw(DrawKind::Polygon),
+                        vec![p(40., 280.), p(180., 270.), p(150., 370.), p(43., 283.)],
+                    ),
+                    "centre" => {
+                        this.press(
+                            Mode::Draw(DrawKind::Ellipse),
+                            p(110., 310.),
+                            p(170., 350.),
+                            cx,
+                        );
+                        return;
+                    }
                     _ => (
                         Mode::Draw(DrawKind::Polyline),
                         vec![p(40., 300.), p(120., 300.), p(120., 360.), p(221., 242.)],
@@ -187,6 +234,34 @@ impl Demo {
             .ok();
         })
         .detach();
+    }
+
+    /// Presses at `from` and drags to `to` holding Alt, so that the shape
+    /// grows about its centre, without a release.
+    fn press(&mut self, mode: Mode, from: DVec2, to: DVec2, cx: &mut Context<Self>) {
+        self.set_mode(mode, cx);
+        self.canvas.update(cx, |canvas, cx| {
+            let modifiers = Modifiers::ALT;
+            let (from, to) = (canvas.world_to_screen(from), canvas.world_to_screen(to));
+            let button = Button::Left;
+            let down = ViewInput::Down {
+                button,
+                position: from,
+                modifiers,
+                clicks: 1,
+            };
+            canvas.input(down, cx);
+            for t in [0.5, 1.] {
+                let position = from.lerp(to, t);
+                canvas.input(
+                    ViewInput::Move {
+                        position,
+                        modifiers,
+                    },
+                    cx,
+                );
+            }
+        });
     }
 
     /// Clicks through world points with a tool; the last is only hovered
@@ -258,6 +333,16 @@ impl Render for Demo {
             .gap(px(m.s4))
             .p(px(m.s8))
             .children(buttons)
+            .child(
+                PushButton::new("sticky", "Sticky")
+                    .small()
+                    .ghost()
+                    .selected(self.sticky)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sticky = !this.sticky;
+                        this.set_mode(this.mode, cx);
+                    })),
+            )
             .child(div().flex_1())
             .child(graphite_ui::text::small(self.reading.clone()));
         div()

@@ -1,20 +1,19 @@
 use super::*;
 use crate::commands::ids;
+use crate::draw::Join;
 use crate::edit::{EditKind, EditRequest};
 use crate::geom::WorldRect;
 use crate::item::{Item, ItemId, Part};
 use crate::layer::{CanvasLayer, ItemOp, LayerId, LayerProps, Placement};
 use crate::plan::LayerEntry;
 use crate::segments::{Placed, SegmentIndex};
-use crate::state::{CanvasEvent, ItemKey, Pick, Space2d};
+use crate::state::{CanvasEvent, ItemKey, Pick};
 use crate::tools::{PanTool, PointTool, ZoomTool};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{App, Context, SharedString};
 use graphite_ui::strings::Text;
 use graphite_ui::{CommandState, Edit};
-use graphite_ui_view::{
-    Action, CancelStep, Flow, Phase, SelectOp, Tool, ToolEvent, ViewInput, actions,
-};
+use graphite_ui_view::{Action, CancelStep, Flow, Phase, SelectOp, ToolEvent, ViewInput, actions};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -62,7 +61,8 @@ impl CanvasView {
         match id {
             actions::FIT => self.fit(cx),
             ids::TOOL_SELECT => {
-                while self.tools.pop(&mut self.state).is_some() {}
+                self.commit_text_edit(cx);
+                self.put_away_tools();
                 self.flush(cx);
             }
             actions::CANCEL => {
@@ -217,12 +217,6 @@ impl CanvasView {
         taken
     }
 
-    /// Makes `tool` the active one over the default.
-    pub fn set_tool(&mut self, tool: Box<dyn Tool<Space2d>>, cx: &mut Context<Self>) {
-        self.tools.set_tool(tool, &mut self.state);
-        self.flush(cx);
-    }
-
     /// One step of `view.cancel`: a drag of the bindings, a glide or the
     /// tool's gesture; then the text editor; then the tool; then the selection.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> CancelStep {
@@ -248,10 +242,15 @@ impl CanvasView {
         if self.cancel_text_edit(cx) {
             return CancelStep::Gesture;
         }
-        let step = self.tools.cancel(&mut self.state);
-        if step == CancelStep::Selection {
+        let step = if self.tools.active_mut().cancel(&mut self.state) {
+            CancelStep::Gesture
+        } else if let Some(tool) = self.tools.pop(&mut self.state) {
+            self.put_away(tool);
+            CancelStep::Tool
+        } else {
             self.state.clear_selection();
-        }
+            CancelStep::Selection
+        };
         self.flush(cx);
         step
     }
@@ -495,6 +494,36 @@ impl CanvasView {
             cx,
         );
         Some(id)
+    }
+
+    /// Adds a drawn item, or puts the joined item of a freehand stroke in
+    /// place of the one it continues, folding into that one's history step.
+    pub(super) fn add_drawn(
+        &mut self,
+        layer: LayerId,
+        item: Arc<dyn Item>,
+        label: SharedString,
+        join: Join,
+        cx: &mut Context<Self>,
+    ) -> Option<ItemKey> {
+        let (key, placement) = match join {
+            Join::Into(key) => (key, self.state.item(key)?.1),
+            _ => {
+                let id = self.state.layer(layer)?.layer.free_id()?;
+                ((layer, id), Placement::default())
+            }
+        };
+        let ops = vec![ItemOp::set(key.1, item, placement)];
+        let undo = self.apply_transaction(key.0, &ops, cx)?;
+        let merge = (join != Join::Not).then(|| format!("canvas.join.{}.{}", (key.0).0, (key.1).0));
+        self.record(
+            label,
+            merge.map(Into::into),
+            vec![(key.0, ops)],
+            vec![(key.0, undo)],
+            cx,
+        );
+        Some(key)
     }
 
     /// Gives snapping the line work of a sheet, replacing what the sheet

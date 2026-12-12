@@ -1,4 +1,4 @@
-use crate::draw::Drawn;
+use crate::draw::{Drawn, Join};
 use crate::drawing::{Drawing, Painter};
 use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
 use crate::geom::WorldRect;
@@ -24,6 +24,9 @@ use graphite_ui_view::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A finished shape, its item, the layer to add it to and how it joins.
+pub(crate) type DrawRequest = (Drawn, Arc<dyn Item>, Option<LayerId>, Join);
 
 /// The canvas's [`ViewSpace`]: tools, controllers and pick policies written
 /// for it work on any canvas.
@@ -87,6 +90,18 @@ pub enum CanvasEvent {
     },
     /// The draw tool finished a shape; `item` is set when the canvas added it.
     Drawn(Drawn),
+    /// The armed tool finished what it makes; `item` is set when the canvas
+    /// added one. A `ToolMode::Once` tool has returned to the default.
+    ToolFinished {
+        item: Option<ItemKey>,
+    },
+    /// A key went down and up again with no pointer button down, under 4
+    /// pixels of pointer travel, no other key or modifier and no scroll
+    /// between, within half a second: a tap, not a hold or a drag.
+    KeyTapped {
+        key: Cow<'static, str>,
+        modifiers: Modifiers,
+    },
     /// The measure tool finished a measurement.
     Measured(Measurement),
     /// The point tool picked a world point, snapped.
@@ -214,8 +229,13 @@ pub struct CanvasState {
     /// Actions tools asked the view to run.
     pub(crate) actions: Vec<Action>,
     pub(crate) requests: Vec<EditRequest>,
-    /// Shapes tools finished, each with its item and the layer to add it to.
-    pub(crate) drawn: Vec<(Drawn, Arc<dyn Item>, Option<LayerId>)>,
+    /// Shapes tools finished, each with its item, the layer to add it to
+    /// and whether it joins the last one.
+    pub(crate) drawn: Vec<DrawRequest>,
+    /// The item the canvas added for the last shape drawn.
+    pub(crate) last_drawn: Option<ItemKey>,
+    /// The active tool finished, with the item it made.
+    pub(crate) finished: Option<Option<ItemKey>>,
     /// The line work snapping looks in, a sheet each.
     pub(crate) segments: Vec<Placed>,
     pub(crate) fit_request: Option<WorldRect>,
@@ -236,6 +256,7 @@ pub struct CanvasState {
     /// Pixels within which a snap holds.
     pub snap_radius: f64,
     pub(crate) hover: Option<Pick>,
+    pub(crate) pointer: Option<DVec2>,
     pub(crate) cursor: Option<HandleCursor>,
     pub(crate) editing: Option<TextEditing>,
 }
@@ -266,6 +287,8 @@ impl Default for CanvasState {
             actions: Vec::new(),
             requests: Vec::new(),
             drawn: Vec::new(),
+            last_drawn: None,
+            finished: None,
             segments: Vec::new(),
             fit_request: None,
             lifted: Vec::new(),
@@ -279,6 +302,7 @@ impl Default for CanvasState {
             snap_choice: Default::default(),
             snap_radius: 8.,
             hover: None,
+            pointer: None,
             cursor: None,
             editing: None,
         }
@@ -424,6 +448,10 @@ impl CanvasState {
     pub fn is_editable(&self, key: ItemKey) -> bool {
         self.layer(key.0).is_some_and(|e| selectable(&e.props))
     }
+    /// The pointer's last position over the canvas, in pixels.
+    pub fn pointer(&self) -> Option<DVec2> {
+        self.pointer
+    }
     pub fn hover(&self) -> Option<Pick> {
         self.hover
     }
@@ -468,7 +496,25 @@ impl CanvasState {
     /// Hands a finished shape to the view, which adds `item` to `layer` as
     /// one history step when it applies edits, and reports the shape.
     pub fn request_draw(&mut self, drawn: Drawn, item: Arc<dyn Item>, layer: Option<LayerId>) {
-        self.drawn.push((drawn, item, layer));
+        self.drawn.push((drawn, item, layer, Join::Not));
+        self.dirty = true;
+    }
+    pub(crate) fn request_join(
+        &mut self,
+        drawn: Drawn,
+        item: Arc<dyn Item>,
+        layer: Option<LayerId>,
+        join: Join,
+    ) {
+        self.drawn.push((drawn, item, layer, join));
+        self.dirty = true;
+    }
+    /// The active tool finished what it makes, `item` if the canvas added
+    /// one: the view reports `CanvasEvent::ToolFinished` and, for a tool
+    /// armed with `ToolMode::Once`, returns to the default tool. A drawn
+    /// shape finishes the tool on its own.
+    pub fn finish_tool(&mut self, item: Option<ItemKey>) {
+        self.finished = Some(item);
         self.dirty = true;
     }
     /// The best snap to the indexed line work within the snap radius of a

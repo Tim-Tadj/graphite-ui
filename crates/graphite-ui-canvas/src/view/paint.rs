@@ -12,7 +12,10 @@ use crate::sweep::MOST_NATIVE;
 const PREVIEW_RASTER_MS: f64 = 1.;
 use crate::text_edit::editor_box;
 use crate::tiles::{TileGrid, TileKey};
-use glam::{DVec2, IVec2};
+use glam::{DAffine2, DVec2, IVec2};
+
+/// The tool cursor's dot: pixels right and down of the pointer, and its radius.
+const CURSOR_DOT: (f64, f64) = (14., 4.);
 use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, Focusable,
@@ -567,6 +570,30 @@ impl CanvasView {
             let mut painter = Painter::new();
             painter.line(a, b, &Stroke::new(Token::Accent, Length::Pixels(1.)));
             native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+        }
+        if let (Some(cursor), Some(at), true) = (&self.armed.cursor, self.pointer, self.hovered) {
+            let world = self.state.to_world(at);
+            if let Some(ghost) = &cursor.ghost {
+                let moved = Painting {
+                    to_screen: painting.to_screen * DAffine2::from_translation(world),
+                    ..*painting
+                };
+                native::paint_drawing(ghost, &moved, &mut batch, window, cx);
+            }
+            if let Some(dot) = cursor.dot {
+                // Below and right of the pointer's hot spot, ringed to show on any colour.
+                let mut painter = Painter::new();
+                painter.push_pixels(world);
+                let ring = Stroke::new(Token::Background, Length::Pixels(1.5));
+                let style = ShapeStyle::filled(dot).stroke(ring);
+                painter.ellipse(
+                    DVec2::splat(CURSOR_DOT.0),
+                    DVec2::splat(CURSOR_DOT.1),
+                    &style,
+                );
+                painter.pop_transform();
+                native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+            }
         }
         let images = std::mem::take(&mut batch.images);
         batch.finish(window);
