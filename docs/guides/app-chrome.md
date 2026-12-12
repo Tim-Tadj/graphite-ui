@@ -72,9 +72,9 @@ each platform. `leading`, `center` and `trailing` add slots (`.occlude()` anythi
 ## 3. Ribbon
 
 A `Ribbon` entity holds `RibbonTab`s of `RibbonGroup`s; buttons name command
-ids. A contextual tab shows only after `show_contextual(id, true, cx)` on the
-entity, which a handler calls when its selection exists. Ctrl+F1 or a
-double-click collapses the ribbon.
+ids. A contextual tab shows only after `show_contextual(id, true, cx)`. Ctrl+F1
+or a double-click collapses it. `without_tab_row()` with `Ribbon::tab_strip(&ribbon)`
+in a `TitleBar` slot puts the tabs in the title bar (a dropdown when narrow).
 
 ```rust
 let ribbon = cx.new(|cx| {
