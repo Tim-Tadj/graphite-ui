@@ -28,6 +28,7 @@ mod surfaces;
 mod swatches;
 mod tables;
 mod tasks;
+mod tiles;
 mod trees;
 
 #[cfg(test)]
@@ -102,6 +103,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (CHARTS, "Stats and charts"),
             (RULERS, "Rulers"),
             (MEDIA, "Media"),
+            (TILES, "Tiles"),
             (MORE, "More components"),
             (TOOLS, "Viewers and editors"),
         ],
@@ -142,8 +144,9 @@ const TOOLS: usize = 22;
 const RULERS: usize = 23;
 const SCROLLBARS: usize = 24;
 const SWATCHES: usize = 26;
-const MARKUPS: usize = 27;
-const PAGES: usize = 28;
+const TILES: usize = 27;
+const MARKUPS: usize = 28;
+const PAGES: usize = 29;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 27] = [
     ("select", 0),
@@ -250,6 +253,7 @@ pub struct GalleryPage {
     swatches: swatches::Swatches,
     chrome: Lazy<chrome::Chrome>,
     media: Lazy<media::Media>,
+    tiles: Lazy<tiles::Tiles>,
     docks: Lazy<docks::Docks>,
     panes: panes::Panes,
     platform: Lazy<platform::Platform>,
@@ -345,6 +349,7 @@ impl GalleryPage {
             swatches: swatches::Swatches::default(),
             chrome: Lazy::default(),
             media: Lazy::default(),
+            tiles: Lazy::default(),
             docks: Lazy::default(),
             panes: panes::Panes::new(cx),
             platform: Lazy::default(),
@@ -372,6 +377,9 @@ impl GalleryPage {
             }
             MEDIA => {
                 self.media.get_or_insert_with(|| media::Media::new(cx));
+            }
+            TILES => {
+                self.tiles.get_or_insert_with(|| tiles::Tiles::new(cx));
             }
             2 => {
                 self.forms
@@ -633,6 +641,7 @@ impl Render for GalleryPage {
             SCROLLBARS => columns(self.scrollbars(), window),
             CHROME => self.chrome(window, cx),
             MEDIA => columns(self.media(cx), window),
+            TILES => columns(self.tiles(cx), window),
             PLATFORM => columns(self.platform(window, cx), window),
             MORE => columns(self.more(), window),
             TOOLS => columns(self.tools(cx), window),
