@@ -1,7 +1,10 @@
 //! Swatches, swatch grids, and the colour and style pickers of a menu.
 use super::{GalleryPage, sample, sample_group, wrap};
 use crate::theme::{self, palette};
-use crate::{GalleryItem, Menu, MenuButton, Swatch, SwatchGrid, TextExt, text};
+use crate::{
+    Button, Chip, ChipPart, Dash, GalleryItem, Glyph, Menu, MenuButton, Swatch, SwatchGrid,
+    TextExt, text,
+};
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, div, hsla, px};
 
 /// Line weights, as pixels of a drawn rule.
@@ -44,6 +47,50 @@ fn faces() -> impl IntoElement {
                 .name("Selected white"),
         )
         .child(Swatch::none().selected(true))
+}
+
+fn chips(cx: &mut Context<GalleryPage>) -> impl IntoElement {
+    let p = palette();
+    let (blue, orange) = (p.categorical[0], p.categorical[1]);
+    let full = |id: &'static str| {
+        Chip::new(id)
+            .part(ChipPart::glyph(Glyph::Edit).tooltip("Pen tool"))
+            .part(ChipPart::swatch(Swatch::new(blue), Swatch::new(orange)).tooltip("Line and fill"))
+            .part(ChipPart::stroke(2., Dash::Dashed).tooltip("Dashed, 2 pt"))
+            .part(ChipPart::opacity(blue, 0.6).tooltip("Opacity 60%"))
+    };
+    let page_id = cx.entity();
+    let flash = Button::new("chip-flash", "Flash opacity")
+        .small()
+        .on_click(move |_, _, cx| {
+            Chip::flash("chip-live", 3, cx);
+            page_id.update(cx, |_, cx| cx.notify());
+        });
+    text::column()
+        .items_start()
+        .gap(px(theme::metrics().s16))
+        .child(full("chip-tool").name("Tool defaults"))
+        .child(
+            full("chip-selection")
+                .name("Selection style")
+                .handles(true)
+                .badge(3),
+        )
+        .child(
+            Chip::new("chip-mixed")
+                .name("Mixed selection")
+                .part(ChipPart::glyph(Glyph::Edit).tooltip("Selection"))
+                .part(ChipPart::swatch(Swatch::mixed(), Swatch::none()).tooltip("Mixed line, no fill"))
+                .part(ChipPart::stroke(6., Dash::Dotted).tooltip("Dotted, 6 pt"))
+                .handles(true)
+                .badge(12),
+        )
+        .child(
+            wrap()
+                .child(full("chip-live").name("Live chip"))
+                .child(flash),
+        )
+        .child(text::small("Each part is a tab stop with a tooltip; handles mark a selection and the badge counts it.").muted())
 }
 
 impl GalleryPage {
@@ -111,20 +158,23 @@ impl GalleryPage {
                     .child(text::small("Arrows move, Enter picks, 0 to 8 pick directly.").muted()),
             ),
         ];
-        let second = vec![sample(
-            "In menus",
-            sample_group("Menu::swatches and Menu::gallery").child(
-                wrap()
-                    .child(self.trigger(
-                        "swatch-menu",
-                        MenuButton::new("swatch-menu-button", "Colour").menu(colour_menu),
-                    ))
-                    .child(self.trigger(
-                        "style-gallery",
-                        MenuButton::new("style-gallery-button", "Weight").menu(styles),
-                    )),
+        let second = vec![
+            sample("Style chip", chips(cx)),
+            sample(
+                "In menus",
+                sample_group("Menu::swatches and Menu::gallery").child(
+                    wrap()
+                        .child(self.trigger(
+                            "swatch-menu",
+                            MenuButton::new("swatch-menu-button", "Colour").menu(colour_menu),
+                        ))
+                        .child(self.trigger(
+                            "style-gallery",
+                            MenuButton::new("style-gallery-button", "Weight").menu(styles),
+                        )),
+                ),
             ),
-        )];
+        ];
         (first, second)
     }
 }

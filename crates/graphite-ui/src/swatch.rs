@@ -35,6 +35,14 @@ enum Look {
     Mixed,
 }
 
+/// What a swatch stands for, without its square.
+#[derive(Clone, Copy)]
+pub(crate) enum Paint {
+    Colour(Hsla),
+    None,
+    Mixed,
+}
+
 /// A colour, drawn as a solid square, or as an outline with an optional fill
 /// inside it. A selected swatch gets a ring and a check mark, so that it never
 /// relies on colour alone.
@@ -135,6 +143,13 @@ impl Swatch {
     pub(crate) fn on_hover(mut self, f: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Rc::new(f));
         self
+    }
+    pub(crate) fn paint(&self) -> Paint {
+        match self.look {
+            Look::Colour(colour, _) => Paint::Colour(colour),
+            Look::None => Paint::None,
+            Look::Mixed => Paint::Mixed,
+        }
     }
     pub(crate) fn is_selected(&self) -> bool {
         self.selected

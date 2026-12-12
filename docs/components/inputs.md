@@ -74,6 +74,7 @@ Example: [`gallery/swatches.rs`](../../crates/graphite-ui/src/gallery/swatches.r
 | --- | --- | --- |
 | `Swatch` | A colour as a solid square or an outline with an optional fill; `Swatch::none()` and `Swatch::mixed()` are the empty and mixed faces, `Swatch::categorical()` the theme's eight colours. A selected swatch gets a ring and a check mark; the tooltip is its name and key hint. | [`swatch.rs`](../../crates/graphite-ui/src/swatch.rs) |
 | `SwatchGrid` | Swatches in rows with one tab stop: arrows, Home and End move, Enter and Space pick, a key hint picks directly. | [`swatch.rs`](../../crates/graphite-ui/src/swatch.rs) |
+| `Chip`, `ChipPart`, `Dash` | A style summary: parts for a glyph, a line and fill swatch, a stroke and an opacity, each a tab stop with a tooltip that reports its index. `handles` and `badge` mark a selection; `Chip::flash` lights a part after a key press. | [`chip.rs`](../../crates/graphite-ui/src/chip.rs) |
 | `Menu::swatches`, `Menu::gallery`, `GalleryItem` | A grid of swatches, or of preview tiles with a label and a check for the one in use, as a menu entry with the same keys. | [`menu.rs`](../../crates/graphite-ui/src/menu.rs) |
 
 The open colour menu: ![Colour menu](../images/gallery/overlay-swatch-menu-light.png)
