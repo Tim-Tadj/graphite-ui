@@ -1,13 +1,17 @@
 //! Menus: one description of a menu for dropdown, split, context, menu bar and
 //! table use, shown in [`MenuPopup`], which scrolls under the library's bars.
 mod context;
+mod grid;
 mod popup;
 
 pub use context::{ContextMenu, context_menu};
+pub use grid::GalleryItem;
 pub(crate) use popup::{MenuPopup, init};
 
+use self::grid::{Cell, Grid};
 use super::button::{Button, IconButton, Join, Variant};
 use super::display::key_label;
+use super::swatch::Swatch;
 use super::text::{self, TextExt};
 use crate::commands::{Commands, RunCommand};
 use crate::icons::{Glyph, icon_at};
@@ -25,6 +29,9 @@ use gpui_kit::{
     div, px,
 };
 use std::rc::Rc;
+
+/// The most swatches a menu puts in one row.
+const MENU_COLUMNS: usize = 10;
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub(super) type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
@@ -142,6 +149,7 @@ enum Entry {
     Separator,
     Label(SharedString),
     Submenu(MenuItem, Menu),
+    Grid(Grid),
 }
 
 /// The entries of a menu, top to bottom.
@@ -179,6 +187,41 @@ impl Menu {
     /// scrolls only where the window ends.
     pub fn max_height(mut self, height: f32) -> Self {
         self.max_height = Some(height);
+        self
+    }
+    /// Colour swatches in a grid, up to ten to a row: arrows move, Enter
+    /// picks, and each swatch's key hint picks it. `on_pick` gets its index.
+    pub fn swatches(
+        self,
+        swatches: impl IntoIterator<Item = Swatch>,
+        on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let on_pick = Rc::new(on_pick);
+        let cells: Vec<Cell> = swatches
+            .into_iter()
+            .enumerate()
+            .map(|(index, swatch)| {
+                let on_pick = on_pick.clone();
+                let pick: Handler = Rc::new(move |_, window, cx| on_pick(&index, window, cx));
+                Cell::Swatch(swatch, pick)
+            })
+            .collect();
+        let columns = cells.len().clamp(1, MENU_COLUMNS);
+        self.grid(Grid { columns, cells })
+    }
+    /// Tiles with a preview over a label, `columns` to a row, for choosing a
+    /// style; each item's own click handler runs on a pick.
+    pub fn gallery(self, columns: usize, items: impl IntoIterator<Item = GalleryItem>) -> Self {
+        let cells = items.into_iter().map(Cell::Tile).collect();
+        self.grid(Grid {
+            columns: columns.max(1),
+            cells,
+        })
+    }
+    fn grid(mut self, grid: Grid) -> Self {
+        if !grid.cells.is_empty() {
+            self.entries.push(Entry::Grid(grid));
+        }
         self
     }
     /// One entry per option with `selected` checked, as a radio group.
@@ -224,7 +267,7 @@ impl Menu {
                         items.push(OsItem::separator());
                     }
                 }
-                Entry::Label(_) => {}
+                Entry::Label(_) | Entry::Grid(_) => {}
                 Entry::Submenu(head, menu) => {
                     let inner = menu.native();
                     if !inner.is_empty() {
@@ -257,6 +300,13 @@ impl Menu {
                 Entry::Item(item) => popup.item(item.into_kit()),
                 Entry::Separator => popup.separator(),
                 Entry::Label(label) => popup.label(label),
+                Entry::Grid(grid) => grid.cells.into_iter().fold(popup, |popup, cell| {
+                    let item = PopupMenuItem::new(cell.label()).checked(cell.checked());
+                    popup.item(match cell.on_click() {
+                        Some(f) => item.on_click(move |event, window, cx| f(event, window, cx)),
+                        None => item,
+                    })
+                }),
                 Entry::Submenu(head, menu) => {
                     let submenu = PopupMenu::build(window, cx, move |popup, window, cx| {
                         #[allow(deprecated)]
