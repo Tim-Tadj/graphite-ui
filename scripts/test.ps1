@@ -43,7 +43,7 @@ $pkgs = $meta.packages | ForEach-Object {
     [pscustomobject]@{ Name = $_.name; Dir = (Split-Path $_.manifest_path -Parent).Replace('\', '/').TrimEnd('/') + '/'; Deps = @($_.dependencies | Where-Object path | ForEach-Object name) }
 }
 $prefix = ($root.Replace('\', '/').TrimEnd('/')) + '/'
-$full = [bool]$Full -or [bool]($changed | Where-Object { $_ -match '^(Cargo\.(toml|lock)|rust-toolchain\.toml|clippy\.toml|\.config/nextest\.toml|scripts/test\.ps1)$' })
+$full = [bool]$Full -or [bool]($changed | Where-Object { $_ -match '^(Cargo\.(toml|lock)|rust-toolchain\.toml|clippy\.toml|rustfmt\.toml|deny\.toml|\.cargo/.*|\.config/nextest\.toml|scripts/test\.ps1)$' })
 $set = @()
 if (-not $full) {
     $set = @($changed | ForEach-Object { $f = $prefix + $_; $pkgs | Where-Object { $f.StartsWith($_.Dir) } | Sort-Object { $_.Dir.Length } -Descending | Select-Object -First 1 } | ForEach-Object Name | Sort-Object -Unique)
@@ -58,7 +58,7 @@ if (-not $full -and -not $set) {
     if (Test-Path scripts/check-docs.ps1) { & "$root/scripts/check-docs.ps1"; exit $LASTEXITCODE }
     exit 0
 }
-$scope = if ($full) { @('--workspace') } else { $set | ForEach-Object { '-p'; $_ } }
+$scope = @(if ($full) { "--workspace" } else { $set | ForEach-Object { "-p"; $_ } })
 Write-Host ("scope: " + $(if ($full) { 'full workspace' } else { $set -join ' ' }))
 
 # Environment for this process only.
@@ -86,7 +86,7 @@ try {
 } finally { $slot.Dispose() }
 if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --lib --tests --no-tests=pass } }
 
-$slow = @($log | Where-Object { $_ -match '\bSLOW\b' })
+$slow = @($log | Where-Object { $_ -match '\bSLOW\b' } | ForEach-Object { $_ -replace '\[> [\d.]+s\]', '[>2s]' } | Sort-Object -Unique)
 $slow | ForEach-Object { Write-Host $_ }
 if ($env:RUSTC_WRAPPER) { sccache --show-stats | Select-String '^Compile requests +\d|^Cache hits +\d|^Cache misses +\d|^Cache hits rate' | ForEach-Object { Write-Host $_ } }
 Write-Host ("wall time: {0:n1} s; slow: {1}; {2}" -f $clock.Elapsed.TotalSeconds, $slow.Count, $(if ($failed) { 'FAILED' } else { 'ok' }))
