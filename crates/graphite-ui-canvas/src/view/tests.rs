@@ -1372,3 +1372,64 @@ fn ui_sh_102_103_104_middle_and_space_drags_pan_over_every_tool(cx: &mut TestApp
         assert!(!moved, "a left drag from {start} panned");
     }
 }
+
+#[gpui::test]
+fn ui_sh_103_117_a_pan_mid_drag_keeps_the_box_and_esc_ends_a_pan(cx: &mut TestAppContext) {
+    use crate::tools::SelectTool;
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let none = Mods::NONE;
+    let press = |c: &mut CanvasView, button, world: DVec2, cx: &mut Context<CanvasView>| {
+        let position = c.world_to_screen(world);
+        let down = ViewInput::Down {
+            button,
+            position,
+            modifiers: none,
+            clicks: 1,
+        };
+        c.input(down, cx);
+    };
+    let to = |c: &mut CanvasView, world: DVec2, cx: &mut Context<CanvasView>| {
+        let position = c.world_to_screen(world);
+        c.input(
+            ViewInput::Move {
+                position,
+                modifiers: none,
+            },
+            cx,
+        );
+        position
+    };
+    let up = |c: &mut CanvasView, button, position, cx: &mut Context<CanvasView>| {
+        let up = ViewInput::Up {
+            button,
+            position,
+            modifiers: none,
+        };
+        c.input(up, cx);
+    };
+    // (a middle pan during the box, Esc after a middle press whose release was lost, selected)
+    for (pan, lost, selected) in [(true, false, 1), (false, true, 2)] {
+        let ids = canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(SelectTool::new()), cx);
+            let target = if selected == 1 { 0. } else { 100. };
+            if lost {
+                press(c, Button::Middle, DVec2::new(70., 60.), cx);
+                c.cancel(cx);
+            }
+            press(c, Button::Left, DVec2::new(target - 10., -10.), cx);
+            to(c, DVec2::new(target + 45., 50.), cx);
+            if pan {
+                // Drag the content 30 pixels left under the middle button.
+                press(c, Button::Middle, DVec2::new(70., 60.), cx);
+                let at = to(c, DVec2::new(40., 60.), cx);
+                up(c, Button::Middle, at, cx);
+            }
+            let at = to(c, DVec2::new(target + 45., 50.), cx);
+            up(c, Button::Left, at, cx);
+            let rows = c.state.selection().rows().iter();
+            rows.map(|k| k.1.0).collect::<Vec<_>>()
+        });
+        assert_eq!(ids, vec![selected], "pan {pan}, lost release {lost}");
+    }
+}

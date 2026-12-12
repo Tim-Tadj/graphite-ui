@@ -326,6 +326,11 @@ impl CanvasView {
     /// every tool and leave its gesture as it was.
     fn navigation_drag(&mut self, input: &ViewInput) -> bool {
         match input {
+            // A second press of the navigating button means its release was lost.
+            ViewInput::Down { button, .. } if self.navigating == Some(*button) => {
+                self.navigating = None;
+                self.navigation_drag(input)
+            }
             ViewInput::Down {
                 button, modifiers, ..
             } if self.navigating.is_none() => {
