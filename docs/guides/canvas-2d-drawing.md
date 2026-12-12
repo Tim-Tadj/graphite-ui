@@ -51,6 +51,15 @@ build the item with `DrawKind::item` from the points when you add it
 yourself. The built-in items carry handles, so a drawn line or rectangle
 reshapes with `SelectTool` at once.
 
+`gesture` picks how presses become points: `Points` (above), `Drag` (the
+drag is the shape) or `ClickOrDrag` (a click makes a default size). Alt
+draws a box from its centre, a right click or a click on a loop's first
+point ends it, and `reposition_key("space")` moves the shape mid-drag.
+`set_tool_mode(ToolMode::Once)` returns to Select with the shape selected
+after `CanvasEvent::ToolFinished`; `rearm_last_tool` arms it again, as on a
+`CanvasEvent::KeyTapped` of Space. `set_tool_cursor` shows a colour dot or
+a ghost by the pointer; Freehand strokes `join_within` a time are one item.
+
 ## Measuring
 
 ![An area being measured over rooms of a plan, with its reading](../images/canvas-measure-light.png)

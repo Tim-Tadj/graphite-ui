@@ -43,7 +43,7 @@ mod view;
 
 pub use bitmap::{CanvasImage, ImageSampling};
 pub use commands::{commands, ids, presets};
-pub use draw::{DrawKind, DrawTool, Drawn, arc_through, cloud_path};
+pub use draw::{DrawKind, DrawTool, Drawn, Gesture, arc_through, cloud_path};
 pub use drawing::{Drawing, Painter, Symbol};
 pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
 pub use export::{SvgOptions, export_svg};
@@ -85,7 +85,7 @@ pub use svg::CanvasSvg;
 pub use sweep::ItemFilter;
 pub use text::{FontBytes, GlyphRun, ShapedText, SystemText, TextEngine};
 pub use tiles::TileKey;
-pub use tools::{PanTool, PointTool, SelectTool, ZoomTool};
+pub use tools::{PanTool, PointTool, SelectTool, ToolCursor, ToolMode, ZoomTool};
 pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};
 
 pub use glam;

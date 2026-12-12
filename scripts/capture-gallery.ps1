@@ -172,7 +172,7 @@ foreach ($gesture in 'select', 'box', 'lasso', 'move', 'reshape', 'snap', 'edit'
     $shots += @{ Name = "canvas-$gesture"; File = "canvas-$gesture"; Exe = 'canvas.exe'; Page = 'canvas-gesture'
         Environment = @{ GRAPHITE_CANVAS_ITEMS = '60'; GRAPHITE_CANVAS_GESTURE = $gesture }; Settle = $ViewportSettleSeconds }
 }
-foreach ($stage in 'draw', 'measure') {
+foreach ($stage in 'draw', 'measure', 'close', 'centre') {
     $shots += @{ Name = "canvas-$stage"; File = "canvas-$stage"; Exe = 'drafting.exe'; Page = 'drafting'
         Environment = @{ GRAPHITE_DRAFTING_STAGE = $stage }; Settle = $ViewportSettleSeconds }
 }

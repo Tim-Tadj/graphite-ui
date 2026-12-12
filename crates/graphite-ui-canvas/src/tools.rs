@@ -85,6 +85,44 @@ pub(crate) fn region_overlay(
 
 pub(crate) use crate::snapping::snap_marks;
 
+/// What an armed tool does once it finishes a shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolMode {
+    /// Back to the default tool, with the new item selected.
+    Once,
+    /// Stays armed for the next shape.
+    #[default]
+    Sticky,
+}
+
+/// Marks that ride beside the pointer while a tool is armed: a dot of the
+/// colour it draws in, and a ghost of what a click would place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolCursor {
+    pub dot: Option<Paint>,
+    /// Drawn in world units with its origin at the pointer's world point.
+    pub ghost: Option<std::sync::Arc<Drawing>>,
+}
+
+impl ToolCursor {
+    pub fn dot(colour: impl Into<Paint>) -> Self {
+        Self {
+            dot: Some(colour.into()),
+            ghost: None,
+        }
+    }
+    pub fn ghost(drawing: Drawing) -> Self {
+        Self {
+            dot: None,
+            ghost: Some(std::sync::Arc::new(drawing)),
+        }
+    }
+    pub fn with_dot(mut self, colour: impl Into<Paint>) -> Self {
+        self.dot = Some(colour.into());
+        self
+    }
+}
+
 /// What a press on the select tool turns into once it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grab {
@@ -605,6 +643,17 @@ impl Tool<Space2d> for SelectTool {
                 Flow::Consumed
             }
             _ => Flow::Pass,
+        }
+    }
+
+    fn view_changed(&mut self, cx: &mut CanvasState) {
+        // The box or lasso keeps its corner under the pointer as the view
+        // moves, as a wheel pan or a glide moves it under a still pointer.
+        if let Some(press) = &mut self.press
+            && matches!(press.grab, Grab::Box | Grab::Lasso)
+            && let Some(position) = cx.pointer()
+        {
+            sweep_to(press, position, self.preview, cx);
         }
     }
 

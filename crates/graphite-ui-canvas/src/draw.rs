@@ -13,9 +13,14 @@ use glam::DVec2;
 use graphite_ui::strings::Text;
 use graphite_ui_view::{Button, Flow, Modifiers, SnapKind, Snapped, Tool, ToolEvent, ViewInput};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Pixels a press moves before its release places the second point.
 const DRAG: f64 = 4.;
+/// Pixels from a loop's first point within which a click closes it, and
+/// the radius of the ring that shows it.
+const CLOSE_REACH: f64 = 8.;
+const RING: f64 = 6.;
 /// The size of a cloud's arcs in pixels where it is drawn.
 const CLOUD_ARC: f64 = 14.;
 /// The most arcs along one side of a cloud, whatever size is asked for.
@@ -181,6 +186,8 @@ pub struct Drawn {
     pub points: Vec<DVec2>,
     /// The item the canvas added for it, when the tool has a layer.
     pub item: Option<ItemKey>,
+    /// A freehand stroke joined to the item of the one before, `item`.
+    pub joined: bool,
 }
 
 /// Points placed one by one on snapped positions, as the draw and measure
@@ -277,10 +284,35 @@ fn constrain(boxed: bool, from: DVec2, at: DVec2, step: f64) -> DVec2 {
     from + along * reach.dot(along)
 }
 
-/// Draws one kind of shape with the left button: a click places a point,
-/// a press dragged to its release places two, and paths end on a double
-/// click or Enter; Backspace takes the last point back. Points snap, and
-/// Shift holds a line to steps of an angle and a box to a square. The
+/// How a draw tool turns presses into points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Gesture {
+    /// Press, drag and release make the whole shape; a click makes nothing.
+    Drag,
+    /// A click places a point, and a press dragged from the first point
+    /// places the second too; a cloud dragged so is a rectangle of arcs.
+    #[default]
+    Points,
+    /// A drag makes the shape between press and release; a click makes one
+    /// `default_size` world units across from the point, or about it with Alt.
+    ClickOrDrag { default_size: DVec2 },
+}
+
+/// Whether a finished freehand stroke joins the item of the one before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Join {
+    Not,
+    /// The first stroke of a tool that joins: later ones fold into its step.
+    First,
+    Into(ItemKey),
+}
+
+/// Draws one kind of shape with the left button, by its [`Gesture`]: by
+/// default a click places a point, a press dragged to its release places
+/// two, and paths end on a double click, a right click, Enter or a click
+/// on a loop's first point (a ring shows there in reach); Backspace takes
+/// the last point back. Points snap, Shift holds a line to steps of an
+/// angle and a box to a square, and Alt draws a box from its centre. The
 /// shape is reported as `CanvasEvent::Drawn`, after the canvas added it to
 /// the tool's layer as one history step.
 pub struct DrawTool {
@@ -288,6 +320,25 @@ pub struct DrawTool {
     style: ShapeStyle,
     layer: Option<LayerId>,
     placing: Placing,
+    gesture: Gesture,
+    reposition: Option<String>,
+    join: Option<Duration>,
+    /// The pointer's last position, in pixels, and modifiers.
+    last: Option<(DVec2, Modifiers)>,
+    /// Seconds on the view's clock at the event being handled.
+    now: f64,
+    /// Alt holds the first point as the box's centre.
+    centred: bool,
+    /// The pointer is in reach of a loop's first point.
+    closing: bool,
+    /// The world point the shape was last moved to while the reposition key is held.
+    moving: Option<DVec2>,
+    /// A right press finished the shape, so its release is the tool's too.
+    right: bool,
+    /// Freehand strokes of the item being joined, and when the last ended.
+    strokes: Vec<Vec<DVec2>>,
+    ended: f64,
+    joining: Option<ItemKey>,
 }
 
 impl DrawTool {
@@ -297,6 +348,18 @@ impl DrawTool {
             style: ShapeStyle::stroked(Stroke::new(Token::Accent, Length::Pixels(1.5))),
             layer: None,
             placing: Placing::default(),
+            gesture: Gesture::default(),
+            reposition: None,
+            join: None,
+            last: None,
+            now: 0.,
+            centred: false,
+            closing: false,
+            moving: None,
+            right: false,
+            strokes: Vec::new(),
+            ended: f64::NEG_INFINITY,
+            joining: None,
         }
     }
     /// How the shape is drawn, in the preview and as an item.
@@ -315,14 +378,94 @@ impl DrawTool {
         self.placing.angle_step = radians;
         self
     }
+    pub fn gesture(mut self, gesture: Gesture) -> Self {
+        self.gesture = gesture;
+        self
+    }
+    /// While this key is held during a drag, the shape moves with the
+    /// pointer instead of growing; released, the drag resumes.
+    pub fn reposition_key(mut self, key: impl Into<String>) -> Self {
+        self.reposition = Some(key.into());
+        self
+    }
+    /// Freehand strokes begun within `within` of the last one's end join
+    /// its item, as one history step with it.
+    pub fn join_within(mut self, within: Duration) -> Self {
+        self.join = Some(within);
+        self
+    }
     pub fn kind(&self) -> DrawKind {
         self.kind
     }
-    fn boxed(&self) -> bool {
+    fn is_box(&self) -> bool {
         matches!(self.kind, DrawKind::Rectangle | DrawKind::Ellipse)
     }
+    /// A box between `a` and `b`, or about `a` while centred.
+    fn span(&self, a: DVec2, b: DVec2) -> (DVec2, DVec2) {
+        if self.centred {
+            (a * 2. - b, b)
+        } else {
+            (a, b)
+        }
+    }
+    /// The button is down and has moved far enough to be a drag.
+    fn dragging(&self) -> bool {
+        let pressed = self.placing.pressed.zip(self.last);
+        pressed.is_some_and(|(from, (at, _))| from.distance(at) > DRAG)
+    }
+    /// The points of the shape: a box about its centre with Alt, and a
+    /// cloud `dragged` from its first point as a rectangle.
+    fn shape(&self, points: Vec<DVec2>, dragged: bool) -> Vec<DVec2> {
+        match points[..] {
+            [a, b] if self.is_box() => {
+                let (a, b) = self.span(a, b);
+                vec![a, b]
+            }
+            [a, b] if dragged && self.kind == DrawKind::Cloud => {
+                let (a, b) = self.span(a, b);
+                vec![a, DVec2::new(b.x, a.y), b, DVec2::new(a.x, b.y)]
+            }
+            _ => points,
+        }
+    }
+    /// Whether a click at `position` closes the loop on its first point.
+    fn closes(&self, position: DVec2, cx: &CanvasState) -> bool {
+        let points = &self.placing.points;
+        matches!(self.kind, DrawKind::Polygon | DrawKind::Cloud)
+            && points.len() >= self.kind.least()
+            && cx.to_screen(points[0]).distance(position) <= CLOSE_REACH
+    }
+    /// Places the free end under `position`, `dragged` from the first point.
+    fn hover(&mut self, position: DVec2, modifiers: Modifiers, dragged: bool, cx: &CanvasState) {
+        let cloud = self.kind == DrawKind::Cloud && dragged;
+        self.centred = modifiers.alt && (self.is_box() || cloud);
+        self.closing = self.closes(position, cx);
+        let at = if self.closing {
+            self.placing.snapped = None;
+            self.placing.points[0]
+        } else {
+            self.placing
+                .place(position, modifiers, self.is_box() || cloud, cx)
+        };
+        self.placing.hover = Some(at);
+    }
+    /// Moves what is placed by `world` units and the press by `screen` pixels.
+    fn shift(&mut self, world: DVec2, screen: DVec2) {
+        for p in self
+            .placing
+            .points
+            .iter_mut()
+            .chain(&mut self.placing.hover)
+        {
+            *p += world;
+        }
+        if let Some(pressed) = &mut self.placing.pressed {
+            *pressed += screen;
+        }
+    }
     fn show(&self, cx: &mut CanvasState) {
-        let points = self.placing.shown();
+        let dragged = self.dragging() && self.placing.points.len() == 1;
+        let points = self.shape(self.placing.shown(), dragged);
         let unit = cx.units_per_pixel();
         let mut painter = Painter::new();
         let whole = self.kind.item(&points, &self.style, unit);
@@ -334,26 +477,76 @@ impl DrawTool {
         if let Some(snapped) = &self.placing.snapped {
             snap_marks(snapped, &mut painter);
         }
+        if self.closing {
+            painter.push_pixels(self.placing.points[0]);
+            let ring = ShapeStyle::stroked(Stroke::new(Token::Accent, Length::Pixels(1.5)));
+            painter.ellipse(DVec2::ZERO, DVec2::splat(RING), &ring);
+            painter.pop_transform();
+        }
         cx.set_overlay(Some(painter.finish()));
     }
-    fn add(&mut self, at: DVec2, cx: &mut CanvasState) {
+    fn add(&mut self, at: DVec2, dragged: bool, cx: &mut CanvasState) {
         self.placing.add(at, cx);
         if self.kind.points() == Some(self.placing.points.len()) {
-            self.finish(cx);
+            self.finish(dragged, cx);
         }
     }
-    fn finish(&mut self, cx: &mut CanvasState) {
+    /// Ends the gesture with the points placed, `dragged` from the first.
+    fn finish(&mut self, dragged: bool, cx: &mut CanvasState) {
         let points = self.placing.take(cx);
+        let points = self.shape(points, dragged);
+        (self.closing, self.moving, self.centred) = (false, None, false);
         let unit = cx.units_per_pixel();
-        let Some(item) = self.kind.item(&points, &self.style, unit) else {
+        if self.kind != DrawKind::Freehand {
+            let Some(item) = self.kind.item(&points, &self.style, unit) else {
+                return;
+            };
+            let drawn = Drawn {
+                kind: self.kind,
+                points,
+                item: None,
+                joined: false,
+            };
+            cx.request_draw(drawn, item, self.layer);
             return;
+        }
+        if points.len() < 2 {
+            return;
+        }
+        if self.joining.is_none() {
+            self.strokes.clear();
+        }
+        self.strokes.push(points.clone());
+        self.ended = self.now;
+        let mut path = Path::new();
+        for stroke in &self.strokes {
+            let samples: Vec<_> = stroke.iter().map(|p| InkSample::new(*p, 0.)).collect();
+            path.segs.extend(fit_ink(&samples, unit).segs);
+        }
+        let stroke = self.style.stroke.clone();
+        let stroke = stroke.unwrap_or_else(|| Stroke::new(Token::Text, Length::Pixels(1.5)));
+        let item = Arc::new(PathShape::new(path, ShapeStyle::stroked(stroke)));
+        let join = match self.joining.take() {
+            Some(key) => Join::Into(key),
+            None if self.join.is_some() => Join::First,
+            None => Join::Not,
         };
         let drawn = Drawn {
             kind: self.kind,
             points,
             item: None,
+            joined: matches!(join, Join::Into(_)),
         };
-        cx.request_draw(drawn, item, self.layer);
+        cx.request_join(drawn, item, self.layer, join);
+    }
+    /// Starts a freehand stroke, joining the last one's item when it ended
+    /// within the join time and is still there.
+    fn begin_stroke(&mut self, cx: &CanvasState) {
+        let within = self.join.map_or(-1., |d| d.as_secs_f64());
+        let recent = !self.strokes.is_empty() && self.now - self.ended <= within;
+        self.joining = cx
+            .last_drawn
+            .filter(|key| recent && cx.item(*key).is_some());
     }
 }
 
@@ -366,20 +559,26 @@ impl Tool<Space2d> for DrawTool {
     }
     fn event(&mut self, event: &ToolEvent<DVec2>, cx: &mut CanvasState) -> Flow {
         let freehand = self.kind == DrawKind::Freehand;
-        let boxed = self.boxed();
+        self.now = event.time;
         match &event.input {
             ViewInput::Move {
                 position,
                 modifiers,
             } => {
                 let pressed = self.placing.pressed.is_some();
-                if freehand {
+                let before = self.last.replace((*position, *modifiers));
+                if let Some(from) = self.moving {
+                    let to = cx.to_world(*position);
+                    let screen = before.map_or(DVec2::ZERO, |(p, _)| *position - p);
+                    self.shift(to - from, screen);
+                    self.moving = Some(to);
+                } else if freehand {
                     if pressed {
                         self.placing.points.push(cx.to_world(*position));
                     }
                 } else {
-                    let at = self.placing.place(*position, *modifiers, boxed, cx);
-                    self.placing.hover = Some(at);
+                    let dragged = self.dragging() && self.placing.points.len() == 1;
+                    self.hover(*position, *modifiers, dragged, cx);
                 }
                 self.show(cx);
                 if pressed { Flow::Consumed } else { Flow::Pass }
@@ -391,13 +590,21 @@ impl Tool<Space2d> for DrawTool {
                 clicks,
             } => {
                 self.placing.pressed = Some(*position);
+                self.last = Some((*position, *modifiers));
                 if freehand {
+                    self.begin_stroke(cx);
                     self.placing.points = vec![cx.to_world(*position)];
-                } else if *clicks >= 2 && self.kind.points().is_none() {
-                    self.finish(cx);
+                } else if *clicks >= 2 && self.kind.points().is_none() || self.closes(*position, cx)
+                {
+                    self.finish(false, cx);
                 } else {
-                    let at = self.placing.place(*position, *modifiers, boxed, cx);
-                    self.add(at, cx);
+                    self.hover(*position, *modifiers, false, cx);
+                    let at = self.placing.hover.unwrap_or_else(|| cx.to_world(*position));
+                    if self.gesture == Gesture::Points {
+                        self.add(at, false, cx);
+                    } else {
+                        self.placing.add(at, cx);
+                    }
                 }
                 Flow::Consumed
             }
@@ -406,20 +613,74 @@ impl Tool<Space2d> for DrawTool {
                 position,
                 modifiers,
             } => {
+                self.moving = None;
                 let Some(dragged) = self.placing.dragged(*position) else {
                     return Flow::Pass;
                 };
+                self.last = Some((*position, *modifiers));
                 if freehand {
-                    self.finish(cx);
-                } else if dragged {
-                    let at = self.placing.place(*position, *modifiers, boxed, cx);
-                    self.add(at, cx);
+                    self.finish(false, cx);
+                    return Flow::Consumed;
                 }
+                let one = self.placing.points.len() == 1;
+                match (self.gesture, dragged) {
+                    (Gesture::Drag, false) => _ = self.placing.take(cx),
+                    (Gesture::ClickOrDrag { default_size }, false) if one => {
+                        self.centred = modifiers.alt;
+                        let at = self.placing.points[0];
+                        let size = if self.centred {
+                            default_size / 2.
+                        } else {
+                            default_size
+                        };
+                        self.placing.points.push(at + size);
+                        self.finish(true, cx);
+                    }
+                    (_, false) => {}
+                    (gesture, true) => {
+                        self.hover(*position, *modifiers, true, cx);
+                        let at = self.placing.hover.take().unwrap_or_default();
+                        if gesture == Gesture::Points && self.kind != DrawKind::Cloud {
+                            self.add(at, true, cx);
+                        } else {
+                            self.placing.points.push(at);
+                            self.finish(true, cx);
+                        }
+                    }
+                }
+                Flow::Consumed
+            }
+            ViewInput::Down {
+                button: Button::Right,
+                ..
+            } if !freehand && self.kind.points().is_none() && !self.placing.points.is_empty() => {
+                self.finish(false, cx);
+                self.right = true;
+                Flow::Consumed
+            }
+            ViewInput::Up {
+                button: Button::Right,
+                ..
+            } if std::mem::take(&mut self.right) => Flow::Consumed,
+            ViewInput::KeyDown { key, .. }
+                if self.reposition.as_deref() == Some(&**key)
+                    && self.placing.pressed.is_some()
+                    && !self.placing.points.is_empty() =>
+            {
+                if self.moving.is_none() {
+                    self.moving = self.last.map(|(at, _)| cx.to_world(at));
+                }
+                Flow::Consumed
+            }
+            ViewInput::KeyUp { key }
+                if self.moving.is_some() && self.reposition.as_deref() == Some(&**key) =>
+            {
+                self.moving = None;
                 Flow::Consumed
             }
             ViewInput::KeyDown { key, .. } if !self.placing.points.is_empty() => match &**key {
                 "enter" => {
-                    self.finish(cx);
+                    self.finish(false, cx);
                     Flow::Consumed
                 }
                 "backspace" => {
@@ -433,7 +694,21 @@ impl Tool<Space2d> for DrawTool {
             _ => Flow::Pass,
         }
     }
+    fn view_changed(&mut self, cx: &mut CanvasState) {
+        // The shape's free end stays under the pointer as the view moves.
+        if self.kind != DrawKind::Freehand
+            && self.moving.is_none()
+            && self.placing.hover.is_some()
+            && let (Some(position), Some((_, modifiers))) = (cx.pointer(), self.last)
+        {
+            self.last = Some((position, modifiers));
+            let dragged = self.dragging() && self.placing.points.len() == 1;
+            self.hover(position, modifiers, dragged, cx);
+            self.show(cx);
+        }
+    }
     fn cancel(&mut self, cx: &mut CanvasState) -> bool {
+        (self.closing, self.moving, self.right) = (false, None, false);
         !self.placing.take(cx).is_empty()
     }
     fn deactivate(&mut self, cx: &mut CanvasState) {
@@ -444,6 +719,7 @@ impl Tool<Space2d> for DrawTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use graphite_ui_view::View2d;
     use std::f64::consts::FRAC_PI_4;
 
     #[test]
@@ -520,6 +796,181 @@ mod tests {
                 (below, !below),
                 "{through}"
             );
+        }
+    }
+
+    #[test]
+    fn ui_mk_101_102_104_106_108_308_gestures_make_their_shapes() {
+        use graphite_ui_view::Modifiers as M;
+        let p = DVec2::new;
+        let (a, b) = (p(10., 10.), p(50., 30.));
+        let (none, alt) = (M::NONE, M::ALT);
+        // A step: press (d), move (m), release (u), right press (r) and
+        // the reposition key down (k) or up (K), at a world point.
+        type Step = (char, DVec2, M);
+        let click = |at: DVec2| [('d', at, none), ('u', at, none)];
+        let drag = |from: DVec2, to: DVec2, m: M| [('d', from, m), ('m', to, m), ('u', to, m)];
+        let size = Gesture::ClickOrDrag {
+            default_size: p(30., 20.),
+        };
+        let triangle = [p(0., 0.), p(60., 0.), p(30., 40.)];
+        let clicks: Vec<Step> = triangle.iter().flat_map(|t| click(*t)).collect();
+        // (spec, kind, gesture, steps, points of the shape made)
+        type Row = (
+            &'static str,
+            DrawKind,
+            Gesture,
+            Vec<Step>,
+            Option<Vec<DVec2>>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "101 click, move, click",
+                DrawKind::Rectangle,
+                Gesture::Points,
+                [click(a).as_slice(), &[('m', b, none)], &click(b)].concat(),
+                Some(vec![a, b]),
+            ),
+            (
+                "101 press, drag, release",
+                DrawKind::Rectangle,
+                Gesture::Points,
+                drag(a, b, none).to_vec(),
+                Some(vec![a, b]),
+            ),
+            (
+                "104 Alt from the centre",
+                DrawKind::Rectangle,
+                Gesture::Points,
+                drag(a, b, alt).to_vec(),
+                Some(vec![a * 2. - b, b]),
+            ),
+            (
+                "102 a click is the default size",
+                DrawKind::Ellipse,
+                size,
+                click(a).to_vec(),
+                Some(vec![a, a + p(30., 20.)]),
+            ),
+            (
+                "102 and 104 about the click with Alt",
+                DrawKind::Ellipse,
+                size,
+                vec![('d', a, alt), ('u', a, alt)],
+                Some(vec![a - p(15., 10.), a + p(15., 10.)]),
+            ),
+            (
+                "a drag tool's click makes nothing",
+                DrawKind::Line,
+                Gesture::Drag,
+                click(a).to_vec(),
+                None,
+            ),
+            (
+                "a drag tool's drag",
+                DrawKind::Line,
+                Gesture::Drag,
+                drag(a, b, none).to_vec(),
+                Some(vec![a, b]),
+            ),
+            (
+                "106 right click finishes",
+                DrawKind::Polygon,
+                Gesture::Points,
+                [clicks.as_slice(), &[('r', triangle[2], none)]].concat(),
+                Some(triangle.to_vec()),
+            ),
+            (
+                "106 a click on the first point closes",
+                DrawKind::Polygon,
+                Gesture::Points,
+                [
+                    clicks.as_slice(),
+                    &[('m', p(3., 2.), none)],
+                    &click(p(3., 2.)),
+                ]
+                .concat(),
+                Some(triangle.to_vec()),
+            ),
+            (
+                "308 a dragged cloud is a rectangle",
+                DrawKind::Cloud,
+                Gesture::Points,
+                drag(a, b, none).to_vec(),
+                Some(vec![a, p(b.x, a.y), b, p(a.x, b.y)]),
+            ),
+            (
+                "108 the held key moves the shape being dragged",
+                DrawKind::Rectangle,
+                Gesture::Points,
+                vec![
+                    ('d', a, none),
+                    ('m', a + p(10., 0.), none),
+                    ('k', a, none),
+                    ('m', a + p(30., 20.), none),
+                    ('K', a, none),
+                    ('u', b, none),
+                ],
+                Some(vec![a + p(20., 20.), b]),
+            ),
+        ];
+        for (spec, kind, gesture, steps, made) in rows {
+            let mut cx = CanvasState::default().with_view(View2d::default(), p(400., 400.));
+            cx.snap_enabled = false;
+            let mut tool = DrawTool::new(kind).gesture(gesture).reposition_key("space");
+            let mut ring = false;
+            for (step, at, modifiers) in steps {
+                let position = cx.to_screen(at);
+                let input = match step {
+                    'd' => ViewInput::Down {
+                        button: Button::Left,
+                        position,
+                        modifiers,
+                        clicks: 1,
+                    },
+                    'm' => ViewInput::Move {
+                        position,
+                        modifiers,
+                    },
+                    'u' => ViewInput::Up {
+                        button: Button::Left,
+                        position,
+                        modifiers,
+                    },
+                    'r' => ViewInput::Down {
+                        button: Button::Right,
+                        position,
+                        modifiers,
+                        clicks: 1,
+                    },
+                    'k' => ViewInput::KeyDown {
+                        key: "space".into(),
+                        modifiers,
+                    },
+                    _ => ViewInput::KeyUp {
+                        key: "space".into(),
+                    },
+                };
+                let world = input.position().map(|p| cx.to_world(p));
+                tool.event(
+                    &ToolEvent {
+                        input,
+                        world,
+                        time: 0.,
+                    },
+                    &mut cx,
+                );
+                ring |= tool.closing;
+            }
+            let got = cx.drawn.first().map(|d| d.0.points.clone());
+            let near = |x: &[DVec2], y: &[DVec2]| {
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.distance(*y) < 1e-6)
+            };
+            match (&got, &made) {
+                (Some(got), Some(made)) => assert!(near(got, made), "{spec}: {got:?}"),
+                _ => assert_eq!(got, made, "{spec}"),
+            }
+            assert_eq!(ring, spec.contains("closes"), "{spec}: the closing ring");
         }
     }
 }

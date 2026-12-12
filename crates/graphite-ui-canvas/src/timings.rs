@@ -814,3 +814,116 @@ fn preview_of_ten_thousand(cx: &mut gpui::TestAppContext) {
         stats(held)
     );
 }
+
+/// UI-MK-004 and the Space tap: what a pointer move costs a draw tool on
+/// 10,000 items with snapping, through the canvas's input path, and what
+/// telling a key's tap from a hold costs per input.
+#[gpui::test]
+#[ignore = "a benchmark: run explicitly"]
+fn tool_input(cx: &mut gpui::TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::view::CanvasView;
+    use graphite_ui_view::{Button, Modifiers, ViewInput};
+
+    cx.update(graphite_ui::init);
+    const N: usize = 10_000;
+    let side = (N as f64).sqrt() as usize;
+    let layer = ItemLayer::from_items((0..N).map(|i| {
+        let at = DVec2::new((i % side) as f64 * 100., (i / side) as f64 * 50.);
+        (
+            ItemId(i as u64),
+            Arc::new(Node(i, true)) as Arc<dyn Item>,
+            Placement::at(at),
+        )
+    }));
+    let view = View2d {
+        center: DVec2::new(5000., 2500.),
+        scale: 0.25,
+        ..View2d::default()
+    };
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_view(view)
+            .with_rasterizer(Arc::new(VelloCpu::default()))
+            .with_layer(LayerProps::new("nodes"), layer)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let stats = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        format!(
+            "p50 {:.4} p99 {:.4} max {:.4} ms",
+            at(0.5),
+            at(0.99),
+            at(1.)
+        )
+    };
+    let none = Modifiers::NONE;
+    let path = |i: usize| DVec2::new(200. + (i % 300) as f64 * 2., 150. + (i % 97) as f64 * 3.);
+    // (tool, the button held through the moves)
+    for (name, kind, pressed) in [
+        ("rectangle drag", DrawKind::Rectangle, true),
+        ("polyline hover", DrawKind::Polyline, false),
+        ("freehand stroke", DrawKind::Freehand, true),
+    ] {
+        let times = canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(DrawTool::new(kind)), cx);
+            let down = |position| ViewInput::Down {
+                button: Button::Left,
+                position,
+                modifiers: none,
+                clicks: 1,
+            };
+            c.input(down(path(0)), cx);
+            if !pressed {
+                let up = ViewInput::Up {
+                    button: Button::Left,
+                    position: path(0),
+                    modifiers: none,
+                };
+                c.input(up, cx);
+            }
+            let times: Vec<f64> = (1..=2000)
+                .map(|i| {
+                    let start = Instant::now();
+                    let position = path(i);
+                    c.input(
+                        ViewInput::Move {
+                            position,
+                            modifiers: none,
+                        },
+                        cx,
+                    );
+                    ms(start)
+                })
+                .collect();
+            c.cancel(cx);
+            c.cancel(cx);
+            times
+        });
+        println!("{name} on {N} items, per move: {}", stats(times));
+    }
+    let mut tap = crate::view::KeyTap::default();
+    let inputs = [
+        ViewInput::KeyDown {
+            key: "space".into(),
+            modifiers: none,
+        },
+        ViewInput::Move {
+            position: DVec2::new(1., 1.),
+            modifiers: none,
+        },
+        ViewInput::KeyUp {
+            key: "space".into(),
+        },
+    ];
+    let times: Vec<f64> = (0..30_000)
+        .map(|i| {
+            let input = &inputs[i % 3];
+            let start = Instant::now();
+            std::hint::black_box(tap.input(input, false, Some(DVec2::ZERO), i as f64 * 1e-3));
+            ms(start)
+        })
+        .collect();
+    println!("tap or hold, per input: {}", stats(times));
+}

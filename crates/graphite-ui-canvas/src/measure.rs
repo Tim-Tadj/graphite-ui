@@ -384,6 +384,7 @@ impl MeasureTool {
         self.loops.clear();
         if measurement.is_complete() {
             cx.emit(CanvasEvent::Measured(measurement));
+            cx.finish_tool(None);
         }
     }
 }

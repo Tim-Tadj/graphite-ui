@@ -53,11 +53,25 @@ pub(super) fn listen(view: &Entity<CanvasView>, hitbox: &Hitbox, window: &mut Wi
     });
     let (target, area) = (view.clone(), hitbox.clone());
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-        if phase == DispatchPhase::Bubble
-            && (area.is_hovered(window) || target.read(cx).pressed > 0)
-        {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let (hovered, pressed) = (area.is_hovered(window), target.read(cx).pressed > 0);
+        if hovered || pressed {
             target.update(cx, |this, cx| {
+                // A button held over the canvas is no longer down: its
+                // release went to another window or element.
+                if pressed && event.pressed_button.is_none() {
+                    this.lose_input(cx);
+                }
                 this.handle(relative(event.into(), event.position), cx)
+            });
+        } else if target.read(cx).hovered {
+            target.update(cx, |this, cx| {
+                this.hovered = false;
+                if this.armed.cursor.is_some() {
+                    cx.notify();
+                }
             });
         }
     });
@@ -145,6 +159,15 @@ impl Render for CanvasView {
                     self.inertia.stop();
                 }
             }
+        }
+        if self._focus_watch.is_none() {
+            let blur = cx.on_blur(&self.focus, window, |this, _, cx| this.lose_input(cx));
+            let active = cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.lose_input(cx);
+                }
+            });
+            self._focus_watch = Some([blur, active]);
         }
         let (sized, painted) = (cx.entity(), cx.entity());
         let surface = canvas(

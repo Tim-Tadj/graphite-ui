@@ -3,7 +3,7 @@ use crate::commands::ids;
 use crate::drawing::Drawing;
 use crate::edit::EditKind;
 use crate::geom::WorldRect;
-use crate::layer::{DrawQuery, DrawSink, LayerCache, LoadCx, Placement};
+use crate::layer::{DrawQuery, DrawSink, LayerCache, LoadCx};
 use crate::native::Painting;
 use crate::plan::{Band, Frame, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
@@ -159,6 +159,7 @@ impl CanvasView {
         self.follow_raster(cx);
         self.plan = None;
         self.state.emit(CanvasEvent::ViewChanged(view));
+        self.tools.view_changed(&mut self.state);
         self.flush(cx);
     }
 
@@ -194,13 +195,18 @@ impl CanvasView {
         if let Some(rect) = self.state.fit_request.take() {
             self.fit_rect(rect, cx);
         }
-        for (mut drawn, item, layer) in std::mem::take(&mut self.state.drawn) {
+        for (mut drawn, item, layer, join) in std::mem::take(&mut self.state.drawn) {
             if let Some(layer) = layer.filter(|_| self.options.apply_edits) {
                 let label = Text::CanvasDraw.fill(&[("shape", &drawn.kind.label().get())]);
-                let id = self.insert_item(layer, item, Placement::default(), label, cx);
-                drawn.item = id.map(|id| (layer, id));
+                drawn.item = self.add_drawn(layer, item, label, join, cx);
             }
+            self.state.last_drawn = drawn.item;
+            let item = drawn.item;
             self.state.emit(CanvasEvent::Drawn(drawn));
+            self.finish_tool(item);
+        }
+        if let Some(item) = self.state.finished.take() {
+            self.finish_tool(item);
         }
         for request in std::mem::take(&mut self.state.requests) {
             let applies = matches!(
@@ -255,7 +261,14 @@ impl CanvasView {
         }
         if let Some(at) = input.position()
             && self.pointer.replace(at) != Some(at)
-            && Rc::strong_count(&self.pointer_watch) > 1
+            && (Rc::strong_count(&self.pointer_watch) > 1 || self.armed.cursor.is_some())
+        {
+            cx.notify();
+        }
+        self.state.pointer = self.pointer;
+        if input.position().is_some()
+            && !std::mem::replace(&mut self.hovered, true)
+            && self.armed.cursor.is_some()
         {
             cx.notify();
         }
@@ -268,6 +281,7 @@ impl CanvasView {
             ViewInput::Up { .. } => self.pressed = self.pressed.saturating_sub(1),
             _ => {}
         }
+        self.follow_taps(&input);
         self.state.held = self.router.held().to_vec();
         let event = ToolEvent {
             world: input.position().map(|p| self.state.to_world(p)),
@@ -289,8 +303,19 @@ impl CanvasView {
                 .events
                 .push(CanvasEvent::Pointer { input, world });
         }
-        let passed = self.navigation_drag(&input)
-            || self.tools.dispatch(&event, &mut self.state) == Flow::Pass;
+        let view = self.state.view;
+        let navigation = self.navigation_drag(&input);
+        let passed = match navigation {
+            Some(_) => true,
+            None => match self.tools.dispatch(&event, &mut self.state) {
+                Flow::Pass => true,
+                Flow::Finished => {
+                    self.armed = lifecycle::Armed::default();
+                    false
+                }
+                Flow::Consumed => false,
+            },
+        };
         // Held keys reach the bindings even when a tool took them, so that
         // holding a key suspends snapping during a drag.
         if passed || keyed {
@@ -300,11 +325,20 @@ impl CanvasView {
                 self.classifier.as_ref(),
                 &self.preset.input,
             );
-            for action in actions {
+            // A pan whose key came up keeps its press, but does nothing more.
+            let inert = navigation == Some(false);
+            for action in actions.into_iter().filter(|_| !inert) {
                 if passed || action.id == actions::SNAP_OFF {
                     self.run_action(action, cx);
                 }
             }
+        }
+        if navigation.is_some()
+            && matches!(input, ViewInput::Move { .. })
+            && self.state.view == view
+        {
+            // The pointer moved but the view did not, as at the view's limits.
+            self.tools.view_changed(&mut self.state);
         }
         if let ViewInput::Move { position, .. } = input
             && self.pressed == 0
@@ -323,35 +357,54 @@ impl CanvasView {
 
     /// Whether `input` belongs to a middle or held-key drag that navigates:
     /// such drags go to the bindings before any tool, so that they pan over
-    /// every tool and leave its gesture as it was.
-    fn navigation_drag(&mut self, input: &ViewInput) -> bool {
+    /// every tool and leave its gesture as it was. `Some(false)` once the
+    /// held key came up: the pan has ended and the rest of the press is
+    /// inert, as a left drag in Select never pans (UI-SH-102).
+    fn navigation_drag(&mut self, input: &ViewInput) -> Option<bool> {
+        let live = |nav: &Navigation| Some(!nav.ended);
         match input {
             // A second press of the navigating button means its release was lost.
-            ViewInput::Down { button, .. } if self.navigating == Some(*button) => {
+            ViewInput::Down { button, .. }
+                if self
+                    .navigating
+                    .as_ref()
+                    .is_some_and(|n| n.button == *button) =>
+            {
                 self.navigating = None;
                 self.navigation_drag(input)
             }
             ViewInput::Down {
                 button, modifiers, ..
             } if self.navigating.is_none() => {
-                let Some(binding) = self.state.binding(TriggerKind::Drag(*button), *modifiers)
-                else {
-                    return false;
-                };
+                let binding = self.state.binding(TriggerKind::Drag(*button), *modifiers)?;
                 let navigates = binding.action == actions::PAN
                     || self.controller.actions().contains(&&*binding.action);
-                let above = *button == Button::Middle || binding.trigger.held.is_some();
-                if navigates && above {
-                    self.navigating = Some(*button);
+                let key = binding.trigger.held.clone();
+                if !navigates || (*button != Button::Middle && key.is_none()) {
+                    return None;
                 }
-                navigates && above
+                self.navigating = Some(Navigation {
+                    button: *button,
+                    key,
+                    ended: false,
+                });
+                Some(true)
             }
-            ViewInput::Move { .. } => self.navigating.is_some(),
-            ViewInput::Up { button, .. } if self.navigating == Some(*button) => {
-                self.navigating = None;
-                true
+            ViewInput::Move { .. } => self.navigating.as_ref().and_then(live),
+            ViewInput::KeyUp { key } => {
+                let nav = self.navigating.as_mut()?;
+                if nav.ended || nav.key.as_ref() != Some(key) {
+                    return None;
+                }
+                nav.ended = true;
+                self.gesture_view = None;
+                None
             }
-            _ => false,
+            ViewInput::Up { button, .. } => {
+                let nav = self.navigating.take_if(|n| n.button == *button)?;
+                live(&nav)
+            }
+            _ => None,
         }
     }
 
