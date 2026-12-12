@@ -3,19 +3,27 @@
 use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group};
 use crate::theme::{self, palette};
 use crate::{
-    self as ui, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand,
-    Ribbon, RibbonGroup, RibbonTab, StatusBar, TextExt, Tone, Toolbar, text,
+    self as ui, Chip, ChipPart, Command, CommandPalette, Commands, Dash, Glyph, Menu, MenuBar,
+    MenuItem, PaletteCommand, Ribbon, RibbonGroup, RibbonTab, StatusBar, Swatch, TextExt, Tone,
+    Toolbar, text,
 };
 use crate::{Edit, HistoryList, UndoStack};
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    Subscription, Window, div, px,
+    Subscription, WeakEntity, Window, div, px,
 };
 
 const WINDOW_HEIGHT: f32 = 440.;
 const HISTORY_HEIGHT: f32 = 160.;
 const UNITS: [&str; 3] = ["Millimetres", "Metres", "Inches"];
 const TOGGLES: [&str; 3] = ["view.grid", "view.snap", "view.ortho"];
+const DASHES: [(&str, Dash); 3] = [
+    ("Solid", Dash::Solid),
+    ("Dashed", Dash::Dashed),
+    ("Dotted", Dash::Dotted),
+];
+const WEIGHTS: [f32; 3] = [1., 2., 4.];
+const OPACITIES: [f32; 3] = [1., 0.6, 0.3];
 
 /// What the commands change; the page only reads it.
 #[derive(Clone, Copy, Default)]
@@ -28,6 +36,117 @@ pub struct Drafting {
     running: bool,
     moved: i32,
     typed: i32,
+    /// Palette index of the line and fill colour, 0 for none.
+    line: usize,
+    fill: usize,
+    dash: usize,
+    weight: usize,
+    opacity: usize,
+}
+
+fn colour(at: usize) -> Swatch {
+    match at {
+        0 => Swatch::none(),
+        at => Swatch::new(theme::palette().categorical[at - 1]),
+    }
+}
+
+/// Which part of the style chip a menu changes.
+#[derive(Clone, Copy)]
+enum Part {
+    Line,
+    Fill,
+    Dash,
+    Weight,
+    Opacity,
+}
+
+impl Drafting {
+    fn set(&mut self, part: Part, at: usize) {
+        *match part {
+            Part::Line => &mut self.line,
+            Part::Fill => &mut self.fill,
+            Part::Dash => &mut self.dash,
+            Part::Weight => &mut self.weight,
+            Part::Opacity => &mut self.opacity,
+        } = at;
+    }
+}
+
+/// Changes `part`, then repaints what shows it: the ribbon's split bars for a
+/// colour, and for the rest only the chip, which flashes.
+fn style(
+    drafting: &Entity<Drafting>,
+    ribbon: &WeakEntity<Ribbon>,
+    part: Part,
+    at: usize,
+    cx: &mut App,
+) {
+    drafting.update(cx, |drafting, cx| {
+        drafting.set(part, at);
+        cx.notify();
+    });
+    let flash = match part {
+        Part::Line | Part::Fill => 1,
+        Part::Dash | Part::Weight => 2,
+        Part::Opacity => 3,
+    };
+    ribbon
+        .update(cx, |ribbon, cx| match part {
+            Part::Line | Part::Fill => cx.notify(),
+            _ => ribbon.repaint_trailing(cx),
+        })
+        .ok();
+    Chip::flash("ribbon-chip", flash, cx);
+}
+
+fn colour_menu(
+    drafting: &Entity<Drafting>,
+    ribbon: &WeakEntity<Ribbon>,
+    part: Part,
+) -> impl Fn(&mut Window, &mut App) -> Menu + 'static {
+    let (drafting, ribbon) = (drafting.clone(), ribbon.clone());
+    move |_, _| {
+        let swatches = std::iter::once(Swatch::none().key_hint("0"))
+            .chain(Swatch::categorical())
+            .collect::<Vec<_>>();
+        let (drafting, ribbon) = (drafting.clone(), ribbon.clone());
+        Menu::new().swatches(swatches, move |at, _, cx| {
+            style(&drafting, &ribbon, part, *at, cx)
+        })
+    }
+}
+
+fn choice_menu(
+    drafting: &Entity<Drafting>,
+    ribbon: &WeakEntity<Ribbon>,
+    part: Part,
+    labels: &'static [&'static str],
+) -> impl Fn(&mut Window, &mut App) -> Menu + 'static {
+    let (drafting, ribbon) = (drafting.clone(), ribbon.clone());
+    move |_, cx| {
+        let now = drafting.read(cx);
+        let current = match part {
+            Part::Dash => now.dash,
+            Part::Weight => now.weight,
+            _ => now.opacity,
+        };
+        let (drafting, ribbon) = (drafting.clone(), ribbon.clone());
+        Menu::new().choice(labels.iter().copied(), Some(current), move |at, _, cx| {
+            style(&drafting, &ribbon, part, *at, cx)
+        })
+    }
+}
+
+/// The style chip at the right of the tab row.
+fn chip(drafting: &Entity<Drafting>, cx: &App) -> Chip {
+    let now = *drafting.read(cx);
+    Chip::new("ribbon-chip")
+        .name("Style")
+        .part(ChipPart::glyph(Glyph::Edit).tooltip("Pen tool"))
+        .part(ChipPart::swatch(colour(now.line), colour(now.fill)).tooltip("Line and fill"))
+        .part(ChipPart::stroke(WEIGHTS[now.weight], DASHES[now.dash].1).tooltip("Line style"))
+        .part(ChipPart::opacity(theme::palette().text, OPACITIES[now.opacity]).tooltip("Opacity"))
 }
 
 #[derive(Clone, Copy)]
@@ -226,6 +345,21 @@ fn register(
             Command::new("table.delete-row", "Delete row")
                 .icon(Glyph::Remove)
                 .on_run(said("Row deleted")),
+            Command::new("format.line", "Line colour")
+                .icon(Glyph::Edit)
+                .on_run(said("Line colour applied")),
+            Command::new("format.fill", "Fill colour")
+                .icon(Glyph::Layers)
+                .on_run(said("Fill colour applied")),
+            Command::new("format.style", "Line style")
+                .icon(Glyph::Ruler)
+                .on_run(said("Line style")),
+            Command::new("format.weight", "Line weight")
+                .icon(Glyph::Table)
+                .on_run(said("Line weight")),
+            Command::new("format.opacity", "Opacity")
+                .icon(Glyph::Grid)
+                .on_run(said("Opacity")),
             Command::new("help.about", "About")
                 .icon(Glyph::Info)
                 .on_run(said("Component gallery")),
@@ -350,20 +484,26 @@ impl Chrome {
         let drafting = cx.new(|_| Drafting {
             grid: true,
             snap: true,
+            line: 1,
+            fill: 2,
+            opacity: 1,
             table_tools: true,
             ..Drafting::default()
         });
         let units = ui::select_state(&UNITS, 0, window, cx);
         let (select, lineweights) = (units.clone(), drafting.clone());
         let ribbon = cx.new(|cx| {
+            let me = cx.weak_entity();
+            let (shown, repaint) = (drafting.clone(), drafting.clone());
             Ribbon::new(window, cx)
+                .trailing(move |_, cx| chip(&repaint, cx).into_any_element())
                 .tab(
                     RibbonTab::new("home", "Home")
                         .group(
                             RibbonGroup::new("Drawing")
                                 .large("file.new")
                                 .small("file.open")
-                                .split("file.save", save_menu),
+                                .small_split("file.save", save_menu),
                         )
                         .group(
                             RibbonGroup::new("Clipboard")
@@ -414,6 +554,69 @@ impl Chrome {
                         ),
                 )
                 .tab(
+                    RibbonTab::new("format", "Format")
+                        .group(
+                            RibbonGroup::new("Colour")
+                                .split_swatch(
+                                    "format.line",
+                                    {
+                                        let read = shown.clone();
+                                        move |cx| colour(read.read(cx).line)
+                                    },
+                                    colour_menu(&shown, &me, Part::Line),
+                                )
+                                .split_swatch(
+                                    "format.fill",
+                                    {
+                                        let read = shown.clone();
+                                        move |cx| colour(read.read(cx).fill)
+                                    },
+                                    colour_menu(&shown, &me, Part::Fill),
+                                )
+                                .small_menu(
+                                    "format.opacity",
+                                    choice_menu(
+                                        &shown,
+                                        &me,
+                                        Part::Opacity,
+                                        &["100%", "60%", "30%"],
+                                    ),
+                                ),
+                        )
+                        .group(RibbonGroup::new("Stroke").rows(|rows| {
+                            rows.row(|row| {
+                                row.small_menu(
+                                    "format.style",
+                                    choice_menu(
+                                        &shown,
+                                        &me,
+                                        Part::Dash,
+                                        &["Solid", "Dashed", "Dotted"],
+                                    ),
+                                )
+                                .small_menu(
+                                    "format.weight",
+                                    choice_menu(
+                                        &shown,
+                                        &me,
+                                        Part::Weight,
+                                        &["1 pt", "2 pt", "4 pt"],
+                                    ),
+                                )
+                            })
+                            .row(|row| row.icons(TOGGLES))
+                        }))
+                        .group(
+                            RibbonGroup::new("Selection")
+                                .visible_when({
+                                    let on = shown.clone();
+                                    move |_, cx| on.read(cx).table_tools
+                                })
+                                .small("edit.copy")
+                                .small("edit.delete"),
+                        ),
+                )
+                .tab(
                     RibbonTab::new("table", "Table tools").contextual().group(
                         RibbonGroup::new("Rows")
                             .large("table.insert-row")
@@ -442,7 +645,7 @@ impl Chrome {
         };
         ribbon.update(cx, |ribbon, cx| {
             ribbon.show_contextual("table", true, cx);
-            ribbon.select("home", cx);
+            ribbon.select("format", cx);
         });
         Self {
             drafting,

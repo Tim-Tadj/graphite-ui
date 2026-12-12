@@ -10,16 +10,19 @@ use crate::IconButton;
 use crate::icons::Glyph;
 use crate::motion;
 use crate::strings::Text;
+use crate::swatch::Swatch;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::base::{Tab as BaseTab, Tabs as BaseTabs};
 use gpui_kit::component::IconNamed;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnchoredPositionMode, AnyElement, App, ClickEvent, Context, ElementId, FocusHandle,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Point, Render,
-    SharedString, Styled, Subscription, WeakEntity, Window, anchored, deferred, div, point, px,
+    AnchoredPositionMode, AnyElement, AnyView, App, AppContext, ClickEvent, Context, ElementId,
+    Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
+    Pixels, Point, Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window,
+    anchored, deferred, div, point, px,
 };
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Small items stack this many to a column.
@@ -41,20 +44,90 @@ pub(crate) fn init(cx: &mut App) {
 
 type Element = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
+type Visible = Rc<dyn Fn(&Window, &App) -> bool>;
+type Face = Rc<dyn Fn(&App) -> Swatch>;
 
 #[derive(Clone)]
 enum Item {
     Large(SharedString, Option<Build>),
     Small(SharedString),
-    Split(SharedString, Build),
+    SmallMenu(SharedString, Build),
+    Split(SharedString, Build, Option<Face>),
     Icons(Vec<SharedString>),
     Control(Element),
+    Rows(Vec<Vec<Item>>),
 }
 
 impl Item {
-    fn is_large(&self) -> bool {
-        matches!(self, Item::Large(..))
+    /// Large buttons and stacks of rows take a column of their own; the rest
+    /// stack three to a column.
+    fn own_column(&self) -> bool {
+        matches!(self, Item::Large(..) | Item::Rows(..))
     }
+}
+
+/// The small items a group, or a row of a group, takes.
+macro_rules! small_items {
+    () => {
+        /// An icon and label; small items stack three high. A command with a
+        /// checked state shows as a toggle.
+        pub fn small(mut self, command: impl Into<SharedString>) -> Self {
+            self.items.push(Item::Small(command.into()));
+            self
+        }
+        /// A small button that opens a menu instead of running its command.
+        pub fn small_menu(
+            mut self,
+            command: impl Into<SharedString>,
+            build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
+        ) -> Self {
+            self.items
+                .push(Item::SmallMenu(command.into(), Rc::new(build)));
+            self
+        }
+        /// A small button that runs its command, joined to a chevron that
+        /// opens the alternatives. The halves are separate tab stops.
+        pub fn small_split(
+            mut self,
+            command: impl Into<SharedString>,
+            build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
+        ) -> Self {
+            self.items
+                .push(Item::Split(command.into(), Rc::new(build), None));
+            self
+        }
+        /// A small split button with a bar of `swatch` under its icon: the
+        /// last colour chosen, which one press applies again. The swatch is read
+        /// each time the tab is built.
+        pub fn split_swatch(
+            mut self,
+            command: impl Into<SharedString>,
+            swatch: impl Fn(&App) -> Swatch + 'static,
+            build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
+        ) -> Self {
+            let face: Face = Rc::new(swatch);
+            self.items
+                .push(Item::Split(command.into(), Rc::new(build), Some(face)));
+            self
+        }
+        /// A row of icon-only toggles or actions in one small slot.
+        pub fn icons<S: Into<SharedString>>(
+            mut self,
+            commands: impl IntoIterator<Item = S>,
+        ) -> Self {
+            let ids = commands.into_iter().map(Into::into);
+            self.items.push(Item::Icons(ids.collect()));
+            self
+        }
+        /// A small control, such as a `select` or `checkbox`, built each render.
+        pub fn control(
+            mut self,
+            build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        ) -> Self {
+            self.items.push(Item::Control(Rc::new(build)));
+            self
+        }
+    };
 }
 
 /// Commands under a label, with an optional dialog launcher in the corner.
@@ -62,6 +135,7 @@ impl Item {
 pub struct RibbonGroup {
     label: SharedString,
     launcher: Option<Run>,
+    visible: Option<Visible>,
     items: Vec<Item>,
 }
 
@@ -70,12 +144,18 @@ impl RibbonGroup {
         Self {
             label: label.into(),
             launcher: None,
+            visible: None,
             items: Vec::new(),
         }
     }
     /// The corner button that opens the group's full dialog.
     pub fn launcher(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.launcher = Some(Rc::new(f));
+        self
+    }
+    /// Shows the group only while `f` holds, read each time the tab is built.
+    pub fn visible_when(mut self, f: impl Fn(&Window, &App) -> bool + 'static) -> Self {
+        self.visible = Some(Rc::new(f));
         self
     }
     /// A large icon over the label, for the group's main command.
@@ -93,36 +173,33 @@ impl RibbonGroup {
         self.items.push(Item::Large(command.into(), Some(build)));
         self
     }
-    /// An icon and label; small items stack three high. A command with a
-    /// checked state shows as a toggle.
-    pub fn small(mut self, command: impl Into<SharedString>) -> Self {
-        self.items.push(Item::Small(command.into()));
+    /// Rows of small items side by side, in a column of their own, as Office's
+    /// Font group stacks a combo, toggles and split buttons.
+    pub fn rows(mut self, build: impl FnOnce(RibbonRows) -> RibbonRows) -> Self {
+        let RibbonRows(rows) = build(RibbonRows(Vec::new()));
+        self.items.push(Item::Rows(rows));
         self
     }
-    /// A small button that runs its command, joined to a chevron that opens
-    /// the alternatives.
-    pub fn split(
-        mut self,
-        command: impl Into<SharedString>,
-        build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
-    ) -> Self {
-        self.items.push(Item::Split(command.into(), Rc::new(build)));
+    small_items!();
+}
+
+/// The rows of one [`RibbonGroup::rows`] column.
+pub struct RibbonRows(Vec<Vec<Item>>);
+
+impl RibbonRows {
+    pub fn row(mut self, build: impl FnOnce(RibbonRow) -> RibbonRow) -> Self {
+        self.0.push(build(RibbonRow { items: Vec::new() }).items);
         self
     }
-    /// A row of icon-only toggles or actions in one small slot.
-    pub fn icons<S: Into<SharedString>>(mut self, commands: impl IntoIterator<Item = S>) -> Self {
-        let ids = commands.into_iter().map(Into::into);
-        self.items.push(Item::Icons(ids.collect()));
-        self
-    }
-    /// A small control, such as a `select` or `checkbox`, built each render.
-    pub fn control(
-        mut self,
-        build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
-    ) -> Self {
-        self.items.push(Item::Control(Rc::new(build)));
-        self
-    }
+}
+
+/// Small items laid left to right in one row of [`RibbonRows`].
+pub struct RibbonRow {
+    items: Vec<Item>,
+}
+
+impl RibbonRow {
+    small_items!();
 }
 
 /// One tab of groups; a contextual tab is accent-tinted and hidden until the
@@ -180,7 +257,63 @@ pub struct Ribbon {
     pressed: Option<Press>,
     /// The tab of the last click, so a double-click across two tabs is two clicks.
     last_click: Option<SharedString>,
+    body: Entity<RibbonBody>,
+    slot: Slot,
+    trailing: Entity<Trailing>,
     _keys: [Subscription; 2],
+}
+
+type Slot = Rc<RefCell<Option<Element>>>;
+
+/// The element at the right of the tab row, a view of its own so that it
+/// repaints without the body.
+struct Trailing {
+    slot: Slot,
+}
+
+impl Render for Trailing {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        counts::bump(counts::Part::Trailing);
+        let build = self.slot.borrow().clone();
+        div()
+            .flex_none()
+            .children(build.map(|build| build(window, cx)))
+    }
+}
+
+/// The groups of the tab on show, a view of its own so that the ribbon can
+/// keep it across renders.
+struct RibbonBody {
+    ribbon: WeakEntity<Ribbon>,
+    /// Notifying the ribbon builds the body again.
+    _follow: Subscription,
+}
+
+#[cfg(test)]
+mod counts {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub enum Part {
+        Body,
+        Trailing,
+    }
+
+    thread_local!(static BUILDS: Cell<[usize; 2]> = const { Cell::new([0; 2]) });
+
+    pub fn bump(part: Part) {
+        BUILDS.with(|builds| {
+            let mut now = builds.get();
+            now[part as usize] += 1;
+            builds.set(now);
+        });
+    }
+
+    /// How often the body and the trailing element have been built.
+    pub fn builds() -> [usize; 2] {
+        BUILDS.with(Cell::get)
+    }
 }
 
 impl Ribbon {
@@ -198,6 +331,13 @@ impl Ribbon {
                     .unwrap_or(false)
             }),
         ];
+        let slot = Slot::default();
+        let (ribbon, me) = (cx.weak_entity(), cx.entity());
+        let body = cx.new(|cx| RibbonBody {
+            ribbon,
+            _follow: cx.observe(&me, |_, _, cx| cx.notify()),
+        });
+        let trailing = cx.new(|_| Trailing { slot: slot.clone() });
         Self {
             tabs: Vec::new(),
             active: SharedString::default(),
@@ -210,8 +350,23 @@ impl Ribbon {
             tabs_focus: cx.focus_handle(),
             pressed: None,
             last_click: None,
+            body,
+            slot,
+            trailing,
             _keys: keys,
         }
+    }
+    /// An element at the right end of the tab row, built by `f` and kept when
+    /// the ribbon is collapsed. [`Ribbon::repaint_trailing`] draws it again.
+    /// With a trailing element the tab on show is built again only when the
+    /// ribbon is notified or the tab changes, not on every draw of its parent.
+    pub fn trailing(self, f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        *self.slot.borrow_mut() = Some(Rc::new(f));
+        self
+    }
+    /// Builds the trailing element again without building the tab on show.
+    pub fn repaint_trailing(&mut self, cx: &mut Context<Self>) {
+        self.trailing.update(cx, |_, cx| cx.notify());
     }
     pub fn tab(mut self, tab: RibbonTab) -> Self {
         if self.tabs.is_empty() {
@@ -355,38 +510,67 @@ impl Ribbon {
             }))
     }
 
-    fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let p = palette();
-        let tab = self
-            .visible()
+    fn active_groups(&self) -> Vec<RibbonGroup> {
+        self.visible()
             .find(|tab| tab.id == self.active)
-            .or_else(|| self.visible().next());
-        let ribbon = cx.weak_entity();
-        let groups = tab.map(|tab| tab.groups.clone()).unwrap_or_default();
+            .or_else(|| self.visible().next())
+            .map(|tab| tab.groups.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Render for RibbonBody {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        counts::bump(counts::Part::Body);
+        let p = palette();
+        let groups = self
+            .ribbon
+            .upgrade()
+            .map(|ribbon| ribbon.read(cx).active_groups())
+            .unwrap_or_default();
+        let groups: Vec<_> = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, group)| group.visible.as_ref().is_none_or(|f| f(window, cx)))
+            .collect();
         let count = groups.len();
+        let ribbon = self.ribbon.clone();
         text::row()
+            .size_full()
             .items_stretch()
             .gap_0()
             .px(px(theme::metrics().s4))
             .py(px(theme::metrics().s4))
             .bg(p.surface)
-            .children(groups.into_iter().enumerate().flat_map(|(index, group)| {
-                // Full height between groups, not the icon-high default.
-                let divider = (index + 1 < count).then(|| {
-                    text::v_divider()
-                        .h_auto()
-                        .mx_0()
-                        .my(px(theme::metrics().s2))
-                        .into_any_element()
-                });
-                [
-                    Some(render_group(index, group, &ribbon, window, cx)),
-                    divider,
-                ]
-                .into_iter()
-                .flatten()
-            }))
+            .children(
+                groups
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(shown, (index, group))| {
+                        // Full height between groups, not the icon-high default.
+                        let divider = (shown + 1 < count).then(|| {
+                            text::v_divider()
+                                .h_auto()
+                                .mx_0()
+                                .my(px(theme::metrics().s2))
+                                .into_any_element()
+                        });
+                        [
+                            Some(render_group(index, group, &ribbon, window, cx)),
+                            divider,
+                        ]
+                        .into_iter()
+                        .flatten()
+                    }),
+            )
     }
+}
+
+/// The height of the body: padding, a stack of small items and a group label.
+fn body_height() -> f32 {
+    let m = theme::metrics();
+    2. * m.s4 + body() + m.s2 + theme::typography().label_line
 }
 
 /// The tab strip takes focus, so a focus region (F6) can reach the ribbon.
@@ -426,6 +610,7 @@ impl Render for Ribbon {
             .px(px(theme::metrics().s4))
             .child(tab_list)
             .child(text::spacer())
+            .children(self.slot.borrow().is_some().then(|| self.trailing.clone()))
             .child(
                 IconButton::new(
                     "ribbon-collapse",
@@ -437,7 +622,15 @@ impl Render for Ribbon {
                     cx.listener(|ribbon, _, _, cx| ribbon.set_collapsed(!ribbon.collapsed, cx)),
                 ),
             );
-        let body = (!self.collapsed || self.peeking).then(|| self.body(window, cx));
+        let showing = !self.collapsed || self.peeking;
+        let view = AnyView::from(self.body.clone());
+        let view = if self.slot.borrow().is_some() {
+            view.cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        } else {
+            view.into_any_element()
+        };
+        let body = showing.then_some(view);
         let peeking = self.collapsed && self.peeking;
         if peeking && !self.peek_shown {
             self.peek_count += 1;
@@ -479,10 +672,15 @@ impl Render for Ribbon {
             .child(tab_row)
             .when_some(body, |this, body| {
                 if !peeking {
-                    return this.child(body.border_t_1().border_color(p.border));
+                    return this
+                        .child(text::divider())
+                        .child(div().w_full().h(px(body_height())).flex_none().child(body));
                 }
-                let peek = body
+                let peek = div()
                     .id("ribbon-peek")
+                    .h(px(body_height() + 2.))
+                    .bg(p.surface)
+                    .child(body)
                     .absolute()
                     .top(px(theme::metrics().control))
                     .left_0()
@@ -530,7 +728,7 @@ fn render_group(
     for (at, item) in group.items.iter().enumerate() {
         let id = |part: &str| ElementId::Name(format!("ribbon-{index}-{at}-{part}").into());
         let element = render_item(item, &id, &after, window, cx);
-        if item.is_large() {
+        if item.own_column() {
             flush(&mut stack, &mut columns);
             columns.push(element);
         } else {
@@ -598,8 +796,16 @@ fn render_item(
             dropdown(id("menu"), face, false, Some(build.clone())).into_any_element()
         }
         Item::Small(command) => button(command, ButtonSize::Small, window, cx).into_any_element(),
-        Item::Split(command, build) => {
+        Item::SmallMenu(command, build) => {
+            let face = button(command, ButtonSize::Small, window, cx).menu();
+            dropdown(id("menu"), face, false, Some(build.clone())).into_any_element()
+        }
+        Item::Split(command, build, swatch) => {
             let action = button(command, ButtonSize::Small, window, cx);
+            let action = match swatch {
+                Some(swatch) => action.bar(&swatch(cx)),
+                None => action,
+            };
             let label = Text::MoreOptions.fill(&[("label", &action.label)]);
             let chevron = CommandButton::new(
                 id("more"),
@@ -621,6 +827,18 @@ fn render_item(
                     .iter()
                     .map(|command| button(command, ButtonSize::Icon, window, cx)),
             )
+            .into_any_element(),
+        Item::Rows(rows) => text::column()
+            .items_start()
+            .gap(px(theme::metrics().s2))
+            .children(rows.iter().enumerate().map(|(row, items)| {
+                text::row()
+                    .gap_0()
+                    .children(items.iter().enumerate().map(|(at, item)| {
+                        let id = |part: &str| id(&format!("r{row}-{at}-{part}"));
+                        render_item(item, &id, after, window, cx)
+                    }))
+            }))
             .into_any_element(),
         Item::Control(build) => div()
             .flex()
@@ -725,6 +943,62 @@ mod tests {
                 });
             });
             let _ = cx.new(|_| ());
+        }
+    }
+
+    /// What each step builds again: the body, and whether the trailing element.
+    #[gpui_kit::test]
+    fn the_trailing_element_repaints_without_the_body(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy)]
+        enum Act {
+            Draw,
+            Repaint,
+            Notify,
+            Collapse,
+        }
+        use Act::*;
+        for (name, trailing, act, body, repainted) in [
+            ("a draw keeps the body", true, Draw, 0, true),
+            ("a trailing repaint keeps the body", true, Repaint, 0, true),
+            ("a ribbon notify builds the body", true, Notify, 1, true),
+            (
+                "collapsing leaves only the trailing element",
+                true,
+                Collapse,
+                0,
+                true,
+            ),
+            (
+                "without a trailing element every draw builds the body",
+                false,
+                Draw,
+                1,
+                false,
+            ),
+        ] {
+            let (ribbon, window) = cx.add_window_view(|window, cx| {
+                let ribbon = Ribbon::new(window, cx)
+                    .tab(RibbonTab::new("home", "Home").group(RibbonGroup::new("One")));
+                if trailing {
+                    ribbon.trailing(|_, _| div().into_any_element())
+                } else {
+                    ribbon
+                }
+            });
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            let before = counts::builds();
+            window.update(|_, cx| {
+                ribbon.update(cx, |ribbon, cx| match act {
+                    Draw => {}
+                    Repaint => ribbon.repaint_trailing(cx),
+                    Notify => cx.notify(),
+                    Collapse => ribbon.set_collapsed(true, cx),
+                })
+            });
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            let now = counts::builds();
+            let seen = (now[0] - before[0], now[1] > before[1]);
+            assert_eq!(seen, (body, repainted), "{name}");
         }
     }
 }

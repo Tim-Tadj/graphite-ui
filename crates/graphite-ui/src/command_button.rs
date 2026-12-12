@@ -6,13 +6,14 @@ use super::commands::Commands;
 use super::display::key_label;
 use super::text::{self, TextExt};
 use crate::icons::{Glyph, icon, icon_at};
-use crate::theme;
+use crate::swatch::{Paint, Swatch};
+use crate::theme::{self, palette};
 use gpui_kit::base::Selectable;
 use gpui_kit::component::IconNamed;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, Styled, Window, px,
+    RenderOnce, SharedString, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -37,10 +38,13 @@ pub(crate) struct CommandButton {
     size: ButtonSize,
     glyph: SharedString,
     pub(crate) label: SharedString,
+    /// What a screen reader says when it is more than the label.
+    spoken: Option<SharedString>,
     tooltip: SharedString,
     selected: bool,
     pub(crate) disabled: bool,
     caret: bool,
+    bar: Option<Paint>,
     on_press: Option<Press>,
 }
 
@@ -56,10 +60,12 @@ impl CommandButton {
             size,
             glyph,
             tooltip: label.clone(),
+            spoken: None,
             label,
             selected: false,
             disabled: false,
             caret: false,
+            bar: None,
             on_press: None,
         }
     }
@@ -105,10 +111,41 @@ impl CommandButton {
         self
     }
 
+    /// A bar of `swatch` under the icon of a small button, named in the
+    /// tooltip and to a screen reader so that the colour is never the only cue.
+    pub(crate) fn bar(mut self, swatch: &Swatch) -> Self {
+        let name = swatch.label();
+        self.bar = Some(swatch.paint());
+        self.tooltip = format!("{} ({name})", self.tooltip).into();
+        self.spoken = Some(format!("{}, {name}", self.label).into());
+        self
+    }
+
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
+}
+
+/// An icon with a thin bar of the swatch's colour under it. An empty swatch is
+/// an outlined bar and a mixed one a dashed bar.
+fn bar_icon(glyph: SharedString, paint: Paint) -> impl IntoElement {
+    let (p, m) = (palette(), theme::metrics());
+    let bar = div()
+        .flex_none()
+        .w(px(m.icon_sm))
+        .h(px(m.s4 * 0.75))
+        .rounded(px(m.s2));
+    let bar = match paint {
+        Paint::Colour(colour) => bar.bg(colour),
+        Paint::None => bar.border_1().border_color(p.border_strong),
+        Paint::Mixed => bar.border_1().border_dashed().border_color(p.muted),
+    };
+    text::column()
+        .items_center()
+        .gap(px(m.s2 / 2.))
+        .child(icon_at(glyph, m.icon_sm))
+        .child(bar)
 }
 
 impl Selectable for CommandButton {
@@ -128,6 +165,8 @@ impl RenderOnce for CommandButton {
         let key = ElementId::Name(format!("{}-target", self.id).into());
         let target = window.use_keyed_state(key, cx, |_, _| None::<FocusHandle>);
         let label = self.label.clone();
+        let spoken = self.spoken.unwrap_or_else(|| label.clone());
+        let (glyph, bar) = (self.glyph.clone(), self.bar);
         let button = control(
             self.id,
             Variant::Ghost,
@@ -136,7 +175,7 @@ impl RenderOnce for CommandButton {
             self.disabled,
             Join::None,
         )
-        .accessibility_label(self.label)
+        .accessibility_label(spoken)
         .map(|this| match self.size {
             ButtonSize::Large => this
                 .flex_col()
@@ -154,8 +193,14 @@ impl RenderOnce for CommandButton {
                 .h(px(theme::metrics().control_sm))
                 .px(px(theme::metrics().s4))
                 .gap(px(theme::metrics().s6))
-                .child(icon_at(self.glyph, theme::metrics().icon_sm))
-                .child(text::body(label)),
+                .child(match bar {
+                    Some(bar) => bar_icon(glyph, bar).into_any_element(),
+                    None => icon_at(glyph, theme::metrics().icon_sm).into_any_element(),
+                })
+                .child(text::body(label))
+                .when(self.caret, |this| {
+                    this.child(icon(Glyph::ChevronDown, theme::metrics().icon_sm).muted())
+                }),
             ButtonSize::Icon => this
                 .size(px(theme::metrics().control_sm))
                 .child(icon_at(self.glyph, theme::metrics().icon_sm)),
