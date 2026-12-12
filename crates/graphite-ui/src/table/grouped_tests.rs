@@ -14,6 +14,8 @@ struct Markups {
     table: Entity<TableState<usize>>,
     lens: Vec<usize>,
     levels: Option<Rc<[u8]>>,
+    /// No groups, for the benchmark's baseline.
+    plain: bool,
     built: Rc<Counter<usize>>,
 }
 
@@ -31,7 +33,6 @@ impl Render for Markups {
         });
         let table = Table::new("markups", &self.table)
             .columns([Column::new("subject", "Subject").flex()])
-            .group_by(groups)
             .markers(|_| vec![0.5], Tone::Warning)
             .rows((0..self.rows()).collect::<Vec<_>>(), move |range, _, _| {
                 built.set(built.get() + range.len());
@@ -39,6 +40,11 @@ impl Render for Markups {
                     .map(|row| TableRow::new().cell(format!("Markup {row}")))
                     .collect()
             });
+        let table = if self.plain {
+            table
+        } else {
+            table.group_by(groups)
+        };
         let table = match self.levels.clone() {
             Some(levels) => table.levels(levels),
             None => table,
@@ -65,6 +71,7 @@ fn open<'a>(
         table: cx.new(|cx| TableState::new(window, cx)),
         lens,
         levels: levels.map(Rc::from),
+        plain: false,
         built: Rc::default(),
     });
     let table = view.read_with(cx, |view, _| view.table.clone());
@@ -211,7 +218,7 @@ fn a_revealed_row_opens_its_collapsed_group(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 #[ignore = "a benchmark: run it in release mode"]
 fn scroll_frames(cx: &mut TestAppContext) {
-    let (_, table, cx) = open(&[100; 20], None, cx);
+    let (view, table, cx) = open(&[500; 20], None, cx);
     table.update(cx, |table, cx| {
         table.select(|selection| selection.add((0..10_000).step_by(3)), cx)
     });
@@ -221,26 +228,30 @@ fn scroll_frames(cx: &mut TestAppContext) {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         start.elapsed()
     };
-    let mut frames: Vec<Duration> = (0..400)
-        .map(|step| {
-            let y = -(step as f32 * 61.3) % 280_000.;
-            scroll
-                .0
-                .borrow()
-                .base_handle
-                .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(y)));
-            table.update(cx, |_, cx| cx.notify());
-            frame(cx)
-        })
-        .collect();
-    frames.sort();
-    let at = |p: f32| frames[((frames.len() - 1) as f32 * p) as usize];
-    println!(
-        "scroll frame p50 {:?} p99 {:?} max {:?}",
-        at(0.5),
-        at(0.99),
-        frames[frames.len() - 1]
-    );
+    for (plain, label) in [(false, "grouped"), (true, "plain baseline")] {
+        view.update(cx, |view, cx| {
+            view.plain = plain;
+            cx.notify();
+        });
+        let mut frames: Vec<Duration> = (0..120)
+            .map(|step| {
+                let y = -(step as f32 * 61.3) % 280_000.;
+                let offset = gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(y));
+                scroll.0.borrow().base_handle.set_offset(offset);
+                table.update(cx, |_, cx| cx.notify());
+                frame(cx)
+            })
+            .collect();
+        frames.sort();
+        let at = |p: f32| frames[((frames.len() - 1) as f32 * p) as usize];
+        println!(
+            "{label}: scroll frame p50 {:?} p99 {:?} max {:?}",
+            at(0.5),
+            at(0.99),
+            frames[frames.len() - 1]
+        );
+    }
+    view.update(cx, |view, _| view.plain = false);
     for (collapsed, label) in [(true, "collapse"), (false, "expand")] {
         let start = Instant::now();
         table.update(cx, |table, cx| {
@@ -264,4 +275,19 @@ fn marks_follow_the_lines_on_show(cx: &mut TestAppContext) {
         redraw(cx);
         assert_eq!(table.read_with(cx, |table, _| table.marks(&hits)), expected);
     }
+}
+
+#[gpui_kit::test]
+fn the_marker_strip_sits_beside_the_content_not_over_it(cx: &mut TestAppContext) {
+    let (_, _, cx) = open(&[3, 3], None, cx);
+    let content = cx
+        .debug_bounds("scroll-content")
+        .expect("the framed content");
+    let markers = cx.debug_bounds("scroll-markers").expect("the marker strip");
+    assert!(
+        markers.left() >= content.right(),
+        "markers at {:?} over content ending at {:?}",
+        markers.left(),
+        content.right()
+    );
 }

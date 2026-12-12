@@ -246,25 +246,35 @@ impl Markers {
         Self { buckets, tone }
     }
 
-    fn layer(&self, top: Pixels, thickness: f32) -> Div {
+    /// A strip of its own beside the content and its bar, so no tick sits
+    /// over text; the ticks span the track, which starts `top` down.
+    fn strip(&self, top: Pixels) -> Div {
         let color = palette().tone(self.tone).solid;
-        let inset = theme::metrics().s2;
-        div()
+        let ticks = div()
             .absolute()
             .top(top)
             .bottom_0()
+            .left_0()
             .right_0()
-            .w(px(thickness))
             .children(self.buckets.iter().map(|bucket| {
                 div()
                     .absolute()
-                    .left(px(inset))
-                    .right(px(inset))
+                    .left(px(1.))
+                    .right(px(1.))
                     .top(gpui_kit::relative(*bucket as f32 / MARKER_BUCKETS as f32))
                     .h(px(MARKER_HEIGHT))
                     .rounded(px(1.))
                     .bg(color)
-            }))
+            }));
+        let strip = div()
+            .relative()
+            .flex_none()
+            .w(px(MARKER_STRIP))
+            .h_full()
+            .child(ticks);
+        #[cfg(test)]
+        let strip = strip.debug_selector(|| "scroll-markers".into());
+        strip
     }
 }
 
@@ -274,6 +284,8 @@ pub(crate) type MarkerSource = (Rc<dyn Fn(&App) -> Vec<f32>>, Tone);
 /// How finely a track is divided for ticks, and a tick's height.
 const MARKER_BUCKETS: usize = 200;
 const MARKER_HEIGHT: f32 = 2.;
+/// The width reserved beside a bar for its ticks.
+const MARKER_STRIP: f32 = 6.;
 
 /// A Kit scroll handle behind one shared type, so a frame can hold either axis.
 #[derive(Clone)]
@@ -374,10 +386,9 @@ pub(crate) fn frame(
     let render = style.render.or(themed.render);
     let id = id.into();
     let root = div().relative().size_full();
-    let ticks = vertical.as_ref().and_then(|h| {
-        let thickness = r.thickness.unwrap_or(OVERLAY_THICKNESS);
-        Some(h.markers.as_ref()?.layer(h.top, thickness))
-    });
+    let ticks = vertical
+        .as_ref()
+        .and_then(|h| Some(h.markers.as_ref()?.strip(h.top)));
     let framed = match r.placement {
         ScrollbarPlacement::Hidden => root.child(content),
         ScrollbarPlacement::Overlay => {
@@ -417,7 +428,16 @@ pub(crate) fn frame(
             horizontal,
         }),
     };
-    framed.children(ticks)
+    let Some(strip) = ticks else {
+        return framed;
+    };
+    #[cfg(test)]
+    let framed = framed.debug_selector(|| "scroll-content".into());
+    div()
+        .flex()
+        .size_full()
+        .child(framed.flex_1().min_w_0())
+        .child(strip)
 }
 
 /// The ids of an axis' gutter and bar.

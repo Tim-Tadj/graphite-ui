@@ -237,6 +237,7 @@ impl GalleryPage {
                 })
             });
         let keys: Rc<[usize]> = rows.into();
+        let order = keys.clone();
         let table = state.table.clone();
         let selected = table.read(cx).selection().len();
         let marked = hits.clone();
@@ -258,8 +259,8 @@ impl GalleryPage {
             )
             .rows(keys, move |range, _, _| {
                 range
-                    .map(|at| {
-                        let m = &data[at];
+                    .map(|position| {
+                        let m = &data[order[position]];
                         TableRow::new()
                             .cell(kind_cell(m.kind))
                             .cell(SharedString::from(m.subject.clone()))
