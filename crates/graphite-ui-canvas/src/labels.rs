@@ -110,7 +110,9 @@ const RING: [(f64, f64); 8] = [
 ];
 
 fn place(request: &LabelRequest, taken: &Taken) -> LabelPlacement {
-    let size = request.size.abs();
+    let size = Some(request.size.abs())
+        .filter(|s| s.is_finite())
+        .unwrap_or_default();
     let gap = 0.3 * size.y;
     let free = |b: &Oriented| {
         let clearance = b.grown(gap / 2.);
@@ -147,20 +149,25 @@ fn along(
     free: &dyn Fn(&Oriented) -> bool,
     keep: &mut Keep,
 ) -> Option<LabelPlacement> {
+    // Only segments with a direction count: no zero, overflowing or NaN runs.
     let segments: Vec<(DVec2, DVec2, f64)> = points
         .windows(2)
+        .filter(|pair| (pair[1] - pair[0]).try_normalize().is_some())
         .scan(0., |start, pair| {
             let at = *start;
             *start += pair[0].distance(pair[1]);
             Some((pair[0], pair[1], at))
         })
-        .filter(|(a, b, _)| a != b)
         .collect();
     let Some(&(a, b, _)) = segments.first() else {
-        let at = points.first().copied().unwrap_or_default();
+        let at = points
+            .iter()
+            .copied()
+            .find(|p| p.is_finite())
+            .unwrap_or_default();
         return ring(at, DVec2::X, size, gap, &|b| free(b), keep, |_| at);
     };
-    let total: f64 = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+    let total: f64 = segments.iter().map(|&(a, b, _)| a.distance(b)).sum();
     let middle = total / 2.;
     let clear_of_line = |b: &Oriented| !segments.iter().any(|&(a, c, _)| b.meets_segment(a, c));
 
@@ -173,7 +180,7 @@ fn along(
             continue;
         }
         let low = start + size.x / 2.;
-        let count = (room / step).ceil().max(1.);
+        let count = (room / step).ceil().clamp(1., 64.);
         stations.extend((0..=count as usize).map(|i| (low + room * i as f64 / count, index)));
         stations.push((middle.clamp(low, low + room), index));
     }
@@ -294,7 +301,9 @@ fn ring(
 /// The reading direction of text laid along `direction`: never upside down,
 /// and reading upward on a vertical line.
 fn upright(direction: DVec2) -> DVec2 {
-    if direction.x < -1e-12 || (direction.x.abs() <= 1e-12 && direction.y > 0.) {
+    if direction.x.abs() <= 1e-12 {
+        DVec2::NEG_Y
+    } else if direction.x < 0. {
         -direction
     } else {
         direction
@@ -704,6 +713,45 @@ mod tests {
             let p = label_point(polygon);
             assert!(polygon_contains(polygon, p), "{p}");
             assert!(deep(polygon, p) >= 0.98 * depth, "{p} {depth}");
+        }
+    }
+
+    /// Degenerate shapes and sizes end, without panicking, at finite upright spots.
+    #[test]
+    fn degenerate_inputs() {
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let shapes = [
+            vec![],
+            vec![v(1., 1.)],
+            vec![v(0., 0.), v(5., 5.)],
+            vec![v(0., 0.), v(1., 1.), v(2., 2.)],
+            vec![v(0., 0.), v(2., 2.), v(2., 0.), v(0., 2.)],
+            vec![v(0., 0.), v(nan, 0.), v(10., 10.)],
+            vec![v(nan, nan); 3],
+            vec![v(-inf, 0.), v(inf, 0.), v(0., 10.)],
+            vec![v(0., 0.), v(1e-320, 0.), v(0., 1e-300)],
+            vec![v(0., 0.), v(1e-13, 100.)],
+            vec![v(0., 0.), v(-1e-13, -100.)],
+        ];
+        let obstacles = [
+            WorldRect::new(v(nan, nan), v(1., 1.)),
+            WorldRect::new(v(-inf, -inf), v(inf, inf)),
+        ];
+        for shape in &shapes {
+            assert!(label_point(shape).is_finite(), "{shape:?}");
+            for (size, obstacles) in [(v(30., 8.), &[][..]), (v(nan, inf), &obstacles[..])] {
+                let requests = [
+                    LabelRequest::inside(shape, size),
+                    LabelRequest::along(shape, size),
+                ];
+                for p in place_labels(&requests, obstacles) {
+                    assert!(p.center.is_finite(), "{shape:?} {p:?}");
+                    assert!(
+                        (-FRAC_PI_2..FRAC_PI_2).contains(&p.rotation),
+                        "{shape:?} {p:?}"
+                    );
+                }
+            }
         }
     }
 

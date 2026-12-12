@@ -158,15 +158,16 @@ pub(crate) fn polygon_contains(points: &[DVec2], p: DVec2) -> bool {
 
 /// The point of a closed polygon farthest from its edges (its pole of
 /// inaccessibility), where an area's caption reads as belonging to it even
-/// in a thin or concave shape; the centre of its bounds when it has no area, the origin when it has no points.
+/// in a thin or concave shape; the centre of its bounds when it has no area,
+/// the origin when it has no finite points.
 pub fn label_point(polygon: &[DVec2]) -> DVec2 {
-    if polygon.is_empty() {
+    let bounds = WorldRect::from_points(polygon.iter().copied().filter(|p| p.is_finite()));
+    if bounds.is_empty() {
         return DVec2::ZERO;
     }
-    let bounds = WorldRect::from_points(polygon.iter().copied());
     let size = bounds.size();
     let precision = size.max_element() / 200.;
-    if polygon.len() < 3 || size.min_element() <= 0. || precision <= 0. {
+    if polygon.len() < 3 || size.min_element() <= 0. || !(precision.is_finite() && precision > 0.) {
         return bounds.center();
     }
     pole(polygon, bounds, precision).0
@@ -237,7 +238,10 @@ fn pole(polygon: &[DVec2], bounds: WorldRect, precision: f64) -> (DVec2, f64) {
         if cell.distance > best.distance {
             best = Cell::new(cell.center, 0., polygon);
         }
-        if cell.reach() - best.distance <= precision {
+        // Written so a NaN distance ends the search too.
+        if (cell.reach() - best.distance).partial_cmp(&precision)
+            != Some(std::cmp::Ordering::Greater)
+        {
             break;
         }
         let half = cell.half / 2.;
@@ -272,5 +276,5 @@ fn centroid(polygon: &[DVec2]) -> Option<DVec2> {
         sum += (a + b) * cross;
         twice_area += cross;
     }
-    (twice_area.abs() > 0.).then(|| sum / (3. * twice_area))
+    Some(sum / (3. * twice_area)).filter(|c| twice_area != 0. && c.is_finite())
 }
