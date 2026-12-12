@@ -611,44 +611,6 @@ impl Render for RibbonBody {
             .collect();
         let count = groups.len();
         let ribbon = self.ribbon.clone();
-        let end = self
-            .ribbon
-            .upgrade()
-            .filter(|ribbon| ribbon.read(cx).tabs_elsewhere)
-            .map(|state| {
-                let (trailing, collapsed) = {
-                    let state = state.read(cx);
-                    let trailing = state
-                        .slot
-                        .borrow()
-                        .is_some()
-                        .then(|| state.trailing.clone());
-                    (trailing, state.collapsed)
-                };
-                let (glyph, label) = if collapsed {
-                    (Glyph::ChevronDown, Text::PinRibbon.get())
-                } else {
-                    (Glyph::ChevronUp, Text::CollapseRibbon.get())
-                };
-                text::row()
-                    .items_start()
-                    .flex_1()
-                    .child(text::spacer())
-                    .children(trailing)
-                    .child(
-                        IconButton::new(
-                            "ribbon-collapse",
-                            glyph,
-                            format!("{label} ({})", key_label("ctrl-f1")),
-                        )
-                        .small()
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |ribbon, cx| {
-                                ribbon.set_collapsed(!ribbon.collapsed, cx)
-                            })
-                        }),
-                    )
-            });
         text::row()
             .size_full()
             .items_stretch()
@@ -677,7 +639,6 @@ impl Render for RibbonBody {
                         .flatten()
                     }),
             )
-            .children(end)
     }
 }
 
@@ -715,7 +676,26 @@ impl Render for Ribbon {
         } else {
             view.into_any_element()
         };
-        let body = showing.then_some(view);
+        // Beside the body, not in it, so repainting the trailing element
+        // leaves the cached body alone.
+        let body = showing.then(|| {
+            if !self.tabs_elsewhere {
+                return view;
+            }
+            text::row()
+                .size_full()
+                .items_start()
+                .child(div().flex_1().min_w_0().h_full().child(view))
+                .child(
+                    text::row()
+                        .flex_none()
+                        .pr(px(theme::metrics().s4))
+                        .py(px(theme::metrics().s4))
+                        .children(self.slot.borrow().is_some().then(|| self.trailing.clone()))
+                        .child(self.collapse_button(cx)),
+                )
+                .into_any_element()
+        });
         let peeking = self.collapsed && self.peeking;
         if peeking && !self.peek_shown {
             self.peek_count += 1;
@@ -752,13 +732,15 @@ impl Render for Ribbon {
             .relative()
             .flex_none()
             .bg(p.surface)
-            .border_b_1()
-            .border_color(p.border)
+            // Collapsed under a title bar, the ribbon takes no height at all.
+            .when(!(self.tabs_elsewhere && self.collapsed), |this| {
+                this.border_b_1().border_color(p.border)
+            })
             .children(tab_row)
             .when_some(body, |this, body| {
                 if !peeking {
                     return this
-                        .child(text::divider())
+                        .when(!self.tabs_elsewhere, |this| this.child(text::divider()))
                         .child(div().w_full().h(px(body_height())).flex_none().child(body));
                 }
                 let peek = div()
@@ -1106,28 +1088,19 @@ mod tests {
             Collapse,
         }
         use Act::*;
-        for (name, trailing, act, body, repainted) in [
-            ("a draw keeps the body", true, Draw, 0, true),
-            ("a trailing repaint keeps the body", true, Repaint, 0, true),
-            ("a ribbon notify builds the body", true, Notify, 1, true),
-            (
-                "collapsing leaves only the trailing element",
-                true,
-                Collapse,
-                0,
-                true,
-            ),
-            (
-                "without a trailing element every draw builds the body",
-                false,
-                Draw,
-                1,
-                false,
-            ),
+        // (name, trailing element, tabs in a title bar, act, body builds, trailing built)
+        for (name, trailing, elsewhere, act, body, repainted) in [
+            ("a draw keeps the body", true, false, Draw, 0, true),
+            ("a trailing repaint keeps the body", true, false, Repaint, 0, true),
+            ("tabs elsewhere: a trailing repaint keeps the body", true, true, Repaint, 0, true),
+            ("a ribbon notify builds the body", true, false, Notify, 1, true),
+            ("collapsing leaves only the trailing element", true, false, Collapse, 0, true),
+            ("without a trailing element every draw builds the body", false, false, Draw, 1, false),
         ] {
             let (ribbon, window) = cx.add_window_view(|window, cx| {
                 let ribbon = Ribbon::new(window, cx)
                     .tab(RibbonTab::new("home", "Home").group(RibbonGroup::new("One")));
+                let ribbon = if elsewhere { ribbon.without_tab_row() } else { ribbon };
                 if trailing {
                     ribbon.trailing(|_, _| div().into_any_element())
                 } else {
