@@ -11,6 +11,7 @@ AVIF, TIFF, BMP, ICO and SVG, decoded off the UI thread by GPUI. Examples:
 | One picture in a layout, with loading and error states | `Image::new(id, source)` |
 | A picture to inspect: zoom, pan, fit, 1:1 | `ImageViewer` with an `ImageViewerState` |
 | Many pictures to browse and pick from | `ThumbnailGrid` with a `ThumbnailGridState` |
+| Thousands of keyed tiles to pick, reorder and drop files on | `TileGrid` with a `TileGridState<K>` |
 | An animation the user can stop | `Image::controls()` |
 
 ## Sources
@@ -99,3 +100,21 @@ double click, or one click with `activate_on_click`) to react.
 `state.scroll_to(index)` brings a thumbnail into view,
 `ThumbnailItem::pending()` stands in for a picture not made yet and
 `overlay(element)` lays an element over the picture's square.
+
+## TileGrid
+
+```rust
+let state = cx.new(TileGridState::<PageId>::new);
+TileGrid::new("pages", &state)
+    .tile_size(96.)
+    .tile(|id, tile| thumbnail_or_placeholder(id, tile))
+    .label(|id| name_of(id))
+    .multi_select()
+    .on_reorder(|moved, at, _, cx| apply(moved, at, cx))
+```
+
+Tiles are keyed by identity (`state.set_keys`); only the rows in view are built. The `tile`
+closure draws one square, `tile_placeholder()` until its picture loads; badges
+and the current ring sit over it. `reorder(&mut keys, moved, at)` applies
+`on_reorder`. See `on_context_menu` and `on_drop_files` for the menu and
+files dropped from the desktop; labels are the accessible names.

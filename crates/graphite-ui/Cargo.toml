@@ -36,6 +36,11 @@ test-support = [
 name = "gallery"
 required-features = ["gallery"]
 
+[[bench]]
+name = "tile_grid"
+harness = false
+required-features = ["test-support"]
+
 [[test]]
 name = "starter"
 required-features = ["test-support"]

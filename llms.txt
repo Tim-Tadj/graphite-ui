@@ -59,7 +59,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Build your own 2D or 3D view](docs/guides/view-core.md): bindings → `InputPreset`, `InputRouter`; pan and zoom → `View2d`, `PanZoom2d`; interactions → `ToolStack`; snapping → `Snapping`; streaming → `SourceCache`, `Job`
 - [Arrange an application window](docs/guides/app-shell.md): panels around tabbed documents, saved window and layout → `Shell`, `AppState`; panels as icon rails → `DockTabs::Rail`, `RailPanel` (guide: docs/guides/panels.md); N resizable panes → `PaneGroup`; navigation rail → `Sidebar`; long mixed-height content → `VirtualListState`; width classes → `Breakpoint`
 - [Play video](docs/guides/video.md): your decoder behind `VideoSource` → `VideoPlayerState`, drawn by `VideoPlayer`; no codec at hand → `TestPattern`
-- [Show pictures](docs/guides/media.md): one image with loading and error states → `Image`; zoom and pan → `ImageViewer`; many → `ThumbnailGrid`
+- [Show pictures](docs/guides/media.md): one image with loading and error states → `Image`; zoom and pan → `ImageViewer`; many → `ThumbnailGrid`; thousands of keyed tiles to reorder or drop files on → `TileGrid`
 - [Work with files and the clipboard](docs/guides/platform.md): open or save → `pick_path`, `PathField`; dragged-in files → `DropZone`, `FileDrop`; copy rows → `Table` and `Tree` on `edit.copy`
 - [Animate or respect reduced motion](docs/guides/theming.md): `motion`, `ReduceMotion`
 
