@@ -22,6 +22,11 @@ Example: [`gallery/lists.rs`](../../crates/graphite-ui/src/gallery/lists.rs).
 | `list_section`, `drag_grip` | A caption band grouping rows; the six-dot mark of a reorderable row. | [`list.rs`](../../crates/graphite-ui/src/list.rs) |
 | `scroll_area`, `ScrollArea` | A scrolling column for content that is not a list, such as a page of panels. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `Selection`, `RowSelection` | Keyed multi-selection the application owns for a `List`; tables and trees keep theirs in their state. | [`selection.rs`](../../crates/graphite-ui/src/selection.rs) |
+| `Markers` | Ticks on a scrollbar's track marking hits such as search results, set with `markers` on a scroll area or `Table::markers`. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+
+![Markups list](../images/gallery/markups-list-light.png)
+
+Example: [`gallery/markups.rs`](../../crates/graphite-ui/src/gallery/markups.rs).
 
 ## Tables
 
