@@ -186,6 +186,38 @@ pub const SAMPLE_CODE: &str = "(defun c:LAYERREPORT (/ layers)
 )
 ";
 
+/// State of one page, built on its first visit and kept after.
+struct Lazy<T>(Option<T>);
+
+impl<T> Default for Lazy<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> Lazy<T> {
+    fn get_or_insert_with(&mut self, make: impl FnOnce() -> T) -> &mut T {
+        self.0.get_or_insert_with(make)
+    }
+}
+
+impl<T> std::ops::Deref for Lazy<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+            .as_ref()
+            .expect("the page's state is built before it draws")
+    }
+}
+
+impl<T> std::ops::DerefMut for Lazy<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0
+            .as_mut()
+            .expect("the page's state is built before it draws")
+    }
+}
+
 pub struct GalleryPage {
     tab: usize,
     frame: frame::Frame,
@@ -203,22 +235,22 @@ pub struct GalleryPage {
     select: Entity<SelectModel>,
     split: Entity<ResizableState>,
     editor: Entity<EditorState>,
-    lists: lists::Lists,
-    tables: tables::Tables,
-    trees: trees::Trees,
-    menus: menus::Menus,
-    inputs: inputs::Inputs,
-    forms: forms::Forms,
+    lists: Lazy<lists::Lists>,
+    tables: Lazy<tables::Tables>,
+    trees: Lazy<trees::Trees>,
+    menus: Lazy<menus::Menus>,
+    inputs: Lazy<inputs::Inputs>,
+    forms: Lazy<forms::Forms>,
     steps: steps::Steps,
-    picks: picks::Picks,
+    picks: Lazy<picks::Picks>,
     swatches: swatches::Swatches,
-    chrome: chrome::Chrome,
-    media: media::Media,
-    docks: docks::Docks,
+    chrome: Lazy<chrome::Chrome>,
+    media: Lazy<media::Media>,
+    docks: Lazy<docks::Docks>,
     panes: panes::Panes,
-    platform: platform::Platform,
-    more: more::More,
-    scrollbars: scrollbars::Scrollbars,
+    platform: Lazy<platform::Platform>,
+    more: Lazy<more::More>,
+    scrollbars: Lazy<scrollbars::Scrollbars>,
     task_status: Entity<ui::TaskStatus>,
 }
 
@@ -274,16 +306,9 @@ impl GalleryPage {
             state
         };
         let tab = tab.min(PAGES - 1);
-        let lists = lists::Lists::new(cx);
-        let trees = trees::Trees::new(window, cx);
-        if tab == LISTS {
-            lists.focus(window, cx);
-        } else if tab == TREES {
-            trees.focus(window, cx);
-        }
         // First, so the window's F10, Alt and Ctrl+F1 reach the frame.
         let frame = frame::Frame::new(window, cx);
-        Self {
+        let mut page = Self {
             tab,
             frame,
             opening: Rc::default(),
@@ -304,23 +329,85 @@ impl GalleryPage {
             select: ui::select_state(&["Headless console", "Desktop application"], 0, window, cx),
             split: cx.new(|_| ResizableState::default()),
             editor: ui::code_editor_state(SAMPLE_CODE, || None, window, cx),
-            lists,
-            tables: tables::Tables::new(window, cx),
-            trees,
-            menus: menus::Menus::new(window, cx),
-            inputs: inputs::Inputs::new(window, cx),
-            forms: forms::Forms::new(window, cx),
+            lists: Lazy::default(),
+            tables: Lazy::default(),
+            trees: Lazy::default(),
+            menus: Lazy::default(),
+            inputs: Lazy::default(),
+            forms: Lazy::default(),
             steps: steps::Steps::default(),
-            picks: picks::Picks::new(window, cx),
+            picks: Lazy::default(),
             swatches: swatches::Swatches::default(),
-            chrome: chrome::Chrome::new(window, cx),
-            media: media::Media::new(cx),
-            docks: docks::Docks::new(window, cx),
+            chrome: Lazy::default(),
+            media: Lazy::default(),
+            docks: Lazy::default(),
             panes: panes::Panes::new(cx),
-            platform: platform::Platform::new(window, cx),
-            more: more::More::new(window, cx),
-            scrollbars: scrollbars::Scrollbars::new(window, cx),
+            platform: Lazy::default(),
+            more: Lazy::default(),
+            scrollbars: Lazy::default(),
             task_status: ui::task_status(cx),
+        };
+        page.build(tab, window, cx);
+        page
+    }
+
+    /// Builds the state of page `tab` on its first visit, so the gallery
+    /// opens with one page's state and not all of them.
+    fn build(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            LISTS if self.lists.0.is_none() => {
+                let lists = self.lists.get_or_insert_with(|| lists::Lists::new(cx));
+                lists.focus(window, cx);
+            }
+            TREES if self.trees.0.is_none() => {
+                let trees = self
+                    .trees
+                    .get_or_insert_with(|| trees::Trees::new(window, cx));
+                trees.focus(window, cx);
+            }
+            MEDIA => {
+                self.media.get_or_insert_with(|| media::Media::new(cx));
+            }
+            2 => {
+                self.forms
+                    .get_or_insert_with(|| forms::Forms::new(window, cx));
+            }
+            TABLES => {
+                self.tables
+                    .get_or_insert_with(|| tables::Tables::new(window, cx));
+            }
+            MENUS => {
+                self.menus
+                    .get_or_insert_with(|| menus::Menus::new(window, cx));
+            }
+            INPUTS => {
+                self.inputs
+                    .get_or_insert_with(|| inputs::Inputs::new(window, cx));
+            }
+            PICKS | FINDERS => {
+                self.picks
+                    .get_or_insert_with(|| picks::Picks::new(window, cx));
+            }
+            CHROME => {
+                self.chrome
+                    .get_or_insert_with(|| chrome::Chrome::new(window, cx));
+            }
+            DOCKS => {
+                self.docks
+                    .get_or_insert_with(|| docks::Docks::new(window, cx));
+            }
+            PLATFORM => {
+                self.platform
+                    .get_or_insert_with(|| platform::Platform::new(window, cx));
+            }
+            MORE | TOOLS => {
+                self.more.get_or_insert_with(|| more::More::new(window, cx));
+            }
+            SCROLLBARS => {
+                self.scrollbars
+                    .get_or_insert_with(|| scrollbars::Scrollbars::new(window, cx));
+            }
+            _ => {}
         }
     }
 
@@ -342,7 +429,10 @@ impl GalleryPage {
 
     /// Open the overlay `name` of [`OVERLAYS`] once its page is drawn, as a
     /// click on its trigger would; any other name does nothing.
-    pub fn open(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = overlay_page(name) {
+            self.build(tab, window, cx);
+        }
         let show: fn(&mut Window, &mut App) = match name {
             "dialog" => overlays::sample_dialog,
             "toast" => overlays::sample_toast,
@@ -512,6 +602,7 @@ fn columns((first, second): (Vec<AnyElement>, Vec<AnyElement>), window: &Window)
 
 impl Render for GalleryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.build(self.tab, window, cx);
         let content = match self.tab {
             0 => columns(self.controls(cx), window),
             1 => columns(self.status(), window),

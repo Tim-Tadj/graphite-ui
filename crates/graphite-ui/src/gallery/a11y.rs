@@ -172,10 +172,10 @@ macro_rules! cases {
 cases! {
     TESTED_PAGES, TESTED_OVERLAYS;
     pages {
-        page_00=0, page_01=1, page_02=2, page_03=3, page_04=4, page_05=5, page_06=6, page_07=7, page_08=8, page_09=9, page_10=10, page_11=11, page_12=12, page_13=13, page_14=14, page_15=15, page_16=16, page_17=17, page_18=18, page_19=19, page_20=20, page_21=21, page_22=22, page_23=23, page_24=24, page_25=25,
+        page_00=0, page_01=1, page_02=2, page_03=3, page_04=4, page_05=5, page_06=6, page_07=7, page_08=8, page_09=9, page_10=10, page_11=11, page_12=12, page_13=13, page_14=14, page_15=15, page_16=16, page_17=17, page_18=18, page_19=19, page_20=20, page_21=21, page_22=22, page_23=23, page_24=24, page_25=25, page_26=26,
     }
     overlays {
-        select="select", dialog="dialog", toast="toast", notice="notice", toast_stack="toast-stack", message_prompt="message-prompt", message_danger="message-danger", wizard="wizard", tool_window="tool-window", notification_center="notification-center", tasks="tasks", dialog_nested="dialog-nested", menu="menu", context_menu="context-menu", combobox="combobox", color_picker="color-picker", date_picker="date-picker", popover="popover", confirm="confirm", sheet="sheet", command_palette="command-palette", menu_bar="menu-bar", ribbon_collapsed="ribbon-collapsed", hover_card="hover-card", classic_select="classic-select",
+        select="select", dialog="dialog", toast="toast", notice="notice", toast_stack="toast-stack", message_prompt="message-prompt", message_danger="message-danger", wizard="wizard", tool_window="tool-window", notification_center="notification-center", tasks="tasks", dialog_nested="dialog-nested", menu="menu", context_menu="context-menu", combobox="combobox", color_picker="color-picker", date_picker="date-picker", swatch_menu="swatch-menu", style_gallery="style-gallery", popover="popover", confirm="confirm", sheet="sheet", command_palette="command-palette", menu_bar="menu-bar", ribbon_collapsed="ribbon-collapsed", hover_card="hover-card", classic_select="classic-select",
     }
 }
 
