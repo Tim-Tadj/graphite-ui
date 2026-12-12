@@ -365,6 +365,8 @@ pub struct CanvasView {
     window_origin: DVec2,
     /// Buttons held down over the canvas, whoever handled the press.
     pressed: usize,
+    /// The button of a middle or held-key drag that navigates above the tools.
+    navigating: Option<graphite_ui_view::Button>,
     /// The application's pointer, shown where no tool sets one.
     cursor: Option<HandleCursor>,
     /// The in-place text editor, made at its first use.
@@ -490,6 +492,7 @@ impl CanvasView {
             overview: None,
             window_origin: DVec2::ZERO,
             pressed: 0,
+            navigating: None,
             cursor: None,
             editor: None,
             editor_fresh: false,
@@ -932,6 +935,7 @@ fn cursor_style(cursor: HandleCursor) -> CursorStyle {
         HandleCursor::ResizeDown => CursorStyle::ResizeUpLeftDownRight,
         HandleCursor::ResizeUp => CursorStyle::ResizeUpRightDownLeft,
         HandleCursor::Hand => CursorStyle::PointingHand,
+        HandleCursor::Grab => CursorStyle::OpenHand,
         HandleCursor::Text => CursorStyle::IBeam,
         _ => CursorStyle::Crosshair,
     }

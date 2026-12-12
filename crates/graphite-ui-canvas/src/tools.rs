@@ -617,15 +617,36 @@ impl Tool<Space2d> for SelectTool {
     }
 }
 
-/// Left drag pans; a modal tool, or the default for viewers.
+/// Left drag pans under an open hand, closed while dragging; it never
+/// selects or edits. A modal tool, or the default for viewers.
 #[derive(Default)]
 pub struct PanTool {
-    last: Option<DVec2>,
+    /// The press and the last pointer position of a drag.
+    drag: Option<(DVec2, DVec2)>,
+    click_through: bool,
+}
+
+/// Pixels a press may move and still be a click.
+const CLICK_SLOP: f64 = 4.;
+
+impl PanTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// A click (under 4 pixels of travel) on an item reports
+    /// [`CanvasEvent::Clicked`] without selecting it, so that links follow.
+    pub fn click_through(mut self, on: bool) -> Self {
+        self.click_through = on;
+        self
+    }
 }
 
 impl Tool<Space2d> for PanTool {
     fn id(&self) -> &str {
         "canvas.pan"
+    }
+    fn activate(&mut self, cx: &mut CanvasState) {
+        cx.set_cursor(Some(HandleCursor::Grab));
     }
     fn event(&mut self, event: &ToolEvent<DVec2>, cx: &mut CanvasState) -> Flow {
         match &event.input {
@@ -634,26 +655,46 @@ impl Tool<Space2d> for PanTool {
                 position,
                 ..
             } => {
-                self.last = Some(*position);
+                self.drag = Some((*position, *position));
                 cx.set_cursor(Some(HandleCursor::Move));
                 Flow::Consumed
             }
             ViewInput::Move { position, .. } => {
-                let Some(last) = self.last.replace(*position) else {
+                let Some((_, last)) = &mut self.drag else {
+                    cx.set_cursor(Some(HandleCursor::Grab));
                     return Flow::Pass;
                 };
-                cx.run_action(actions::PAN, Phase::Update, *position, *position - last, 0.);
+                let delta = *position - std::mem::replace(last, *position);
+                cx.run_action(actions::PAN, Phase::Update, *position, delta, 0.);
                 Flow::Consumed
             }
             ViewInput::Up {
                 button: Button::Left,
+                position,
                 ..
-            } if self.last.take().is_some() => Flow::Consumed,
+            } => {
+                let Some((start, _)) = self.drag.take() else {
+                    return Flow::Pass;
+                };
+                cx.set_cursor(Some(HandleCursor::Grab));
+                if self.click_through
+                    && start.distance(*position) < CLICK_SLOP
+                    && let Some(pick) = cx.pick(start)
+                {
+                    cx.emit(CanvasEvent::Clicked(pick));
+                }
+                Flow::Consumed
+            }
             _ => Flow::Pass,
         }
     }
-    fn cancel(&mut self, _: &mut CanvasState) -> bool {
-        self.last.take().is_some()
+    fn cancel(&mut self, cx: &mut CanvasState) -> bool {
+        cx.set_cursor(Some(HandleCursor::Grab));
+        self.drag.take().is_some()
+    }
+    fn deactivate(&mut self, cx: &mut CanvasState) {
+        self.drag = None;
+        cx.set_cursor(None);
     }
 }
 

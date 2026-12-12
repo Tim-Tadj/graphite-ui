@@ -17,8 +17,8 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::strings::Text;
 use graphite_ui::theme::{self};
 use graphite_ui_view::{
-    Action, Cancel, Flow, Load, LoadStatus, Phase, RenderBackend, SelectGesture, SelectOp,
-    SourceCache, ToolEvent, View2d, ViewInput, actions,
+    Action, Button, Cancel, Flow, Load, LoadStatus, Phase, RenderBackend, SelectGesture, SelectOp,
+    SourceCache, ToolEvent, TriggerKind, View2d, ViewInput, actions,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -289,7 +289,8 @@ impl CanvasView {
                 .events
                 .push(CanvasEvent::Pointer { input, world });
         }
-        let passed = self.tools.dispatch(&event, &mut self.state) == Flow::Pass;
+        let passed = self.navigation_drag(&input)
+            || self.tools.dispatch(&event, &mut self.state) == Flow::Pass;
         // Held keys reach the bindings even when a tool took them, so that
         // holding a key suspends snapping during a drag.
         if passed || keyed {
@@ -318,6 +319,35 @@ impl CanvasView {
             }
         }
         self.flush(cx);
+    }
+
+    /// Whether `input` belongs to a middle or held-key drag that navigates:
+    /// such drags go to the bindings before any tool, so that they pan over
+    /// every tool and leave its gesture as it was.
+    fn navigation_drag(&mut self, input: &ViewInput) -> bool {
+        match input {
+            ViewInput::Down {
+                button, modifiers, ..
+            } if self.navigating.is_none() => {
+                let Some(binding) = self.state.binding(TriggerKind::Drag(*button), *modifiers)
+                else {
+                    return false;
+                };
+                let navigates = binding.action == actions::PAN
+                    || self.controller.actions().contains(&&*binding.action);
+                let above = *button == Button::Middle || binding.trigger.held.is_some();
+                if navigates && above {
+                    self.navigating = Some(*button);
+                }
+                navigates && above
+            }
+            ViewInput::Move { .. } => self.navigating.is_some(),
+            ViewInput::Up { button, .. } if self.navigating == Some(*button) => {
+                self.navigating = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Does what a binding or a tool asked.

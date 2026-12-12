@@ -1265,3 +1265,110 @@ fn traversal_and_glide_under_reduced_motion(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn ui_sh_102_103_104_middle_and_space_drags_pan_over_every_tool(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::measure::{MeasureKind, MeasureTool};
+    use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let none = Mods::NONE;
+    type Make = fn() -> Box<dyn Tool<Space2d>>;
+    // (tool, a click that starts a shape first)
+    let tools: [(&str, Make, bool); 7] = [
+        ("select", || Box::new(SelectTool::new()), false),
+        ("pan", || Box::new(PanTool::new()), false),
+        ("zoom", || Box::new(ZoomTool::default()), false),
+        ("point", || Box::new(PointTool::default()), false),
+        (
+            "measure",
+            || Box::new(MeasureTool::new(MeasureKind::Length)),
+            false,
+        ),
+        (
+            "polyline",
+            || Box::new(DrawTool::new(DrawKind::Polyline)),
+            false,
+        ),
+        (
+            "polyline drawing",
+            || Box::new(DrawTool::new(DrawKind::Polyline)),
+            true,
+        ),
+    ];
+    let drag =
+        |c: &mut CanvasView, button, from: DVec2, by: DVec2, cx: &mut Context<CanvasView>| {
+            let down = ViewInput::Down {
+                button,
+                position: from,
+                modifiers: none,
+                clicks: 1,
+            };
+            c.input(down, cx);
+            for step in 1..=4 {
+                let position = from + by * step as f64 / 4.;
+                c.input(
+                    ViewInput::Move {
+                        position,
+                        modifiers: none,
+                    },
+                    cx,
+                );
+            }
+            let up = ViewInput::Up {
+                button,
+                position: from + by,
+                modifiers: none,
+            };
+            c.input(up, cx);
+        };
+    let by = DVec2::new(30., -10.);
+    for (name, make, drawing) in tools {
+        for held in [false, true] {
+            let moved = canvas.update(cx, |c, cx| {
+                c.set_tool(make(), cx);
+                let from = c.world_to_screen(DVec2::new(70., 100.));
+                if drawing {
+                    let at = c.world_to_screen(DVec2::new(0., 100.));
+                    drag(c, Button::Left, at, DVec2::ZERO, cx);
+                }
+                let before = c.state.view.center;
+                if held {
+                    let key = "space".into();
+                    c.input(
+                        ViewInput::KeyDown {
+                            key,
+                            modifiers: none,
+                        },
+                        cx,
+                    );
+                    drag(c, Button::Left, from, by, cx);
+                    c.input(
+                        ViewInput::KeyUp {
+                            key: "space".into(),
+                        },
+                        cx,
+                    );
+                } else {
+                    drag(c, Button::Middle, from, by, cx);
+                }
+                (before - c.state.view.center) * c.state.view.scale
+            });
+            assert!(
+                moved.distance(by) < 1e-6,
+                "{name}, space {held}: panned {moved}"
+            );
+        }
+    }
+    // In Select a left drag never pans, from empty space or from an item.
+    for start in [DVec2::new(70., 100.), DVec2::new(20., 20.)] {
+        let moved = canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(SelectTool::new()), cx);
+            let before = c.state.view.center;
+            drag(c, Button::Left, c.world_to_screen(start), by, cx);
+            before != c.state.view.center
+        });
+        assert!(!moved, "a left drag from {start} panned");
+    }
+}

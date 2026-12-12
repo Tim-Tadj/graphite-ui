@@ -33,6 +33,8 @@ what items draw (stroke included), not their bounds. `SelectTool::lasso(Modifier
 draws a freehand lasso by the same rule, and `preview(true)` tints live
 what a release would select (`CanvasState::preview`, `CanvasEvent::PreviewChanged`).
 Each preset chooses its containment; `map` and `plot` box-select with Ctrl.
+Middle and Space drags pan over every tool; `PanTool::click_through(true)`
+reports `CanvasEvent::Clicked` so links follow in Pan.
 
 ![A box dragged rightwards over two nodes](../images/canvas-box-light.png)
 
