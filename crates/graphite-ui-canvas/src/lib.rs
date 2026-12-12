@@ -71,8 +71,8 @@ pub use segments::{SEGMENT_KINDS, SegmentHit, SegmentIndex, SegmentSnap};
 pub use series::SampledLine;
 pub use sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
 pub use snapping::{
-    ANGLE, AngleSnap, EDGE, EdgeSnap, GridSnap2d, PointSnap, SPACING, SpacingSnap,
-    default_providers,
+    ANGLE, AngleSnap, EDGE, EdgeSnap, GridSnap2d, PointSnap, SPACING, SnapCandidate, SnapSource,
+    SpacingSnap, default_providers,
 };
 pub use source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
 pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};

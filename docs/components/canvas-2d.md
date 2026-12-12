@@ -30,6 +30,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `EditableText` | The text of an item a double click, Enter or F2 edits in place, reported as `CanvasEvent::TextEdited`. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
 | `Decorations`, `Outlines`, `DecorationCx`, `HandleSpot` | The replaceable overlay of selection, hover and handles, and what it is given. | [`edit.rs`](../../crates/graphite-ui-canvas/src/edit.rs) |
 | `Handle`, `HandleKind`, `HandleCursor`, `Proposal`, `ItemState`, `VERTEX_PART` | Item handles, what a gesture proposes to `Item::constrain`, and the state `paint` receives. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
+| `SnapCandidate`, `SnapSource` | Every snap near the pointer (`CanvasState::snap_candidates`), stepped with `cycle_snap` and switched per kind with `set_snap_kind`; one mark per kind. | [`snapping.rs`](../../crates/graphite-ui-canvas/src/snapping.rs) |
 | `GridSnap2d`, `EdgeSnap`, `SpacingSnap`, `AngleSnap`, `PointSnap`, `default_providers`, `EDGE`, `SPACING`, `ANGLE` | Snap providers for the grid, edges and centres, equal spacing, angles and `Item::snap_points`. | [`snapping.rs`](../../crates/graphite-ui-canvas/src/snapping.rs) |
 
 ## Drawing, measuring and snapping
