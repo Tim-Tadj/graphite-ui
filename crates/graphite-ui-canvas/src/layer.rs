@@ -224,6 +224,10 @@ pub struct LoadCx {
     pub pixel: f64,
     /// Draws the canvas again, from any thread.
     pub wake: Wake,
+    /// The pixels of new images the next frame can hand to GPUI; `None`
+    /// for no limit. A layer whose loads finish together keeps the rest
+    /// for later frames and wakes the canvas for them.
+    pub image_pixels: Option<u64>,
 }
 
 /// Content a layer's last draw lacked: still loading, or failed.

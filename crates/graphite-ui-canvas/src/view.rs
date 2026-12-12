@@ -76,6 +76,11 @@ const MOST_PATCHED: usize = 512;
 /// within limits; the rest wait for the next frame.
 const PACED_SHARE: f64 = 0.2;
 const PACED_MS: (f64, f64) = (1.5, 4.);
+/// Once the view has been still this many seconds, a frame may spend at
+/// least `RESTING_MS` on each: no motion stutters, and a slow display's
+/// frames would otherwise leave the view blurred for many of them.
+const MOVED_S: f64 = 0.05;
+const RESTING_MS: f64 = 8.;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -303,10 +308,13 @@ pub struct CanvasView {
     /// Loads the cache handed out whose drawings are not gathered yet.
     queued: VecDeque<Load<TileKey>>,
     finished: VecDeque<Finished>,
-    /// Milliseconds a frame may gather for, and upload for.
-    paced_ms: f64,
-    /// Milliseconds GPUI took to take in one new tile, smoothed, and this frame's total.
-    upload_ms: (f64, f64),
+    /// The display's frame interval, which paced work is a share of.
+    refresh: Option<Duration>,
+    /// The view as last prepared, and when it last changed, in seconds.
+    moved: (View2d, f64),
+    /// Milliseconds GPUI takes to take in the pixels of one new tile,
+    /// smoothed; and this frame's milliseconds and tiles' worth of them.
+    upload_ms: (f64, f64, f64),
     revisions: Revisions,
     raster: RasterPose,
     rest: Option<Task<()>>,
@@ -447,8 +455,9 @@ impl CanvasView {
             retired: Vec::new(),
             queued: VecDeque::new(),
             finished: VecDeque::new(),
-            paced_ms: paced_ms(None),
-            upload_ms: (0.5, 0.),
+            refresh: None,
+            moved: (View2d::default(), 0.),
+            upload_ms: (0.5, 0., 0.),
             revisions: Revisions::default(),
             raster: RasterPose::of(&View2d::default()),
             rest: None,
@@ -1893,6 +1902,11 @@ impl CanvasView {
             .copied()
             .collect();
         let now = self.now();
+        if self.moved.0 != self.state.view {
+            self.moved = (self.state.view, now);
+        }
+        let paced = paced_ms(self.refresh, now - self.moved.1);
+        let tile = f64::from(self.options.tile_size).powi(2);
         let load_cx = LoadCx {
             now,
             pointer: self
@@ -1900,6 +1914,7 @@ impl CanvasView {
                 .map(|at| self.state.view.to_world(at, self.state.size)),
             pixel: self.pixel,
             wake: self.wake.clone(),
+            image_pixels: Some((paced / self.upload_ms.0.max(1e-6) * tile) as u64),
         };
         for entry in &mut self.state.layers {
             for work in entry.layer.loads(&load_cx) {
@@ -1911,7 +1926,7 @@ impl CanvasView {
                 .detach();
             }
         }
-        self.admit();
+        self.admit(paced);
         let loads = self.tiles.plan(&wanted, now);
         self.queued.extend(loads);
         let began = Instant::now();
@@ -1920,7 +1935,7 @@ impl CanvasView {
                 continue;
             }
             self.start_tile(load, cx);
-            if began.elapsed().as_secs_f64() * 1e3 >= self.paced_ms {
+            if began.elapsed().as_secs_f64() * 1e3 >= paced {
                 break;
             }
         }
@@ -1941,18 +1956,22 @@ impl CanvasView {
         }
         self.latest
             .retain(|_, key| self.tiles.status(key).is_some());
-        self.stats.cache_bytes = self.tiles.bytes();
+        let waiting: usize = self.finished.iter().map(|t| t.pixels.bgra.len()).sum();
+        self.stats.cache_bytes = self.tiles.bytes() + waiting;
     }
 
     /// Lets finished tiles into the cache, as many as this frame can hand
-    /// to GPUI within its time, and always one.
-    fn admit(&mut self) {
+    /// to GPUI within `paced` milliseconds, and always one.
+    fn admit(&mut self, paced: f64) {
         let now = self.now();
-        let mut room = admitted(self.paced_ms, self.upload_ms.0);
+        let tiles = &self.tiles;
+        self.finished
+            .retain(|tile| tiles.status(&tile.key) == Some(LoadStatus::Pending));
+        let mut room = admitted(paced, self.upload_ms.0);
         while room > 0
             && let Some(tile) = self.finished.pop_front()
         {
-            // No plan wants it any more, or another raster of it came first.
+            // Another raster of it came first.
             if self.tiles.status(&tile.key) != Some(LoadStatus::Pending) {
                 continue;
             }
@@ -2310,7 +2329,7 @@ impl CanvasView {
         for image in self.retired.drain(..) {
             window.drop_image(image).ok();
         }
-        self.paced_ms = paced_ms(window.refresh_interval(cx));
+        self.refresh = window.refresh_interval(cx);
         let Some(plan) = self.plan.take() else {
             return;
         };
@@ -2485,10 +2504,12 @@ impl CanvasView {
         self.stats.tiles_stretched = stretched;
         self.stats.tiles_pending = pending;
         self.stats.tiles_uploaded += uploaded;
-        let (usual, spent) = (self.upload_ms.0, std::mem::take(&mut self.upload_ms.1));
-        if uploaded > 0 {
+        let usual = self.upload_ms.0;
+        let spent = std::mem::take(&mut self.upload_ms.1);
+        let tiles = std::mem::take(&mut self.upload_ms.2);
+        if tiles > 0. {
             // One slow upload does not hold back the frames after it.
-            let each = (spent / uploaded as f64).min(usual * 4.);
+            let each = (spent / tiles).min(usual * 4.);
             self.upload_ms.0 = usual + (each - usual) * 0.2;
         }
         self.stats.previews = previews;
@@ -2665,6 +2686,7 @@ impl CanvasView {
                 if self.painted.insert(key, image.clone()).is_none() {
                     uploaded += 1;
                     self.upload_ms.1 += began.elapsed().as_secs_f64() * 1e3;
+                    self.upload_ms.2 += 1.;
                 }
             }
         }
@@ -2681,6 +2703,7 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let began = Instant::now();
         let mut batch = Batch::new();
         for drawing in drawings {
             match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
@@ -2689,8 +2712,17 @@ impl CanvasView {
                 None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
             }
         }
+        // New images time GPUI's uploads too, the rest of the drawing with them.
+        let mut fresh = 0.;
         for (id, image) in std::mem::take(&mut batch.images) {
-            self.images.insert(id, (image, true));
+            let size = image.size(0);
+            if self.images.insert(id, (image, true)).is_none() {
+                fresh += f64::from(size.width.0) * f64::from(size.height.0);
+            }
+        }
+        if fresh > 0. {
+            self.upload_ms.1 += began.elapsed().as_secs_f64() * 1e3;
+            self.upload_ms.2 += fresh / f64::from(self.options.tile_size).powi(2);
         }
         batch.finish(window);
     }
@@ -3019,10 +3051,15 @@ fn preview_rect(view: &View2d, size: DVec2, state: &CanvasState) -> WorldRect {
 }
 
 /// Milliseconds one frame of a display refreshing every `interval` may
-/// spend on each paced kind of work.
-fn paced_ms(interval: Option<Duration>) -> f64 {
+/// spend on each paced kind of work, the view having been still `still` seconds.
+fn paced_ms(interval: Option<Duration>, still: f64) -> f64 {
     let frame = interval.map_or(FRAME_MS, |interval| interval.as_secs_f64() * 1e3);
-    (frame * PACED_SHARE).clamp(PACED_MS.0, PACED_MS.1)
+    let moving = (frame * PACED_SHARE).clamp(PACED_MS.0, PACED_MS.1);
+    if still < MOVED_S {
+        moving
+    } else {
+        moving.max(RESTING_MS)
+    }
 }
 
 /// How many new tiles a frame takes in when each costs `each` milliseconds
@@ -4062,18 +4099,24 @@ mod tests {
     }
 
     /// Tiles that finish together reach GPUI a few a frame, each frame
-    /// asking for the next, so no frame uploads a whole view of them.
+    /// asking for the next, so no frame uploads a whole view of them; once
+    /// the view rests, a slow display's frames take more of them.
     #[gpui::test]
     fn finished_tiles_are_uploaded_within_the_frame_budget(cx: &mut TestAppContext) {
         let hz = |hz: f64| Some(Duration::from_secs_f64(1. / hz));
-        // (display, milliseconds a new tile costs, paced milliseconds, tiles a frame)
-        for (interval, each, paced, tiles) in [
-            (None, 1., 3.2, 3),
-            (hz(360.), 0.5, 1.5, 3),
-            (hz(360.), 9., 1.5, 1),
-            (hz(30.), 0.25, 4., 16),
+        // (display, seconds the view has been still, milliseconds a new
+        // tile costs, paced milliseconds, tiles a frame)
+        for (interval, still, each, paced, tiles) in [
+            (None, 0., 1., 3.2, 3),
+            (hz(360.), 0., 0.5, 1.5, 3),
+            (hz(360.), 0., 9., 1.5, 1),
+            (hz(30.), 0., 0.25, 4., 16),
+            (hz(30.), 0.04, 0.5, 4., 8),
+            (hz(30.), 0.06, 0.5, 8., 16),
+            (hz(360.), 1., 9., 8., 1),
+            (None, 1., 1., 8., 8),
         ] {
-            assert_eq!(paced_ms(interval), paced, "{interval:?}");
+            assert_eq!(paced_ms(interval, still), paced, "{interval:?} {still} s");
             assert_eq!(admitted(paced, each), tiles, "{interval:?} at {each} ms");
         }
         cx.update(graphite_ui::init);
@@ -4103,6 +4146,8 @@ mod tests {
                 size(px(area.x as f32), px(area.y as f32)),
             );
             c.prepare(bounds, c.pixel as f32, cx);
+            // Moving for as long as the test takes.
+            c.moved.1 = f64::INFINITY;
             let asked: Vec<TileKey> = (c.plan.iter().flat_map(|plan| &plan.bands))
                 .flat_map(|band| match band {
                     Band::Tiles { keys, .. } => keys.clone(),
@@ -4120,8 +4165,15 @@ mod tests {
                 c.finish_tile(key, Some(pixels), Counts::default(), 0., cx);
             }
         });
-        let stats = canvas.read_with(cx, |c, _| c.stats());
+        let (stats, held) = canvas.read_with(cx, |c, _| (c.stats(), c.tiles.bytes()));
         assert_eq!(stats.tiles_uploaded - before, 3, "one frame's share");
+        let waiting = canvas.read_with(cx, |c, _| c.finished.len());
+        assert!(waiting > 0);
+        assert_eq!(
+            stats.cache_bytes,
+            held + waiting * 256 * 256 * 4,
+            "tiles waiting count as held"
+        );
         cx.run_until_parked();
         let stats = canvas.read_with(cx, |c, _| c.stats());
         assert!(stats.tiles_uploaded - before > 6 && stats.tiles_pending == 0);
