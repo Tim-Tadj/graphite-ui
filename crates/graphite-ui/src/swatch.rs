@@ -379,6 +379,9 @@ impl RenderOnce for SwatchGrid {
         let keys = {
             let (state, choose) = (state.clone(), choose.clone());
             move |event: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut App| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let at = state.read(cx).cursor;
                 let picked = match key {
