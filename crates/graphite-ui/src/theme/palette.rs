@@ -86,6 +86,10 @@ pub struct Palette {
     pub danger_hover: Hsla,
     #[serde(with = "color")]
     pub danger_active: Hsla,
+    /// Eight distinguishable series colours, each at least 3:1 against the
+    /// surface and the background of its theme.
+    #[serde(with = "categorical")]
+    pub categorical: [Hsla; 8],
     pub neutral: ToneColors,
     pub info: ToneColors,
     pub success: ToneColors,
@@ -156,6 +160,7 @@ pub struct PaletteSource {
     pub tones: [u32; 4],
     /// The opacity of the scrim behind modal dialogs.
     pub scrim: f32,
+    pub categorical: [u32; 8],
 }
 
 impl PaletteSource {
@@ -177,6 +182,9 @@ impl PaletteSource {
         on_accent: 0xffffff,
         tones: [0x2a67ad, 0x237a46, 0x9b5c10, 0xb2313c],
         scrim: 0.28,
+        categorical: [
+            0x2a67ad, 0xb8590f, 0x2e7d3a, 0x7650b8, 0x12808a, 0xb5327f, 0x6e7a12, 0x4f6275,
+        ],
     };
 
     /// The dark palette of [`Seeds::DEFAULT`], and the lightness of every role.
@@ -195,8 +203,11 @@ impl PaletteSource {
         faint: 0x71757c,
         accent: [0x5a96d7, 0x78ade4, 0x3c7cc1],
         on_accent: 0x0b1420,
-        tones: [0x5a96d7, 0x58a674, 0xd69e4c, 0xcf5b62],
+        tones: [0x5a96d7, 0x58a674, 0xd69e4c, 0xdc6b73],
         scrim: 0.5,
+        categorical: [
+            0x6aa6e8, 0xe8995a, 0x6cc08a, 0xa98ce8, 0x4fc3c9, 0xe27cb4, 0xc4cc5a, 0x9fb2c8,
+        ],
     };
 
     /// The light palette of [`Contrast::High`]: black text, dark borders.
@@ -217,6 +228,7 @@ impl PaletteSource {
         on_accent: 0xffffff,
         tones: [0x003e99, 0x005c29, 0x703c00, 0x9e0012],
         scrim: 0.5,
+        categorical: Self::LIGHT.categorical,
     };
 
     /// The dark palette of [`Contrast::High`]: white text, light borders.
@@ -237,6 +249,7 @@ impl PaletteSource {
         on_accent: 0x000000,
         tones: [0x7cc0ff, 0x6fdc8c, 0xffc561, 0xff8f8f],
         scrim: 0.6,
+        categorical: Self::DARK.categorical,
     };
 
     /// The light or dark palette for `seeds`: each role of the default palette
@@ -269,6 +282,7 @@ impl PaletteSource {
                 retint(danger, d.danger, seeds.danger),
             ],
             scrim: base.scrim,
+            categorical: base.categorical,
         }
     }
 }
@@ -320,6 +334,41 @@ pub(super) fn retint(role: u32, from: u32, to: u32) -> u32 {
     from_hsl([rh + th - fh, s.clamp(0., 1.), rl])
 }
 
+/// WCAG relative luminance of `color`, with alpha ignored.
+fn luminance(color: Hsla) -> f32 {
+    let c = Rgba::from(color);
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+/// The WCAG contrast ratio of two colours, from 1 (equal) to 21 (black on white).
+pub fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+mod categorical {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Clone, Copy, Serialize, Deserialize)]
+    struct Swatch(#[serde(with = "color")] Hsla);
+
+    pub fn serialize<S: Serializer>(colors: &[Hsla; 8], s: S) -> Result<S::Ok, S::Error> {
+        colors.map(Swatch).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[Hsla; 8], D::Error> {
+        Ok(<[Swatch; 8]>::deserialize(d)?.map(|Swatch(color)| color))
+    }
+}
+
 pub(super) fn mix(base: Rgba, over: Rgba, amount: f32) -> Rgba {
     let channel = |a: f32, b: f32| a + (b - a) * amount;
     Rgba {
@@ -360,6 +409,7 @@ impl Palette {
             on_accent: rgb(s.on_accent).into(),
             danger_hover: mix(danger, text, 0.18).into(),
             danger_active: mix(danger, text, 0.3).into(),
+            categorical: s.categorical.map(|hex| rgb(hex).into()),
             neutral: ToneColors {
                 solid: rgb(s.faint).into(),
                 text: rgb(s.muted).into(),

@@ -157,6 +157,23 @@ impl Default for Metrics {
     }
 }
 
+/// Panel geometry at density `Regular` and a `ui_scale` of 1, for layouts
+/// that need the numbers; each is read from [`Metrics::DEFAULT`].
+pub mod panel {
+    use super::Metrics;
+
+    /// `s12`: the side inset of headers, bodies and rows.
+    pub const PAD_X: f32 = Metrics::DEFAULT.s12;
+    /// `panel_header`.
+    pub const HEADER_H: f32 = Metrics::DEFAULT.panel_header;
+    /// A `control` with `s6` above and below, as in `panel_toolbar`.
+    pub const TOOLBAR_H: f32 = Metrics::DEFAULT.control + 2. * Metrics::DEFAULT.s6;
+    /// `row`.
+    pub const ROW_H: f32 = Metrics::DEFAULT.row;
+    /// `status_bar`.
+    pub const FOOTER_H: f32 = Metrics::DEFAULT.status_bar;
+}
+
 /// Font sizes and line heights in pixels at a `ui_scale` of 1, and the
 /// interface and monospace families.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

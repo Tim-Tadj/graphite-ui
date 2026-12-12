@@ -1,21 +1,41 @@
 use super::*;
-use gpui_kit::{Hsla, Rgba, rgb};
+use gpui_kit::{Hsla, rgb};
 
-fn luminance(color: Hsla) -> f32 {
-    let c = Rgba::from(color);
-    let linear = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+#[test]
+fn contrast_matches_wcag_ratios() {
+    let (black, white, grey): (Hsla, Hsla, Hsla) = (
+        rgb(0x000000).into(),
+        rgb(0xffffff).into(),
+        rgb(0x767676).into(),
+    );
+    for (name, a, b, ratio) in [
+        ("black on white", black, white, 21.),
+        ("white on black", white, black, 21.),
+        ("white on white", white, white, 1.),
+        ("grey 767676 on white", grey, white, 4.54),
+    ] {
+        let got = contrast(a, b);
+        assert!((got - ratio).abs() < 0.01, "{name}: {got:.3} != {ratio}");
+    }
 }
 
-fn contrast(a: Hsla, b: Hsla) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+#[test]
+fn categorical_and_danger_meet_contrast_targets() {
+    for (theme, p) in [
+        ("light", Palette::new(&PaletteSource::LIGHT)),
+        ("dark", Palette::new(&PaletteSource::DARK)),
+        ("high light", Palette::high_contrast(false)),
+        ("high dark", Palette::high_contrast(true)),
+    ] {
+        for ground in [p.background, p.surface] {
+            for (i, colour) in p.categorical.into_iter().enumerate() {
+                let ratio = contrast(colour, ground);
+                assert!(ratio >= 3.0, "{theme} categorical {i}: {ratio:.2} < 3");
+            }
+            let ratio = contrast(p.danger.solid, ground);
+            assert!(ratio >= 4.5, "{theme} danger: {ratio:.2} < 4.5");
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Component gallery: every component in every variant and state, for visual
 //! review in both themes.
+mod categorical;
 mod charts;
 mod chrome;
 mod controls;
@@ -109,7 +110,10 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (SCROLLBARS, "Scrollbars"),
         ],
     ),
-    ("Theming", &[(ICONS, "Icons")]),
+    (
+        "Theming",
+        &[(ICONS, "Icons"), (CATEGORICAL, "Categorical colours")],
+    ),
 ];
 const LISTS: usize = 4;
 const TABLES: usize = 5;
@@ -124,6 +128,7 @@ const CHARTS: usize = 13;
 const FINDERS: usize = 14;
 const CHROME: usize = 15;
 const ICONS: usize = 16;
+const CATEGORICAL: usize = 25;
 const DOCKS: usize = 17;
 const MEDIA: usize = 18;
 const PANES: usize = 19;
@@ -132,7 +137,7 @@ const MORE: usize = 21;
 const TOOLS: usize = 22;
 const RULERS: usize = 23;
 const SCROLLBARS: usize = 24;
-const PAGES: usize = 25;
+const PAGES: usize = 26;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 25] = [
     ("select", 0),
@@ -525,6 +530,7 @@ impl Render for GalleryPage {
             DOCKS => self.docks(window, cx),
             PANES => self.panes(window, cx),
             ICONS => div().child(self.icons(cx)),
+            CATEGORICAL => div().child(categorical::categorical()),
             _ => columns(self.finders(cx), window),
         };
         let p = theme::palette();
