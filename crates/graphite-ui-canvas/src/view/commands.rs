@@ -287,6 +287,16 @@ impl CanvasView {
     pub fn text_edit_changed(&self, cx: &App) -> bool {
         self.typed(cx).is_some()
     }
+    /// Shows the edited item refitted to what the editor holds.
+    pub(super) fn retype_editor(&mut self, cx: &App) {
+        if self.editor_fresh || self.state.editing.is_none() {
+            return;
+        }
+        if let Some((editor, _)) = &self.editor {
+            let typed = editor.value(cx);
+            self.state.retype_editor(&typed);
+        }
+    }
     /// Closes the editor and reports a changed text as `CanvasEvent::TextEdited`.
     pub fn commit_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
         let typed = self.typed(cx);

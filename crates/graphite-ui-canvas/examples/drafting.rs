@@ -127,6 +127,9 @@ impl Item for Callout {
     fn editable_text(&self, part: Part) -> Option<EditableText> {
         self.text.editable_text(part)
     }
+    fn retyped(&self, _: Part, text: &str) -> Option<Arc<dyn Item>> {
+        Some(Arc::new(self.with_text(text)))
+    }
 }
 
 impl Callout {

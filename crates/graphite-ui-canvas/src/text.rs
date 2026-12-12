@@ -644,8 +644,11 @@ impl Item for TextItem {
                 self.rect.min + DVec2::splat(padding),
                 self.style.clone(),
             )
-            .wrap(width, self.fit.line_height),
+            .wrap(width, self.fit.line_height, padding),
         )
+    }
+    fn retyped(&self, _: Part, text: &str) -> Option<Arc<dyn Item>> {
+        Some(Arc::new(self.with_text(text.to_owned())))
     }
 }
 

@@ -634,10 +634,7 @@ impl CanvasState {
         };
         let lifted = Lifted {
             key,
-            drawing: Arc::new(match text.wrap {
-                Some(_) => drawing.without_lines(text.at),
-                None => drawing.without_run(&text.text, text.at),
-            }),
+            drawing: Arc::new(without_text(&drawing, &text, &text.text)),
             bounds,
             transform: DAffine2::IDENTITY,
         };
@@ -649,12 +646,46 @@ impl CanvasState {
         self.sync_hidden();
         true
     }
-    /// Returns the edited item to its tiles.
+    /// Shows the edited item as [`Item::retyped`] with `typed`: a box
+    /// refits and the editor moves with its text; `false` when the item
+    /// does not refit.
+    pub(crate) fn retype_editor(&mut self, typed: &str) -> bool {
+        let Some(editing) = &self.editing else {
+            return false;
+        };
+        let (key, part) = (editing.lifted.key, editing.text.part);
+        let Some((item, placement)) = self.item(key) else {
+            return false;
+        };
+        let Some(retyped) = item.retyped(part, typed) else {
+            return false;
+        };
+        let Some(mut text) = retyped.editable_text(part) else {
+            return false;
+        };
+        let cx = PaintCx {
+            lod: 0,
+            state: self.state_of(key),
+        };
+        let mut painter = Painter::new();
+        painter.push_transform(placement.transform);
+        retyped.paint(&mut painter, &cx);
+        let drawing = without_text(&painter.finish(), &text, typed);
+        let Some(editing) = &mut self.editing else {
+            return false;
+        };
+        // A commit reports the text against the one the editor opened with.
+        text.text = editing.text.text.clone();
+        editing.text = text;
+        editing.lifted.drawing = Arc::new(drawing);
+        true
+    }
     /// The parent `child` is linked to, and how.
     pub fn link_of(&self, child: ItemKey) -> Option<(ItemKey, Link)> {
         let &(parent, _, link) = self.links.iter().find(|l| l.1 == child)?;
         Some((parent, link))
     }
+    /// Returns the edited item to its tiles.
     pub(crate) fn close_editor(&mut self) -> Option<TextEditing> {
         let editing = self.editing.take()?;
         self.sync_hidden();
@@ -942,5 +973,14 @@ impl ViewQueries<Space2d> for CanvasState {
             .filter_map(|key| self.item_bounds(*key))
             .fold(WorldRect::EMPTY, WorldRect::union);
         (!bounds.is_empty()).then(|| bounds.center())
+    }
+}
+
+/// `drawing` without the text an editor covers: `typed` on its line, or
+/// every line of text in a box.
+fn without_text(drawing: &Drawing, edit: &EditableText, typed: &str) -> Drawing {
+    match edit.wrap {
+        Some(_) => drawing.without_lines(edit.at),
+        None => drawing.without_run(typed, edit.at),
     }
 }

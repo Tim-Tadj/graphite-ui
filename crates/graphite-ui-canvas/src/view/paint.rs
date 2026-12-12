@@ -10,7 +10,10 @@ use crate::sweep::MOST_NATIVE;
 
 /// Milliseconds a frame spends at most on rasterising preview cells.
 const PREVIEW_RASTER_MS: f64 = 1.;
-use crate::text_edit::editor_box;
+use crate::text_edit::{AREA_INSET, box_editor, editor_box};
+/// Pixels a text box's editor wraps past the box's width: the fonts on
+/// screen measure a little apart from those that fit the box.
+const BOX_SLACK: f64 = 2.;
 use crate::tiles::{TileGrid, TileKey};
 use glam::{DAffine2, DVec2, IVec2};
 
@@ -19,6 +22,7 @@ const CURSOR_DOT: (f64, f64) = (14., 4.);
 use graphite_ui::gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, Textarea, TextareaState,
 };
+use graphite_ui::gpui_kit::component::{Sizable, Size};
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, Focusable,
     InteractiveElement, IntoElement, ParentElement, Pixels, RenderImage, SharedString, Styled,
@@ -40,6 +44,7 @@ fn watch_editor<E: EventEmitter<InputEvent> + Focusable + 'static>(
         if matches!(event, InputEvent::Blur) && !input.focus_handle(cx).is_focused(window) {
             this.commit_text_edit(cx);
         } else if matches!(event, InputEvent::Change) {
+            this.retype_editor(cx);
             cx.notify();
         }
     })
@@ -694,29 +699,24 @@ impl CanvasView {
             .shadow(ring)
             .occlude();
         let shell = match (&editor, text.wrap) {
-            (Editor::Lines(area), Some((wrap, pitch))) => {
-                let at = editor_box(&text, &placement, &to_screen, turn, 0.).origin;
-                let world = match text.style.size {
-                    Length::World(size) | Length::Pixels(size) => size,
-                };
-                // The text area keeps 10 pixels clear at its right, and fonts
-                // on screen measure a little apart: an em to spare.
-                let width = wrap * size / world.max(f64::EPSILON) + size + 10.;
+            (Editor::Lines(area), Some(_)) => {
+                let fit = box_editor(&text, &placement, &to_screen, turn, BOX_SLACK)?;
                 let field = Textarea::new(area)
                     .appearance(false)
-                    .w(px(width as f32))
+                    .with_size(Size::XSmall)
+                    .w(px(fit.area_width as f32))
                     .p(px(0.))
                     .font_family(font.family)
-                    .text_size(px(size as f32))
-                    .line_height(px((pitch * size) as f32))
+                    .text_size(px(fit.size as f32))
+                    .line_height(px(fit.line_height as f32))
                     .text_color(color);
                 let ending = commit.clone();
                 shell
-                    .text_size(px(size as f32))
-                    .line_height(px((pitch * size) as f32))
-                    .left(px(at.x as f32))
-                    .top(px(at.y as f32))
-                    .w(px(width as f32))
+                    .left(px(fit.origin.x as f32))
+                    .top(px(fit.origin.y as f32))
+                    .w(px(fit.width as f32))
+                    .py(px(fit.padding as f32))
+                    .pl(px(fit.padding as f32))
                     // Enter is a new line; Ctrl+Enter and Esc commit.
                     .capture_action(move |enter: &Enter, _, cx| {
                         if enter.secondary {
@@ -727,7 +727,13 @@ impl CanvasView {
                     .on_action(move |_: &Escape, _, cx| {
                         commit.update(cx, |this, cx| this.commit_text_edit(cx));
                     })
-                    .child(field)
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-AREA_INSET as f32))
+                            .w(px(fit.area_width as f32))
+                            .child(field),
+                    )
             }
             _ => {
                 let Editor::Line(input) = &editor else {

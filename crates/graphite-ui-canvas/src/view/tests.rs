@@ -2091,4 +2091,18 @@ fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestApp
             "{name}: closed"
         );
     }
+    // UI-MK-501: the box refits at every keystroke and its editor with it.
+    let typed = "Pump P-101 on the north wall of the plant room";
+    let fitted = crate::text::TextItem::new(typed, DVec2::new(0., 80.), style);
+    open(first, cx);
+    cx.simulate_input(typed);
+    settle(cx);
+    let editing = canvas.read_with(cx, |c, _| {
+        let editing = c.state.editing.as_ref().unwrap();
+        (editing.text.wrap, editing.text.text.clone())
+    });
+    let fitted = fitted.editable_text(Part::BODY).unwrap();
+    assert_eq!(editing, (fitted.wrap, "".into()), "refitted while typed");
+    assert!(fitted.wrap.unwrap().width > 100., "grown from 3 em");
+    canvas.update(cx, |c, cx| c.cancel_text_edit(cx));
 }
