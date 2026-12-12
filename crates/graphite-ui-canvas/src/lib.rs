@@ -16,6 +16,7 @@ mod ink;
 mod item;
 mod labels;
 mod layer;
+pub mod leader;
 mod measure;
 mod minimap;
 mod native;
@@ -80,10 +81,12 @@ pub use snapping::{
     SpacingSnap, default_providers,
 };
 pub use source::{SourceTile, TileContent, TileLayer, TilePyramid, TileSource};
-pub use state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
+pub use state::{
+    CanvasEvent, CanvasState, ItemKey, Link, Pick, Space2d, ViewConstraint, ViewLimits,
+};
 pub use svg::CanvasSvg;
 pub use sweep::ItemFilter;
-pub use text::{FontBytes, GlyphRun, ShapedText, SystemText, TextEngine};
+pub use text::{AutoFit, FontBytes, GlyphRun, ShapedText, SystemText, TextEngine, TextItem};
 pub use tiles::TileKey;
 pub use tools::{PanTool, PointTool, SelectTool, ToolCursor, ToolMode, ZoomTool};
 pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};

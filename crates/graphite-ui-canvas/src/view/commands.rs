@@ -7,7 +7,7 @@ use crate::item::{Item, ItemId, Part};
 use crate::layer::{CanvasLayer, ItemOp, LayerId, LayerProps, Placement};
 use crate::plan::LayerEntry;
 use crate::segments::{Placed, SegmentIndex};
-use crate::state::{CanvasEvent, ItemKey, Pick};
+use crate::state::{CanvasEvent, ItemKey, Link, Pick};
 use crate::tools::{PanTool, PointTool, ZoomTool};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{App, Context, SharedString};
@@ -261,7 +261,8 @@ impl CanvasView {
         if !self.state.is_editable(key) {
             return false;
         }
-        self.cancel_text_edit(cx);
+        // What was typed into another item is kept, as a click away keeps it.
+        self.commit_text_edit(cx);
         if !self.state.open_editor(key, part) {
             return false;
         }
@@ -278,8 +279,8 @@ impl CanvasView {
     pub(super) fn typed(&self, cx: &App) -> Option<SharedString> {
         let editing = self.state.editing.as_ref()?;
         // Until its first render the editor still holds the text of the last edit.
-        let (input, _) = self.editor.as_ref().filter(|_| !self.editor_fresh)?;
-        Some(input.read(cx).value()).filter(|text| *text != editing.text.text)
+        let (editor, _) = self.editor.as_ref().filter(|_| !self.editor_fresh)?;
+        Some(editor.value(cx)).filter(|text| *text != editing.text.text)
     }
     /// Whether the open editor's text differs from the text it opened
     /// with: what a commit would report. `false` while none is open.
@@ -293,24 +294,73 @@ impl CanvasView {
             return false;
         };
         self.refocus = true;
+        let (item, part) = (editing.lifted.key, editing.text.part);
+        let empty = typed.as_ref().unwrap_or(&editing.text.text).is_empty();
         if let Some(text) = typed {
-            self.state.emit(CanvasEvent::TextEdited {
-                item: editing.lifted.key,
-                part: editing.text.part,
-                text,
-            });
+            self.state
+                .emit(CanvasEvent::TextEdited { item, part, text });
         }
+        self.state
+            .emit(CanvasEvent::TextEditEnded { item, part, empty });
         self.flush(cx);
         true
     }
     /// Closes the editor and drops what was typed; `false` when none was open.
     pub fn cancel_text_edit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.state.close_editor().is_none() {
+        let Some(editing) = self.state.close_editor() else {
             return false;
-        }
+        };
         self.refocus = true;
+        self.state.emit(CanvasEvent::TextEditEnded {
+            item: editing.lifted.key,
+            part: editing.text.part,
+            empty: editing.text.text.is_empty(),
+        });
         self.flush(cx);
         true
+    }
+
+    /// Links `child` to `parent`, in the same layer, replacing any link
+    /// the child had; `false` across layers or to itself.
+    pub fn link(&mut self, parent: ItemKey, child: ItemKey, link: Link) -> bool {
+        if parent.0 != child.0 || parent == child {
+            return false;
+        }
+        self.unlink(child);
+        self.state.links.push((parent, child, link));
+        true
+    }
+    /// Removes the link of `child` to its parent; `false` when it had none.
+    pub fn unlink(&mut self, child: ItemKey) -> bool {
+        let before = self.state.links.len();
+        self.state.links.retain(|l| l.1 != child);
+        self.state.links.len() != before
+    }
+
+    /// Runs `f`, recording the history steps it makes, by edits, inserts
+    /// and transactions, as one step named `label`; nested ones join the
+    /// outermost.
+    pub fn transact<R>(
+        &mut self,
+        label: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Context<Self>) -> R,
+    ) -> R {
+        let outer = self.pending.is_none();
+        if outer {
+            self.pending = Some(Pending {
+                label: label.into(),
+                forward: Vec::new(),
+                inverse: Vec::new(),
+            });
+        }
+        let result = f(self, cx);
+        if let Some(pending) = self.pending.take_if(|_| outer)
+            && !pending.forward.is_empty()
+        {
+            self.record(pending.label, None, pending.forward, pending.inverse, cx);
+        }
+        result
     }
 
     /// Edits the text of `pick`, or of the one selected item, else activates it.
@@ -393,7 +443,15 @@ impl CanvasView {
     /// the history and reports it; `false` when nothing changed.
     pub fn apply_edit(&mut self, request: &EditRequest, cx: &mut Context<Self>) -> bool {
         let mut per_layer: Vec<(LayerId, Vec<ItemOp>)> = Vec::new();
-        for key in &request.items {
+        let mut items = request.items.clone();
+        if matches!(request.kind, EditKind::Move(_) | EditKind::Scale { .. }) {
+            for &(parent, child, _) in &self.state.links {
+                if items.contains(&parent) && !items.contains(&child) {
+                    items.push(child);
+                }
+            }
+        }
+        for key in &items {
             let Some((item, placement)) = self.state.item(*key) else {
                 continue;
             };
@@ -423,8 +481,8 @@ impl CanvasView {
         let mut forward = Vec::new();
         let mut inverse = Vec::new();
         for (layer, ops) in per_layer {
-            if let Some(undo) = self.apply_transaction(layer, &ops, cx) {
-                forward.push((layer, ops));
+            if let Some((done, undo)) = self.apply_ops(layer, ops, cx) {
+                forward.push((layer, done));
                 inverse.push((layer, undo));
             }
         }
@@ -455,6 +513,13 @@ impl CanvasView {
         let Some(history) = &self.history else {
             return;
         };
+        if let Some(pending) = &mut self.pending {
+            pending.forward.extend(forward);
+            let mut inverse = inverse;
+            inverse.append(&mut pending.inverse);
+            pending.inverse = inverse;
+            return;
+        }
         let (redo, undo): (Steps, Steps) = (Rc::new(forward), Rc::new(inverse));
         let (on_undo, on_redo) = (cx.weak_entity(), cx.weak_entity());
         let mut edit = Edit::new(
@@ -485,7 +550,7 @@ impl CanvasView {
     ) -> Option<ItemId> {
         let id = self.state.layer(layer)?.layer.free_id()?;
         let ops = vec![ItemOp::set(id, item, placement)];
-        let undo = self.apply_transaction(layer, &ops, cx)?;
+        let (ops, undo) = self.apply_ops(layer, ops, cx)?;
         self.record(
             label.into(),
             None,
@@ -514,7 +579,7 @@ impl CanvasView {
             }
         };
         let ops = vec![ItemOp::set(key.1, item, placement)];
-        let undo = self.apply_transaction(key.0, &ops, cx)?;
+        let (ops, undo) = self.apply_ops(key.0, ops, cx)?;
         let merge = (join != Join::Not).then(|| format!("canvas.join.{}.{}", (key.0).0, (key.1).0));
         self.record(
             label,
@@ -555,16 +620,32 @@ impl CanvasView {
         self.state.size
     }
 
+    /// Steps already hold what links changed, so they replay as they are.
     pub(super) fn replay(&mut self, steps: &[(LayerId, Vec<ItemOp>)], cx: &mut Context<Self>) {
         for (layer, ops) in steps {
-            self.apply_transaction(*layer, ops, cx);
+            self.apply_raw(*layer, ops, cx);
         }
         self.flush(cx);
     }
 
-    /// Applies one transaction to a layer and returns its inverse; `None`
-    /// when the layer takes no edits.
+    /// Applies one transaction to a layer, and what it changes in linked
+    /// items, and returns its inverse; `None` when the layer takes no
+    /// edits. Inside [`Self::transact`] it joins that step.
     pub fn apply_transaction(
+        &mut self,
+        layer: LayerId,
+        ops: &[ItemOp],
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<ItemOp>> {
+        let (done, inverse) = self.apply_ops(layer, ops.to_vec(), cx)?;
+        if let Some(pending) = &mut self.pending {
+            pending.forward.push((layer, done));
+            pending.inverse.insert(0, (layer, inverse.clone()));
+        }
+        Some(inverse)
+    }
+
+    fn apply_raw(
         &mut self,
         layer: LayerId,
         ops: &[ItemOp],
@@ -576,6 +657,52 @@ impl CanvasView {
         self.plan = None;
         cx.notify();
         Some(inverse)
+    }
+
+    /// Applies `ops` then what they change in linked items: a removed
+    /// parent takes its children, and a changed parent or child hears of
+    /// it. Returns all that was applied and its inverse.
+    pub(super) fn apply_ops(
+        &mut self,
+        layer: LayerId,
+        mut ops: Vec<ItemOp>,
+        cx: &mut Context<Self>,
+    ) -> Option<(Vec<ItemOp>, Vec<ItemOp>)> {
+        let mut inverse = self.apply_raw(layer, &ops, cx)?;
+        let follow = self.linked_ops(layer, &ops);
+        if !follow.is_empty()
+            && let Some(mut undo) = self.apply_raw(layer, &follow, cx)
+        {
+            undo.append(&mut inverse);
+            inverse = undo;
+            ops.extend(follow);
+        }
+        Some((ops, inverse))
+    }
+
+    /// What the links of `layer` make of a change by `ops`.
+    fn linked_ops(&self, layer: LayerId, ops: &[ItemOp]) -> Vec<ItemOp> {
+        let mut follow = Vec::new();
+        let changed = |key: ItemKey| key.0 == layer && ops.iter().any(|op| op.id == key.1);
+        for &(parent, child, _) in &self.state.links {
+            if !(changed(parent) || changed(child)) {
+                continue;
+            }
+            let Some((item, placement)) = self.state.item(child) else {
+                continue;
+            };
+            match self.state.item(parent) {
+                Some((from, at)) => {
+                    let to_item = placement.transform.inverse() * at.transform;
+                    if let Some(moved) = item.on_linked_change(from.as_ref(), to_item) {
+                        follow.push(ItemOp::set(child.1, moved, placement));
+                    }
+                }
+                None if changed(parent) => follow.push(ItemOp::remove(child.1)),
+                None => {}
+            }
+        }
+        follow
     }
 
     pub(super) fn push_layer(&mut self, props: LayerProps, layer: Box<dyn CanvasLayer>) -> LayerId {

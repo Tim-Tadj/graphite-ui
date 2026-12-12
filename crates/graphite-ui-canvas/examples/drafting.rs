@@ -3,8 +3,9 @@
 //! own with undo, and measurements read in metres at the plan's scale.
 //! Shape tools return to Select after each shape unless Sticky is on; a
 //! Space tap arms the last one again, and Space held mid-drag moves the
-//! shape. `GRAPHITE_DRAFTING_STAGE=draw` (or `measure`, `close`, `centre`)
-//! stages that gesture mid-way, for captures. `GRAPHITE_UI_DARK=1` starts dark,
+//! shape. Callouts and text boxes fit their text as it is typed, and a
+//! callout's leader follows its box. `GRAPHITE_DRAFTING_STAGE=draw` (or
+//! `measure`, `close`, `centre`, `callout`) stages that gesture mid-way, for captures. `GRAPHITE_UI_DARK=1` starts dark,
 //! `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -15,11 +16,13 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::prelude::*;
 use graphite_ui::{Assets, Button as PushButton, Commands, UndoStack};
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
+use graphite_ui_canvas::leader::{Knee, Leader, Side, route};
 use graphite_ui_canvas::{
-    Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind, DrawTool, Ellipse,
-    GridLayer, GridStyle, Item, ItemId, ItemLayer, LayerId, LayerProps, Length, MeasureKind,
-    MeasureTool, Measurement, Paint, PaintCx, Painter, Placement, Polyline, SegmentIndex,
-    SelectTool, ShapeStyle, Stroke, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
+    AutoFit, Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind, DrawTool,
+    EditableText, Ellipse, GridLayer, GridStyle, Handle, HandleKind, Item, ItemId, ItemLayer,
+    LayerId, LayerProps, Length, Marker, MeasureKind, MeasureTool, Measurement, Paint, PaintCx,
+    Painter, Part, Placement, Polyline, SegmentIndex, SelectTool, ShapeStyle, Stroke, TextItem,
+    TextStyle, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, View2d, ViewInput};
 use std::sync::Arc;
@@ -61,6 +64,90 @@ impl Item for Dimension {
     }
 }
 
+const TIP: Part = Part(20);
+const KNEE: Part = Part(21);
+/// The text size of callouts, in plan units.
+const SIZE: f64 = 12.;
+
+/// A box of text with a leader to what it points at.
+#[derive(Clone)]
+struct Callout {
+    text: TextItem,
+    tip: DVec2,
+    knee: Knee,
+    leader: Leader,
+}
+
+impl Callout {
+    /// Pressed at `tip`, released at `at`: the box grows away from the tip.
+    fn new(text: &str, tip: DVec2, at: DVec2) -> Self {
+        let style = TextStyle::default().size(Length::World(SIZE));
+        let frame = ShapeStyle::filled(Token::Surface).stroke(Stroke::hairline(Token::Danger));
+        let side = Side::facing(&WorldRect::new(at, at), tip);
+        let fit = AutoFit {
+            anchor: side.anchor(),
+            ..AutoFit::ems(SIZE)
+        };
+        let text = TextItem::new(text, at, style).frame(frame).auto_fit(fit);
+        Self::routed(text, tip, Knee::Auto { stub: 1.5 * SIZE }, Some(side))
+    }
+    fn routed(text: TextItem, tip: DVec2, knee: Knee, side: Option<Side>) -> Self {
+        let leader = route(tip, &text.rect(), knee, side);
+        Self {
+            text,
+            tip,
+            knee,
+            leader,
+        }
+    }
+    fn with_text(&self, text: &str) -> Self {
+        let text = self.text.with_text(text.to_owned());
+        Self::routed(text, self.tip, self.knee, Some(self.leader.side))
+    }
+}
+
+impl Item for Callout {
+    fn bounds(&self) -> WorldRect {
+        WorldRect::from_points(self.leader.points).union(self.text.rect())
+    }
+    fn paint(&self, painter: &mut Painter, cx: &PaintCx) {
+        let stroke = Stroke::new(Token::Danger, Length::Pixels(1.5)).start(Marker::Arrow);
+        painter.polyline(&self.leader.points, &stroke);
+        self.text.paint(painter, cx);
+    }
+    fn handles(&self) -> Vec<Handle> {
+        let mut handles = self.text.handles();
+        handles.push(Handle::new(TIP, self.tip).kind(HandleKind::Round));
+        handles.push(Handle::new(KNEE, self.leader.knee()).kind(HandleKind::Round));
+        handles
+    }
+    fn with_handle(&self, part: Part, to: DVec2) -> Option<Arc<dyn Item>> {
+        Some(Arc::new(self.reshaped(part, to)?))
+    }
+    fn editable_text(&self, part: Part) -> Option<EditableText> {
+        self.text.editable_text(part)
+    }
+}
+
+impl Callout {
+    fn reshaped(&self, part: Part, to: DVec2) -> Option<Self> {
+        let side = Some(self.leader.side);
+        let rect = self.text.rect();
+        Some(match part {
+            TIP => Self::routed(self.text.clone(), to, self.knee, side),
+            KNEE => {
+                let knee = Knee::dragged(to, 1.5 * SIZE, self.tip, &rect, side);
+                Self::routed(self.text.clone(), self.tip, knee, side)
+            }
+            _ => {
+                let text = self.text.with_handle(part, to)?;
+                let text = self.text.clone().in_rect(text.bounds());
+                Self::routed(text, self.tip, self.knee, side)
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Select,
@@ -73,6 +160,8 @@ struct Demo {
     mode: Mode,
     sticky: bool,
     reading: SharedString,
+    /// What the markup layer holds of each callout, kept as it is reshaped.
+    callouts: std::collections::HashMap<ItemId, Callout>,
 }
 
 impl Demo {
@@ -130,6 +219,25 @@ impl Demo {
                     return;
                 }
                 CanvasEvent::Measured(measurement) => measurement,
+                CanvasEvent::Edited(request) => {
+                    if let graphite_ui_canvas::EditKind::Handle { part, to } = request.kind.clone()
+                    {
+                        for key in &request.items {
+                            let at = canvas.read(cx).state().item(*key).map(|(_, at)| at);
+                            if let (Some(callout), Some(at)) = (this.callouts.get_mut(&key.1), at) {
+                                let local = at.transform.inverse().transform_point2(to);
+                                if let Some(reshaped) = callout.reshaped(part, local) {
+                                    *callout = reshaped;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                CanvasEvent::TextEdited { item, text, .. } => {
+                    this.retype(*item, text, &canvas, cx);
+                    return;
+                }
                 _ => return,
             };
             let scale = Calibration::uniform(SCALE);
@@ -150,11 +258,65 @@ impl Demo {
             mode: Mode::Select,
             sticky: false,
             reading: SharedString::default(),
+            callouts: Default::default(),
         };
+        demo.add_callouts(cx);
         if let Ok(stage) = std::env::var("GRAPHITE_DRAFTING_STAGE") {
             demo.stage(stage, cx);
         }
         demo
+    }
+
+    /// Puts typed text into a callout or text box, refitted.
+    fn retype(
+        &mut self,
+        key: (LayerId, ItemId),
+        text: &str,
+        canvas: &Entity<CanvasView>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.to_owned();
+        canvas.update(cx, |canvas, cx| {
+            let (Some(item), Some((_, at))) = (self.callouts.get(&key.1), canvas.state().item(key))
+            else {
+                return;
+            };
+            let item = item.with_text(&text);
+            self.callouts.insert(key.1, item.clone());
+            let op = graphite_ui_canvas::ItemOp::set(key.1, Arc::new(item), at);
+            canvas.transact("Edit text", cx, |canvas, cx| {
+                canvas.apply_transaction(key.0, &[op], cx);
+            });
+        });
+    }
+
+    /// Callouts on three sides of their tips and a text box.
+    fn add_callouts(&mut self, cx: &mut Context<Self>) {
+        let p = DVec2::new;
+        let notes = [
+            ("Column grid C", p(310., 100.), p(360., 40.)),
+            (
+                "Check the opening width against the door schedule",
+                p(220., 120.),
+                p(110., 60.),
+            ),
+            ("Store", p(500., 280.), p(500., 330.)),
+        ];
+        let mut added = Vec::new();
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.transact("Add callouts", cx, |canvas, cx| {
+                for (text, tip, at) in notes {
+                    let item = Callout::new(text, tip, at);
+                    let placed = Placement::default();
+                    if let Some(id) =
+                        canvas.insert_item(MARKUP, Arc::new(item.clone()), placed, "", cx)
+                    {
+                        added.push((id, item));
+                    }
+                }
+            });
+        });
+        self.callouts.extend(added);
     }
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -215,6 +377,23 @@ impl Demo {
                         Mode::Draw(DrawKind::Polygon),
                         vec![p(40., 280.), p(180., 270.), p(150., 370.), p(43., 283.)],
                     ),
+                    "callout" => {
+                        let item = Callout::new("Pump P-101", p(120., 300.), p(160., 350.));
+                        let placed = Placement::default();
+                        let id = this.canvas.update(cx, |canvas, cx| {
+                            let id = canvas.insert_item(
+                                MARKUP,
+                                Arc::new(item.clone()),
+                                placed,
+                                "",
+                                cx,
+                            )?;
+                            canvas.edit_text((MARKUP, id), Part::BODY, cx);
+                            Some(id)
+                        });
+                        this.callouts.extend(id.map(|id| (id, item)));
+                        return;
+                    }
                     "centre" => {
                         this.press(
                             Mode::Draw(DrawKind::Ellipse),

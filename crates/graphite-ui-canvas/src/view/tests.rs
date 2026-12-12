@@ -10,7 +10,7 @@ use crate::paint::{ShapeStyle, Stroke, Token};
 use crate::plan::Band;
 use crate::raster::{RasterLayer, TilePixels};
 use crate::segments::SegmentIndex;
-use crate::state::{CanvasEvent, CanvasState, ItemKey, Space2d};
+use crate::state::{CanvasEvent, CanvasState, ItemKey, Link, Space2d};
 use crate::tiles::TileKey;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
@@ -1839,5 +1839,256 @@ fn issue_67_focus_loss_keeps_placed_points_and_drops_a_held_drag(cx: &mut TestAp
             _ => None,
         });
         assert_eq!(drawn, made, "{kind:?}");
+    }
+}
+
+/// A note's tail: a small box with a line to its parent's bottom right.
+struct Tail {
+    at: DVec2,
+    tip: DVec2,
+}
+
+impl crate::item::Item for Tail {
+    fn bounds(&self) -> WorldRect {
+        WorldRect::new(self.at, self.at + DVec2::splat(10.))
+    }
+    fn paint(&self, painter: &mut Painter, _: &crate::item::PaintCx) {
+        painter.line(self.at, self.tip, &Stroke::hairline(Token::Text));
+    }
+    fn snap_points(&self) -> Vec<DVec2> {
+        vec![self.tip]
+    }
+    fn on_linked_change(
+        &self,
+        parent: &dyn crate::item::Item,
+        to_item: DAffine2,
+    ) -> Option<Arc<dyn crate::item::Item>> {
+        let tip = to_item.transform_point2(parent.bounds().max);
+        let at = self.at;
+        (tip != self.tip).then(|| Arc::new(Tail { at, tip }) as Arc<dyn crate::item::Item>)
+    }
+}
+
+/// UI-MK-414: a linked note selects, moves and deletes with its shape,
+/// moves alone when dragged alone, and hears of every change; what a
+/// `transact` does is one undo step.
+#[gpui::test]
+fn ui_mk_414_links_follow_their_parent_and_transact_is_one_step(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let history = cx.update(|_, cx| cx.new(|_| UndoStack::new()));
+    let layer = LayerId(0);
+    let (shape, note) = ((layer, ItemId(1)), (layer, ItemId(3)));
+    canvas.update(cx, |c, cx| {
+        c.set_history(Some(history.clone()));
+        c.state.snap_enabled = false;
+        let added = c.transact("Add note", cx, |c, cx| {
+            let tail = Tail {
+                at: DVec2::new(60., 60.),
+                tip: DVec2::ZERO,
+            };
+            let id = c.insert_item(layer, Arc::new(tail), Default::default(), "note", cx);
+            let id = id.unwrap();
+            assert!(c.link(shape, (layer, id), Link::Group));
+            assert!(!c.link(shape, (LayerId(9), id), Link::Group), "one layer");
+            let (item, mut placement) = c.state.item(shape).unwrap();
+            placement.transform = DAffine2::from_translation(DVec2::new(0., 5.));
+            c.apply_transaction(layer, &[ItemOp::set(shape.1, item, placement)], cx);
+            id
+        });
+        assert_eq!(added, note.1);
+    });
+    settle(cx);
+    let steps = |cx: &mut VisualTestContext| history.read_with(cx, |h, _| h.position());
+    assert_eq!(steps(cx), 1, "one step");
+    // Where the tail points and the shape's bottom right, in the world.
+    let pointing = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            let (tail, at) = c.state.item(note).unwrap();
+            let (shape, from) = c.state.item(shape).unwrap();
+            let tip = at.transform.transform_point2(tail.snap_points()[0]);
+            (tip, from.transform.transform_point2(shape.bounds().max))
+        })
+    };
+    let none = Modifiers::default();
+    let p = DVec2::new;
+    // (name, press, release, the shape's corner after, the note's after)
+    let cases = [
+        (
+            "a click selects both",
+            p(20., 20.),
+            p(20., 20.),
+            p(0., 5.),
+            p(60., 60.),
+        ),
+        (
+            "dragging the shape moves both",
+            p(20., 20.),
+            p(30., 20.),
+            p(10., 5.),
+            p(70., 60.),
+        ),
+        (
+            "the note dragged alone moves alone",
+            p(72., 62.),
+            p(72., 82.),
+            p(10., 5.),
+            p(70., 80.),
+        ),
+    ];
+    for (name, from, to, shape_at, note_at) in cases {
+        let (a, b) = (at(&canvas, from, cx), at(&canvas, to, cx));
+        cx.simulate_mouse_down(a, MouseButton::Left, none);
+        cx.simulate_mouse_move(b, MouseButton::Left, none);
+        cx.simulate_mouse_up(b, MouseButton::Left, none);
+        settle(cx);
+        assert_eq!(bounds(&canvas, 1, cx).min, shape_at, "{name}");
+        assert_eq!(bounds(&canvas, 3, cx).min, note_at, "{name}");
+        let rows = canvas.read_with(cx, |c, _| c.state.selection.rows().len());
+        assert_eq!(rows, 2, "{name}: selected as one");
+        let (tip, corner) = pointing(cx);
+        assert_eq!(tip, corner, "{name}: the note points at the shape");
+    }
+    assert_eq!(steps(cx), 3, "two moves");
+    // Deleting the shape deletes the note; one undo brings both back.
+    canvas.update(cx, |c, cx| {
+        c.transact("Delete", cx, |c, cx| {
+            c.apply_transaction(layer, &[ItemOp::remove(shape.1)], cx)
+        });
+    });
+    let exists =
+        |key, cx: &mut VisualTestContext| canvas.read_with(cx, |c, _| c.state.item(key).is_some());
+    assert!(!exists(note, cx), "deleted together");
+    cx.update(|window, cx| UndoStack::undo(&history, window, cx));
+    assert!(exists(shape, cx) && exists(note, cx), "back together");
+    assert_eq!(bounds(&canvas, 3, cx).min, p(70., 80.));
+    cx.update(|window, cx| {
+        for _ in 0..3 {
+            UndoStack::undo(&history, window, cx);
+        }
+    });
+    assert!(!exists(note, cx), "the first transaction undone whole");
+    assert_eq!(bounds(&canvas, 1, cx).min, DVec2::ZERO);
+}
+
+/// UI-MK-404, 405, 521: text in a box is edited on several lines: Enter is
+/// a new line, Ctrl+Enter and Esc commit, and so does a loss of focus,
+/// with any text still being composed; opening another edit keeps what
+/// was typed; every close says whether the text is left empty.
+#[gpui::test]
+fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestAppContext) {
+    use graphite_ui::gpui_kit::EntityInputHandler;
+    let (canvas, cx) = scene(cx);
+    let style = crate::paint::TextStyle::default().size(crate::paint::Length::World(12.));
+    let mut boxes = ItemLayer::new();
+    for (id, y) in [(1, 80.), (2, 140.)] {
+        boxes.insert(
+            ItemId(id),
+            crate::text::TextItem::new("", DVec2::new(0., y), style.clone()),
+        );
+    }
+    let layer = canvas.update(cx, |c, cx| c.add_layer(LayerProps::new("text"), boxes, cx));
+    let (first, second) = ((layer, ItemId(1)), (layer, ItemId(2)));
+    // Focus changes are only reported in an active window.
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    let reported = |run: &dyn Fn(&mut VisualTestContext), cx: &mut VisualTestContext| {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let into = seen.clone();
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| match event {
+                CanvasEvent::TextEdited { item, text, .. } => {
+                    into.borrow_mut().push(format!("{} {text}", item.1.0))
+                }
+                CanvasEvent::TextEditEnded { item, empty, .. } => into
+                    .borrow_mut()
+                    .push(format!("{} ended empty {empty}", item.1.0)),
+                _ => {}
+            })
+        });
+        run(cx);
+        settle(cx);
+        drop(subscription);
+        seen.take()
+    };
+    let open = |key: ItemKey, cx: &mut VisualTestContext| {
+        canvas.update(cx, |c, cx| assert!(c.edit_text(key, Part::BODY, cx)));
+        settle(cx);
+    };
+    let compose = |text: &'static str, cx: &mut VisualTestContext| {
+        let area = canvas.read_with(cx, |c, _| match &c.editor {
+            Some((Editor::Lines(area), _)) => area.clone(),
+            _ => panic!("a box edits on several lines"),
+        });
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.replace_and_mark_text_in_range(None, text, None, window, cx)
+            })
+        });
+    };
+    // Focus moves elsewhere, as to a side panel.
+    let blur = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let elsewhere = cx.focus_handle();
+            window.focus(&elsewhere, cx);
+        })
+    };
+    // (name, what happens, what is reported)
+    type Run<'a> = Box<dyn Fn(&mut VisualTestContext) + 'a>;
+    let cases: Vec<(&str, Run<'_>, Vec<&str>)> = vec![
+        (
+            "Enter is a new line, Ctrl+Enter commits",
+            Box::new(move |cx| {
+                open(first, cx);
+                cx.simulate_input("Pump");
+                cx.simulate_keystrokes("enter");
+                cx.simulate_input("P-101");
+                cx.simulate_keystrokes("ctrl-enter");
+            }),
+            vec!["1 Pump\nP-101", "1 ended empty false"],
+        ),
+        (
+            "Esc commits",
+            Box::new(move |cx| {
+                open(second, cx);
+                cx.simulate_input("Inlet");
+                cx.simulate_keystrokes("escape");
+            }),
+            vec!["2 Inlet", "2 ended empty false"],
+        ),
+        (
+            "nothing typed is empty",
+            Box::new(move |cx| {
+                open(second, cx);
+                cx.simulate_keystrokes("backspace ctrl-enter");
+            }),
+            vec!["2 ended empty true"],
+        ),
+        (
+            "focus loss keeps text being composed",
+            Box::new(move |cx| {
+                open(first, cx);
+                cx.simulate_input("Valve ");
+                compose("弁", cx);
+                blur(cx);
+            }),
+            vec!["1 Valve 弁", "1 ended empty false"],
+        ),
+        (
+            "opening another edit keeps what was typed",
+            Box::new(move |cx| {
+                open(first, cx);
+                cx.simulate_input("Tank");
+                open(second, cx);
+                cx.simulate_keystrokes("escape");
+            }),
+            vec!["1 Tank", "1 ended empty false", "2 ended empty true"],
+        ),
+    ];
+    for (name, run, expected) in cases {
+        assert_eq!(reported(&*run, cx), expected, "{name}");
+        assert!(
+            canvas.read_with(cx, |c, _| c.text_editing().is_none()),
+            "{name}: closed"
+        );
     }
 }

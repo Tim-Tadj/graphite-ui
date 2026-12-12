@@ -57,6 +57,17 @@ impl Pick {
 /// An item across layers.
 pub type ItemKey = (LayerId, ItemId);
 
+/// How an item goes with the one it is linked to, its parent; see
+/// [`CanvasView::link`](crate::CanvasView::link).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Link {
+    /// Selected, moved and deleted with its parent, and told through
+    /// [`Item::on_linked_change`] when either changes; dragged on its own
+    /// it moves alone. A note on a shape.
+    Group,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
@@ -87,6 +98,14 @@ pub enum CanvasEvent {
         item: ItemKey,
         part: Part,
         text: SharedString,
+    },
+    /// The in-place editor closed, committed or not, after any `TextEdited`;
+    /// `empty` when the text it leaves is empty, such as a callout typed
+    /// nothing into, which the application then removes.
+    TextEditEnded {
+        item: ItemKey,
+        part: Part,
+        empty: bool,
     },
     /// The draw tool finished a shape; `item` is set when the canvas added it.
     Drawn(Drawn),
@@ -259,6 +278,8 @@ pub struct CanvasState {
     pub(crate) pointer: Option<DVec2>,
     pub(crate) cursor: Option<HandleCursor>,
     pub(crate) editing: Option<TextEditing>,
+    /// Parent, child and how they go together, both in one layer.
+    pub(crate) links: Vec<(ItemKey, ItemKey, Link)>,
 }
 
 impl Default for CanvasState {
@@ -305,6 +326,7 @@ impl Default for CanvasState {
             pointer: None,
             cursor: None,
             editing: None,
+            links: Vec::new(),
         }
     }
 }
@@ -625,6 +647,11 @@ impl CanvasState {
         true
     }
     /// Returns the edited item to its tiles.
+    /// The parent `child` is linked to, and how.
+    pub fn link_of(&self, child: ItemKey) -> Option<(ItemKey, Link)> {
+        let &(parent, _, link) = self.links.iter().find(|l| l.1 == child)?;
+        Some((parent, link))
+    }
     pub(crate) fn close_editor(&mut self) -> Option<TextEditing> {
         let editing = self.editing.take()?;
         self.sync_hidden();

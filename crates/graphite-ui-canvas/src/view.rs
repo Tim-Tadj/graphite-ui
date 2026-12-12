@@ -16,7 +16,7 @@ use crate::tiles::{Revisions, TileGrid, TileKey};
 use crate::tools::SelectTool;
 use glam::{DAffine2, DVec2, IVec2};
 use graphite_ui::Selection;
-use graphite_ui::gpui_kit::component::input::InputState;
+use graphite_ui::gpui_kit::component::input::{InputState, TextareaState};
 use graphite_ui::gpui_kit::{
     App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, Pixels,
     RenderImage, SharedString, Subscription, Task, point, px, size,
@@ -198,6 +198,36 @@ pub struct PointerWatch {
 
 /// One applied change to a layer and its inverse, as history keeps it.
 type Steps = Rc<Vec<(LayerId, Vec<ItemOp>)>>;
+
+/// The in-place editor: one line for a label, several for text in a box.
+#[derive(Clone)]
+enum Editor {
+    Line(Entity<InputState>),
+    Lines(Entity<TextareaState>),
+}
+
+impl Editor {
+    fn value(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Line(input) => input.read(cx).value(),
+            Self::Lines(area) => area.read(cx).value(),
+        }
+    }
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self {
+            Self::Line(input) => input.focus_handle(cx),
+            Self::Lines(area) => area.focus_handle(cx),
+        }
+    }
+}
+
+/// History steps made inside [`CanvasView::transact`], recorded as one.
+struct Pending {
+    label: SharedString,
+    forward: Vec<(LayerId, Vec<ItemOp>)>,
+    /// In the order to apply them: the latest change's inverse first.
+    inverse: Vec<(LayerId, Vec<ItemOp>)>,
+}
 
 /// What went into a tile or preview, summed over those on screen for
 /// [`CanvasStats`].
@@ -392,7 +422,9 @@ pub struct CanvasView {
     /// The application's pointer, shown where no tool sets one.
     cursor: Option<HandleCursor>,
     /// The in-place text editor, made at its first use.
-    editor: Option<(Entity<InputState>, Subscription)>,
+    editor: Option<(Editor, Subscription)>,
+    /// Steps recorded since the outermost open [`Self::transact`] began.
+    pending: Option<Pending>,
     /// The editor was opened and takes its text and focus at the next render.
     editor_fresh: bool,
     /// The editor closed; focus returns to the canvas if it held it.
@@ -524,6 +556,7 @@ impl CanvasView {
             _focus_watch: None,
             cursor: None,
             editor: None,
+            pending: None,
             editor_fresh: false,
             refocus: false,
             hooks: Vec::new(),
