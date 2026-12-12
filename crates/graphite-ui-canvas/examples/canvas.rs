@@ -2,8 +2,8 @@
 //! `VelloCpu` tiles. `GRAPHITE_CANVAS_ITEMS=100000` sets the node count,
 //! `GRAPHITE_CANVAS_ROTATE=0.4` turns the view, `GRAPHITE_CANVAS_REPORT=1`
 //! prints plan, raster and paint times once the tiles are drawn,
-//! `GRAPHITE_CANVAS_GESTURE=select` (or `box`, `move`, `reshape`, `snap`,
-//! `edit`) zooms in and stages that gesture mid-way, for captures,
+//! `GRAPHITE_CANVAS_GESTURE=select` (or `box`, `lasso`, `move`, `reshape`,
+//! `snap`, `edit`) zooms in and stages that gesture mid-way, for captures,
 //! `GRAPHITE_CANVAS_RULERS=1` adds rulers, a zoom control, a scale bar and
 //! a minimap,
 //! `GRAPHITE_UI_DARK=1` starts dark, `GRAPHITE_UI_SIZE=1280x800` sizes the
@@ -18,8 +18,8 @@ use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
     Align, Baseline, CanvasEvent, CanvasOptions, CanvasPane, CanvasRuler, CanvasView, EditKind,
     Ellipse, GridLayer, GridStyle, ImmediateLayer, Item, ItemId, ItemLayer, Label, LayerId,
-    LayerProps, Length, Paint, Placement, Polyline, Rect, RulerAxis, ShapeStyle, Stroke, TextStyle,
-    Token, WorldRect, commands,
+    LayerProps, Length, Paint, Placement, Polyline, Rect, RulerAxis, SelectTool, ShapeStyle,
+    Stroke, TextStyle, Token, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, SelectOp, View2d, ViewInput};
 use std::sync::Arc;
@@ -144,6 +144,9 @@ impl Demo {
                     ..View2d::default()
                 });
             }
+            // Alt-drag on empty space lassos; boxes and lassos tint what they would select.
+            let select = SelectTool::new().lasso(Modifiers::ALT).preview(true);
+            canvas.set_tool(Box::new(select), cx);
             let nodes = LayerId(2);
             canvas.select(
                 SelectOp::Replace,
@@ -212,7 +215,11 @@ fn stage(canvas: Entity<CanvasView>, gesture: String, cx: &mut Context<Demo>) {
                 let (body, label) = ((LayerId(2), ItemId(2)), (LayerId(2), ItemId(3)));
                 let screen =
                     |canvas: &CanvasView, x: f64, y: f64| canvas.world_to_screen(DVec2::new(x, y));
-                let modifiers = Modifiers::NONE;
+                let modifiers = if gesture == "lasso" {
+                    Modifiers::ALT
+                } else {
+                    Modifiers::NONE
+                };
                 let press = |at: DVec2, clicks: usize| ViewInput::Down {
                     button: Button::Left,
                     position: at,
@@ -236,6 +243,22 @@ fn stage(canvas: Entity<CanvasView>, gesture: String, cx: &mut Context<Demo>) {
                             vec![],
                             DVec2::new(90., 70.),
                             vec![DVec2::new(200., 120.), DVec2::new(360., 150.)],
+                            1,
+                        ),
+                        "lasso" => (
+                            vec![],
+                            DVec2::new(500., 244.),
+                            [
+                                (505., 170.),
+                                (420., 145.),
+                                (330., 150.),
+                                (250., 165.),
+                                (240., 230.),
+                                (330., 255.),
+                                (420., 252.),
+                            ]
+                            .map(|(x, y)| DVec2::new(x, y))
+                            .to_vec(),
                             1,
                         ),
                         "move" => (

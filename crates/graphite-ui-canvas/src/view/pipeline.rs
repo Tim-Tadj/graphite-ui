@@ -340,9 +340,11 @@ impl CanvasView {
                     .state
                     .selection_policy
                     .op(action.modifiers, &SelectGesture::Click);
-                match self.state.pick(action.position) {
+                let pick = self.state.pick(action.position);
+                match pick.filter(|p| self.state.is_selectable(p.key())) {
                     Some(pick) => {
-                        self.state.select(op, &[pick.key()]);
+                        let unit = self.state.unit(pick.key());
+                        self.state.select(op, &unit);
                         self.state.emit(CanvasEvent::Clicked(pick));
                     }
                     None if op == SelectOp::Replace => _ = self.state.clear_selection(),
@@ -407,14 +409,14 @@ impl CanvasView {
                 };
                 self.state.set_overlay(None);
                 let to = self.pointer.unwrap_or(action.position);
-                let corners = [from, to, DVec2::new(from.x, to.y), DVec2::new(to.x, from.y)];
-                let rect = WorldRect::from_points(corners.map(|c| self.state.to_world(c)));
+                let corners = [from, DVec2::new(to.x, from.y), to, DVec2::new(from.x, to.y)]
+                    .map(|c| self.state.to_world(c));
                 if action.id == actions::ZOOM_RECT {
-                    self.state.request_fit(rect);
+                    self.state.request_fit(WorldRect::from_points(corners));
                 } else {
                     let gesture = SelectGesture::Box { from, to };
                     let containment = self.state.containment.resolve(&gesture);
-                    let hits = self.state.region(rect, containment);
+                    let hits = self.state.region_path(&corners, containment);
                     self.state.select(SelectOp::Replace, &hits);
                 }
                 return;
@@ -834,13 +836,15 @@ impl CanvasView {
 
     /// Rasterises a native drawing GPUI cannot draw and paints it; the
     /// sprite is kept while the drawing and its placement stay the same.
+    /// Without `raster` only a kept sprite is painted; `false` when none was.
     pub(super) fn paint_sprite(
         &mut self,
         drawing: &Arc<Drawing>,
         painting: &Painting,
         bounds: Bounds<Pixels>,
+        raster: bool,
         window: &mut Window,
-    ) {
+    ) -> bool {
         let to_screen = painting.to_screen;
         let mut margin: f64 = 16.;
         for (text, _, style, index) in drawing.texts() {
@@ -855,7 +859,7 @@ impl CanvasView {
             .inflate(margin)
             .intersect(frame);
         if rect.is_empty() {
-            return;
+            return true;
         }
         let mut linear = [0; 6];
         for (slot, value) in linear.iter_mut().zip(to_screen.to_cols_array()) {
@@ -867,6 +871,9 @@ impl CanvasView {
             painting.opacity.to_bits(),
         );
         if !self.sprites.contains_key(&key) {
+            if !raster {
+                return false;
+            }
             let p = self.pixel;
             let (low, high) = ((rect.min * p).floor(), (rect.max * p).ceil());
             let size = (high - low).max(DVec2::ONE);
@@ -885,7 +892,7 @@ impl CanvasView {
                 .rasterize(&job, &Cancel::default())
                 .and_then(image_of)
             else {
-                return;
+                return false;
             };
             self.stats.sprites += 1;
             self.sprites.insert(
@@ -899,7 +906,7 @@ impl CanvasView {
             );
         }
         let Some(sprite) = self.sprites.get_mut(&key) else {
-            return;
+            return false;
         };
         sprite.used = true;
         let at = sprite.rect.min;
@@ -921,6 +928,7 @@ impl CanvasView {
                 false,
             )
             .ok();
+        true
     }
 
     pub(super) fn finish_tile(

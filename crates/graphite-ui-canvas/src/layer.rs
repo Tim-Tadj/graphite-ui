@@ -1,7 +1,8 @@
 use crate::drawing::{Drawing, Painter};
 use crate::geom::{WorldRect, linear_scale};
 use crate::item::{Hit, Item, ItemId, PaintCx};
-use crate::paint::ShapeStyle;
+use crate::paint::{Length, ShapeStyle};
+use crate::region::{Cover, SelectRegion};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
 use graphite_ui_view::{Containment, LodPolicy};
@@ -255,8 +256,25 @@ pub trait CanvasLayer: Any {
     fn draw(&self, query: &DrawQuery, out: &mut DrawSink);
     /// Items within `tolerance` world units of `at`.
     fn pick(&self, _at: DVec2, _tolerance: f64, _out: &mut Vec<LayerHit>) {}
-    /// Items in or touching `rect`.
+    /// Items in or touching `rect`, by their bounds.
     fn region(&self, _rect: WorldRect, _containment: Containment, _out: &mut Vec<ItemId>) {}
+    /// How `region` covers each item that what it draws, such as a wide
+    /// stroke, may bring within `within`; by default by its bounds, from
+    /// [`Self::region`] and [`Self::item_bounds`].
+    fn cover_items(
+        &self,
+        region: &SelectRegion,
+        within: WorldRect,
+        out: &mut Vec<(ItemId, Cover)>,
+    ) {
+        let mut ids = Vec::new();
+        self.region(within, Containment::Touching, &mut ids);
+        let cx = region.placed(DAffine2::IDENTITY);
+        out.extend(ids.into_iter().filter_map(|id| {
+            let bounds = self.item_bounds(id)?;
+            Some((id, cx.cover_rect(&bounds, true, 0.)))
+        }));
+    }
     /// An item's world bounds, for selection and hover outlines.
     fn item_bounds(&self, _item: ItemId) -> Option<WorldRect> {
         None
@@ -513,6 +531,9 @@ pub struct ItemLayer {
     ranked: RefCell<Option<Vec<Ranked>>>,
     /// Edits since `ranked` was last drawn from.
     edits: Cell<usize>,
+    /// The largest overhang of any item ever added, in world units and in
+    /// pixels: how far past their bounds selection regions look.
+    overhang: (f64, f64),
 }
 
 impl ItemLayer {
@@ -625,6 +646,11 @@ impl ItemLayer {
 
     fn entry(&mut self, item: Arc<dyn Item>, placement: Placement) -> Entry {
         self.next_order += 1;
+        let (world, pixels) = &mut self.overhang;
+        match item.overhang() {
+            Length::World(w) => *world = world.max(w * linear_scale(&placement.transform)),
+            Length::Pixels(p) => *pixels = pixels.max(p),
+        }
         self.unrecorded.set(self.unrecorded.get() + 1);
         Entry {
             text_scale: Cell::new(None),
@@ -902,6 +928,40 @@ impl CanvasLayer for ItemLayer {
             let inside = rect.contains_rect(&entry.bounds);
             if inside || containment == Containment::Touching {
                 out.push(node.id);
+            }
+        }
+    }
+    fn cover_items(
+        &self,
+        region: &SelectRegion,
+        within: WorldRect,
+        out: &mut Vec<(ItemId, Cover)>,
+    ) {
+        // A pixel more, for rounding.
+        let (world, pixels) = self.overhang;
+        let within = within.inflate(world + (pixels + 1.) * region.units_per_pixel());
+        let mut cover = |id: ItemId, entry: &Entry| {
+            out.push((
+                id,
+                entry.item.cover(&region.placed(entry.placement.transform)),
+            ));
+        };
+        // Over much of the layer one pass beats the index.
+        let area = |r: WorldRect| r.size().x * r.size().y;
+        if area(within.intersect(self.bounds())) > area(self.bounds()) / 4. {
+            for (id, entry) in &self.entries {
+                if entry.bounds.intersects(&within) {
+                    cover(*id, entry);
+                }
+            }
+            return;
+        }
+        for node in self
+            .tree
+            .locate_in_envelope_intersecting(&envelope(&within))
+        {
+            if let Some(entry) = self.entries.get(&node.id) {
+                cover(node.id, entry);
             }
         }
     }

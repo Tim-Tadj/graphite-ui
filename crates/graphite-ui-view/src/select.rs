@@ -12,12 +12,14 @@ pub enum SelectOp {
     Remove,
 }
 
-/// What selected: a click, or a box dragged from `from` to `to` in pixels.
+/// What selected: a click, a box dragged from `from` to `to` in pixels, or
+/// a lasso pressed at `from` whose pointer is now at `to`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SelectGesture {
     Click,
     Box { from: glam::DVec2, to: glam::DVec2 },
+    Lasso { from: glam::DVec2, to: glam::DVec2 },
 }
 
 /// Which items a box selects.
@@ -28,7 +30,8 @@ pub enum Containment {
     Inside,
     /// Inside or crossing it.
     Touching,
-    /// Dragged rightwards `Inside`, leftwards `Touching`.
+    /// Dragged rightwards `Inside`, leftwards `Touching`, judged by the
+    /// pointer against the press point.
     #[default]
     Directional,
 }
@@ -37,7 +40,10 @@ impl Containment {
     /// `Inside` or `Touching` for this gesture.
     pub fn resolve(self, gesture: &SelectGesture) -> Self {
         match (self, gesture) {
-            (Self::Directional, SelectGesture::Box { from, to }) if to.x < from.x => Self::Touching,
+            (
+                Self::Directional,
+                SelectGesture::Box { from, to } | SelectGesture::Lasso { from, to },
+            ) if to.x < from.x => Self::Touching,
             (Self::Directional, _) => Self::Inside,
             (other, _) => other,
         }
@@ -210,9 +216,19 @@ mod tests {
             from: DVec2::ZERO,
             to: DVec2::new(-5., 5.),
         };
+        let lasso_left = SelectGesture::Lasso {
+            from: DVec2::ZERO,
+            to: DVec2::new(-1., 9.),
+        };
         for (containment, gesture, expected) in [
             (Containment::Directional, right, Containment::Inside),
             (Containment::Directional, left, Containment::Touching),
+            (Containment::Directional, lasso_left, Containment::Touching),
+            (
+                Containment::Directional,
+                SelectGesture::Click,
+                Containment::Inside,
+            ),
             (Containment::Inside, left, Containment::Inside),
             (Containment::Touching, right, Containment::Touching),
         ] {

@@ -6,6 +6,10 @@ use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::plan::{Band, Frame, Plan, PlanInput, RasterPose, plan};
 use crate::ruler::RulerAxis;
 use crate::state::ItemKey;
+use crate::sweep::MOST_NATIVE;
+
+/// Milliseconds a frame spends at most on rasterising preview cells.
+const PREVIEW_RASTER_MS: f64 = 1.;
 use crate::text_edit::editor_box;
 use crate::tiles::{TileGrid, TileKey};
 use glam::{DVec2, IVec2};
@@ -174,6 +178,9 @@ impl CanvasView {
                 let under = bridge.bounds.inflate(reach);
                 bridge.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
             });
+            if let Some(cells) = self.state.preview_drawings() {
+                self.paint_preview(&cells, &painting(1.), bounds, window, cx);
+            }
             for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
                 self.images.insert(id, (image, true));
             }
@@ -394,6 +401,32 @@ impl CanvasView {
         (drawn, pending, uploaded, counts)
     }
 
+    /// Paints the cells of a box or lasso preview: a large one as images of
+    /// its settled cells, rasterised a few a frame, and the rest natively.
+    fn paint_preview(
+        &mut self,
+        cells: &[(Arc<Drawing>, bool)],
+        painting: &Painting,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let large = self
+            .state
+            .preview_rows()
+            .is_some_and(|p| p.len() > MOST_NATIVE);
+        let began = Instant::now();
+        let mut native = Vec::new();
+        for (drawing, fresh) in cells {
+            let raster = began.elapsed().as_secs_f64() * 1e3 < PREVIEW_RASTER_MS;
+            if large && !fresh && self.paint_sprite(drawing, painting, bounds, raster, window) {
+                continue;
+            }
+            native.push(drawing.clone());
+        }
+        self.paint_native(&native, painting, None, window, cx);
+    }
+
     /// Paints drawings at once; with `sprites`, the canvas's bounds, those
     /// that need one are drawn through a sprite, and otherwise left out.
     pub(super) fn paint_native(
@@ -408,7 +441,7 @@ impl CanvasView {
         let mut batch = Batch::new();
         for drawing in drawings {
             match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
-                Some(bounds) => self.paint_sprite(drawing, painting, bounds, window),
+                Some(bounds) => _ = self.paint_sprite(drawing, painting, bounds, true, window),
                 None if native::needs_sprite(drawing, painting) => {}
                 None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
             }

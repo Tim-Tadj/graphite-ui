@@ -715,3 +715,102 @@ fn tile_pixels_to_gpui() {
         println!("{name}: {:.3} ms a tile", total / f64::from(RUNS));
     }
 }
+
+/// UI-SH-010: a box swept over 10,000 items with a live preview, then
+/// held with every one highlighted: the UI thread's work per move and frame.
+#[gpui::test]
+#[ignore = "a benchmark: run explicitly"]
+fn preview_of_ten_thousand(cx: &mut gpui::TestAppContext) {
+    use crate::item::Rect;
+    use crate::tools::SelectTool;
+    use crate::view::CanvasView;
+    use graphite_ui_view::{Button, Modifiers, ViewInput};
+
+    cx.update(graphite_ui::init);
+    let layer = ItemLayer::from_items((0..10_000).map(|i| {
+        let at = DVec2::new((i % 100) as f64, (i / 100) as f64) * 10. + 1.;
+        let rect = WorldRect::new(at, at + DVec2::splat(7.));
+        let item: Arc<dyn Item> = Arc::new(Rect::new(rect, ShapeStyle::filled(Token::Accent)));
+        (ItemId(i), item, Placement::default())
+    }));
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_rasterizer(Arc::new(VelloCpu::default()))
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    canvas.update(cx, |c, cx| {
+        c.set_tool(Box::new(SelectTool::new().preview(true)), cx)
+    });
+    for _ in 0..6 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    let none = Modifiers::NONE;
+    // The grid fitted to the canvas, pressed just off its corner.
+    canvas.update(cx, |c, cx| {
+        let size = c.state().size();
+        let fitted = View2d {
+            center: DVec2::splat(500.),
+            scale: size.min_element() / 1040.,
+            ..View2d::default()
+        };
+        c.set_view(fitted, cx);
+    });
+    for _ in 0..6 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+    }
+    let screen = |world: DVec2, cx: &mut gpui::VisualTestContext| {
+        canvas.read_with(cx, |c, _| c.world_to_screen(world))
+    };
+    let from = screen(DVec2::splat(-12.), cx);
+    let to = screen(DVec2::splat(1003.), cx);
+    canvas.update(cx, |c, cx| {
+        let down = ViewInput::Down {
+            button: Button::Left,
+            position: from,
+            modifiers: none,
+            clicks: 1,
+        };
+        c.input(down, cx)
+    });
+    let mut moves = Vec::new();
+    for i in 1..=120 {
+        let position = from.lerp(to, i as f64 / 120.);
+        let start = Instant::now();
+        canvas.update(cx, |c, cx| {
+            c.input(
+                ViewInput::Move {
+                    position,
+                    modifiers: none,
+                },
+                cx,
+            )
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        moves.push(ms(start));
+    }
+    let shown = canvas.read_with(cx, |c, _| c.state().preview().map_or(0, |p| p.len()));
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        canvas.update(cx, |_, cx| cx.notify());
+        let start = Instant::now();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        held.push(ms(start));
+    }
+    let stats = |mut times: Vec<f64>| {
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        format!(
+            "p50 {:.2} p99 {:.2} max {:.2} ms",
+            at(0.5),
+            at(0.99),
+            at(1.)
+        )
+    };
+    println!(
+        "preview of {shown}: a move and its frame {}; a frame with all highlighted {}",
+        stats(moves),
+        stats(held)
+    );
+}

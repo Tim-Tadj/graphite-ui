@@ -31,4 +31,9 @@ usvg = { version = "0.46.0", default-features = false }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 
 [dev-dependencies]
+criterion = "0.8.2"
 gpui-pre = { workspace = true, features = ["test-support"] }
+
+[[bench]]
+name = "select"
+harness = false

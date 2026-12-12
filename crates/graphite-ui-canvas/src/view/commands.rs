@@ -359,10 +359,18 @@ impl CanvasView {
                 Some(s) if i == s => current.map(|c| c.1),
                 _ => None,
             };
-            if let Some(entry) = self.state.layer(*layer)
-                && let Some(id) = entry.layer.next_item(from, forward)
-            {
-                found = Some((*layer, id));
+            let Some(entry) = self.state.layer(*layer) else {
+                continue;
+            };
+            let mut from = from;
+            while let Some(id) = entry.layer.next_item(from, forward) {
+                if self.state.item_filter.selectable((*layer, id)) {
+                    found = Some((*layer, id));
+                    break;
+                }
+                from = Some(id);
+            }
+            if found.is_some() {
                 break;
             }
         }
