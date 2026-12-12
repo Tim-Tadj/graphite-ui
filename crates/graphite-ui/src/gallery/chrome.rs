@@ -8,7 +8,6 @@ use crate::{
     Tone, Toolbar, text,
 };
 use crate::{Edit, HistoryList, UndoStack};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
     ParentElement, Styled, Subscription, WeakEntity, Window, div, px,
@@ -227,6 +226,8 @@ pub struct Chrome {
     _edit: Subscription,
     strip: Entity<MenuBar>,
     ribbon: Entity<Ribbon>,
+    /// Tabs only, for the title bar samples.
+    tabs: Entity<Ribbon>,
     _commands: Subscription,
 }
 
@@ -654,6 +655,13 @@ impl Chrome {
             _edit: edit_commands,
             strip: menu_bar(window, cx),
             ribbon,
+            tabs: cx.new(|cx| {
+                ["Home", "Markup", "Measure", "View"]
+                    .into_iter()
+                    .fold(Ribbon::new(window, cx).without_tab_row(), |ribbon, name| {
+                        ribbon.tab(RibbonTab::new(name.to_lowercase(), name))
+                    })
+            }),
             _commands: commands,
         }
     }
@@ -797,7 +805,7 @@ impl GalleryPage {
         text::column()
             .gap(px(theme::metrics().s8))
             .child(app)
-            .child(title_bars())
+            .child(title_bars(&chrome.tabs))
             .child(undo)
             .child(
                 div()
@@ -836,28 +844,9 @@ impl GalleryPage {
 
 /// A title bar as a window draws it, active and then inactive, with a
 /// quick-access strip and tabs on the left, the title, and a command box.
-fn title_bars() -> AnyElement {
+fn title_bars(tabs: &Entity<Ribbon>) -> AnyElement {
     let p = palette();
-    let bar = |active: bool| {
-        let tab = |name: &'static str, on: bool| {
-            let ink = if !active {
-                p.faint
-            } else if on {
-                p.text
-            } else {
-                p.muted
-            };
-            text::body(name)
-                .px(px(theme::metrics().s8))
-                .h_full()
-                .flex()
-                .items_center()
-                .text_color(ink)
-                .when(on, |this| {
-                    this.border_b_2()
-                        .border_color(if active { p.accent } else { p.border_strong })
-                })
-        };
+    let bar = |active: bool, folded: bool| {
         let command = text::row()
             .w(px(180.))
             .h(px(theme::metrics().control_sm))
@@ -870,26 +859,28 @@ fn title_bars() -> AnyElement {
             .child(text::small("Search").faint())
             .child(text::spacer())
             .child(text::small("Ctrl+K").faint());
-        TitleBar::new()
+        let strip = Ribbon::tab_strip(tabs).folded(folded).inactive(!active);
+        let bar = TitleBar::new()
             .embedded()
             .active(active)
             .icon(Glyph::Layers)
-            .leading(text::row().h_full().gap_0().children([
-                tab("Home", true),
-                tab("Markup", false),
-                tab("Measure", false),
-                tab("View", false),
-            ]))
+            .leading(strip)
             .title("A-101 Plan.pdf")
             .center(text::dot(Tone::Warning))
-            .trailing(command)
-            .into_any_element()
+            .trailing(command);
+        div()
+            .border_1()
+            .border_color(p.border)
+            .rounded(px(theme::metrics().radius))
+            .overflow_hidden()
+            .child(bar)
     };
     sample(
-        "Title bar",
-        sample_group("The window's own title bar is the one above this page; these are embedded copies, active then inactive")
-            .child(div().border_1().border_color(p.border).rounded(px(theme::metrics().radius)).overflow_hidden().child(bar(true)))
-            .child(div().border_1().border_color(p.border).rounded(px(theme::metrics().radius)).overflow_hidden().child(bar(false))),
+        "Title bar and tab strip",
+        sample_group("The window's own bar is the one above this page; these are embedded copies: active, inactive, and narrow with the tabs folded into a dropdown")
+            .child(bar(true, false))
+            .child(bar(false, false))
+            .child(bar(true, true)),
     )
 }
 

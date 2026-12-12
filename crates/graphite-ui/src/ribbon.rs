@@ -4,7 +4,7 @@
 use super::command_button::{After, ButtonSize, CommandButton};
 use super::commands::{DismissChrome, ToggleRibbon, on_window_action};
 use super::display::key_label;
-use super::menu::{Build, Menu, dropdown};
+use super::menu::{Build, Menu, MenuButton, dropdown};
 use super::text::{self, TextExt};
 use crate::IconButton;
 use crate::icons::Glyph;
@@ -19,8 +19,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnchoredPositionMode, AnyElement, AnyView, App, AppContext, ClickEvent, Context, ElementId,
     Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
-    Pixels, Point, Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window,
-    anchored, deferred, div, point, px,
+    Pixels, Point, Render, RenderOnce, SharedString, StyleRefinement, Styled, Subscription,
+    WeakEntity, Window, anchored, deferred, div, point, px,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -254,6 +254,8 @@ pub struct Ribbon {
     peek_shown: bool,
     shown: Vec<SharedString>,
     tabs_focus: FocusHandle,
+    /// The tabs are drawn elsewhere, by [`Ribbon::tab_strip`].
+    tabs_elsewhere: bool,
     pressed: Option<Press>,
     /// The tab of the last click, so a double-click across two tabs is two clicks.
     last_click: Option<SharedString>,
@@ -348,6 +350,7 @@ impl Ribbon {
             peek_shown: false,
             shown: Vec::new(),
             tabs_focus: cx.focus_handle(),
+            tabs_elsewhere: false,
             pressed: None,
             last_click: None,
             body,
@@ -367,6 +370,22 @@ impl Ribbon {
     /// Builds the trailing element again without building the tab on show.
     pub fn repaint_trailing(&mut self, cx: &mut Context<Self>) {
         self.trailing.update(cx, |_, cx| cx.notify());
+    }
+    /// Draws no tab row of its own: show [`Ribbon::tab_strip`] elsewhere, such
+    /// as in a [`TitleBar`](crate::TitleBar). The trailing element and the
+    /// collapse chevron move to the end of the body.
+    pub fn without_tab_row(mut self) -> Self {
+        self.tabs_elsewhere = true;
+        self
+    }
+    /// The ribbon's tabs as an element of their own, for a title bar. They
+    /// fold into one dropdown when the window is narrow.
+    pub fn tab_strip(ribbon: &Entity<Ribbon>) -> RibbonTabStrip {
+        RibbonTabStrip {
+            ribbon: ribbon.clone(),
+            folded: None,
+            inactive: None,
+        }
     }
     pub fn tab(mut self, tab: RibbonTab) -> Self {
         if self.tabs.is_empty() {
@@ -462,7 +481,9 @@ impl Ribbon {
         tab: &RibbonTab,
         position: (usize, usize),
         focused: bool,
-        cx: &mut Context<Self>,
+        ribbon: &Entity<Self>,
+        dim: bool,
+        window: &Window,
     ) -> BaseTab {
         let p = palette();
         let active = tab.id == self.active;
@@ -476,12 +497,17 @@ impl Ribbon {
             .h_full()
             .px(px(theme::metrics().s8))
             .rounded_t(px(theme::metrics().radius))
-            .text_color(if tab.contextual { p.accent } else { p.muted })
+            .text_color(match (dim, tab.contextual) {
+                (true, _) => p.faint,
+                (_, true) => p.accent,
+                _ => p.muted,
+            })
             .when(tab.contextual, |this| this.bg(p.selected))
             .when(focused && active, |this| this.bg(p.hover))
             .hover(|style| style.bg(p.hover).text_color(p.text))
             .child(text::body(tab.label.clone()).when(showing, |this| {
-                this.font_weight(text::MEDIUM).text_color(p.text)
+                this.font_weight(text::MEDIUM)
+                    .text_color(if dim { p.faint } else { p.text })
             }))
             .when(showing, |this| {
                 this.child(
@@ -491,12 +517,13 @@ impl Ribbon {
                         .left(px(theme::metrics().s8))
                         .right(px(theme::metrics().s8))
                         .h(px(theme::metrics().s2))
-                        .bg(p.accent),
+                        .bg(if dim { p.border_strong } else { p.accent }),
                 )
             })
             // Seen in the capture phase, before the overlay's backdrop closes
             // it, so the click can tell a second press on the open tab.
-            .capture_any_mouse_down(cx.listener(
+            .capture_any_mouse_down(window.listener_for(
+                ribbon,
                 move |ribbon, event: &gpui_kit::MouseDownEvent, _, _| {
                     ribbon.pressed = Some(Press {
                         was_open: ribbon.peeking && ribbon.active == pressed,
@@ -505,9 +532,57 @@ impl Ribbon {
                     });
                 },
             ))
-            .on_click(cx.listener(move |ribbon, event: &ClickEvent, _, cx| {
-                ribbon.clicked(&clicked, event.click_count(), cx)
-            }))
+            .on_click(
+                window.listener_for(ribbon, move |ribbon, event: &ClickEvent, _, cx| {
+                    ribbon.clicked(&clicked, event.click_count(), cx)
+                }),
+            )
+    }
+
+    /// The tabs in a row, as the tab row and a title bar draw them.
+    fn tab_list(&self, ribbon: &Entity<Self>, dim: bool, window: &Window) -> impl IntoElement {
+        let focused = self.tabs_focus.is_focused(window);
+        let count = self.visible().count();
+        BaseTabs::new("ribbon-tabs")
+            .key_context(TABS)
+            .track_focus(&self.tabs_focus.clone().tab_stop(true))
+            .flex()
+            .items_center()
+            .h_full()
+            .gap(px(theme::metrics().s2))
+            .on_action(
+                window.listener_for(ribbon, |ribbon, _: &SelectLeft, _, cx| {
+                    ribbon.step(false, cx)
+                }),
+            )
+            .on_action(
+                window.listener_for(ribbon, |ribbon, _: &SelectRight, _, cx| {
+                    ribbon.step(true, cx)
+                }),
+            )
+            .children(
+                self.visible()
+                    .enumerate()
+                    .map(|(at, tab)| {
+                        self.tab_button(tab, (at, count), focused, ribbon, dim, window)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+    }
+
+    fn collapse_button(&self, cx: &mut Context<Self>) -> IconButton {
+        let (glyph, label) = if self.collapsed {
+            (Glyph::ChevronDown, Text::PinRibbon.get())
+        } else {
+            (Glyph::ChevronUp, Text::CollapseRibbon.get())
+        };
+        IconButton::new(
+            "ribbon-collapse",
+            glyph,
+            format!("{label} ({})", key_label("ctrl-f1")),
+        )
+        .small()
+        .on_click(cx.listener(|ribbon, _, _, cx| ribbon.set_collapsed(!ribbon.collapsed, cx)))
     }
 
     fn active_groups(&self) -> Vec<RibbonGroup> {
@@ -536,6 +611,44 @@ impl Render for RibbonBody {
             .collect();
         let count = groups.len();
         let ribbon = self.ribbon.clone();
+        let end = self
+            .ribbon
+            .upgrade()
+            .filter(|ribbon| ribbon.read(cx).tabs_elsewhere)
+            .map(|state| {
+                let (trailing, collapsed) = {
+                    let state = state.read(cx);
+                    let trailing = state
+                        .slot
+                        .borrow()
+                        .is_some()
+                        .then(|| state.trailing.clone());
+                    (trailing, state.collapsed)
+                };
+                let (glyph, label) = if collapsed {
+                    (Glyph::ChevronDown, Text::PinRibbon.get())
+                } else {
+                    (Glyph::ChevronUp, Text::CollapseRibbon.get())
+                };
+                text::row()
+                    .items_start()
+                    .flex_1()
+                    .child(text::spacer())
+                    .children(trailing)
+                    .child(
+                        IconButton::new(
+                            "ribbon-collapse",
+                            glyph,
+                            format!("{label} ({})", key_label("ctrl-f1")),
+                        )
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |ribbon, cx| {
+                                ribbon.set_collapsed(!ribbon.collapsed, cx)
+                            })
+                        }),
+                    )
+            });
         text::row()
             .size_full()
             .items_stretch()
@@ -564,6 +677,7 @@ impl Render for RibbonBody {
                         .flatten()
                     }),
             )
+            .children(end)
     }
 }
 
@@ -583,45 +697,16 @@ impl gpui_kit::Focusable for Ribbon {
 impl Render for Ribbon {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let focused = self.tabs_focus.is_focused(window);
-        let count = self.visible().count();
-        let tab_list = BaseTabs::new("ribbon-tabs")
-            .key_context(TABS)
-            .track_focus(&self.tabs_focus.clone().tab_stop(true))
-            .flex()
-            .items_center()
-            .h_full()
-            .gap(px(theme::metrics().s2))
-            .on_action(cx.listener(|ribbon, _: &SelectLeft, _, cx| ribbon.step(false, cx)))
-            .on_action(cx.listener(|ribbon, _: &SelectRight, _, cx| ribbon.step(true, cx)))
-            .children(
-                self.visible()
-                    .enumerate()
-                    .map(|(at, tab)| self.tab_button(tab, (at, count), focused, cx))
-                    .collect::<Vec<_>>(),
-            );
-        let (glyph, label) = if self.collapsed {
-            (Glyph::ChevronDown, Text::PinRibbon.get())
-        } else {
-            (Glyph::ChevronUp, Text::CollapseRibbon.get())
-        };
-        let tab_row = text::row()
-            .h(px(theme::metrics().control))
-            .px(px(theme::metrics().s4))
-            .child(tab_list)
-            .child(text::spacer())
-            .children(self.slot.borrow().is_some().then(|| self.trailing.clone()))
-            .child(
-                IconButton::new(
-                    "ribbon-collapse",
-                    glyph,
-                    format!("{label} ({})", key_label("ctrl-f1")),
-                )
-                .small()
-                .on_click(
-                    cx.listener(|ribbon, _, _, cx| ribbon.set_collapsed(!ribbon.collapsed, cx)),
-                ),
-            );
+        let tab_row = (!self.tabs_elsewhere).then(|| {
+            let ribbon = cx.entity();
+            text::row()
+                .h(px(theme::metrics().control))
+                .px(px(theme::metrics().s4))
+                .child(self.tab_list(&ribbon, !window.is_window_active(), window))
+                .child(text::spacer())
+                .children(self.slot.borrow().is_some().then(|| self.trailing.clone()))
+                .child(self.collapse_button(cx))
+        });
         let showing = !self.collapsed || self.peeking;
         let view = AnyView::from(self.body.clone());
         let view = if self.slot.borrow().is_some() {
@@ -669,7 +754,7 @@ impl Render for Ribbon {
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .child(tab_row)
+            .children(tab_row)
             .when_some(body, |this, body| {
                 if !peeking {
                     return this
@@ -682,7 +767,11 @@ impl Render for Ribbon {
                     .bg(p.surface)
                     .child(body)
                     .absolute()
-                    .top(px(theme::metrics().control))
+                    .top(px(if self.tabs_elsewhere {
+                        0.
+                    } else {
+                        theme::metrics().control
+                    }))
                     .left_0()
                     .right_0()
                     .occlude()
@@ -698,6 +787,65 @@ impl Render for Ribbon {
                         cx,
                     )))
             })
+    }
+}
+
+/// The tabs of a [`Ribbon`], drawn where the application puts them; see
+/// [`Ribbon::tab_strip`].
+#[derive(IntoElement)]
+pub struct RibbonTabStrip {
+    ribbon: Entity<Ribbon>,
+    folded: Option<bool>,
+    inactive: Option<bool>,
+}
+
+impl RibbonTabStrip {
+    /// Forces the inactive look (tabs `faint`); by default the window decides.
+    pub fn inactive(mut self, inactive: bool) -> Self {
+        self.inactive = Some(inactive);
+        self
+    }
+    /// Forces the dropdown (true) or the row of tabs (false); by default the
+    /// window's width decides, see [`Fold`](crate::Fold).
+    pub fn folded(mut self, folded: bool) -> Self {
+        self.folded = Some(folded);
+        self
+    }
+}
+
+impl RenderOnce for RibbonTabStrip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let folded = self.folded.unwrap_or_else(|| crate::Fold::of(window).tabs);
+        let ribbon = self.ribbon.clone();
+        let strip = div().occlude().h_full().flex_none();
+        if !folded {
+            let dim = self.inactive.unwrap_or(!window.is_window_active());
+            return strip.child(self.ribbon.read(cx).tab_list(&ribbon, dim, window));
+        }
+        let active = {
+            let state = self.ribbon.read(cx);
+            state
+                .visible()
+                .find(|tab| tab.id == state.active)
+                .map(|tab| tab.label.clone())
+                .unwrap_or_default()
+        };
+        strip.flex().items_center().child(
+            MenuButton::new("ribbon-tabs-menu", active)
+                .ghost()
+                .small()
+                .menu(move |_, cx| {
+                    let state = ribbon.read(cx);
+                    let ids: Vec<SharedString> =
+                        state.visible().map(|tab| tab.id.clone()).collect();
+                    let labels = state.visible().map(|tab| tab.label.clone());
+                    let at = ids.iter().position(|id| *id == state.active);
+                    let ribbon = ribbon.clone();
+                    Menu::new().choice(labels, at, move |index, _, cx| {
+                        ribbon.update(cx, |ribbon, cx| ribbon.select(&ids[*index], cx))
+                    })
+                }),
+        )
     }
 }
 
@@ -852,6 +1000,7 @@ fn render_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, By};
     use gpui_kit::{AppContext, TestAppContext};
 
     #[derive(Clone, Copy, Debug)]
@@ -999,6 +1148,50 @@ mod tests {
             let now = counts::builds();
             let seen = (now[0] - before[0], now[1] > before[1]);
             assert_eq!(seen, (body, repainted), "{name}");
+        }
+    }
+
+    struct Host {
+        ribbon: Entity<Ribbon>,
+        folded: bool,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let strip = Ribbon::tab_strip(&self.ribbon).folded(self.folded);
+            div()
+                .child(div().h(px(32.)).child(strip))
+                .child(self.ribbon.clone())
+        }
+    }
+
+    /// With the tabs in a title bar: a tab, or the folded dropdown's entry,
+    /// selects, and the chevron at the end of the body collapses.
+    #[gpui_kit::test]
+    fn the_tab_strip_selects_folds_and_leaves_the_body_without_a_tab_row(cx: &mut TestAppContext) {
+        for folded in [false, true] {
+            let mut window = testing::open_view(cx, move |window, cx| Host {
+                ribbon: cx.new(|cx| {
+                    Ribbon::new(window, cx)
+                        .without_tab_row()
+                        .tab(RibbonTab::new("home", "Home"))
+                        .tab(RibbonTab::new("view", "View"))
+                }),
+                folded,
+            });
+            let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
+            let row = window.find(By::id("ribbon-tab-home")).is_some();
+            assert_eq!(row, !folded, "tabs show as a row unless folded");
+            if folded {
+                window.click("ribbon-tabs-menu");
+                window.press("down down");
+                window.activate();
+            } else {
+                window.click("ribbon-tab-view");
+            }
+            window.update(|_, cx| assert_eq!(ribbon.read(cx).active(), "view", "{folded}"));
+            window.click("ribbon-collapse");
+            window.update(|_, cx| assert!(ribbon.read(cx).is_collapsed(), "{folded}"));
         }
     }
 }

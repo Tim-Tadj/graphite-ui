@@ -167,7 +167,10 @@ fn ribbon(window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
             tab.group(group)
         },
     );
-    Ribbon::new(window, cx).tab(home).tab(pages)
+    Ribbon::new(window, cx)
+        .without_tab_row()
+        .tab(home)
+        .tab(pages)
 }
 
 impl Frame {

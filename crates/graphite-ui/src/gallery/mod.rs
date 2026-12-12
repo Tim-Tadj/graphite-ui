@@ -667,6 +667,7 @@ impl Render for GalleryPage {
                 TitleBar::new()
                     .icon(ui::Glyph::Layers)
                     .menu_bar(&self.frame.menu_bar)
+                    .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
                     .title(title),
             )
             .child(self.frame.ribbon.clone())
