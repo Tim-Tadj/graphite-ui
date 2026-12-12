@@ -1,11 +1,10 @@
 # Data display
 
-Lists, tables, trees and the quieter parts that go with them: facts, stat
-tiles, charts and placeholders. Lists, tables and trees share one row language
-and one `Selection`: a click selects a row, Ctrl toggles, Shift extends, the
-keyboard moves a cursor, and the selected row takes a fill and an accent bar.
-Never add a checkbox column to select; a `Check` is for data that is itself a
-set of ticks. Examples: [`gallery/lists.rs`](../../crates/graphite-ui/src/gallery/lists.rs),
+Lists, tables, trees, facts, stat tiles, charts and placeholders. Lists,
+tables and trees share one row language and one `Selection`: a click selects,
+Ctrl toggles, Shift extends, the keyboard moves a cursor, and the selected row
+takes a fill and an accent bar. Never add a checkbox column to select; a
+`Check` is for data that is itself a set of ticks. Examples: [`gallery/lists.rs`](../../crates/graphite-ui/src/gallery/lists.rs),
 [`tables.rs`](../../crates/graphite-ui/src/gallery/tables.rs) and
 [`trees.rs`](../../crates/graphite-ui/src/gallery/trees.rs).
 
@@ -16,8 +15,7 @@ set of ticks. Examples: [`gallery/lists.rs`](../../crates/graphite-ui/src/galler
 | Nested rows; nested with columns | `Tree`; `Tree` with `columns` |
 | Pick rows with Ctrl or Shift click | `Selection`; `Tree::multi_select` |
 | Copy the selected rows | Ctrl+C or `edit.copy`; `List::copy_text`, see [platform](platform.md) |
-| Tick a subset of a hierarchy | `Tree::checkable` |
-| Edit properties as name and value | `Tree::inspector` |
+| Tick a subset of a hierarchy; edit properties | `Tree::checkable`; `Tree::inspector` |
 | A few groups that open and close | `Accordion`, or one `Section` |
 | Label and value facts; a headline number; a series | `KeyValue`; `Stat`; `chart` |
 | Still loading; nothing to show | `skeleton`; `EmptyState` |
@@ -25,8 +23,8 @@ set of ticks. Examples: [`gallery/lists.rs`](../../crates/graphite-ui/src/galler
 ## Lists
 
 A `List` holds `ListRow`s: a primary text with optional `secondary`, `icon`,
-`tag`, `meta`, trailing `action`s, `list_section` captions and drag to
-reorder. The application owns the selection as a `Selection<K>` (`RowSelection`
+`tag`, `meta`, trailing `action`s, `list_section` captions and drag to reorder.
+The application owns the selection as a `Selection<K>` (`RowSelection`
 for indexes) and passes `selected` and `focused` to each row.
 
 ```rust
@@ -42,7 +40,7 @@ List::new("items").focus(&self.focus).on_key(keys).children(rows)
 
 In `on_key`, `selection.key_down(event, &visible, cx)` handles Up, Down, Home,
 End, Space, Ctrl+A and Escape. `List::uniform(id, count, &scroll, render)`
-virtualises long lists. `scroll_area` scrolls any other content.
+virtualises; `scroll_area` scrolls other content.
 
 ## Tables
 
@@ -75,8 +73,10 @@ starts editing on click, Enter, F2 or a typed character. Other events:
 Describe nodes with `TreeItem::new(key, label)` (`child`, `icon`, `meta`,
 `tag`, `lazy`, `caption`) and give them to a `TreeState<K>`; draw it with
 `Tree::new(id, &state)`. Options: `multi_select`, `checkable`, `movable`,
-`renamable`, `columns` (a tree table) or `Tree::inspector`. Customise a row
-with `.rows(|key, window, cx| TreeRow::new().action(..))`.
+`renamable`, `columns` (a tree table), `sticky_headers`, `drop_target::<T>`
+or `Tree::inspector`. Customise a row with `.rows(|key, window, cx|
+TreeRow::new().action(..))`, which also takes `gutter`, `highlight`, `badge`
+and `icon_toggle`. Alt+Up and Alt+Down move rows of a `movable` tree.
 
 ```rust
 state.update(cx, |tree, cx| tree.set_items(vec![TreeItem::new(1, "Site").child(TreeItem::new(2, "Plan"))], cx));
@@ -89,9 +89,9 @@ cx.subscribe(&state, |this, _, event: &TreeEvent<u32>, cx| match event {
 
 The tree never edits your data: on `Moved` and `Renamed` change your model and
 call `set_items` again. A `lazy` branch asks for children on first open and
-shows a spinner until `set_children`. `TreeState` also has `expand`, `collapse`,
-`reveal`, `set_filter`, `checked` and `selection`. `Section` and `Accordion`
-share an `Expansion` set of open keys with the tree.
+shows a spinner until `set_children`; `extend` adds rows without moving the
+view. `TreeState` also has `expand`, `reveal`, `set_filter` and `selection`.
+`Section` and `Accordion` share an `Expansion` with the tree.
 
 ## Facts, stats and placeholders
 

@@ -136,6 +136,8 @@ metrics! {
         tag_entry_min: 96.,
         indent: 16.,
         name_column: 168.,
+        /// The right-aligned gutter of a tree row, such as a page number.
+        gutter: 44.,
         drop_line: 2.,
         task_bar: 64.,
         task_popover: 320.,

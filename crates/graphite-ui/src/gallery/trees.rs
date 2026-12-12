@@ -9,10 +9,11 @@ use crate::{
     Tone, Tree, TreeEvent, TreeItem, TreeRow, TreeState, text,
 };
 use gpui_kit::{
-    AppContext, Context, Div, Entity, Focusable, ParentElement, SharedString, Styled, Window, div,
-    px, rgb,
+    AppContext, Context, Div, Entity, Focusable, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::time::Duration;
 
 const LAYER_TREE: f32 = 270.;
@@ -21,6 +22,8 @@ const OUTLINE: f32 = 250.;
 const FOUND: f32 = 232.;
 const INSPECTOR: f32 = 296.;
 const SECTIONS: f32 = 228.;
+const HITS: f32 = 360.;
+const ORDER: f32 = 250.;
 const SWATCH: f32 = 12.;
 
 /// Eleven rows under a panel header, for both rows of samples.
@@ -364,6 +367,57 @@ fn count(page: &str) -> Option<&'static str> {
     })
 }
 
+const CHAPTERS: [(usize, &str); 2] = [(1000, "1 · Site and context"), (2000, "2 · Floor plans")];
+const HITS_SHOWN: [usize; 2] = [6, 12];
+const HIT_TEXT: [&str; 4] = [
+    "…the external wall build-up is given in detail 4 on…",
+    "…fire rated wall to the plant room, see A-501 and…",
+    "…retaining wall at the north boundary is by others…",
+    "…party wall survey carried out before demolition…",
+];
+const QUERY_HIT: &str = "wall";
+
+fn hit_text(key: usize) -> &'static str {
+    HIT_TEXT[key % HIT_TEXT.len()]
+}
+
+fn hit_page(key: usize) -> usize {
+    key / 1000 * 6 + key % 1000 * 3
+}
+
+/// The bytes of `hit_text` that match the search.
+fn hit_marks(text: &str) -> Vec<Range<usize>> {
+    text.match_indices(QUERY_HIT)
+        .map(|(at, found)| at..at + found.len())
+        .collect()
+}
+
+fn hits(chapter: usize, range: Range<usize>) -> Vec<TreeItem<usize>> {
+    range
+        .map(|n| TreeItem::new(chapter + n, hit_text(chapter + n)))
+        .collect()
+}
+
+fn chapters() -> Vec<TreeItem<usize>> {
+    CHAPTERS
+        .iter()
+        .zip(HITS_SHOWN)
+        .map(|((key, name), shown)| TreeItem::new(*key, *name).children(hits(*key, 1..shown + 1)))
+        .collect()
+}
+
+/// A markup dragged from outside the tree onto a layer.
+struct Markup;
+
+const ORDERED: [&str; 5] = ["A-WALL", "A-DOOR", "A-GLAZ", "S-COLS", "M-DUCT"];
+
+fn ordered(order: &[&'static str], counts: &BTreeMap<&str, usize>) -> Vec<TreeItem<&'static str>> {
+    order
+        .iter()
+        .map(|layer| TreeItem::new(*layer, *layer).meta(counts[layer].to_string()))
+        .collect()
+}
+
 #[derive(Clone)]
 enum Value {
     Text(SharedString),
@@ -447,6 +501,11 @@ pub(super) struct Trees {
     properties: Vec<(&'static str, Vec<(&'static str, Value)>)>,
     plot: Expansion<&'static str>,
     today: bool,
+    found_hits: Entity<TreeState<usize>>,
+    more_hits: usize,
+    order: Entity<TreeState<&'static str>>,
+    stack: Vec<&'static str>,
+    counts: BTreeMap<&'static str, usize>,
 }
 
 impl Trees {
@@ -554,6 +613,20 @@ impl Trees {
         })
         .detach();
 
+        let found_hits = state(chapters(), [1000, 2000], window, cx);
+        found_hits.update(cx, |tree, cx| {
+            tree.reveal(&2008, cx);
+            tree.select(|selection| selection.select_only(2008), cx);
+        });
+        let stack = ORDERED.to_vec();
+        let counts: BTreeMap<&str, usize> = ORDERED.iter().map(|layer| (*layer, 12)).collect();
+        let order = state(ordered(&stack, &counts), [], window, cx);
+        select(cx, &order, "A-DOOR");
+        cx.subscribe(&order, |page, _, event, cx| {
+            page.trees.order_event(event, cx)
+        })
+        .detach();
+
         Self {
             explorer,
             files,
@@ -570,6 +643,11 @@ impl Trees {
             properties,
             plot: ["setup"].into_iter().collect(),
             today: true,
+            found_hits,
+            more_hits: 0,
+            order,
+            stack,
+            counts,
         }
     }
 
@@ -630,6 +708,58 @@ impl Trees {
             _ => return,
         }
         self.refresh(cx);
+    }
+
+    fn order_event(&mut self, event: &TreeEvent<&'static str>, cx: &mut Context<GalleryPage>) {
+        let TreeEvent::Moved {
+            keys,
+            target,
+            position,
+        } = event
+        else {
+            return;
+        };
+        self.stack.retain(|layer| !keys.contains(layer));
+        if let Some(at) = self.stack.iter().position(|layer| layer == target) {
+            let at = if *position == DropPosition::Before {
+                at
+            } else {
+                at + 1
+            };
+            self.stack.splice(at..at, keys.iter().copied());
+        }
+        self.restack(cx);
+    }
+
+    fn restack(&self, cx: &mut Context<GalleryPage>) {
+        let items = ordered(&self.stack, &self.counts);
+        self.order.update(cx, |tree, cx| tree.set_items(items, cx));
+    }
+
+    /// Rows of the second chapter arrive in a later batch.
+    fn load_more(&mut self, cx: &mut Context<GalleryPage>) {
+        let first = HITS_SHOWN[1] + self.more_hits + 1;
+        self.more_hits += 4;
+        let items = hits(CHAPTERS[1].0, first..first + 4);
+        self.found_hits
+            .update(cx, |tree, cx| tree.extend(Some(&CHAPTERS[1].0), items, cx));
+    }
+
+    /// An eye press hides or shows a layer; with Alt it leaves only that one,
+    /// or shows all again when it already is the only one.
+    fn press_eye(&mut self, layer: &'static str, alt: bool, cx: &mut Context<GalleryPage>) {
+        let others = || self.stack.iter().copied().filter(|other| *other != layer);
+        if alt {
+            let solo = !self.hidden.contains(layer) && others().all(|o| self.hidden.contains(o));
+            self.hidden = if solo {
+                BTreeSet::new()
+            } else {
+                others().collect()
+            };
+        } else if !self.hidden.remove(layer) {
+            self.hidden.insert(layer);
+        }
+        cx.notify();
     }
 
     fn remove(&mut self, id: usize, cx: &mut Context<GalleryPage>) {
@@ -704,6 +834,88 @@ impl GalleryPage {
                 (self.properties(), Some(INSPECTOR)),
                 (self.sections(cx), Some(SECTIONS)),
             ]))
+            .child(band(vec![
+                (self.search_hits(cx), Some(HITS)),
+                (self.layer_order(cx), Some(ORDER)),
+            ]))
+    }
+
+    fn search_hits(&self, cx: &mut Context<Self>) -> Div {
+        let (page, more) = (cx.weak_entity(), self.trees.more_hits);
+        panel(panel_height())
+            .child(
+                PanelHeader::new("Search · sticky groups, gutter").child(
+                    IconButton::new("more-hits", Glyph::Add, "Load more hits")
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            page.update(cx, |page, cx| page.trees.load_more(cx)).ok();
+                        }),
+                ),
+            )
+            .child(
+                Tree::new("hits", &self.trees.found_hits)
+                    .guides(false)
+                    .sticky_headers()
+                    .rows(move |key, _, _| {
+                        let Some(chapter) = CHAPTERS.iter().position(|(at, _)| at == key) else {
+                            let text = hit_text(*key);
+                            return TreeRow::new()
+                                .gutter(hit_page(*key).to_string())
+                                .highlight(hit_marks(text));
+                        };
+                        TreeRow::new().badge((HITS_SHOWN[chapter] + chapter * more).to_string())
+                    }),
+            )
+    }
+
+    fn layer_order(&self, cx: &mut Context<Self>) -> Div {
+        let (hidden, page) = (self.trees.hidden.clone(), cx.weak_entity());
+        let dropped = page.clone();
+        panel(panel_height())
+            .child(
+                PanelHeader::new("Layer order").child(
+                    div()
+                        .id("markup")
+                        .child(ui::tag("Drag onto a layer"))
+                        .on_drag(Markup, |_, _, _, cx| {
+                            cx.new(|_| crate::list::DragPreview("Markup".into()))
+                        }),
+                ),
+            )
+            .child(
+                Tree::new("layer-order", &self.trees.order)
+                    .movable()
+                    .guides(false)
+                    .drop_target::<Markup>(
+                        |_, _| true,
+                        move |_, layer, _, cx| {
+                            let layer = *layer;
+                            dropped
+                                .update(cx, |page, cx| {
+                                    *page.trees.counts.entry(layer).or_default() += 1;
+                                    page.trees.restack(cx);
+                                })
+                                .ok();
+                        },
+                    )
+                    .rows(move |key, _, _| {
+                        let layer = *key;
+                        let page = page.clone();
+                        let visible = !hidden.contains(layer);
+                        TreeRow::new().icon_toggle(
+                            "Visible",
+                            Glyph::Preview,
+                            Glyph::Hidden,
+                            visible,
+                            move |modifiers, _, cx| {
+                                page.update(cx, |page, cx| {
+                                    page.trees.press_eye(layer, modifiers.alt, cx)
+                                })
+                                .ok();
+                            },
+                        )
+                    }),
+            )
     }
 
     fn explorer(&self, cx: &mut Context<Self>) -> Div {

@@ -13,7 +13,7 @@ use crate::theme;
 use gpui_kit::base::CheckboxState;
 use gpui_kit::{
     App, AppContext, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, ScrollStrategy, SharedString, Subscription, Window,
+    KeyDownEvent, Modifiers, ScrollStrategy, SharedString, Subscription, Window, point, px,
 };
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -71,7 +71,12 @@ pub(super) struct Options {
     pub multi: bool,
     pub checkable: bool,
     pub renamable: bool,
+    pub movable: bool,
 }
+
+/// What an icon toggle does when it is clicked or, from the keyboard, when
+/// Space is pressed on its row.
+pub(super) type Toggle = Rc<dyn Fn(Modifiers, &mut Window, &mut App)>;
 
 /// The row a drag started on; the selection it belongs to moves with it.
 pub(super) struct TreeDrag<K> {
@@ -104,6 +109,8 @@ pub struct TreeState<K> {
     typed: Option<(String, Instant)>,
     clicked: Option<(K, Instant)>,
     pub(super) drop: Option<(K, DropPosition)>,
+    /// The first icon toggle of the cursor row, as last drawn.
+    pub(super) primary: Option<(K, Toggle)>,
     host: Option<EntityId>,
     _grid: Subscription,
 }
@@ -135,6 +142,7 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
             typed: None,
             clicked: None,
             drop: None,
+            primary: None,
             host: None,
             _grid,
         }
@@ -182,6 +190,77 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
             self.model.toggle_check(&mut self.checked, node);
         }
         self.rebuilt(cx);
+    }
+
+    /// Adds `items` after the children of `parent`, or after the roots. The
+    /// first visible row stays where it is on screen, so rows that arrive
+    /// above it, or far below, do not make the list jump.
+    pub fn extend(
+        &mut self,
+        parent: Option<&K>,
+        items: impl IntoIterator<Item = TreeItem<K>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.extend_at(parent, usize::MAX, items, cx);
+    }
+
+    /// Like [`Self::extend`], inserting from child index `at`, as when the
+    /// results of a page arrive after those of a later one.
+    pub fn extend_at(
+        &mut self,
+        parent: Option<&K>,
+        at: usize,
+        items: impl IntoIterator<Item = TreeItem<K>>,
+        cx: &mut Context<Self>,
+    ) {
+        let node = match parent {
+            Some(key) => match self.model.get(key) {
+                Some(node) => Some(node),
+                None => return,
+            },
+            None => None,
+        };
+        let anchor = self.anchor(cx);
+        let added = self.model.extend(node, at, items.into_iter().collect());
+        if let Some((node, key)) = node.zip(parent)
+            && !self.model.nodes[node].children.is_empty()
+            && self.checked.remove(key)
+        {
+            self.model.toggle_check(&mut self.checked, node);
+        }
+        let spliced = self.filter.is_empty()
+            && self.flat.as_mut().is_some_and(|flat| {
+                self.model
+                    .splice(Rc::make_mut(flat), node, added, &self.expanded)
+            });
+        if spliced {
+            self.checks = None;
+            self.changed(cx);
+        } else {
+            self.rebuilt(cx);
+        }
+        if let Some((key, above)) = anchor {
+            self.scroll_to_anchor(&key, above, cx);
+        }
+    }
+
+    /// The first visible row of a scrolled tree and how far it is scrolled off.
+    fn anchor(&mut self, cx: &App) -> Option<(K, f32)> {
+        let row = theme::metrics().row;
+        let scrolled = -f32::from(self.grid.read(cx).scroll.0.borrow().base_handle.offset().y);
+        let first = (scrolled > 0.).then(|| (scrolled / row) as usize)?;
+        let key = self.flat().keys.get(first)?.clone();
+        Some((key, scrolled - first as f32 * row))
+    }
+
+    fn scroll_to_anchor(&mut self, key: &K, above: f32, cx: &App) {
+        let Some(at) = self.position(key) else {
+            return;
+        };
+        let scroll = self.grid.read(cx).scroll.0.borrow();
+        let x = scroll.base_handle.offset().x;
+        let y = at as f32 * theme::metrics().row + above;
+        scroll.base_handle.set_offset(point(x, px(-y)));
     }
 
     pub fn is_loading(&self, key: &K) -> bool {
@@ -637,6 +716,74 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
         }
     }
 
+    /// The toggle Space presses on the cursor row: plain Space checks a
+    /// checkable tree's rows, and with a modifier it is the toggle's click.
+    pub(super) fn space_toggle(
+        &self,
+        event: &KeyDownEvent,
+        cx: &App,
+    ) -> Option<(Toggle, Modifiers)> {
+        let keystroke = &event.keystroke;
+        let modified = keystroke.modifiers.modified();
+        if keystroke.key != "space" || (self.options.checkable && !modified) {
+            return None;
+        }
+        let selection = self.selection(cx);
+        let cursor = selection.cursor().or_else(|| selection.rows().first())?;
+        let (key, toggle) = self.primary.as_ref()?;
+        (key == cursor).then(|| (toggle.clone(), keystroke.modifiers))
+    }
+
+    /// Alt+Up and Alt+Down move the cursor row, with the rest of the
+    /// selection, one place among its siblings, as a drag onto the edge of
+    /// the neighbour would.
+    fn move_by_key(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.selection(cx).cursor().cloned() else {
+            return;
+        };
+        let moved = self.dragged(&key, cx);
+        let (Some(&first), Some(&last)) = (moved.first(), moved.last()) else {
+            return;
+        };
+        let siblings = self.model.siblings(first);
+        let neighbour = if up {
+            siblings
+                .iter()
+                .position(|at| *at == first)
+                .and_then(|at| siblings[..at].iter().rev().find(|at| !moved.contains(at)))
+        } else {
+            siblings
+                .iter()
+                .position(|at| *at == last)
+                .and_then(|at| siblings[at + 1..].iter().find(|at| !moved.contains(at)))
+        };
+        let Some(&neighbour) = neighbour else {
+            return;
+        };
+        let parent = self.model.nodes[first].parent;
+        let together = moved
+            .iter()
+            .all(|at| self.model.nodes[*at].parent == parent);
+        if self.model.nodes[neighbour].disabled || !together {
+            return;
+        }
+        let keys = moved
+            .iter()
+            .map(|node| self.model.key(*node).clone())
+            .collect();
+        let target = self.model.key(neighbour).clone();
+        let position = if up {
+            DropPosition::Before
+        } else {
+            DropPosition::After
+        };
+        cx.emit(TreeEvent::Moved {
+            keys,
+            target,
+            position,
+        });
+    }
+
     /// Keys while the tree, not an editor, has focus: Right and Left open,
     /// close and step between parent and child, Enter activates, Space checks,
     /// F2 renames, `*` opens the siblings, a character jumps to the next label
@@ -689,6 +836,16 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
             }
             ("f2", Some(_), Some(key)) if plain && self.options.renamable => {
                 self.rename(key, cx);
+                true
+            }
+            ("up" | "down", Some(_), _)
+                if self.options.movable
+                    && modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.platform =>
+            {
+                self.move_by_key(keystroke.key == "up", cx);
                 true
             }
             (_, Some(row), _) if typed == Some("*") => {
