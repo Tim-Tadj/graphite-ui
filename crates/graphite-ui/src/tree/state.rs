@@ -221,14 +221,24 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
             None => None,
         };
         let anchor = self.anchor(cx);
-        self.model.extend(node, at, items.into_iter().collect());
+        let added = self.model.extend(node, at, items.into_iter().collect());
         if let Some((node, key)) = node.zip(parent)
             && !self.model.nodes[node].children.is_empty()
             && self.checked.remove(key)
         {
             self.model.toggle_check(&mut self.checked, node);
         }
-        self.rebuilt(cx);
+        let spliced = self.filter.is_empty()
+            && self.flat.as_mut().is_some_and(|flat| {
+                self.model
+                    .splice(Rc::make_mut(flat), node, added, &self.expanded)
+            });
+        if spliced {
+            self.checks = None;
+            self.changed(cx);
+        } else {
+            self.rebuilt(cx);
+        }
         if let Some((key, above)) = anchor {
             self.scroll_to_anchor(&key, above, cx);
         }

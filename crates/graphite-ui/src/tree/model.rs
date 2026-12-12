@@ -135,6 +135,7 @@ pub(super) struct Row {
 }
 
 /// The visible rows in display order, with their keys for the selection.
+#[derive(Clone)]
 pub(super) struct Flat<K> {
     pub rows: Vec<Row>,
     pub keys: Rc<[K]>,
@@ -340,17 +341,81 @@ impl<K: Ord + Clone> Model<K> {
     }
 
     /// Adds `items` as children of `parent`, or as roots, from child index `at`.
-    pub fn extend(&mut self, parent: Option<usize>, at: usize, items: Vec<TreeItem<K>>) {
+    pub fn extend(
+        &mut self,
+        parent: Option<usize>,
+        at: usize,
+        items: Vec<TreeItem<K>>,
+    ) -> Range<usize> {
         let added = self.insert(parent, items);
         let list = match parent {
             Some(parent) => &mut self.nodes[parent].children,
             None => &mut self.roots,
         };
         let at = at.min(list.len());
+        let count = added.len();
         list.splice(at..at, added);
         if let Some(parent) = parent {
             self.nodes[parent].load = Load::Loaded;
         }
+        at..at + count
+    }
+
+    /// Splices the rows of the children `added` of an unfiltered tree's `parent`
+    /// into `flat` in place, as a full flatten would have placed them. Returns
+    /// false, leaving `flat` alone, when `parent` shows no children.
+    pub fn splice(
+        &self,
+        flat: &mut Flat<K>,
+        parent: Option<usize>,
+        added: Range<usize>,
+        expanded: &Expansion<K>,
+    ) -> bool {
+        let siblings = parent.map_or(&self.roots, |parent| &self.nodes[parent].children);
+        let (first, after) = match parent {
+            Some(parent) => match flat.rows.iter().position(|row| row.node == parent) {
+                Some(at) if flat.rows[at].open => (at + 1, Some(at)),
+                _ => return false,
+            },
+            None => (0, None),
+        };
+        let depth = |row: &Row| self.nodes[row.node].depth;
+        let at = match siblings.get(added.end) {
+            Some(next) => flat.rows[first..].iter().position(|row| row.node == *next),
+            None => {
+                let level = parent.map_or(0, |parent| self.nodes[parent].depth + 1);
+                let tail = flat.rows[first..].iter();
+                Some(tail.take_while(|row| depth(row) >= level).count())
+            }
+        };
+        let Some(at) = at.map(|at| first + at) else {
+            return false;
+        };
+        let mut row_of = vec![0; self.nodes.len()];
+        if let Some((parent, row)) = parent.zip(after) {
+            row_of[parent] = row;
+        }
+        let rows = self.walk(
+            &siblings[added],
+            at,
+            None,
+            expanded,
+            &BTreeSet::new(),
+            &mut row_of,
+        );
+        let count = rows.len();
+        for row in &mut flat.rows[at..] {
+            if let Some(parent) = row.parent.as_mut().filter(|parent| **parent >= at) {
+                *parent += count;
+            }
+        }
+        let mut keys = Vec::with_capacity(flat.keys.len() + count);
+        keys.extend_from_slice(&flat.keys[..at]);
+        keys.extend(rows.iter().map(|row| self.key(row.node).clone()));
+        keys.extend_from_slice(&flat.keys[at..]);
+        flat.keys = keys.into();
+        flat.rows.splice(at..at, rows);
+        true
     }
 
     /// Every node under `node`, parents before their children.
@@ -398,13 +463,36 @@ impl<K: Ord + Clone> Model<K> {
             }
             kept
         });
-        let shown = |at: &usize| kept.as_ref().is_none_or(|kept| kept[*at]);
-        let mut rows: Vec<Row> = Vec::new();
         let mut row_of = vec![0; self.nodes.len()];
-        let mut stack: Vec<usize> = self.roots.iter().rev().copied().filter(&shown).collect();
+        let rows = self.walk(
+            &self.roots,
+            0,
+            kept.as_deref(),
+            expanded,
+            collapsed,
+            &mut row_of,
+        );
+        let keys = rows.iter().map(|row| self.key(row.node).clone()).collect();
+        Flat { rows, keys }
+    }
+
+    /// The rows of `roots` and everything open under them, numbered from `base`;
+    /// `row_of` holds the row of each node placed so far.
+    fn walk(
+        &self,
+        roots: &[usize],
+        base: usize,
+        kept: Option<&[bool]>,
+        expanded: &Expansion<K>,
+        collapsed: &BTreeSet<K>,
+        row_of: &mut [usize],
+    ) -> Vec<Row> {
+        let shown = |at: &usize| kept.is_none_or(|kept| kept[*at]);
+        let mut rows: Vec<Row> = Vec::new();
+        let mut stack: Vec<usize> = roots.iter().rev().copied().filter(&shown).collect();
         while let Some(at) = stack.pop() {
             let node = &self.nodes[at];
-            let (expandable, open) = match &kept {
+            let (expandable, open) = match kept {
                 Some(_) => {
                     let expandable = node.children.iter().any(&shown);
                     (expandable, expandable && !collapsed.contains(&node.key))
@@ -412,7 +500,7 @@ impl<K: Ord + Clone> Model<K> {
                 None => (node.expandable(), expanded.is_open(&node.key)),
             };
             let open = expandable && open;
-            row_of[at] = rows.len();
+            row_of[at] = base + rows.len();
             rows.push(Row {
                 node: at,
                 parent: node.parent.map(|parent| row_of[parent]),
@@ -423,8 +511,7 @@ impl<K: Ord + Clone> Model<K> {
                 stack.extend(node.children.iter().rev().copied().filter(&shown));
             }
         }
-        let keys = rows.iter().map(|row| self.key(row.node).clone()).collect();
-        Flat { rows, keys }
+        rows
     }
 
     /// The checkbox every node shows: a leaf is checked when `checked` holds
@@ -847,6 +934,54 @@ mod tests {
         assert_eq!(keys(&model.roots), ["First", "Project"]);
         assert_eq!(model.nodes[xrefs].load, Load::Loaded);
         assert_eq!(model.nodes[model.get(&"c").unwrap()].depth, 2);
+    }
+
+    #[test]
+    fn splicing_rows_in_matches_flattening_again() {
+        let open: Expansion<&str> = ["Project", "Sheets", "Details", "Xrefs", "New"]
+            .into_iter()
+            .collect();
+        let new = || branch("New", [leaf("n1"), leaf("n2")]);
+        let cases = [
+            (Some("Sheets"), 0, vec![leaf("x")], true),
+            (Some("Sheets"), usize::MAX, vec![new(), leaf("y")], true),
+            (Some("Details"), 1, vec![leaf("x"), new()], true),
+            (Some("Xrefs"), 0, vec![leaf("x")], true),
+            (Some("Project"), 1, vec![leaf("x")], true),
+            (None, 0, vec![new()], true),
+            (None, usize::MAX, vec![leaf("x")], true),
+            (Some("Standards"), 0, vec![leaf("x")], false),
+        ];
+        for (parent, at, items, spliced) in cases {
+            let mut model = project();
+            let mut flat = model.flatten(&open, "", &BTreeSet::new());
+            let parent = parent.map(|key| model.get(&key).unwrap());
+            let added = model.extend(parent, at, items);
+            let done = model.splice(&mut flat, parent, added, &open);
+            assert_eq!(done, spliced, "{parent:?} {at}");
+            if done {
+                let fresh = model.flatten(&open, "", &BTreeSet::new());
+                assert_eq!(flat.rows, fresh.rows, "{parent:?} {at}");
+                assert_eq!(flat.keys, fresh.keys, "{parent:?} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn at_most_four_levels_of_headers_pin() {
+        let levels = ["b0", "b1", "b2", "b3", "b4", "b5"];
+        let chain = levels
+            .iter()
+            .rev()
+            .fold(leaf("leaf"), |inner, key| branch(key, [inner]));
+        let model = Model::new(vec![chain]);
+        let all: Expansion<&str> = levels.into_iter().collect();
+        let flat = model.flatten(&all, "", &BTreeSet::new());
+        let depth = |node: usize| model.nodes[node].depth;
+        let mut pins = Vec::new();
+        sticky(&flat.rows, depth, 6, |slot, _| pins.push(slot));
+        pins.sort();
+        assert_eq!(pins, [0, 1, 2, 3]);
     }
 
     #[test]
