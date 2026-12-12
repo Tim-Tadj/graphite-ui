@@ -411,7 +411,10 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let large = self.state.preview().is_some_and(|p| p.len() > MOST_NATIVE);
+        let large = self
+            .state
+            .preview_rows()
+            .is_some_and(|p| p.len() > MOST_NATIVE);
         let began = Instant::now();
         let mut native = Vec::new();
         for (drawing, fresh) in cells {

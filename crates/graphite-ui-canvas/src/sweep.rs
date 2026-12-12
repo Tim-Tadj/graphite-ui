@@ -8,7 +8,7 @@ use crate::state::{CanvasEvent, CanvasState, ItemKey};
 use glam::DVec2;
 use graphite_ui::Selection;
 use graphite_ui_view::{Containment, SelectOp};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
@@ -65,12 +65,16 @@ pub(crate) struct Sweep {
     containment: Containment,
     op: SelectOp,
     rows: BTreeSet<ItemKey>,
-    shown: Option<Selection<ItemKey>>,
+    /// Whether `rows` is shown as a preview.
+    previewing: bool,
+    /// `rows` as a selection, made when first asked for after a change.
+    shown: OnceCell<Selection<ItemKey>>,
     /// The tint of the preview by cell of the canvas, with the items each
     /// holds; a change records again only the cells whose items changed.
     cells: RefCell<(f64, HashMap<[i64; 2], PreviewCell>)>,
-    /// `shown` changed since the cells were brought up to date.
-    stale: std::cell::Cell<bool>,
+    /// The items whose tint changed since the cells were brought up to
+    /// date; `None` when every cell must be worked out again.
+    pending: RefCell<Option<Vec<ItemKey>>>,
 }
 
 /// The items of one cell of a preview and their tint; `fresh` when
@@ -150,9 +154,9 @@ impl CanvasState {
         hits.dedup();
         hits
     }
-    /// Starts or moves a box or lasso drag. Only items whose bounds meet
-    /// `changed`, the world areas where `region` differs from the last
-    /// call's, are tested again; the first call tests the whole region.
+    /// Starts or moves a box or lasso drag. Only items that what they draw
+    /// brings within `changed`, the world areas where `region` differs from
+    /// the last call's, are tested again; the first call tests the whole region.
     /// With `preview` the selection a release would leave is kept as
     /// [`Self::preview`], announced by [`CanvasEvent::PreviewChanged`].
     pub fn sweep(
@@ -177,9 +181,10 @@ impl CanvasState {
                     containment,
                     op,
                     rows,
-                    shown: None,
+                    previewing: false,
+                    shown: OnceCell::new(),
                     cells: RefCell::default(),
-                    stale: std::cell::Cell::new(true),
+                    pending: RefCell::new(None),
                 };
                 (sweep, vec![region.bounds()])
             }
@@ -187,12 +192,12 @@ impl CanvasState {
         let mut touched = Vec::new();
         self.gather(region, &changed, &mut sweep.covers, &mut touched);
         if sweep.containment != containment {
-            // Only what the region crosses is selected by one rule and not the other.
-            let crossing = sweep.covers.iter().filter(|(_, c)| **c == Cover::Crossing);
-            touched.extend(crossing.map(|(k, _)| *k));
+            // What the region crosses, and units partly inside, are selected
+            // by one rule and not the other.
+            touched.extend(sweep.covers.keys().copied());
             sweep.containment = containment;
         }
-        let mut changed_rows = false;
+        let mut flipped = Vec::new();
         let mut members = Vec::new();
         for key in touched {
             let hit = self.unit_hit(key, &sweep.covers, containment, &mut members);
@@ -205,19 +210,23 @@ impl CanvasState {
                 } else {
                     sweep.hits.remove(&member);
                 }
-                changed_rows |= if row(sweep.op, self.selection.contains(member), hit) {
+                let changed = if row(sweep.op, self.selection.contains(member), hit) {
                     sweep.rows.insert(member)
                 } else {
                     sweep.rows.remove(&member)
                 };
+                if changed {
+                    flipped.push(member);
+                }
             }
         }
-        let announce = preview && (changed_rows || sweep.shown.is_none());
+        let announce = preview && (!flipped.is_empty() || !sweep.previewing);
         if announce {
-            let mut shown = sweep.shown.take().unwrap_or_default();
-            shown.set(sweep.rows.clone());
-            sweep.shown = Some(shown);
-            sweep.stale.set(true);
+            sweep.previewing = true;
+            sweep.shown.take();
+            if let Some(pending) = sweep.pending.get_mut() {
+                pending.append(&mut flipped);
+            }
         }
         self.sweep = Some(sweep);
         if announce {
@@ -228,7 +237,7 @@ impl CanvasState {
     /// when none was under way.
     pub fn end_sweep(&mut self) -> Option<Vec<ItemKey>> {
         let sweep = self.sweep.take()?;
-        if sweep.shown.is_some() {
+        if sweep.previewing {
             self.emit(CanvasEvent::PreviewChanged);
         }
         let mut hits: Vec<ItemKey> = sweep.hits.into_iter().collect();
@@ -239,57 +248,99 @@ impl CanvasState {
     /// one with a preview is under way; the canvas tints it instead of the
     /// selection, without handles.
     pub fn preview(&self) -> Option<&Selection<ItemKey>> {
-        self.sweep.as_ref()?.shown.as_ref()
+        let sweep = self.sweep.as_ref().filter(|s| s.previewing)?;
+        Some(sweep.shown.get_or_init(|| {
+            let mut shown = Selection::default();
+            shown.set(sweep.rows.clone());
+            shown
+        }))
+    }
+    /// What [`Self::preview`] holds, without making it a selection.
+    pub(crate) fn preview_rows(&self) -> Option<&BTreeSet<ItemKey>> {
+        let sweep = self.sweep.as_ref().filter(|s| s.previewing)?;
+        Some(&sweep.rows)
     }
     /// The decorations of the preview, one drawing per cell of the canvas,
     /// recorded again only where its items changed; each with whether it
     /// was recorded at the last change.
     pub(crate) fn preview_drawings(&self) -> Option<Vec<(Arc<Drawing>, bool)>> {
         let sweep = self.sweep.as_ref()?;
-        let shown = sweep.shown.as_ref()?;
+        let shown = self.preview_rows()?;
         let mut cells = sweep.cells.borrow_mut();
         let size = CELL * self.units_per_pixel();
-        if sweep.stale.replace(false) || cells.0 != size {
-            let mut wanted: HashMap<[i64; 2], Vec<ItemKey>> = HashMap::new();
-            for key in shown.rows() {
-                if let Some(bounds) = self.item_bounds(*key) {
-                    let at = (bounds.center() / size).floor();
-                    wanted
-                        .entry([at.x as i64, at.y as i64])
-                        .or_default()
-                        .push(*key);
+        let mut pending = sweep.pending.borrow_mut();
+        let cell_of = |key: ItemKey| {
+            let at = (self.item_bounds(key)?.center() / size).floor();
+            Some([at.x as i64, at.y as i64])
+        };
+        let record = |keys: &[ItemKey]| {
+            let cx = DecorationCx {
+                selected: keys
+                    .iter()
+                    .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
+                    .collect(),
+                ..DecorationCx::default()
+            };
+            let mut painter = Painter::new();
+            self.decorations.paint(&cx, &mut painter);
+            Arc::new(painter.finish())
+        };
+        match pending.as_mut() {
+            Some(keys) if cells.0 == size => {
+                if !keys.is_empty() {
+                    // Only the cells of items whose tint changed are recorded again.
+                    cells.1.values_mut().for_each(|c| c.fresh = false);
+                    let mut touched = HashSet::new();
+                    for key in keys.drain(..) {
+                        let Some(at) = cell_of(key) else {
+                            continue;
+                        };
+                        let cell = cells.1.entry(at).or_insert_with(|| PreviewCell {
+                            keys: Vec::new(),
+                            drawing: Arc::default(),
+                            fresh: true,
+                        });
+                        cell.keys.retain(|k| *k != key);
+                        if shown.contains(&key) {
+                            cell.keys.push(key);
+                        }
+                        touched.insert(at);
+                    }
+                    for at in touched {
+                        let Some(cell) = cells.1.get_mut(&at) else {
+                            continue;
+                        };
+                        if cell.keys.is_empty() {
+                            cells.1.remove(&at);
+                        } else {
+                            (cell.drawing, cell.fresh) = (record(&cell.keys), true);
+                        }
+                    }
                 }
             }
-            let kept = if cells.0 == size {
-                std::mem::take(&mut cells.1)
-            } else {
-                HashMap::new()
-            };
-            cells.0 = size;
-            for (cell, keys) in wanted {
-                let (drawing, fresh) = match kept.get(&cell) {
-                    Some(had) if had.keys == keys => (had.drawing.clone(), false),
-                    _ => {
-                        let cx = DecorationCx {
-                            selected: keys
-                                .iter()
-                                .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
-                                .collect(),
-                            ..DecorationCx::default()
-                        };
-                        let mut painter = Painter::new();
-                        self.decorations.paint(&cx, &mut painter);
-                        (Arc::new(painter.finish()), true)
+            _ => {
+                let mut wanted: HashMap<[i64; 2], Vec<ItemKey>> = HashMap::new();
+                for key in shown {
+                    if let Some(at) = cell_of(*key) {
+                        wanted.entry(at).or_default().push(*key);
                     }
-                };
-                cells.1.insert(
-                    cell,
-                    PreviewCell {
-                        keys,
-                        drawing,
-                        fresh,
-                    },
-                );
+                }
+                cells.0 = size;
+                cells.1 = wanted
+                    .into_iter()
+                    .map(|(at, keys)| {
+                        let drawing = record(&keys);
+                        (
+                            at,
+                            PreviewCell {
+                                keys,
+                                drawing,
+                                fresh: true,
+                            },
+                        )
+                    })
+                    .collect();
+                *pending = Some(Vec::new());
             }
         }
         Some(
@@ -328,10 +379,9 @@ impl CanvasState {
             }
         }
     }
-    /// How `region` covers each selectable item whose bounds come within
-    /// its reach of `area`.
+    /// How `region` covers each selectable item that what it draws may
+    /// bring within `area`.
     fn collect(&self, region: &SelectRegion, area: WorldRect, out: &mut Vec<(ItemKey, Cover)>) {
-        let area = area.inflate(region.reach());
         let mut found = Vec::new();
         for entry in &self.layers {
             if !(entry.props.visible && entry.props.pickable && !entry.props.locked) {
@@ -434,6 +484,8 @@ mod tests {
             // In the bowtie's left lobe, and in the gap above its waist.
             (11, filled(rect(3., 20., 6., 30.)), at()),
             (12, filled(rect(22., 2., 28., 6.)), at()),
+            // A stroke 80 wide, reaching 40 left of its outline into every region.
+            (13, stroked(rect(80., 5., 90., 15.), 80.), at()),
         ];
         let cx = state(items);
         let square = points(&[(0., 0.), (50., 0.), (50., 50.), (0., 50.)]);
@@ -462,28 +514,28 @@ mod tests {
                 "crossing",
                 &square,
                 Containment::Touching,
-                vec![1, 2, 6, 7, 8, 9, 10, 11, 12],
+                vec![1, 2, 6, 7, 8, 9, 10, 11, 12, 13],
             ),
             ("concave window", &u, Containment::Inside, vec![1, 11, 12]),
             (
                 "concave crossing",
                 &u,
                 Containment::Touching,
-                vec![1, 2, 6, 7, 8, 10, 11, 12],
+                vec![1, 2, 6, 7, 8, 10, 11, 12, 13],
             ),
             ("bowtie window", &bowtie, Containment::Inside, vec![11]),
             (
                 "bowtie crossing",
                 &bowtie,
                 Containment::Touching,
-                vec![1, 2, 6, 7, 8, 10, 11],
+                vec![1, 2, 6, 7, 8, 10, 11, 13],
             ),
             ("zero-area window", &flat, Containment::Inside, vec![]),
             (
                 "zero-area crossing",
                 &flat,
                 Containment::Touching,
-                vec![6, 9, 11],
+                vec![6, 9, 11, 13],
             ),
         ];
         for (name, region, containment, expected) in cases {
@@ -495,6 +547,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct Groups(Vec<Vec<ItemKey>>, ItemKey);
 
     impl ItemFilter for Groups {
@@ -570,17 +623,37 @@ mod tests {
             (20., 40.),
             (110., 30.),
         ]);
-        // (modifiers, lasso, cancelled)
+        // Neighbours in a row go together, so units straddle every drag.
+        let pairs = Groups(
+            (0..100u64)
+                .step_by(2)
+                .map(|i| vec![(LAYER, ItemId(i)), (LAYER, ItemId(i + 1))])
+                .collect(),
+            (LAYER, ItemId(1000)),
+        );
+        // (modifiers, lasso, cancelled, grouped, turned view, panned mid-drag)
         let cases = [
-            (Modifiers::NONE, false, false),
-            (Modifiers::SHIFT, false, false),
-            (ctrl, false, false),
-            (alt, true, false),
-            (alt.and(ctrl), true, false),
-            (Modifiers::NONE, false, true),
+            (Modifiers::NONE, false, false, false, false, false),
+            (Modifiers::SHIFT, false, false, false, false, false),
+            (ctrl, false, false, false, false, false),
+            (alt, true, false, false, false, false),
+            (alt.and(ctrl), true, false, false, false, false),
+            (Modifiers::NONE, false, true, false, false, false),
+            (Modifiers::NONE, false, false, true, false, false),
+            (alt, true, false, true, false, false),
+            (Modifiers::NONE, false, false, false, true, false),
+            (alt, true, false, false, true, false),
+            (Modifiers::NONE, false, false, false, false, true),
+            (alt, true, false, false, false, true),
         ];
-        for (modifiers, lasso, cancelled) in cases {
+        for (modifiers, lasso, cancelled, grouped, turned, panned) in cases {
             let mut cx = state(items.clone());
+            if grouped {
+                cx.item_filter = Box::new(Groups(pairs.0.clone(), pairs.1));
+            }
+            if turned {
+                cx.view.rotation = 0.4;
+            }
             cx.pick_policy = Box::new(graphite_ui_view::NearestPick { radius: 1. });
             let before: Vec<ItemKey> = (40..60).map(|i| (LAYER, ItemId(i))).collect();
             cx.select(SelectOp::Replace, &before);
@@ -596,9 +669,15 @@ mod tests {
                     clicks: 1,
                 },
             );
-            let mut outline = vec![start];
-            let name = format!("{modifiers:?} lasso {lasso}");
+            // The outline stays put in the world when the view moves.
+            let mut outline = vec![cx.to_world(start)];
+            let name = format!(
+                "{modifiers:?} lasso {lasso} grouped {grouped} turned {turned} panned {panned}"
+            );
             for &position in &path {
+                if panned {
+                    cx.view.center += DVec2::new(3., -2.);
+                }
                 input(
                     &mut tool,
                     &mut cx,
@@ -607,19 +686,21 @@ mod tests {
                         modifiers,
                     },
                 );
-                outline.push(position);
-                let screen = if lasso {
+                outline.push(cx.to_world(position));
+                let pressed = cx.to_screen(outline[0]);
+                let world = if lasso {
                     outline.clone()
                 } else {
-                    vec![
-                        start,
-                        DVec2::new(position.x, start.y),
+                    [
+                        pressed,
+                        DVec2::new(position.x, pressed.y),
                         position,
-                        DVec2::new(start.x, position.y),
+                        DVec2::new(pressed.x, position.y),
                     ]
+                    .map(|p| cx.to_world(p))
+                    .to_vec()
                 };
-                let world: Vec<DVec2> = screen.iter().map(|p| cx.to_world(*p)).collect();
-                let containment = if position.x < start.x {
+                let containment = if position.x < pressed.x {
                     Containment::Touching
                 } else {
                     Containment::Inside
@@ -659,6 +740,40 @@ mod tests {
                 assert_eq!(cx.selection().rows(), &shown, "{name}: the release");
             }
             assert!(cx.preview().is_none(), "{name}: no preview after");
+        }
+    }
+
+    #[test]
+    fn ui_sh_112_118_a_scribbled_lasso_drops_its_fill_not_its_frames() {
+        // (name, points: a loop round the grid, or a scribble back and forth)
+        let ring: Vec<DVec2> = (0..600)
+            .map(|i| DVec2::splat(100.) + DVec2::from_angle(i as f64 * 0.0105) * 80.)
+            .collect();
+        let scribble: Vec<DVec2> = (0..600)
+            .map(|i| DVec2::new(20. + (i as f64 * 37.3) % 160., 20. + (i % 2) as f64 * 160.))
+            .collect();
+        for (name, path, filled) in [("ring", ring, true), ("scribble", scribble, false)] {
+            let mut cx = state(vec![]);
+            let mut tool = SelectTool::new().lasso(Modifiers::ALT).preview(true);
+            let down = ViewInput::Down {
+                button: Button::Left,
+                position: path[0],
+                modifiers: Modifiers::ALT,
+                clicks: 1,
+            };
+            input(&mut tool, &mut cx, down);
+            for &position in &path[1..] {
+                let moved = ViewInput::Move {
+                    position,
+                    modifiers: Modifiers::ALT,
+                };
+                input(&mut tool, &mut cx, moved);
+            }
+            let overlay = cx.overlay.as_ref().expect("a lasso outline");
+            let fills = overlay.ops.iter().any(
+                |op| matches!(op, crate::drawing::Op::Shape { style, .. } if style.fill.is_some()),
+            );
+            assert_eq!(fills, filled, "{name}");
         }
     }
 }

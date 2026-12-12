@@ -1,7 +1,7 @@
 use crate::drawing::{Drawing, Painter};
 use crate::geom::{WorldRect, linear_scale};
 use crate::item::{Hit, Item, ItemId, PaintCx};
-use crate::paint::ShapeStyle;
+use crate::paint::{Length, ShapeStyle};
 use crate::region::{Cover, SelectRegion};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
@@ -258,8 +258,9 @@ pub trait CanvasLayer: Any {
     fn pick(&self, _at: DVec2, _tolerance: f64, _out: &mut Vec<LayerHit>) {}
     /// Items in or touching `rect`, by their bounds.
     fn region(&self, _rect: WorldRect, _containment: Containment, _out: &mut Vec<ItemId>) {}
-    /// How `region` covers each item whose bounds meet `within`, by what it
-    /// draws; by default by its bounds, from [`Self::region`] and [`Self::item_bounds`].
+    /// How `region` covers each item that what it draws, such as a wide
+    /// stroke, may bring within `within`; by default by its bounds, from
+    /// [`Self::region`] and [`Self::item_bounds`].
     fn cover_items(
         &self,
         region: &SelectRegion,
@@ -530,6 +531,9 @@ pub struct ItemLayer {
     ranked: RefCell<Option<Vec<Ranked>>>,
     /// Edits since `ranked` was last drawn from.
     edits: Cell<usize>,
+    /// The largest overhang of any item ever added, in world units and in
+    /// pixels: how far past their bounds selection regions look.
+    overhang: (f64, f64),
 }
 
 impl ItemLayer {
@@ -642,6 +646,11 @@ impl ItemLayer {
 
     fn entry(&mut self, item: Arc<dyn Item>, placement: Placement) -> Entry {
         self.next_order += 1;
+        let (world, pixels) = &mut self.overhang;
+        match item.overhang() {
+            Length::World(w) => *world = world.max(w * linear_scale(&placement.transform)),
+            Length::Pixels(p) => *pixels = pixels.max(p),
+        }
         self.unrecorded.set(self.unrecorded.get() + 1);
         Entry {
             text_scale: Cell::new(None),
@@ -928,6 +937,9 @@ impl CanvasLayer for ItemLayer {
         within: WorldRect,
         out: &mut Vec<(ItemId, Cover)>,
     ) {
+        // A pixel more, for rounding.
+        let (world, pixels) = self.overhang;
+        let within = within.inflate(world + (pixels + 1.) * region.units_per_pixel());
         let mut cover = |id: ItemId, entry: &Entry| {
             out.push((
                 id,

@@ -25,21 +25,37 @@ fn box_corners(from: DVec2, to: DVec2) -> [DVec2; 4] {
 /// The rubber band of a box drag: solid rightwards, dashed leftwards when
 /// containment is directional.
 pub(crate) fn box_overlay(from: DVec2, to: DVec2, dashed: bool, cx: &CanvasState) -> Drawing {
-    region_overlay(&box_corners(from, to), dashed, cx)
+    region_overlay(&box_corners(from, to), dashed, true, cx)
 }
 
+/// Self-crossings of a lasso beyond which its fill is left out: filling
+/// costs about the square of them each frame.
+const MOST_CROSSINGS: usize = 256;
+
 /// A box or lasso outline of screen points, closed back to the first: an
-/// accent line, solid or dashed, over an accent fill at 8%.
-pub(crate) fn region_overlay(screen: &[DVec2], dashed: bool, cx: &CanvasState) -> Drawing {
+/// accent line, solid or dashed, over an accent fill at 8% when `filled`.
+pub(crate) fn region_overlay(
+    screen: &[DVec2],
+    dashed: bool,
+    filled: bool,
+    cx: &CanvasState,
+) -> Drawing {
     let world: Vec<DVec2> = screen.iter().map(|p| cx.to_world(*p)).collect();
     let mut painter = Painter::new();
     let stroke = Stroke::new(Token::Accent, Length::Pixels(1.));
     let fill = ShapeStyle::filled(Paint::Faded(Token::Accent, 0.08));
     if !dashed {
-        painter.polygon(&world, &fill.stroke(stroke));
+        let style = if filled {
+            fill.stroke(stroke)
+        } else {
+            ShapeStyle::stroked(stroke)
+        };
+        painter.polygon(&world, &style);
         return painter.finish();
     }
-    painter.polygon(&world, &fill);
+    if filled {
+        painter.polygon(&world, &fill);
+    }
     // The dashes run on around corners, as one pattern along the outline.
     let dash = 4.;
     let mut phase = 0f64;
@@ -102,8 +118,10 @@ struct Press {
     /// The lasso's modifiers, when it started on empty space holding them.
     lasso: Option<Modifiers>,
     grab: Grab,
-    /// The screen points of a lasso so far, from the press.
+    /// The press point and, for a lasso, the points drawn since, in world units.
     outline: Vec<DVec2>,
+    /// How often the lasso drawn so far crosses itself, its closing line aside.
+    crossings: usize,
     /// Where a box or lasso was last swept to, the view then and the
     /// world area it covered.
     swept: Option<(DVec2, View2d, WorldRect)>,
@@ -200,7 +218,8 @@ impl SelectTool {
             marquee,
             lasso,
             grab: Grab::Waiting,
-            outline: vec![position],
+            outline: vec![cx.to_world(position)],
+            crossings: 0,
             swept: None,
         };
         if handle.is_none()
@@ -448,55 +467,54 @@ impl SelectTool {
 /// selects and its overlay; returns the operation a release applies.
 fn sweep_to(press: &mut Press, position: DVec2, preview: bool, cx: &mut CanvasState) -> SelectOp {
     let lasso = press.grab == Grab::Lasso;
-    let corner = *press.outline.last().unwrap_or(&press.start);
+    // The outline is kept in world units, so that a pan or zoom during the
+    // drag leaves what it has drawn in place; direction is judged on screen.
+    let anchor = press.outline[0];
+    let start = cx.to_screen(anchor);
+    let corner = *press.outline.last().unwrap_or(&anchor);
+    if lasso && cx.to_screen(corner).distance(position) >= 1. {
+        let added = cx.to_world(position);
+        if press.crossings <= MOST_CROSSINGS {
+            press.crossings += crossings(&press.outline, corner, added);
+        }
+        press.outline.push(added);
+    }
+    let (from, to) = (start, position);
     let gesture = if lasso {
-        if press
-            .outline
-            .last()
-            .is_none_or(|p| p.distance(position) >= 1.)
-        {
-            press.outline.push(position);
-        }
-        SelectGesture::Lasso {
-            from: press.start,
-            to: position,
-        }
+        SelectGesture::Lasso { from, to }
     } else {
-        SelectGesture::Box {
-            from: press.start,
-            to: position,
-        }
+        SelectGesture::Box { from, to }
     };
-    let screen = if lasso {
+    let world: Vec<DVec2> = if lasso {
         press.outline.clone()
     } else {
-        box_corners(press.start, position).to_vec()
+        box_corners(start, position)
+            .map(|p| cx.to_world(p))
+            .to_vec()
     };
-    let region = SelectRegion::new(
-        screen.iter().map(|p| cx.to_world(*p)).collect(),
-        cx.units_per_pixel(),
-    );
-    let world = |points: &[DVec2]| WorldRect::from_points(points.iter().map(|p| cx.to_world(*p)));
+    let region = SelectRegion::new(world, cx.units_per_pixel());
+    // The world area of a screen box, whatever the view's rotation.
+    let area =
+        |a: DVec2, b: DVec2| WorldRect::from_points(box_corners(a, b).map(|c| cx.to_world(c)));
     // Where the region changed since the last sweep, from which only the
     // items there are tested again.
     let changed = match press.swept {
         Some((last, view, _)) if view == *cx.view() => {
-            let p = press.start;
             if lasso {
                 // A new vertex flips what lies in the triangle it adds.
-                let added = *press.outline.last().unwrap_or(&p);
-                vec![world(&[p, corner, added])]
+                let added = *press.outline.last().unwrap_or(&anchor);
+                vec![WorldRect::from_points([anchor, corner, added])]
             } else {
-                let (lo, hi) = (last.min(position), last.max(position));
+                let (p, lo, hi) = (start, last.min(position), last.max(position));
                 vec![
-                    world(&[
+                    area(
                         DVec2::new(lo.x, p.y.min(lo.y)),
                         DVec2::new(hi.x, p.y.max(hi.y)),
-                    ]),
-                    world(&[
+                    ),
+                    area(
                         DVec2::new(p.x.min(lo.x), lo.y),
                         DVec2::new(p.x.max(hi.x), hi.y),
-                    ]),
+                    ),
                 ]
             }
         }
@@ -517,8 +535,33 @@ fn sweep_to(press: &mut Press, position: DVec2, preview: bool, cx: &mut CanvasSt
     let dashed = press.marquee.is_none()
         && cx.containment == Containment::Directional
         && containment == Containment::Touching;
-    cx.set_overlay(Some(region_overlay(&screen, dashed, cx)));
+    let (screen, filled) = if lasso {
+        let last = *press.outline.last().unwrap_or(&anchor);
+        let closing = || crossings(&press.outline[1..], last, anchor);
+        (
+            press.outline.iter().map(|p| cx.to_screen(*p)).collect(),
+            press.crossings <= MOST_CROSSINGS && press.crossings + closing() <= MOST_CROSSINGS,
+        )
+    } else {
+        (box_corners(start, position).to_vec(), true)
+    };
+    cx.set_overlay(Some(region_overlay(&screen, dashed, filled, cx)));
     op
+}
+
+/// How many edges of the open path `points`, but the last, which meets
+/// it, the segment `a`..`b` crosses.
+fn crossings(points: &[DVec2], a: DVec2, b: DVec2) -> usize {
+    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    let edges = points.len().saturating_sub(2);
+    points
+        .windows(2)
+        .take(edges)
+        .filter(|e| {
+            let (c, d) = (e[0], e[1]);
+            side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.
+        })
+        .count()
 }
 
 /// `modifiers` without those in `chosen`.

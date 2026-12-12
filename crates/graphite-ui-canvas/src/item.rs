@@ -203,6 +203,11 @@ pub trait Item: 'static {
     fn cover(&self, region: &RegionCx) -> Cover {
         region.cover_rect(&self.bounds(), true, 0.)
     }
+    /// How far what `cover` counts reaches past the bounds, such as half a
+    /// stroke: selection regions look that far for the item.
+    fn overhang(&self) -> Length {
+        Length::World(0.)
+    }
     /// Whether `paint` draws selection or hover itself; the canvas then
     /// lifts the item out of its tiles while either holds, and does not
     /// outline it.
@@ -216,6 +221,15 @@ pub const VERTEX_PART: u32 = 0x1_0000;
 
 /// Corners then edges of a rectangle, as handle parts 1 to 8, with the
 /// point each drags and the opposite point it keeps.
+/// Half the width of `stroke`: how far it reaches past the outline it follows.
+fn half_stroke(stroke: Option<&Stroke>) -> Length {
+    match stroke.map(|s| s.width) {
+        Some(Length::World(width)) => Length::World(width / 2.),
+        Some(Length::Pixels(width)) => Length::Pixels(width / 2.),
+        None => Length::World(0.),
+    }
+}
+
 fn rect_handles(rect: &WorldRect) -> [(Part, DVec2, HandleCursor); 8] {
     let (a, b, c) = (rect.min, rect.max, rect.center());
     use HandleCursor::*;
@@ -313,6 +327,9 @@ impl Item for Rect {
         let edge = self.rect.distance(at).max(-inner_distance(&self.rect, at));
         (edge.abs() <= tolerance).then(|| Hit::body(edge.abs()))
     }
+    fn overhang(&self) -> Length {
+        half_stroke(self.style.stroke.as_ref())
+    }
     fn cover(&self, region: &RegionCx) -> Cover {
         let filled = self.style.fill.is_some() || self.style.stroke.is_none();
         let half = region.half_width(self.style.stroke.as_ref());
@@ -371,6 +388,9 @@ impl Item for Ellipse {
             return Some(Hit::body(0.));
         }
         (edge <= tolerance).then(|| Hit::body(edge))
+    }
+    fn overhang(&self) -> Length {
+        half_stroke(self.style.stroke.as_ref())
     }
     fn cover(&self, region: &RegionCx) -> Cover {
         let ring: [DVec2; 32] = std::array::from_fn(|i| {
@@ -474,6 +494,9 @@ impl Item for Polyline {
     fn snap_points(&self) -> Vec<DVec2> {
         self.points.clone()
     }
+    fn overhang(&self) -> Length {
+        half_stroke(self.style.stroke.as_ref())
+    }
     fn cover(&self, region: &RegionCx) -> Cover {
         let filled = self.closed && self.style.fill.is_some();
         let half = region.half_width(self.style.stroke.as_ref());
@@ -504,6 +527,9 @@ impl Item for PathShape {
     fn hit(&self, at: DVec2, tolerance: f64) -> Option<Hit> {
         let outline = self.path.flatten(tolerance.max(1e-9) / 4.);
         shape_hit(&outline, self.style.fill.is_some(), at, tolerance)
+    }
+    fn overhang(&self) -> Length {
+        half_stroke(self.style.stroke.as_ref())
     }
     fn cover(&self, region: &RegionCx) -> Cover {
         let outline = self.path.flatten((region.pixel() / 4.).max(1e-9));

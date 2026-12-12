@@ -25,10 +25,6 @@ impl Cover {
     }
 }
 
-/// Logical pixels beyond its bounds that an item's stroke may reach and still
-/// be met by a region: the margin layers look in.
-pub(crate) const REACH: f64 = 16.;
-
 /// A closed box or lasso outline in world units, its edges banded by height
 /// so that an item meets only the few edges near it.
 pub struct SelectRegion {
@@ -89,10 +85,6 @@ impl SelectRegion {
     }
     pub fn units_per_pixel(&self) -> f64 {
         self.units_per_pixel
-    }
-    /// How far beyond an item's bounds its stroke is still looked for.
-    pub(crate) fn reach(&self) -> f64 {
-        REACH * self.units_per_pixel
     }
     /// The region as an item placed by `to_world` sees it.
     pub fn placed(&self, to_world: DAffine2) -> RegionCx<'_> {

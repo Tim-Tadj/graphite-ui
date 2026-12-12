@@ -720,7 +720,7 @@ impl CanvasState {
             .map(|(_, spot)| spot)
     }
     pub(crate) fn decoration_cx(&self) -> DecorationCx {
-        if self.preview().is_some() {
+        if self.preview_rows().is_some() {
             // The preview is drawn instead, from `preview_drawing`.
             return DecorationCx::default();
         }
