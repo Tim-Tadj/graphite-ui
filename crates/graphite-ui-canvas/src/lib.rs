@@ -14,6 +14,7 @@ mod gpu;
 mod grid;
 mod ink;
 mod item;
+mod labels;
 mod layer;
 mod measure;
 mod minimap;
@@ -44,7 +45,7 @@ pub use draw::{DrawKind, DrawTool, Drawn, arc_through, cloud_path};
 pub use drawing::{Drawing, Painter, Symbol};
 pub use edit::{DecorationCx, Decorations, EditKind, EditRequest, HandleSpot, Outlines};
 pub use export::{SvgOptions, export_svg};
-pub use geom::WorldRect;
+pub use geom::{WorldRect, label_point};
 #[cfg(feature = "raster-gpu")]
 pub use gpu::{RASTERIZER_VAR, VelloGpu};
 pub use grid::{GridKind, GridLayer, GridStyle};
@@ -53,6 +54,7 @@ pub use item::{
     EditableText, Ellipse, Handle, HandleCursor, HandleKind, Hit, Item, ItemId, ItemState, Label,
     PaintCx, Part, PathShape, Polyline, Proposal, Rect, VERTEX_PART,
 };
+pub use labels::{LabelPlacement, LabelRequest, LabelTarget, place_labels};
 pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
     LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
