@@ -1,9 +1,11 @@
 //! The popup a [`Menu`] opens in. Kit's popup menu keeps its scroll handle to
 //! itself, so this one is drawn here, with Kit's look, keys, submenus and
 //! dismissal, around the library's scroll frame.
+use super::grid::{self, Cell, Grid};
 use super::{Entry, Menu, MenuItem};
 use crate::icons::icon_at;
 use crate::scroll::{self, Handle, ScrollbarStyle};
+use crate::swatch::{self, Step};
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{
@@ -13,11 +15,11 @@ use gpui_kit::base::{ElementExt, POPUP_PRIORITY};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Axis, Bounds, ClickEvent, Context, DismissEvent, Edges, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, accesskit::Toggled, anchored, deferred,
-    div, px, rems,
+    AnyElement, App, AppContext, Axis, Bounds, ClickEvent, Context, DismissEvent, Edges, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, accesskit::Toggled,
+    anchored, deferred, div, px, rems,
 };
 
 const CONTEXT: &str = "GraphiteMenu";
@@ -47,11 +49,16 @@ enum Row {
     Separator,
     Label(SharedString),
     Submenu(MenuItem, Entity<MenuPopup>),
+    Grid(Grid),
 }
 
 impl Row {
     fn enabled(&self) -> bool {
-        matches!(self, Row::Item(item) | Row::Submenu(item, _) if !item.disabled)
+        match self {
+            Row::Item(item) | Row::Submenu(item, _) => !item.disabled,
+            Row::Grid(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -61,6 +68,8 @@ pub(crate) struct MenuPopup {
     focus: FocusHandle,
     rows: Vec<Row>,
     highlighted: Option<usize>,
+    /// The cell lit in a grid row, when that row is the lit one.
+    cell: Option<usize>,
     scroll: ScrollHandle,
     scrollbar: ScrollbarStyle,
     max_height: Option<f32>,
@@ -111,6 +120,7 @@ impl MenuPopup {
                 Entry::Separator => Row::Separator,
                 Entry::Item(item) => Row::Item(item),
                 Entry::Label(label) => Row::Label(label),
+                Entry::Grid(grid) => Row::Grid(grid),
                 Entry::Submenu(head, mut sub) => {
                     if sub.scrollbar == ScrollbarStyle::default() {
                         sub.scrollbar = menu.scrollbar;
@@ -128,6 +138,7 @@ impl MenuPopup {
             focus: cx.focus_handle(),
             rows,
             highlighted: None,
+            cell: None,
             scroll: ScrollHandle::new(),
             scrollbar: menu.scrollbar,
             max_height: menu.max_height,
@@ -158,6 +169,7 @@ impl MenuPopup {
             && self.highlighted != at
         {
             self.highlighted = at;
+            self.cell = matches!(self.rows[row], Row::Grid(_)).then_some(0);
             self.scroll.scroll_to_item(row);
             cx.notify();
         }
@@ -166,6 +178,9 @@ impl MenuPopup {
     /// The next enabled row down or up, wrapping round.
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if self.step_in_grid(if down { "down" } else { "up" }, cx) {
+            return;
+        }
         let enabled = self.enabled();
         let next = match (down, self.highlighted) {
             (true, at) => enabled.iter().find(|row| at.is_none_or(|at| **row > at)),
@@ -180,6 +195,46 @@ impl MenuPopup {
             enabled.last()
         };
         self.highlight(next.or(wrapped).copied(), cx);
+        // Coming up into a grid lands on its last row.
+        if !down && let Some(Row::Grid(grid)) = self.highlighted.and_then(|at| self.rows.get(at)) {
+            self.cell = Some((grid.cells.len() - 1) / grid.columns * grid.columns);
+        }
+    }
+
+    /// Moves the cell light inside the lit grid row; false at its edge.
+    fn step_in_grid(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(Row::Grid(grid)) = self.highlighted.and_then(|at| self.rows.get(at)) else {
+            return false;
+        };
+        let step = swatch::step(key, self.cell, grid.columns, grid.cells.len());
+        let Some(Step::To(to)) = step else {
+            return false;
+        };
+        self.cell = Some(to);
+        cx.notify();
+        true
+    }
+
+    /// A key hint picks its swatch whatever is lit.
+    fn hint(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let found =
+            self.rows
+                .iter()
+                .enumerate()
+                .find_map(|(at, row)| match row {
+                    Row::Grid(grid) => swatch::hinted(key, grid.cells.iter().map(Cell::hint))
+                        .map(|cell| (at, cell)),
+                    _ => None,
+                });
+        if let Some((at, cell)) = found {
+            cx.stop_propagation();
+            (self.highlighted, self.cell) = (Some(at), Some(cell));
+            self.activate(&ClickEvent::default(), window, cx);
+        }
     }
 
     fn end(&mut self, last: bool, cx: &mut Context<Self>) {
@@ -223,6 +278,9 @@ impl MenuPopup {
     /// Left and Right: into a submenu, back to the parent, or on to a menu
     /// bar when this is a top-level menu.
     fn sideways(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_in_grid(if right { "right" } else { "left" }, cx) {
+            return cx.stop_propagation();
+        }
         if right != self.opens_left() && self.enter_submenu(window, cx) {
             return;
         }
@@ -251,6 +309,13 @@ impl MenuPopup {
             }
             Some(Row::Submenu(item, _)) if !item.disabled => {
                 self.enter_submenu(window, cx);
+            }
+            Some(Row::Grid(grid)) => {
+                let click = self.cell.and_then(|at| grid.cells.get(at));
+                if let Some(click) = click.and_then(Cell::on_click) {
+                    click(event, window, cx);
+                    self.dismiss(window, cx);
+                }
             }
             _ => {}
         }
@@ -310,6 +375,25 @@ impl MenuPopup {
         cx.notify();
     }
 
+    fn hovered_cell(
+        &mut self,
+        at: usize,
+        cell: usize,
+        hovered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            self.hovered(at, true, window, cx);
+            self.cell = Some(cell);
+        } else if (self.highlighted, self.cell) == (Some(at), Some(cell))
+            && !window.last_input_was_keyboard()
+        {
+            (self.highlighted, self.cell) = (None, None);
+        }
+        cx.notify();
+    }
+
     /// Opens submenus to the right unless they would run past the window.
     fn place_submenus(&mut self, window: &Window, cx: &App) {
         use gpui_kit::Anchor::{TopLeft, TopRight};
@@ -333,6 +417,42 @@ impl MenuPopup {
         self.submenu_at = (anchor, left);
     }
 
+    fn grid_row(&self, at: usize, grid: &Grid, cx: &mut Context<Self>) -> AnyElement {
+        let lit = (self.highlighted == Some(at))
+            .then_some(self.cell)
+            .flatten();
+        let mut rows = Vec::new();
+        for (r, cells) in grid.cells.chunks(grid.columns).enumerate() {
+            let mut row = text::row().flex_none().gap(px(0.));
+            for (c, cell) in cells.iter().enumerate() {
+                let at_cell = r * grid.columns + c;
+                let id = ElementId::from((ElementId::from(at), format!("cell-{at_cell}")));
+                let click = cx.listener(move |menu, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    (menu.highlighted, menu.cell) = (Some(at), Some(at_cell));
+                    menu.activate(event, window, cx);
+                });
+                let hover = cx.listener(move |menu, hovered: &bool, window, cx| {
+                    menu.hovered_cell(at, at_cell, *hovered, window, cx)
+                });
+                let cursor = lit == Some(at_cell);
+                row = row.child(match cell {
+                    Cell::Swatch(swatch, _) => swatch
+                        .clone()
+                        .id(id)
+                        .lit(cursor)
+                        .on_click(click)
+                        .on_hover(hover)
+                        .into_any_element(),
+                    Cell::Tile(item) => grid::tile(ElementId::from(at), item, cursor, click, hover),
+                });
+            }
+            rows.push(row);
+        }
+        text::column().flex_none().children(rows).into_any_element()
+    }
+
     fn row(&self, at: usize, icons: bool, cx: &mut Context<Self>) -> AnyElement {
         let (p, m) = (palette(), theme::metrics());
         let row = &self.rows[at];
@@ -344,6 +464,9 @@ impl MenuPopup {
                 .border_b(px(2.))
                 .border_color(p.border)
                 .into_any_element();
+        }
+        if let Row::Grid(grid) = row {
+            return self.grid_row(at, grid, cx);
         }
         let lit = self.highlighted == Some(at);
         let enabled = row.enabled();
@@ -390,7 +513,7 @@ impl MenuPopup {
             })
             .when(!enabled, |this| this.text_color(p.muted));
         match row {
-            Row::Separator => unreachable!(),
+            Row::Separator | Row::Grid(_) => unreachable!(),
             Row::Label(label) => base
                 .aria_label(label.clone())
                 .child(
@@ -516,6 +639,9 @@ impl Render for MenuPopup {
                 menu.activate(&ClickEvent::default(), window, cx)
             }))
             .on_action(cx.listener(|menu, _: &Cancel, window, cx| menu.dismiss(window, cx)))
+            .on_key_down(
+                cx.listener(|menu, event: &KeyDownEvent, window, cx| menu.hint(event, window, cx)),
+            )
             .on_mouse_down_out(cx.listener(Self::mouse_down_out))
             .flex()
             .flex_col()
@@ -681,6 +807,70 @@ mod tests {
                 (popup.bounds.size.width, popup.scroll.bounds().size.width)
             });
             assert_eq!(f32::from(outer - entries), gutter, "{name}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn grids_take_arrows_enter_and_key_hints(cx: &mut TestAppContext) {
+        use crate::{GalleryItem, Swatch};
+        use std::cell::RefCell;
+        let colours = || {
+            (1..=3).map(|at| {
+                Swatch::new(gpui_kit::hsla(at as f32 / 4., 0.6, 0.5, 1.)).key_hint(at.to_string())
+            })
+        };
+        // A plain entry, three swatches in a row, then four tiles in two rows.
+        for (name, keys, picked) in [
+            (
+                "down enters the swatches; enter picks the first",
+                &["down", "down", "enter"][..],
+                &["swatch 0"][..],
+            ),
+            (
+                "right moves along",
+                &["down", "down", "right", "enter"],
+                &["swatch 1"],
+            ),
+            ("a key hint picks directly", &["3"], &["swatch 2"]),
+            (
+                "down leaves the swatches for the tiles",
+                &["down", "down", "down", "enter"],
+                &["tile a"],
+            ),
+            (
+                "down walks a tile row",
+                &["down", "down", "down", "down", "enter"],
+                &["tile c"],
+            ),
+            (
+                "up from the tiles lands on the swatches",
+                &["down", "down", "down", "up", "enter"],
+                &["swatch 0"],
+            ),
+            (
+                "up from the first entry wraps to the last tile row",
+                &["up", "enter"],
+                &["tile c"],
+            ),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::<String>::new()));
+            let tiles = ["a", "b", "c", "d"].map(|id| {
+                let log = log.clone();
+                GalleryItem::new(id, id)
+                    .on_click(move |_, _, _| log.borrow_mut().push(format!("tile {id}")))
+            });
+            let picks = log.clone();
+            let menu = Menu::new()
+                .item(MenuItem::new("Copy"))
+                .swatches(colours(), move |at, _, _| {
+                    picks.borrow_mut().push(format!("swatch {at}"))
+                })
+                .gallery(2, tiles);
+            let (_, cx) = open(menu, cx);
+            for key in keys {
+                cx.simulate_keystrokes(key);
+            }
+            assert_eq!(*log.borrow(), picked, "{name}");
         }
     }
 }

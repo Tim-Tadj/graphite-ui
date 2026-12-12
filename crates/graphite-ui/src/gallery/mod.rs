@@ -24,6 +24,7 @@ mod scrollbars;
 mod status;
 mod steps;
 mod surfaces;
+mod swatches;
 mod tables;
 mod tasks;
 mod trees;
@@ -70,6 +71,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (0, "Controls"),
             (INPUTS, "Numbers, choices and text"),
             (PICKS, "Dates and tags"),
+            (SWATCHES, "Swatches and galleries"),
             (PLATFORM, "Files and clipboard"),
         ],
     ),
@@ -137,9 +139,10 @@ const MORE: usize = 21;
 const TOOLS: usize = 22;
 const RULERS: usize = 23;
 const SCROLLBARS: usize = 24;
-const PAGES: usize = 26;
+const SWATCHES: usize = 26;
+const PAGES: usize = 27;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 25] = [
+pub const OVERLAYS: [(&str, usize); 27] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -157,6 +160,8 @@ pub const OVERLAYS: [(&str, usize); 25] = [
     ("combobox", INPUTS),
     ("color-picker", INPUTS),
     ("date-picker", PICKS),
+    ("swatch-menu", SWATCHES),
+    ("style-gallery", SWATCHES),
     ("popover", SURFACES),
     ("confirm", SURFACES),
     ("sheet", SURFACES),
@@ -206,6 +211,7 @@ pub struct GalleryPage {
     forms: forms::Forms,
     steps: steps::Steps,
     picks: picks::Picks,
+    swatches: swatches::Swatches,
     chrome: chrome::Chrome,
     media: media::Media,
     docks: docks::Docks,
@@ -306,6 +312,7 @@ impl GalleryPage {
             forms: forms::Forms::new(window, cx),
             steps: steps::Steps::default(),
             picks: picks::Picks::new(window, cx),
+            swatches: swatches::Swatches::default(),
             chrome: chrome::Chrome::new(window, cx),
             media: media::Media::new(cx),
             docks: docks::Docks::new(window, cx),
@@ -519,6 +526,7 @@ impl Render for GalleryPage {
             STEPS => columns(self.steps(cx), window),
             FACTS => columns(self.facts(), window),
             PICKS => columns(self.picks(window, cx), window),
+            SWATCHES => columns(self.swatches(cx), window),
             CHARTS => columns(self.charts(), window),
             RULERS => columns(self.rulers(), window),
             SCROLLBARS => columns(self.scrollbars(), window),

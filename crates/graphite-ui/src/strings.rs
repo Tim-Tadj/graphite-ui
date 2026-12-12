@@ -139,6 +139,16 @@ texts! {
     RampStop, "ramp.stop", "Stop at {position}%";
     RampRemove, "ramp.remove", "Remove stop";
     RampBar, "ramp.bar", "Colour ramp";
+    SwatchNone, "swatch.none", "No colour";
+    SwatchMixed, "swatch.mixed", "Mixed";
+    ColourBlue, "colour.blue", "Blue";
+    ColourOrange, "colour.orange", "Orange";
+    ColourGreen, "colour.green", "Green";
+    ColourPurple, "colour.purple", "Purple";
+    ColourTeal, "colour.teal", "Teal";
+    ColourMagenta, "colour.magenta", "Magenta";
+    ColourOlive, "colour.olive", "Olive";
+    ColourSlate, "colour.slate", "Slate";
     ViewFit, "view.fit", "Fit to view";
     ViewZoomIn, "view.zoom_in", "Zoom in";
     ViewZoomOut, "view.zoom_out", "Zoom out";

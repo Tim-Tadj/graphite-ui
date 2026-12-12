@@ -65,6 +65,7 @@ mod sidebar;
 mod split;
 mod status;
 pub mod strings;
+mod swatch;
 mod table;
 mod tags;
 #[cfg(any(test, feature = "test-support"))]
@@ -115,7 +116,7 @@ pub use media::{
     Fit, GridEvent, Image, ImageSource, ImageViewer, ImageViewerState, Nav, ThumbnailGrid,
     ThumbnailGridState, ThumbnailItem, ViewerBindings,
 };
-pub use menu::{ContextMenu, Menu, MenuButton, MenuItem, SplitButton, context_menu};
+pub use menu::{ContextMenu, GalleryItem, Menu, MenuButton, MenuItem, SplitButton, context_menu};
 pub use number::{NumberField, NumberFormat, NumberRange, Slider, number_state, slider_state};
 pub use overlay::{
     ButtonOrder, Dialog, DialogEntrance, DialogSize, DialogView, Job, MessageBox, MessageResult,
@@ -166,6 +167,7 @@ pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
 pub use sidebar::{Sidebar, SidebarGroup, SidebarItem};
 pub use split::{Pane, PaneGroup, SplitSizes, split};
 pub use status::{Badge, Banner, count_badge, progress_bar, spinner, tag, tone_glyph, tone_icon};
+pub use swatch::{Swatch, SwatchGrid};
 pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRow, TableState};
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
