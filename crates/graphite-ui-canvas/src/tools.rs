@@ -2,7 +2,7 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::{EditKind, EditRequest, HandleSpot, box_scale, constrain_world};
 use crate::geom::WorldRect;
 use crate::item::{HandleCursor, Proposal};
-use crate::paint::{Length, Marker, Paint, ShapeStyle, Stroke, Token};
+use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::segments::SEGMENT_KINDS;
 use crate::snapping::{ANGLE, EDGE, SPACING};
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d};
@@ -48,50 +48,7 @@ pub(crate) fn box_overlay(from: DVec2, to: DVec2, dashed: bool, cx: &CanvasState
     painter.finish()
 }
 
-/// The guides and marks of the snaps used, drawn while they hold: a
-/// square on an endpoint, a triangle on a midpoint, a circle on a centre,
-/// a diamond along a segment and a cross elsewhere.
-pub(crate) fn snap_marks(snapped: &Snapped<DVec2>, painter: &mut Painter) {
-    // Solid accent at one and a half pixels, with end bars, reads over grids and fills.
-    let stroke = Stroke::new(Token::Accent, Length::Pixels(1.5));
-    let ended = stroke.clone().start(Marker::Bar).end(Marker::Bar);
-    let outline = ShapeStyle::stroked(stroke.clone());
-    let arm = 5.;
-    for snap in snapped.used.iter().flatten() {
-        if let Some([a, b]) = snap.guide {
-            painter.line(a, b, &ended);
-            continue;
-        }
-        painter.push_pixels(snap.position);
-        let corners = |points: &[(f64, f64)]| -> Vec<DVec2> {
-            points
-                .iter()
-                .map(|(x, y)| DVec2::new(*x, *y) * arm)
-                .collect()
-        };
-        match &snap.kind {
-            k if *k == SnapKind::ENDPOINT => painter.rect(
-                WorldRect::from_center(DVec2::ZERO, DVec2::splat(arm * 2.)),
-                &outline,
-            ),
-            k if *k == SnapKind::MIDPOINT => {
-                painter.polygon(&corners(&[(0., -1.), (1., 1.), (-1., 1.)]), &outline)
-            }
-            k if *k == SnapKind::CENTER => {
-                painter.ellipse(DVec2::ZERO, DVec2::splat(arm), &outline)
-            }
-            k if *k == SnapKind::NEAREST => painter.polygon(
-                &corners(&[(0., -1.), (1., 0.), (0., 1.), (-1., 0.)]),
-                &outline,
-            ),
-            _ => {
-                painter.line(DVec2::new(-arm, -arm), DVec2::new(arm, arm), &stroke);
-                painter.line(DVec2::new(-arm, arm), DVec2::new(arm, -arm), &stroke);
-            }
-        }
-        painter.pop_transform();
-    }
-}
+pub(crate) use crate::snapping::snap_marks;
 
 /// What a press on the select tool turns into once it moves.
 #[derive(Clone, Copy, Debug, PartialEq)]

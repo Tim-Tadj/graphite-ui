@@ -226,6 +226,7 @@ pub struct CanvasState {
     /// A key bound to `view.snap_off` is held.
     pub(crate) snap_held: bool,
     pub(crate) snap_anchor: Option<DVec2>,
+    pub(crate) snap_choice: crate::snapping::SnapChoice,
     /// Pixels within which a snap holds.
     pub snap_radius: f64,
     pub(crate) hover: Option<Pick>,
@@ -267,6 +268,7 @@ impl Default for CanvasState {
             snap_enabled: true,
             snap_held: false,
             snap_anchor: None,
+            snap_choice: Default::default(),
             snap_radius: 8.,
             hover: None,
             cursor: None,
@@ -738,13 +740,23 @@ impl CanvasState {
     }
     /// Snaps world points that move together; nothing moves while snapping is off.
     pub fn snap(&self, points: Vec<DVec2>, kinds: Vec<SnapKind>) -> Snapped<DVec2> {
+        let kinds = self.enabled_kinds(kinds);
+        if let ([point], true) = (&points[..], self.snapping_active())
+            && let Some(pinned) = self.pinned_snap(*point, &kinds)
+        {
+            return Snapped {
+                offset: pinned.position - *point,
+                used: vec![Some(pinned.clone()), Some(pinned)],
+            };
+        }
         let query = SnapQuery {
             points,
             radius: self.snap_radius,
             units_per_pixel: self.units_per_pixel(),
             kinds,
         };
-        if !self.snapping_active() || query.points.is_empty() {
+        let all_off = query.kinds.is_empty() && self.snap_choice.any_disabled();
+        if !self.snapping_active() || query.points.is_empty() || all_off {
             return Snapped {
                 offset: DVec2::ZERO,
                 used: vec![None; 2],

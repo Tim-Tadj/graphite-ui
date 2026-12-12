@@ -69,6 +69,10 @@ pub struct SegmentHit {
     pub kind: SnapKind,
     /// From the pointer, in the units of the query.
     pub distance: f64,
+    /// The segment the point comes from; none for a centre.
+    pub segment: Option<[DVec2; 2]>,
+    /// The sheet of the segment, once the index is placed.
+    pub sheet: Option<u64>,
 }
 
 impl SegmentHit {
@@ -148,43 +152,83 @@ impl SegmentIndex {
         from: Option<DVec2>,
         wants: &dyn Fn(&SnapKind) -> bool,
     ) -> Option<SegmentHit> {
-        let near = self.near(at, radius);
         let mut best: Option<SegmentHit> = None;
-        let mut offer = |position: DVec2, kind: SnapKind| {
-            let distance = position.distance(at);
-            let hit = SegmentHit {
-                position,
-                kind,
-                distance,
-            };
-            if distance <= radius && best.as_ref().is_none_or(|b| hit.beats(b)) {
+        self.gather(at, radius, from, wants, &mut |hit| {
+            if best.as_ref().is_none_or(|b| hit.beats(b)) {
                 best = Some(hit);
+            }
+        });
+        best
+    }
+    /// Every snap within `radius` of `at` among the kinds `wants`, nearest
+    /// first, each point once per kind.
+    pub fn candidates(
+        &self,
+        at: DVec2,
+        radius: f64,
+        from: Option<DVec2>,
+        wants: &dyn Fn(&SnapKind) -> bool,
+    ) -> Vec<SegmentHit> {
+        let mut all: Vec<SegmentHit> = Vec::new();
+        self.gather(at, radius, from, wants, &mut |hit| {
+            let same =
+                |h: &SegmentHit| h.kind == hit.kind && h.position.distance(hit.position) < 1e-9;
+            if !all.iter().any(same) {
+                all.push(hit);
+            }
+        });
+        all.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then(b.rank().cmp(&a.rank()))
+        });
+        all
+    }
+    fn gather(
+        &self,
+        at: DVec2,
+        radius: f64,
+        from: Option<DVec2>,
+        wants: &dyn Fn(&SnapKind) -> bool,
+        sink: &mut dyn FnMut(SegmentHit),
+    ) {
+        let near = self.near(at, radius);
+        let mut offer = |position: DVec2, kind: SnapKind, segment: Option<[DVec2; 2]>| {
+            let distance = position.distance(at);
+            if distance <= radius {
+                sink(SegmentHit {
+                    position,
+                    kind,
+                    distance,
+                    segment,
+                    sheet: None,
+                });
             }
         };
         if wants(&SnapKind::ENDPOINT) {
             for (seg, _) in &near {
-                offer(seg[0], SnapKind::ENDPOINT);
-                offer(seg[1], SnapKind::ENDPOINT);
+                offer(seg[0], SnapKind::ENDPOINT, Some(*seg));
+                offer(seg[1], SnapKind::ENDPOINT, Some(*seg));
             }
         }
         if wants(&SnapKind::INTERSECTION) {
             for (i, (s, _)) in near.iter().enumerate() {
                 for (t, _) in &near[i + 1..] {
                     if let Some(cross) = crossing(*s, *t) {
-                        offer(cross, SnapKind::INTERSECTION);
+                        offer(cross, SnapKind::INTERSECTION, Some(*s));
                     }
                 }
             }
         }
         if wants(&SnapKind::MIDPOINT) {
             for (seg, _) in &near {
-                offer((seg[0] + seg[1]) / 2., SnapKind::MIDPOINT);
+                offer((seg[0] + seg[1]) / 2., SnapKind::MIDPOINT, Some(*seg));
             }
         }
         if wants(&SnapKind::CENTER)
             && let Some(center) = self.centers.nearest_neighbor(&at.to_array())
         {
-            offer(DVec2::from_array(*center), SnapKind::CENTER);
+            offer(DVec2::from_array(*center), SnapKind::CENTER, None);
         }
         if let Some(from) = from.filter(|_| wants(&SnapKind::PERPENDICULAR)) {
             for (seg, _) in &near {
@@ -195,14 +239,13 @@ impl SegmentIndex {
                 if foot != from
                     && square <= 1e-9 * (foot - from).length() * (seg[1] - seg[0]).length()
                 {
-                    offer(foot, SnapKind::PERPENDICULAR);
+                    offer(foot, SnapKind::PERPENDICULAR, Some(*seg));
                 }
             }
         }
         if let Some((seg, _)) = near.first().filter(|_| wants(&SnapKind::NEAREST)) {
-            offer(closest(at, *seg), SnapKind::NEAREST);
+            offer(closest(at, *seg), SnapKind::NEAREST, Some(*seg));
         }
-        best
     }
 }
 
@@ -228,11 +271,33 @@ impl Placed {
         let from = from.map(|f| to_sheet.transform_point2(f));
         let local = to_sheet.transform_point2(at);
         let hit = self.index.snap(local, radius * scale, from, wants)?;
-        Some(SegmentHit {
+        Some(self.in_world(hit, scale))
+    }
+    /// Every snap of this sheet for a world point and radius, nearest first.
+    pub fn candidates(
+        &self,
+        at: DVec2,
+        radius: f64,
+        from: Option<DVec2>,
+        wants: &dyn Fn(&SnapKind) -> bool,
+    ) -> Vec<SegmentHit> {
+        let to_sheet = self.to_world.inverse();
+        let scale = linear_scale(&to_sheet);
+        let from = from.map(|f| to_sheet.transform_point2(f));
+        let local = to_sheet.transform_point2(at);
+        let hits = self.index.candidates(local, radius * scale, from, wants);
+        hits.into_iter().map(|h| self.in_world(h, scale)).collect()
+    }
+    fn in_world(&self, hit: SegmentHit, scale: f64) -> SegmentHit {
+        SegmentHit {
             position: self.to_world.transform_point2(hit.position),
             distance: hit.distance / scale.max(f64::MIN_POSITIVE),
+            segment: hit
+                .segment
+                .map(|s| s.map(|p| self.to_world.transform_point2(p))),
+            sheet: Some(self.sheet),
             kind: hit.kind,
-        })
+        }
     }
 }
 
@@ -248,6 +313,26 @@ pub(crate) fn snap_placed(
         .iter()
         .filter_map(|sheet| sheet.snap(at, radius, from, wants))
         .reduce(|best, hit| if hit.beats(&best) { hit } else { best })
+}
+
+/// Every snap over several sheets, nearest first.
+pub(crate) fn snap_candidates_placed(
+    sheets: &[Placed],
+    at: DVec2,
+    radius: f64,
+    from: Option<DVec2>,
+    wants: &dyn Fn(&SnapKind) -> bool,
+) -> Vec<SegmentHit> {
+    let mut all: Vec<SegmentHit> = sheets
+        .iter()
+        .flat_map(|sheet| sheet.candidates(at, radius, from, wants))
+        .collect();
+    all.sort_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then(b.rank().cmp(&a.rank()))
+    });
+    all
 }
 
 /// Snaps to the segments given to the canvas with
@@ -404,6 +489,43 @@ mod tests {
         assert!((hit.distance - 0.5f64.hypot(0.6)).abs() < 1e-9, "{hit:?}");
     }
 
+    #[test]
+    fn candidates_list_every_point_once_nearest_first() {
+        let index = index();
+        let all = |_: &SnapKind| true;
+        // (pointer, radius, kinds in order)
+        let rows: [(DVec2, f64, &[SnapKind]); 3] = [
+            (
+                DVec2::new(0.2, 0.2),
+                1.,
+                &[
+                    SnapKind::NEAREST,
+                    SnapKind::ENDPOINT,
+                    SnapKind::INTERSECTION,
+                ],
+            ),
+            (
+                DVec2::new(4.2, 3.9),
+                1.5,
+                &[
+                    SnapKind::NEAREST,
+                    SnapKind::INTERSECTION,
+                    SnapKind::MIDPOINT,
+                    SnapKind::MIDPOINT,
+                ],
+            ),
+            (DVec2::new(14., 8.), 1., &[]),
+        ];
+        for (at, radius, kinds) in rows {
+            let found = index.candidates(at, radius, None, &all);
+            let got: Vec<_> = found.iter().map(|h| h.kind.clone()).collect();
+            assert_eq!(got, kinds, "{at}");
+            assert!(found.windows(2).all(|w| w[0].distance <= w[1].distance));
+            let best = index.snap(at, radius, None, &all);
+            assert!(best.is_none_or(|b| found.iter().any(|h| h.position == b.position)));
+        }
+    }
+
     /// A million segments of a jittered grid of short strokes; prints the
     /// build time and the time of one snap query. Run with
     /// `cargo test -p graphite-ui-canvas --release million -- --ignored --nocapture`.
@@ -435,6 +557,15 @@ mod tests {
             "{} segments: built in {build:.0} ms; snap query mean {mean:.2} us, worst {worst:.3} ms, {hits} of {QUERIES} hit",
             index.len()
         );
+        let start = Instant::now();
+        let mut found = 0;
+        for q in 0..QUERIES {
+            let at = DVec2::new((q * 7907 % 9973) as f64, (q * 6151 % 9949) as f64) + 0.37;
+            found += index.candidates(at, 6., Some(at + 50.), &all).len();
+        }
+        let mean = start.elapsed().as_secs_f64() * 1e6 / QUERIES as f64;
+        eprintln!("candidates query mean {mean:.2} us, {found} found");
+        assert!(mean < 1000., "mean candidates query {mean} us");
         assert!(hits > QUERIES / 2, "{hits} hits");
         assert!(mean < 1000., "mean query {mean} us");
     }
