@@ -58,7 +58,7 @@ let _follow = theme::follow_system(window);
 - **Window:** `theme::set_window(window, cx, edit)` wraps the whole window,
   dialogs and notifications included; `theme::clear_window` undoes it. `edit`
   layers over the global theme, so global changes still arrive.
-- **Example:** the Icons page of the gallery, `gallery/icons.rs`.
+- **Example:** the Icons page, `gallery/icons.rs`; series colours: ![Light](../images/gallery/categorical-colours-light.png) ![Dark](../images/gallery/categorical-colours-dark.png)
 
 ```rust
 theme::scope(|spec| spec.density = Density::Compact, || {
