@@ -293,12 +293,12 @@ impl Strip {
             } else {
                 count.to_string()
             };
-            let chip = px(m.status_chip - m.s4);
+            let chip = px(m.status_chip - m.s6);
             this.child(
                 div()
                     .absolute()
-                    .top(px(m.s2))
-                    .right(px(m.s2))
+                    .top_0()
+                    .right_0()
                     .flex()
                     .items_center()
                     .justify_center()

@@ -25,8 +25,8 @@ pub fn panel() -> Div {
 pub fn panel_toolbar() -> Div {
     text::row()
         .flex_none()
-        .px(px(theme::metrics().s8))
-        .py(px(theme::metrics().s6))
+        .px(px(theme::panel::PAD_X))
+        .py(px(theme::metrics().s2))
         .border_b_1()
         .border_color(palette().border)
 }
@@ -99,7 +99,7 @@ impl RenderOnce for PanelHeader {
         text::row()
             .flex_none()
             .h(px(theme::components().panel.header))
-            .pl(px(theme::metrics().s12))
+            .pl(px(theme::panel::PAD_X))
             .pr(px(theme::metrics().s6))
             .gap(px(theme::metrics().s8))
             .border_b_1()

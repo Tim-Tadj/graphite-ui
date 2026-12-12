@@ -28,6 +28,7 @@ pub use rail::DockTabs;
 pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
 
+#[non_exhaustive]
 pub enum ShellEvent {
     /// The layout changed, so the application can save its state.
     Changed,

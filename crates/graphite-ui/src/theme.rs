@@ -66,7 +66,7 @@ metrics! {
         row_two: 40.,
         top_bar: 40.,
         page_bar: 44.,
-        panel_header: 36.,
+        panel_header: 28.,
         status_bar: 24.,
         section_band: 24.,
         s2: 2.,
@@ -162,12 +162,12 @@ impl Default for Metrics {
 pub mod panel {
     use super::Metrics;
 
-    /// `s12`: the side inset of headers, bodies and rows.
-    pub const PAD_X: f32 = Metrics::DEFAULT.s12;
+    /// `s8`: the side inset of headers, bodies and rows.
+    pub const PAD_X: f32 = Metrics::DEFAULT.s8;
     /// `panel_header`.
     pub const HEADER_H: f32 = Metrics::DEFAULT.panel_header;
-    /// A `control` with `s6` above and below, as in `panel_toolbar`.
-    pub const TOOLBAR_H: f32 = Metrics::DEFAULT.control + 2. * Metrics::DEFAULT.s6;
+    /// A `control` with `s2` above and below, as in `panel_toolbar`.
+    pub const TOOLBAR_H: f32 = Metrics::DEFAULT.control + 2. * Metrics::DEFAULT.s2;
     /// `row`.
     pub const ROW_H: f32 = Metrics::DEFAULT.row;
     /// `status_bar`.
@@ -317,7 +317,7 @@ pub struct ButtonTokens<T = Option<f32>> {
 pub struct PanelTokens<T = Option<f32>> {
     /// `panel_radius`.
     pub radius: T,
-    /// `s12`, around a `panel_body`; follows density.
+    /// `s8`, around a `panel_body`; follows density.
     pub padding: T,
     /// `panel_header`; follows density.
     pub header: T,
@@ -363,7 +363,7 @@ impl ComponentTokens {
             },
             panel: PanelTokens {
                 radius: fixed(p.radius, m.panel_radius),
-                padding: dense(p.padding, m.s12),
+                padding: dense(p.padding, m.s8),
                 header: dense(p.header, m.panel_header),
             },
             table: TableTokens {
