@@ -6,10 +6,10 @@ goes and the documentation rules are in [AGENTS.md](../AGENTS.md); the guides in
 
 ## Check
 
+Run `./scripts/test.ps1` before a pull request: fmt, clippy and nextest on the crates your diff affects. `-Full` runs the whole workspace (dependency or toolchain bumps, releases). See [testing](testing.md).
+
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets --all-features
+./scripts/test.ps1
 ./scripts/check-docs.ps1
 ```
 

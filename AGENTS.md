@@ -42,12 +42,11 @@ Crates: `graphite-ui` (components, `theme`, icons, `gallery`), `graphite-ui-view
 ## Verification
 
 ```powershell
-# The scripts/*.ps1 are Windows-only: docs/contributing.md
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets --all-features
+./scripts/test.ps1   # affected crates; -Full only for dependency or toolchain bumps, releases
 ./scripts/check-docs.ps1
 ```
+
+- Tests: run `scripts/test.ps1` (never `cargo test --workspace`); rules, budgets and build cost in `docs/testing.md`. Never `cargo clean`, set your own target dir or `RUSTFLAGS`, or run two cargo commands at once in a worktree.
 
 ## Documentation rules
 
