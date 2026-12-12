@@ -185,7 +185,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn backspace_and_delete_remove_the_focused_chip(cx: &mut TestAppContext) {
-        cx.update(|cx| gpui_kit::init(cx));
+        cx.update(gpui_kit::init);
         let removed = Rc::new(RefCell::new(Vec::new()));
         let seen = removed.clone();
         let (_, cx) = cx.add_window_view(|_, _| Bar { removed: seen });

@@ -268,6 +268,9 @@ impl Markers {
     }
 }
 
+/// What a component reads its ticks from on each render, and their tone.
+pub(crate) type MarkerSource = (Rc<dyn Fn(&App) -> Vec<f32>>, Tone);
+
 /// How finely a track is divided for ticks, and a tick's height.
 const MARKER_BUCKETS: usize = 200;
 const MARKER_HEIGHT: f32 = 2.;
@@ -831,7 +834,7 @@ pub struct ScrollFrame {
     vertical: Option<Handle>,
     horizontal: Option<Handle>,
     step: Option<Pixels>,
-    markers: Option<(Rc<dyn Fn(&App) -> Vec<f32>>, Tone)>,
+    markers: Option<MarkerSource>,
     scrollbar: ScrollbarStyle,
 }
 

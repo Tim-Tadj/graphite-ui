@@ -50,7 +50,7 @@ pub struct Table<K: Ord + Clone + 'static> {
     empty: Option<AnyElement>,
     groups: Option<Rc<[Group]>>,
     levels: Option<Rc<[u8]>>,
-    markers: Option<(Rc<dyn Fn(&App) -> Vec<f32>>, Tone)>,
+    markers: Option<scroll::MarkerSource>,
     scrollbar: ScrollbarStyle,
 }
 
