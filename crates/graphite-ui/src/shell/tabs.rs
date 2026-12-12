@@ -2,6 +2,7 @@
 //! persistence) with hairlines, a flat tab strip, a dirty marker, a close
 //! button and an overflow menu.
 use super::panel::ShellPanel;
+use super::rail::{DockTabs, Shared, Strip};
 use super::{Shell, ShellEvent};
 use crate::strings::Text;
 use crate::theme::{self, palette};
@@ -35,6 +36,7 @@ pub(super) struct Skin {
     pub inner: Rc<DockSkin>,
     pub area: WeakEntity<DockArea>,
     pub shell: WeakEntity<Shell>,
+    pub shared: Rc<Shared>,
 }
 
 impl DockAreaRenderer for Skin {
@@ -104,6 +106,7 @@ impl DockAreaRenderer for Skin {
         Rc::new(Tabs {
             area: self.area.clone(),
             shell: self.shell.clone(),
+            shared: self.shared.clone(),
             scroll: ScrollHandle::default(),
             overflowing: Cell::new(false),
             shown: Cell::new(None),
@@ -114,6 +117,7 @@ impl DockAreaRenderer for Skin {
 struct Tabs {
     area: WeakEntity<DockArea>,
     shell: WeakEntity<Shell>,
+    shared: Rc<Shared>,
     scroll: ScrollHandle,
     overflowing: Cell<bool>,
     /// The displayed tab last frame, so a newly selected one is scrolled in.
@@ -196,6 +200,23 @@ fn reopen(area: &WeakEntity<DockArea>, node: NodeId, window: &mut Window, cx: &m
 }
 
 impl Tabs {
+    /// The dock of `node` when that dock is drawn as a rail.
+    fn rail_of(&self, node: NodeId, cx: &App) -> Option<DockPlacement> {
+        let area = self.area.upgrade()?;
+        let area = area.read(cx);
+        [
+            DockPlacement::Left,
+            DockPlacement::Right,
+            DockPlacement::Bottom,
+        ]
+        .into_iter()
+        .filter(|placement| self.shared.mode(*placement) == DockTabs::Rail)
+        .find(|placement| {
+            area.layout(*placement)
+                .is_some_and(|tree| holds(tree.root(), node))
+        })
+    }
+
     fn tab(
         &self,
         group: &TabGroupContext,
@@ -358,6 +379,19 @@ impl TabGroupRenderer for Tabs {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        if let Some(placement) = self.rail_of(group.node(), cx) {
+            if placement != DockPlacement::Bottom {
+                return Empty.into_any_element();
+            }
+            let strip = Strip::of_group(
+                group,
+                self.shell.clone(),
+                self.shared.clone(),
+                placement,
+                cx,
+            );
+            return strip.render(window, cx);
+        }
         let p = palette();
         let tabs_count = group.panels().len();
         let displayed = group.active_panel().map(|panel| panel.panel_id(cx));

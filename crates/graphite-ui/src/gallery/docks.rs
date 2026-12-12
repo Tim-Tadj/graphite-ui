@@ -3,15 +3,16 @@
 use super::{GalleryPage, command_items, sample, sample_group};
 use crate::theme::{self, palette};
 use crate::{
-    self as ui, AppState, Button, Commands, DockPlacement, Glyph, KeyValue, Menu, MenuBar, Region,
-    Shell, ShellEvent, ShellPanel, StatusBar, TextExt, Tone, text,
+    self as ui, AppState, Button, Command, Commands, DockPlacement, DockTabs, Glyph, IconButton,
+    KeyValue, Menu, MenuBar, MenuItem, PanelFooter, PanelHeader, RailPanel, Region, Shell,
+    ShellEvent, ShellPanel, StatusBar, TextExt, Tone, text,
 };
 use gpui_kit::{
-    AnyView, App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div, px,
+    AnyView, App, AppContext, Context, ElementId, Entity, Focusable, IntoElement, ParentElement,
+    Render, Styled, Subscription, Window, div, px,
 };
 
-const SAMPLE_HEIGHT: f32 = 460.;
+const SAMPLE_HEIGHT: f32 = 500.;
 const DRAWINGS: [&str; 3] = ["A-101 Ground floor", "A-102 First floor", "A-201 Sections"];
 const DOCUMENTS: [&str; 9] = [
     "A-101 Ground floor plan",
@@ -49,11 +50,28 @@ impl Render for Canvas {
     }
 }
 
+/// A panel in the three-band form: header with actions and a menu, body,
+/// footer.
+fn bands(title: &'static str, body: impl IntoElement, footer: &'static str) -> impl IntoElement {
+    let header = PanelHeader::new(title)
+        .actions(IconButton::new(
+            ElementId::Name(format!("panel-action-{title}").into()),
+            Glyph::Filter,
+            "Filter",
+        ))
+        .overflow(|_, _| Menu::new().item(MenuItem::new("Refresh")));
+    text::column()
+        .size_full()
+        .child(header)
+        .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+        .child(PanelFooter::new(footer))
+}
+
 struct Drawings;
 
 impl Render for Drawings {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        text::column()
+        let rows = text::column()
             .p(px(theme::metrics().s8))
             .gap(px(theme::metrics().s4))
             .children(DRAWINGS.map(|name| {
@@ -61,7 +79,8 @@ impl Render for Drawings {
                     .h(px(theme::metrics().row))
                     .child(ui::icon(Glyph::File, theme::metrics().icon).muted())
                     .child(text::body(name))
-            }))
+            }));
+        bands("Drawings", rows, "3 drawings")
     }
 }
 
@@ -69,29 +88,29 @@ struct Properties;
 
 impl Render for Properties {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        text::column().p(px(theme::metrics().s12)).child(
-            KeyValue::new()
-                .label_width(72.)
-                .item("Sheet", "A-101")
-                .item("Scale", "1:100")
-                .item("Paper", "A1")
-                .item("Revision", "C"),
+        let facts = KeyValue::new()
+            .label_width(72.)
+            .item("Sheet", "A-101")
+            .item("Scale", "1:100")
+            .item("Paper", "A1")
+            .item("Revision", "C");
+        bands(
+            "Properties",
+            text::column().p(px(theme::metrics().s12)).child(facts),
+            "Sheet A-101",
         )
     }
 }
 
-struct Output;
+/// A panel that is a list of lines.
+struct Lines(&'static str, &'static [&'static str]);
 
-impl Render for Output {
+impl Render for Lines {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        text::column().p(px(theme::metrics().s8)).children(
-            [
-                "Opened A-101 Ground floor plan",
-                "Plotted 3 sheets",
-                "Layout restored",
-            ]
-            .map(|line| text::mono(line).muted()),
-        )
+        let lines = text::column()
+            .p(px(theme::metrics().s8))
+            .children(self.1.iter().map(|line| text::mono(*line).muted()));
+        bands(self.0, lines, "Updated just now")
     }
 }
 
@@ -100,7 +119,30 @@ fn view(key: &str, cx: &mut App) -> Option<AnyView> {
     Some(match key {
         "drawings" => cx.new(|_| Drawings).into(),
         "properties" => cx.new(|_| Properties).into(),
-        "output" => cx.new(|_| Output).into(),
+        "output" => cx
+            .new(|_| {
+                Lines(
+                    "Output",
+                    &[
+                        "Opened A-101 Ground floor plan",
+                        "Plotted 3 sheets",
+                        "Layout restored",
+                    ],
+                )
+            })
+            .into(),
+        "search" => cx
+            .new(|_| {
+                Lines(
+                    "Search",
+                    &["A-101  door", "A-201  door", "A-301  door schedule"],
+                )
+            })
+            .into(),
+        "layers" => cx
+            .new(|_| Lines("Layers", &["Walls", "Doors", "Dimensions", "Furniture"]))
+            .into(),
+        "messages" => cx.new(|_| Lines("Messages", &["No problems found"])).into(),
         _ => {
             let name = DOCUMENTS.iter().find(|name| key == document_key(name))?;
             cx.new(|_| Canvas(name)).into()
@@ -112,9 +154,46 @@ fn document_key(name: &str) -> String {
     format!("doc:{}", name.split(' ').next().unwrap_or(name))
 }
 
-fn pinned(key: &'static str, title: &'static str, cx: &mut App) -> Entity<ShellPanel> {
+/// A panel on a rail, opened by `Alt+<digit>`.
+fn pinned(
+    (key, title, glyph, _): (&'static str, &'static str, Glyph, u8),
+    cx: &mut App,
+) -> Entity<ShellPanel> {
     let content = view(key, cx).expect("a known panel key");
-    ShellPanel::pinned(key, title, content, cx)
+    let panel = ShellPanel::pinned(key, title, content, cx)
+        .icon(glyph, cx)
+        .shortcut_of(format!("gallery.show_{key}"), cx);
+    match key {
+        "search" => panel.badge(|_| Some(12), cx),
+        _ => panel,
+    }
+}
+
+const PANELS: [(&str, &str, Glyph, u8); 6] = [
+    ("drawings", "Drawings", Glyph::Folder, 1),
+    ("search", "Search", Glyph::Search, 2),
+    ("properties", "Properties", Glyph::Settings, 3),
+    ("layers", "Layers", Glyph::Layers, 4),
+    ("output", "Output", Glyph::Terminal, 5),
+    ("messages", "Messages", Glyph::Info, 6),
+];
+
+/// One command per panel that shows it, so the rail tooltips name a shortcut.
+fn show_commands(shell: &Entity<Shell>) -> Vec<Command> {
+    PANELS
+        .map(|(key, title, _, digit)| {
+            let shell = shell.downgrade();
+            Command::new(format!("gallery.show_{key}"), title)
+                .shortcut(format!("alt-{digit}"))
+                .on_run(move |window, cx| {
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.set_panel_hidden(key, false, window, cx)
+                        })
+                        .ok();
+                })
+        })
+        .into()
 }
 
 impl Docks {
@@ -128,6 +207,7 @@ impl Docks {
                         "view.toggle_left_panel",
                         "view.toggle_right_panel",
                         "view.toggle_bottom_panel",
+                        "view.reset_layout",
                         "-",
                         "view.next_region",
                         "view.previous_region",
@@ -155,15 +235,41 @@ impl Docks {
             for ix in DIRTY {
                 documents[ix].update(cx, |panel, cx| panel.set_dirty(true, cx));
             }
-            let left = [pinned("drawings", "Drawings", cx)];
-            let right = [pinned("properties", "Properties", cx)];
-            let bottom = [pinned("output", "Output", cx)];
-            shell.set_dock(DockPlacement::Left, left, px(190.), window, cx);
-            shell.set_dock(DockPlacement::Right, right, px(200.), window, cx);
-            shell.set_dock(DockPlacement::Bottom, bottom, px(110.), window, cx);
+            let [drawings, search, properties, layers, output, messages] =
+                PANELS.map(|p| pinned(p, cx));
+            shell.set_dock(
+                DockPlacement::Left,
+                [drawings, search],
+                px(190.),
+                window,
+                cx,
+            );
+            shell.set_dock(
+                DockPlacement::Right,
+                [properties, layers],
+                px(200.),
+                window,
+                cx,
+            );
+            shell.set_dock(
+                DockPlacement::Bottom,
+                [output, messages],
+                px(130.),
+                window,
+                cx,
+            );
+            for placement in [
+                DockPlacement::Left,
+                DockPlacement::Right,
+                DockPlacement::Bottom,
+            ] {
+                shell.set_dock_tabs(placement, DockTabs::Rail, cx);
+            }
             shell.set_documents(documents, window, cx);
         });
-        let commands = Commands::register_in(window, Shell::commands(&shell), cx);
+        let mut all = Shell::commands(&shell);
+        all.extend(show_commands(&shell));
+        let commands = Commands::register_in(window, all, cx);
         let close = cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
             if let ShellEvent::CloseRequested(document) = event {
                 ask_to_discard(shell, document, window, cx);
@@ -343,12 +449,12 @@ mod tests {
             window.press(keys);
             assert_eq!(region(&mut window).as_deref(), Some(want), "after {keys}");
         }
-        assert_eq!(panels(&mut window), DOCUMENTS.len() + 3);
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 6);
         window.update(|window, cx| reload(&shell, window, cx));
         window.settle();
-        assert_eq!(panels(&mut window), DOCUMENTS.len() + 3);
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 6);
         window.update(|window, cx| Commands::run("window.close_document", window, cx));
         window.settle();
-        assert_eq!(panels(&mut window), DOCUMENTS.len() + 2);
+        assert_eq!(panels(&mut window), DOCUMENTS.len() + 5);
     }
 }

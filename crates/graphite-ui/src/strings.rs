@@ -87,6 +87,11 @@ texts! {
     LeftPanel, "shell.left_panel", "Left panel";
     RightPanel, "shell.right_panel", "Right panel";
     BottomPanel, "shell.bottom_panel", "Bottom panel";
+    PanelMoveLeft, "shell.panel_move_left", "Move left";
+    PanelMoveRight, "shell.panel_move_right", "Move right";
+    PanelMoveBottom, "shell.panel_move_bottom", "Move to bottom";
+    PanelHide, "shell.panel_hide", "Hide";
+    ResetLayout, "shell.reset_layout", "Reset layout";
     Tasks, "tasks.title", "Tasks";
     TasksRunning, "tasks.running", "{count} running";
     TasksFailed, "tasks.failed_count", "{count} failed";

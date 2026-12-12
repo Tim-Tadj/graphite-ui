@@ -1,11 +1,13 @@
 //! Surfaces: panels with headers, and the page, action and status bands.
 use super::status::count_badge;
 use super::text::{self, TextExt};
+use crate::strings::Text;
 use crate::theme::{self, Tone, palette};
+use crate::{Glyph, Menu, MenuButton};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Div, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
-    div, px,
+    AnyElement, App, Div, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    Window, div, px,
 };
 
 /// A bordered surface column; add a `PanelHeader`, toolbars and a body.
@@ -41,6 +43,7 @@ pub struct PanelHeader {
     title: SharedString,
     count: Option<SharedString>,
     actions: Vec<AnyElement>,
+    overflow: Option<AnyElement>,
 }
 
 impl PanelHeader {
@@ -49,7 +52,27 @@ impl PanelHeader {
             title: title.into(),
             count: None,
             actions: Vec::new(),
+            overflow: None,
         }
+    }
+    /// A [`Toolbar`](crate::Toolbar) or any row of icon buttons, at the end of the header.
+    pub fn actions(mut self, toolbar: impl IntoElement) -> Self {
+        self.actions.push(toolbar.into_any_element());
+        self
+    }
+    /// A "more" button after the actions that opens the menu `build` returns.
+    pub fn overflow(mut self, build: impl Fn(&mut Window, &mut App) -> Menu + 'static) -> Self {
+        let label = Text::MoreOptions.fill(&[("label", &self.title)]);
+        let id = ElementId::Name(format!("panel-overflow-{}", self.title).into());
+        self.overflow = Some(
+            MenuButton::icon_only(id, Glyph::More, label)
+                .ghost()
+                .small()
+                .align_end()
+                .menu(build)
+                .into_any_element(),
+        );
+        self
     }
     pub fn count(mut self, count: impl Into<SharedString>) -> Self {
         self.count = Some(count.into());
@@ -88,8 +111,46 @@ impl RenderOnce for PanelHeader {
                 text::row()
                     .flex_none()
                     .gap(px(theme::metrics().s2))
-                    .children(self.actions),
+                    .children(self.actions)
+                    .children(self.overflow),
             )
+    }
+}
+
+/// The band under a panel body: a line of small text and trailing controls.
+#[derive(IntoElement)]
+pub struct PanelFooter {
+    text: SharedString,
+    trailing: Vec<AnyElement>,
+}
+
+impl PanelFooter {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            trailing: Vec::new(),
+        }
+    }
+}
+
+impl ParentElement for PanelFooter {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.trailing.extend(elements);
+    }
+}
+
+impl RenderOnce for PanelFooter {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        text::row()
+            .flex_none()
+            .h(px(theme::panel::FOOTER_H))
+            .px(px(theme::panel::PAD_X))
+            .gap(px(theme::metrics().s8))
+            .border_t_1()
+            .border_color(palette().border)
+            .child(text::small(self.text).muted())
+            .child(text::spacer())
+            .children(self.trailing)
     }
 }
 

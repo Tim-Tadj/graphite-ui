@@ -1,6 +1,6 @@
 //! The one dockable panel type: a titled view, a document or a side panel.
 use crate::strings::Text;
-use crate::text;
+use crate::{Glyph, text};
 use gpui_kit::base::dock::{
     Panel, PanelEvent, PanelInfo, PanelState, PanelView, TabGroup, register_panel,
 };
@@ -18,7 +18,9 @@ const NAME: &str = "GraphitePanel";
 /// Builds the view for a panel `key` when a saved layout is loaded.
 pub(super) type Restore = Rc<dyn Fn(&str, &mut Window, &mut App) -> Option<AnyView>>;
 
-pub(super) struct Restoring(pub Restore);
+/// The restore function, and the pinned panels the application built, which
+/// a saved layout reuses so that they keep their icon, badge and content.
+pub(super) struct Restoring(pub Restore, pub Vec<Entity<ShellPanel>>);
 impl Global for Restoring {}
 
 #[derive(Serialize, Deserialize)]
@@ -26,7 +28,11 @@ struct Saved {
     key: String,
     title: String,
     closable: bool,
+    #[serde(default)]
+    hidden: bool,
 }
+
+type Badge = Rc<dyn Fn(&App) -> Option<usize>>;
 
 /// A view in the dock. `key` names it in saved layouts, so keep it stable; the
 /// application's `restore` function turns the key back into the view.
@@ -35,9 +41,38 @@ pub struct ShellPanel {
     title: SharedString,
     closable: bool,
     dirty: bool,
+    hidden: bool,
+    icon: Option<Glyph>,
+    shortcut: Option<SharedString>,
+    badge: Option<Badge>,
     content: AnyView,
     focus: FocusHandle,
     group: Option<WeakEntity<TabGroup>>,
+}
+
+/// Rail settings of a pinned panel, chained on the entity `pinned` returns.
+pub trait RailPanel {
+    /// The glyph of its rail icon; a panel without one shows a generic glyph.
+    fn icon(self, glyph: Glyph, cx: &mut App) -> Self;
+    /// The command whose current shortcut the rail icon's tooltip shows.
+    fn shortcut_of(self, command: impl Into<SharedString>, cx: &mut App) -> Self;
+    /// A count over the rail icon, drawn while it is `Some` and above zero.
+    fn badge(self, count: impl Fn(&App) -> Option<usize> + 'static, cx: &mut App) -> Self;
+}
+
+impl RailPanel for Entity<ShellPanel> {
+    fn icon(self, glyph: Glyph, cx: &mut App) -> Self {
+        self.update(cx, |panel, _| panel.icon = Some(glyph));
+        self
+    }
+    fn shortcut_of(self, command: impl Into<SharedString>, cx: &mut App) -> Self {
+        self.update(cx, |panel, _| panel.shortcut = Some(command.into()));
+        self
+    }
+    fn badge(self, count: impl Fn(&App) -> Option<usize> + 'static, cx: &mut App) -> Self {
+        self.update(cx, |panel, _| panel.badge = Some(Rc::new(count)));
+        self
+    }
 }
 
 impl ShellPanel {
@@ -73,6 +108,10 @@ impl ShellPanel {
             title,
             closable,
             dirty: false,
+            hidden: false,
+            icon: None,
+            shortcut: None,
+            badge: None,
             content,
             focus: cx.focus_handle(),
             group: None,
@@ -93,6 +132,29 @@ impl ShellPanel {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub(super) fn glyph(&self) -> Glyph {
+        self.icon.unwrap_or(Glyph::Sidebar)
+    }
+
+    pub(super) fn command(&self) -> Option<&SharedString> {
+        self.shortcut.as_ref()
+    }
+
+    pub(super) fn count(&self, cx: &App) -> Option<usize> {
+        self.badge.as_ref()?(cx).filter(|count| *count > 0)
+    }
+
+    pub(super) fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.hidden != hidden {
+            self.hidden = hidden;
+            self.changed(cx);
+        }
     }
 
     pub fn set_title(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -134,6 +196,10 @@ impl Panel for ShellPanel {
         self.closable
     }
 
+    fn visible(&self, _: &App) -> bool {
+        !self.hidden
+    }
+
     fn zoomable(&self, _: &App) -> bool {
         false
     }
@@ -147,6 +213,7 @@ impl Panel for ShellPanel {
             key: self.key.to_string(),
             title: self.title.to_string(),
             closable: self.closable,
+            hidden: self.hidden,
         };
         PanelState {
             info: PanelInfo::panel(serde_json::to_value(saved).unwrap_or_default()),
@@ -187,7 +254,18 @@ pub(super) fn register(cx: &mut App) {
             key: String::new(),
             title: String::new(),
             closable: true,
+            hidden: false,
         });
+        let known = cx.try_global::<Restoring>().and_then(|restoring| {
+            let mut known = restoring.1.iter();
+            known
+                .find(|panel| panel.read(cx).key.as_ref() == saved.key)
+                .cloned()
+        });
+        if let Some(panel) = known {
+            panel.update(cx, |panel, _| panel.hidden = saved.hidden);
+            return Arc::new(panel) as Arc<dyn PanelView>;
+        }
         let restore = cx.try_global::<Restoring>().map(|r| r.0.clone());
         let content = restore
             .and_then(|restore| restore(&saved.key, window, cx))

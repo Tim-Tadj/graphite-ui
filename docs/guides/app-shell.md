@@ -15,6 +15,7 @@ menu. The gallery's "Dock and documents" page is built this way, in
 | Window bounds, maximised, display and layout in one value | `AppState` |
 | Another part of the window for F6 to reach | `Region` |
 | Menus, ribbon and shortcuts for all of this | `Shell::commands` with [`Commands`](app-chrome.md) |
+| Panels as icon rails, with header and footer bands | [Panels and icon rails](panels.md) |
 
 ```mermaid
 flowchart LR
@@ -65,8 +66,8 @@ cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
 
 `Shell::commands` returns `view.next_region` (F6), `view.previous_region`
 (Shift+F6), `window.close_document` (Ctrl+W) and
-`view.toggle_left_panel`, `…right_panel`, `…bottom_panel`, which are checked
-while open. List them in menus by id like any other command.
+`view.reset_layout` and `view.toggle_left_panel`, `…right_panel`,
+`…bottom_panel`, which are checked while open. List them in menus by id like any other command.
 
 ```rust
 let _commands = Commands::register_in(window, Shell::commands(&shell), cx);

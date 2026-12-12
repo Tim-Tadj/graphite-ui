@@ -268,6 +268,35 @@ impl<V: Render> TestWindow<V> {
         });
     }
 
+    /// Presses on the element and moves the pointer by `(dx, dy)` with the
+    /// button held, which leaves a drag in progress.
+    pub fn drag_start(&mut self, by: impl Into<By>, dx: f32, dy: f32) {
+        let from = self.centre(by);
+        let modifiers = Modifiers::default();
+        self.cx.simulate_mouse_move(from, None, modifiers);
+        self.cx
+            .simulate_mouse_down(from, MouseButton::Left, modifiers);
+        let to = from + gpui_kit::point(gpui_kit::px(dx), gpui_kit::px(dy));
+        self.cx
+            .simulate_mouse_move(to, Some(MouseButton::Left), modifiers);
+        self.draw();
+    }
+
+    /// Whether something is being dragged.
+    pub fn dragging(&mut self) -> bool {
+        self.cx.update(|_, cx| cx.has_active_drag())
+    }
+
+    /// Moves the held pointer onto the element and lets go there.
+    pub fn drop_on(&mut self, by: impl Into<By>) {
+        let at = self.centre(by);
+        let modifiers = Modifiers::default();
+        self.cx
+            .simulate_mouse_move(at, Some(MouseButton::Left), modifiers);
+        self.cx.simulate_mouse_up(at, MouseButton::Left, modifiers);
+        self.settle();
+    }
+
     /// A wheel turn over the element; a negative `y` scrolls down.
     pub fn scroll(&mut self, by: impl Into<By>, delta: ScrollDelta) {
         let at = self.centre(by);
@@ -284,6 +313,15 @@ impl<V: Render> TestWindow<V> {
     /// sent to the focused element.
     pub fn press(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
+    }
+
+    /// Presses and releases Enter, which activates the focused button; `press`
+    /// sends only the key going down.
+    pub fn activate(&mut self) {
+        self.press("enter");
+        let keystroke = gpui_kit::Keystroke::parse("enter").expect("a key");
+        self.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+        self.settle();
     }
 
     /// Types into the focused element; click it first to focus it.
