@@ -2101,7 +2101,7 @@ fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestApp
         let editing = c.state.editing.as_ref().unwrap();
         (editing.text.wrap, editing.text.text.clone())
     });
-    let fitted = fitted.editable_text(Part::BODY).unwrap();
+    let fitted = crate::item::Item::editable_text(&fitted, Part::BODY).unwrap();
     assert_eq!(editing, (fitted.wrap, "".into()), "refitted while typed");
     assert!(fitted.wrap.unwrap().width > 100., "grown from 3 em");
     canvas.update(cx, |c, cx| c.cancel_text_edit(cx));
