@@ -94,6 +94,11 @@ impl<K: Ord + Clone> Selection<K> {
         self.rows = rows;
     }
 
+    /// Moves the cursor without changing what is selected.
+    pub fn move_cursor(&mut self, key: K) {
+        self.cursor = Some(key);
+    }
+
     pub fn clear(&mut self) {
         self.set(BTreeSet::new());
     }

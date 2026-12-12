@@ -11,6 +11,7 @@ AVIF, TIFF, BMP, ICO and SVG, decoded off the UI thread by GPUI. Examples:
 | One picture in a layout, with loading and error states | `Image::new(id, source)` |
 | A picture to inspect: zoom, pan, fit, 1:1 | `ImageViewer` with an `ImageViewerState` |
 | Many pictures to browse and pick from | `ThumbnailGrid` with a `ThumbnailGridState` |
+| Thousands of keyed tiles to pick, reorder and drop files on | `TileGrid` with a `TileGridState<K>` |
 | An animation the user can stop | `Image::controls()` |
 
 ## Sources
@@ -99,3 +100,26 @@ double click, or one click with `activate_on_click`) to react.
 `state.scroll_to(index)` brings a thumbnail into view,
 `ThumbnailItem::pending()` stands in for a picture not made yet and
 `overlay(element)` lays an element over the picture's square.
+
+## TileGrid
+
+```rust
+let state = cx.new(TileGridState::<PageId>::new);
+state.update(cx, |s, cx| s.set_keys(ids, cx));
+TileGrid::new("pages", &state)
+    .tile_size(96.)
+    .tile(|id, tile| thumbnail_or_placeholder(id, tile))
+    .label(|id| name_of(id))
+    .multi_select()
+    .on_reorder(|moved, at, _, cx| apply(moved, at, cx))
+```
+
+The grid keys tiles by identity and builds only the rows in view, so ten
+thousand tiles scroll like ten. The `tile` closure draws one square and
+returns `tile_placeholder()` while its picture loads; read `tile.selected`,
+`current`, `focused` and `dragging` to draw state. `badge(Corner, ..)` and
+the current ring are laid over the tile apart from it. Arrows, Home, End, Page
+keys and Enter move through the wrapped grid. `reorder(&mut keys, moved, at)`
+applies `on_reorder`, dragged near an edge the grid scrolls, Escape cancels.
+`on_context_menu(|keys, ..| Menu)` and `on_drop_files(types, |paths, at, ..|)`
+cover the menu and files dropped from the desktop; labels are the accessible names.
