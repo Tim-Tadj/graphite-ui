@@ -154,6 +154,9 @@ impl GpuContext {
 
     /// A new device on the preferred adapter, with that adapter's limits.
     pub fn open(preference: GpuPreference) -> Result<Self, CpuReason> {
+        if preference == GpuPreference::Cpu {
+            return Err(CpuReason::Forced);
+        }
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

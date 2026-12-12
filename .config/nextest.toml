@@ -3,6 +3,15 @@ fail-fast = false
 retries = 0
 slow-timeout = { period = "2s", terminate-after = 15 }
 
+# Tests that open the GPU on purpose run one at a time: devices opened in parallel processes
+# stall the driver.
+[test-groups]
+gpu = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "(package(graphite-ui-3d) & test(/^gpu::tests::/)) | (package(graphite-ui-canvas) & binary(golden) & test(=gpu_matches_the_golden_table))"
+test-group = "gpu"
+
 # Allowlist for tests that need more than 2 s. Each entry names the test, its budget and an
 # issue, and needs the owner's yes. The list only shrinks.
 #

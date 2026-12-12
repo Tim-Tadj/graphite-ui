@@ -37,6 +37,9 @@ cargo-nextest, configured in `.config/nextest.toml`:
 - `retries = 0`: a flaky test is a bug with an issue, never a retry.
 - `fail-fast = false`: one run shows every failure.
 - `slow-timeout`: a test over 2 s is reported `SLOW`; over 30 s it is terminated.
+- Test group `gpu`: tests that open the GPU on purpose run one at a time. The script sets
+  `GRAPHITE_CANVAS_RASTERIZER` and `GRAPHITE_3D_RENDERER` to `cpu` for the rest, because a
+  device opened in every test process stalls the driver past the timeout.
 - Allowlist: `[[profile.default.overrides]]` entries naming a test, its budget and an issue.
   The list only shrinks.
 

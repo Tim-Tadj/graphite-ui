@@ -64,6 +64,10 @@ Write-Host ("scope: " + $(if ($full) { 'full workspace' } else { $set -join ' ' 
 # Environment for this process only.
 $env:CARGO_BUILD_JOBS = $jobs
 $env:CARGO_INCREMENTAL = '0'
+# Each test is its own process; opening a GPU device in each stalls the driver past the timeout.
+# Views under test draw on the CPU; tests that check the GPU open it themselves (group `gpu`).
+$env:GRAPHITE_CANVAS_RASTERIZER = 'cpu'
+$env:GRAPHITE_3D_RENDERER = 'cpu'
 if (Get-Command sccache -ErrorAction Ignore) { $env:RUSTC_WRAPPER = 'sccache' }
 $lld = Join-Path (rustc --print sysroot) 'lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe'
 $linker = 'default'
