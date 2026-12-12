@@ -740,7 +740,7 @@ impl CanvasState {
     }
     /// Snaps world points that move together; nothing moves while snapping is off.
     pub fn snap(&self, points: Vec<DVec2>, kinds: Vec<SnapKind>) -> Snapped<DVec2> {
-        let kinds = self.enabled_kinds(kinds);
+        let kinds = self.enabled_kinds(kinds, &points);
         if let ([point], true) = (&points[..], self.snapping_active())
             && let Some(pinned) = self.pinned_snap(*point, &kinds)
         {

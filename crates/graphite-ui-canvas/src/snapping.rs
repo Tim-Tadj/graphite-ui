@@ -332,21 +332,34 @@ impl CanvasState {
         }
         self.snap_choice.pin = None;
     }
-    /// `kinds` without the switched-off ones; an empty list means every
-    /// kind this crate knows, when any is off.
-    pub(crate) fn enabled_kinds(&self, kinds: Vec<SnapKind>) -> Vec<SnapKind> {
-        if self.snap_choice.disabled.is_empty() {
+    /// `kinds` without the switched-off ones. An empty list means every
+    /// kind, so while any is off it becomes the kinds this crate knows and
+    /// those the providers offer at `points`, less the off ones.
+    pub(crate) fn enabled_kinds(&self, kinds: Vec<SnapKind>, points: &[DVec2]) -> Vec<SnapKind> {
+        if !self.snap_choice.any_disabled() {
             return kinds;
         }
-        let kinds = if kinds.is_empty() {
-            known_kinds()
-        } else {
-            kinds
-        };
+        let mut kinds = kinds;
+        if kinds.is_empty() {
+            kinds = known_kinds();
+            let probe = SnapQuery {
+                points: points.to_vec(),
+                radius: self.snap_radius,
+                units_per_pixel: self.units_per_pixel(),
+                kinds: Vec::new(),
+            };
+            let mut offered = Vec::new();
+            for provider in &self.snapping.providers {
+                provider.snaps(&probe, &mut offered);
+            }
+            for snap in offered {
+                if !kinds.contains(&snap.kind) {
+                    kinds.push(snap.kind);
+                }
+            }
+        }
+        kinds.retain(|k| self.snap_kind_enabled(k));
         kinds
-            .into_iter()
-            .filter(|k| self.snap_kind_enabled(k))
-            .collect()
     }
     /// Every snap within the snap radius of a world point, nearest first:
     /// the points of the indexed line work, then grid and item points.
@@ -418,7 +431,7 @@ impl CanvasState {
             .filter(|p| p.origin.distance(world) <= reach);
         let at = held
             .as_ref()
-            .and_then(|p| list.iter().position(|c| *c == p.candidate));
+            .and_then(|p| list.iter().position(|c| same_point(c, &p.candidate)));
         let next = at.map_or(1, |i| i + 1) % list.len().max(1);
         let candidate = list.into_iter().nth(next)?;
         let origin = held.filter(|_| at.is_some()).map_or(world, |p| p.origin);
@@ -451,6 +464,11 @@ impl CanvasState {
             },
         )
     }
+}
+
+/// The same place and kind; the distance moves with the pointer.
+fn same_point(a: &SnapCandidate, b: &SnapCandidate) -> bool {
+    a.kind == b.kind && a.position.distance(b.position) < 1e-9
 }
 
 fn known_kinds() -> Vec<SnapKind> {
@@ -699,6 +717,58 @@ mod tests {
             off.used[0].as_ref().map(|s| s.kind.clone()),
             Some(SnapKind::INTERSECTION)
         );
+    }
+
+    const APP: SnapKind = SnapKind(Cow::Borrowed("app"));
+
+    /// Offers a snap of an application kind at the point itself.
+    struct Custom;
+    impl SnapProvider<Space2d> for Custom {
+        fn snaps(&self, query: &SnapQuery<DVec2>, out: &mut Vec<Snap<DVec2>>) {
+            if query.wants(&APP) {
+                out.push(Snap {
+                    position: query.points[0],
+                    kind: APP,
+                    axes: Axes::ALL,
+                    priority: 0,
+                    distance: 0.,
+                    source: 0,
+                    guide: None,
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn switching_a_kind_off_keeps_custom_kinds() {
+        let at = DVec2::new(4.2, 3.9);
+        // (kind switched off, kind that wins; the segment pick prefers a crossing to the nearest)
+        for (off, wins) in [(SnapKind::NEAREST, APP), (APP, SnapKind::INTERSECTION)] {
+            let mut state = square_state();
+            state.snapping.providers.push(Box::new(Custom));
+            state.prepare_snapping(None);
+            state.set_snap_kind(off, false);
+            let got = state.snap(vec![at], vec![]);
+            assert_eq!(got.used[0].as_ref().map(|s| s.kind.clone()), Some(wins));
+        }
+    }
+
+    #[test]
+    fn cycling_survives_a_moving_pointer_and_edge_cases() {
+        let mut state = square_state();
+        state.prepare_snapping(None);
+        let at = DVec2::new(4.2, 3.9);
+        let kind = |s: Option<&SnapCandidate>| s.map(|c| c.kind.clone());
+        assert_eq!(kind(state.cycle_snap(at)), Some(SnapKind::INTERSECTION));
+        // A small move changes every distance, not the choice made.
+        let nudged = at + DVec2::new(0.05, 0.);
+        assert_eq!(kind(state.cycle_snap(nudged)), Some(SnapKind::MIDPOINT));
+        // Nothing in reach: no choice and no hold.
+        assert_eq!(kind(state.cycle_snap(DVec2::new(30., 30.))), None);
+        // Snapping off: no candidates.
+        state.snap_enabled = false;
+        assert_eq!(kind(state.cycle_snap(at)), None);
+        assert!(state.snap_candidates(at).is_empty());
     }
 
     #[test]

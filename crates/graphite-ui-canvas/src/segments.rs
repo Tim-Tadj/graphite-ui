@@ -543,30 +543,62 @@ mod tests {
         let build = start.elapsed().as_secs_f64() * 1e3;
         let all = |_: &SnapKind| true;
         const QUERIES: usize = 100_000;
-        let mut worst = 0f64;
+        let at = |q: usize| DVec2::new((q * 7907 % 9973) as f64, (q * 6151 % 9949) as f64) + 0.37;
         let mut hits = 0;
-        let start = Instant::now();
-        for q in 0..QUERIES {
-            let at = DVec2::new((q * 7907 % 9973) as f64, (q * 6151 % 9949) as f64) + 0.37;
-            let one = Instant::now();
+        let snap = latencies(QUERIES, |q| {
+            let at = at(q);
             hits += usize::from(index.snap(at, 6., Some(at + 50.), &all).is_some());
-            worst = worst.max(one.elapsed().as_secs_f64() * 1e3);
-        }
-        let mean = start.elapsed().as_secs_f64() * 1e6 / QUERIES as f64;
+        });
         eprintln!(
-            "{} segments: built in {build:.0} ms; snap query mean {mean:.2} us, worst {worst:.3} ms, {hits} of {QUERIES} hit",
+            "{} segments: built in {build:.0} ms; snap {snap}, {hits} of {QUERIES} hit",
             index.len()
         );
-        let start = Instant::now();
         let mut found = 0;
-        for q in 0..QUERIES {
-            let at = DVec2::new((q * 7907 % 9973) as f64, (q * 6151 % 9949) as f64) + 0.37;
+        let candidates = latencies(QUERIES, |q| {
+            let at = at(q);
             found += index.candidates(at, 6., Some(at + 50.), &all).len();
-        }
-        let mean = start.elapsed().as_secs_f64() * 1e6 / QUERIES as f64;
-        eprintln!("candidates query mean {mean:.2} us, {found} found");
-        assert!(mean < 1000., "mean candidates query {mean} us");
+        });
+        eprintln!("candidates {candidates}, {found} found");
+        assert!(
+            candidates.mean < 1000.,
+            "mean candidates query {candidates}"
+        );
         assert!(hits > QUERIES / 2, "{hits} hits");
-        assert!(mean < 1000., "mean query {mean} us");
+        assert!(snap.mean < 1000., "mean query {snap}");
+    }
+
+    /// Microseconds per call of `run` over `n` calls.
+    struct Latency {
+        mean: f64,
+        p99: f64,
+        p999: f64,
+        worst: f64,
+    }
+    impl std::fmt::Display for Latency {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(
+                f,
+                "mean {:.2} us, p99 {:.1} us, p99.9 {:.1} us, worst {:.0} us",
+                self.mean, self.p99, self.p999, self.worst
+            )
+        }
+    }
+    fn latencies(n: usize, mut run: impl FnMut(usize)) -> Latency {
+        let mut micros: Vec<f64> = (0..n)
+            .map(|q| {
+                let one = Instant::now();
+                run(q);
+                one.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        let mean = micros.iter().sum::<f64>() / n as f64;
+        micros.sort_by(f64::total_cmp);
+        let at = |p: f64| micros[((n as f64 * p) as usize).min(n - 1)];
+        Latency {
+            mean,
+            p99: at(0.99),
+            p999: at(0.999),
+            worst: micros[n - 1],
+        }
     }
 }
