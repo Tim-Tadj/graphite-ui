@@ -155,3 +155,126 @@ pub(crate) fn polygon_contains(points: &[DVec2], p: DVec2) -> bool {
     }
     inside
 }
+
+/// The point of a closed polygon farthest from its edges (its pole of
+/// inaccessibility), where an area's caption reads as belonging to it even
+/// in a thin or concave shape; the centre of its bounds when it has no area,
+/// the origin when it has no finite points.
+pub fn label_point(polygon: &[DVec2]) -> DVec2 {
+    let bounds = WorldRect::from_points(polygon.iter().copied().filter(|p| p.is_finite()));
+    if bounds.is_empty() {
+        return DVec2::ZERO;
+    }
+    let size = bounds.size();
+    let precision = size.max_element() / 200.;
+    if polygon.len() < 3 || size.min_element() <= 0. || !(precision.is_finite() && precision > 0.) {
+        return bounds.center();
+    }
+    pole(polygon, bounds, precision).0
+}
+
+/// The pole of `polygon` within `precision` and its distance to the nearest
+/// edge, by the cell search of Mapbox's polylabel.
+fn pole(polygon: &[DVec2], bounds: WorldRect, precision: f64) -> (DVec2, f64) {
+    use std::collections::BinaryHeap;
+
+    struct Cell {
+        center: DVec2,
+        half: f64,
+        distance: f64,
+    }
+    impl Cell {
+        fn new(center: DVec2, half: f64, polygon: &[DVec2]) -> Self {
+            let distance = signed_distance(polygon, center);
+            Self {
+                center,
+                half,
+                distance,
+            }
+        }
+        /// The farthest from the edges any point of the cell can be.
+        fn reach(&self) -> f64 {
+            self.distance + self.half * std::f64::consts::SQRT_2
+        }
+    }
+    impl PartialEq for Cell {
+        fn eq(&self, other: &Self) -> bool {
+            self.reach() == other.reach()
+        }
+    }
+    impl Eq for Cell {}
+    impl PartialOrd for Cell {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Cell {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.reach().total_cmp(&other.reach())
+        }
+    }
+
+    // Bounded so a long sliver starts from at most a few hundred cells.
+    let side = bounds
+        .size()
+        .min_element()
+        .max(bounds.size().max_element() / 256.);
+    let mut cells = BinaryHeap::new();
+    let mut y = bounds.min.y;
+    while y < bounds.max.y {
+        let mut x = bounds.min.x;
+        while x < bounds.max.x {
+            cells.push(Cell::new(DVec2::new(x, y) + side / 2., side / 2., polygon));
+            x += side;
+        }
+        y += side;
+    }
+    let mut best = Cell::new(centroid(polygon).unwrap_or(bounds.center()), 0., polygon);
+    let middle = Cell::new(bounds.center(), 0., polygon);
+    if middle.distance > best.distance {
+        best = middle;
+    }
+    while let Some(cell) = cells.pop() {
+        if cell.distance > best.distance {
+            best = Cell::new(cell.center, 0., polygon);
+        }
+        // Written so a NaN distance ends the search too.
+        if (cell.reach() - best.distance).partial_cmp(&precision)
+            != Some(std::cmp::Ordering::Greater)
+        {
+            break;
+        }
+        let half = cell.half / 2.;
+        for offset in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+            let center = cell.center + DVec2::from(offset) * half;
+            cells.push(Cell::new(center, half, polygon));
+        }
+    }
+    (best.center, best.distance)
+}
+
+/// The distance from `p` to the nearest edge of `polygon`: positive inside.
+fn signed_distance(polygon: &[DVec2], p: DVec2) -> f64 {
+    let n = polygon.len();
+    let nearest = (0..n)
+        .map(|i| segment_distance(p, polygon[i], polygon[(i + 1) % n]))
+        .fold(f64::INFINITY, f64::min);
+    if polygon_contains(polygon, p) {
+        nearest
+    } else {
+        -nearest
+    }
+}
+
+/// The centre of mass of a closed polygon; `None` when it has no area.
+fn centroid(polygon: &[DVec2]) -> Option<DVec2> {
+    let n = polygon.len();
+    let (mut sum, mut twice_area) = (DVec2::ZERO, 0.);
+    for i in 0..n {
+        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+        let cross = a.perp_dot(b);
+        sum += (a + b) * cross;
+        twice_area += cross;
+    }
+    Some(sum / (3. * twice_area)).filter(|c| twice_area != 0. && c.is_finite())
+}
