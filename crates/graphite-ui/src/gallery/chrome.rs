@@ -4,12 +4,13 @@ use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group}
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand,
-    Ribbon, RibbonGroup, RibbonTab, StatusBar, TextExt, Tone, Toolbar, text,
+    Ribbon, RibbonGroup, RibbonTab, StatusBar, TextExt, TitleBar, Tone, Toolbar, text,
 };
 use crate::{Edit, HistoryList, UndoStack};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Styled,
-    Subscription, Window, div, px,
+    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Styled, Subscription, Window, div, px,
 };
 
 const WINDOW_HEIGHT: f32 = 440.;
@@ -593,6 +594,7 @@ impl GalleryPage {
         text::column()
             .gap(px(theme::metrics().s8))
             .child(app)
+            .child(title_bars())
             .child(undo)
             .child(
                 div()
@@ -627,6 +629,65 @@ impl GalleryPage {
                     ))),
             )
     }
+}
+
+/// A title bar as a window draws it, active and then inactive, with a
+/// quick-access strip and tabs on the left, the title, and a command box.
+fn title_bars() -> AnyElement {
+    let p = palette();
+    let bar = |active: bool| {
+        let tab = |name: &'static str, on: bool| {
+            let ink = if !active {
+                p.faint
+            } else if on {
+                p.text
+            } else {
+                p.muted
+            };
+            text::body(name)
+                .px(px(theme::metrics().s8))
+                .h_full()
+                .flex()
+                .items_center()
+                .text_color(ink)
+                .when(on, |this| {
+                    this.border_b_2()
+                        .border_color(if active { p.accent } else { p.border_strong })
+                })
+        };
+        let command = text::row()
+            .w(px(180.))
+            .h(px(theme::metrics().control_sm))
+            .px(px(theme::metrics().s8))
+            .rounded(px(theme::metrics().radius))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.sunken)
+            .child(ui::icon(Glyph::Search, theme::metrics().icon).faint())
+            .child(text::small("Search").faint())
+            .child(text::spacer())
+            .child(text::small("Ctrl+K").faint());
+        TitleBar::new()
+            .embedded()
+            .active(active)
+            .icon(Glyph::Layers)
+            .leading(text::row().h_full().gap_0().children([
+                tab("Home", true),
+                tab("Markup", false),
+                tab("Measure", false),
+                tab("View", false),
+            ]))
+            .title("A-101 Plan.pdf")
+            .center(text::dot(Tone::Warning))
+            .trailing(command)
+            .into_any_element()
+    };
+    sample(
+        "Title bar",
+        sample_group("The window's own title bar is the one above this page; these are embedded copies, active then inactive")
+            .child(div().border_1().border_color(p.border).rounded(px(theme::metrics().radius)).overflow_hidden().child(bar(true)))
+            .child(div().border_1().border_color(p.border).rounded(px(theme::metrics().radius)).overflow_hidden().child(bar(false))),
+    )
 }
 
 #[cfg(test)]

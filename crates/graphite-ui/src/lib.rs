@@ -176,7 +176,7 @@ pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;
 pub use timeline::{Timeline, TimelineEvent};
-pub use title_bar::{MenuBar, TitleBar};
+pub use title_bar::{Fold, MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
 pub use undo::{Edit, UndoEvent, UndoStack};

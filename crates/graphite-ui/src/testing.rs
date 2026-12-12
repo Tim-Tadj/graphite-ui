@@ -232,6 +232,14 @@ impl<V: Render> TestWindow<V> {
         self.cx.simulate_click(at, modifiers);
     }
 
+    /// A left click at a window point, wherever it lands.
+    pub fn click_at(&mut self, at: Point<Pixels>) {
+        self.draw();
+        let modifiers = Modifiers::default();
+        self.cx.simulate_mouse_move(at, None, modifiers);
+        self.cx.simulate_click(at, modifiers);
+    }
+
     pub fn double_click(&mut self, by: impl Into<By>) {
         self.press_at(by, MouseButton::Left, 2);
     }
