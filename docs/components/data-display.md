@@ -50,6 +50,18 @@ Example: [`gallery/trees.rs`](../../crates/graphite-ui/src/gallery/trees.rs).
 | `Section`, `Accordion` | A collapsible header over its body; sections stacked with one or several open. | [`section.rs`](../../crates/graphite-ui/src/section.rs) |
 | `Expansion` | The set of open keys trees, sections and accordions share, for an owner that keeps it. | [`expansion.rs`](../../crates/graphite-ui/src/expansion.rs) |
 
+## Tiles
+
+![Tiles](../images/gallery/tiles-light.png)
+
+Example: [`gallery/tiles.rs`](../../crates/graphite-ui/src/gallery/tiles.rs).
+
+| Component | For | Module |
+| --- | --- | --- |
+| `TileGrid`, `TileState`, `Corner` | A virtualised, wrapping grid of keyed tiles: Ctrl and Shift select, 2D keyboard, drag to reorder, corner badges, context menu, file drop. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+| `TileGridState`, `TileEvent` | The entity holding keys, selection and scroll; reports selection changes and activation. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+| `reorder`, `tile_placeholder` | Applies a reorder to a key list; the square a tile shows until its picture is ready. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+
 ## Facts and placeholders
 
 ![Facts and placeholders](../images/gallery/facts-and-placeholders-light.png)

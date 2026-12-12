@@ -73,6 +73,7 @@ mod tags;
 pub mod testing;
 pub mod text;
 pub mod theme;
+mod tile_grid;
 mod timeline;
 mod title_bar;
 mod toolbar;
@@ -177,6 +178,9 @@ pub use table::{Align, Cell, CellValue, Column, Sort, Table, TableEvent, TableRo
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;
+pub use tile_grid::{
+    Corner, TileEvent, TileGrid, TileGridState, TileState, reorder, tile_placeholder,
+};
 pub use timeline::{Timeline, TimelineEvent};
 pub use title_bar::{MenuBar, TitleBar};
 pub use toolbar::Toolbar;

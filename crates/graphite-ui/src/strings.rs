@@ -131,6 +131,8 @@ texts! {
     SlideOf, "carousel.slide", "Slide {index} of {count}";
     Previous, "carousel.previous", "Previous";
     Carousel, "carousel.label", "Carousel";
+    TileGrid, "tile_grid.label", "Tiles";
+    TileItems, "tile_grid.items", "{count} items";
     CopyPath, "json.copy_path", "Copy path";
     CopyValue, "json.copy_value", "Copy value";
     JsonInvalid, "json.invalid", "Not valid JSON.";
