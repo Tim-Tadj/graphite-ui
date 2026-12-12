@@ -1,21 +1,21 @@
-//! Application chrome: a menu bar of [`Menu`]s and a client-drawn title bar on
-//! Kit's, which owns dragging, snapping, double-click and the window controls
-//! on every platform. Kit's `AppMenuBar` reads the platform's action menus, so
-//! the bar follows its key context, role and hover switching over our `Menu`.
+//! Application chrome: a menu bar of [`Menu`]s, and the client-drawn
+//! [`TitleBar`] in [`bar`]. Kit's `AppMenuBar` reads the platform's action
+//! menus, so the bar follows its key context, role and hover switching over
+//! our `Menu`.
+mod bar;
+pub use bar::{Fold, TitleBar};
+
 use super::commands::{FocusMenuBar, on_window_action};
 use super::menu::{Build, Menu, MenuPopup};
-use super::text::{self, TextExt};
-use crate::icons::icon_at;
+use super::text;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectLeft, SelectRight};
-use gpui_kit::component::IconNamed;
-use gpui_kit::component::{TITLE_BAR_HEIGHT, TitleBar as KitTitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, Decorations, DismissEvent, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Render,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowOptions, anchored, deferred, div, px,
+    Anchor, AnyElement, App, Context, DismissEvent, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, deferred,
+    div, px,
 };
 use std::rc::Rc;
 
@@ -234,6 +234,7 @@ impl MenuBar {
             .child(
                 text::row()
                     .id(("menu-bar-title", index))
+                    .occlude()
                     .role(Role::MenuItem)
                     .aria_label(label.clone())
                     .aria_expanded(open)
@@ -318,106 +319,6 @@ impl Focusable for MenuBar {
     fn focus_handle(&self, _: &App) -> gpui_kit::FocusHandle {
         self.focus.clone()
     }
-}
-
-/// A client-drawn title bar: app icon, menu bar, a centred document title, a
-/// trailing slot, then the window controls. Open its window with
-/// [`TitleBar::window_options`].
-#[derive(IntoElement, Default)]
-pub struct TitleBar {
-    glyph: Option<SharedString>,
-    menu_bar: Option<Entity<MenuBar>>,
-    title: Option<SharedString>,
-    trailing: Vec<AnyElement>,
-}
-
-impl TitleBar {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// The window options a title-bar window needs on every platform.
-    pub fn window_options() -> WindowOptions {
-        KitTitleBar::window_options()
-    }
-    pub fn icon(mut self, glyph: impl IconNamed) -> Self {
-        self.glyph = Some(glyph.path());
-        self
-    }
-    pub fn menu_bar(mut self, menu_bar: &Entity<MenuBar>) -> Self {
-        self.menu_bar = Some(menu_bar.clone());
-        self
-    }
-    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-    /// Before the window controls, such as a search field or an account button.
-    pub fn trailing(mut self, element: impl IntoElement) -> Self {
-        self.trailing.push(element.into_any_element());
-        self
-    }
-}
-
-impl RenderOnce for TitleBar {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let p = palette();
-        let (left, right) = kit_insets(window);
-        // Painted first, under the menus; it takes no clicks, so it drags.
-        // Its box reaches out over Kit's padding and the window controls, so
-        // the title centres on the whole bar.
-        let title = self.title.map(|title| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(-left)
-                .right(-right)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(text::label(title).muted())
-        });
-        KitTitleBar::new().child(
-            text::row()
-                .relative()
-                .size_full()
-                .gap(px(theme::metrics().s8))
-                .pr(px(theme::metrics().s8))
-                .children(title)
-                .children(
-                    self.glyph
-                        .map(|path| icon_at(path, theme::metrics().icon).text_color(p.accent)),
-                )
-                .children(self.menu_bar)
-                .child(text::spacer())
-                .children(self.trailing),
-        )
-    }
-}
-
-/// Kit's leading padding on macOS, the room for the traffic lights.
-const KIT_TRAFFIC_LIGHTS: f32 = 80.;
-
-/// The widths Kit's title bar takes beside our content: its leading padding
-/// and its window controls. Kit exports only the controls' size; its other
-/// paddings are the unscaled `s12` step, so they come from the default
-/// metrics rather than the scaled ones.
-fn kit_insets(window: &Window) -> (Pixels, Pixels) {
-    let pad = theme::Metrics::DEFAULT.s12;
-    let fullscreen = if window.is_fullscreen() { pad } else { 0. };
-    if cfg!(target_os = "macos") {
-        return (px(KIT_TRAFFIC_LIGHTS + fullscreen), px(0.));
-    }
-    let drawn = cfg!(target_os = "windows")
-        || cfg!(target_os = "linux")
-            && matches!(window.window_decorations(), Decorations::Client { .. });
-    let controls = window.window_controls();
-    let count = if drawn {
-        1 + usize::from(controls.minimize) + usize::from(controls.maximize)
-    } else {
-        0
-    };
-    (px(pad + fullscreen), TITLE_BAR_HEIGHT * count as f32)
 }
 
 #[cfg(test)]
