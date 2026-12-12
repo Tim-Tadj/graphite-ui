@@ -6,6 +6,7 @@ use crate::{
     self as ui, Badge, Corner, FileTypes, Menu, MenuItem, TileGrid, TileGridState, reorder, text,
     tile_placeholder,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, div, px,
 };
@@ -37,8 +38,8 @@ impl Tiles {
     }
 }
 
-/// A sheet outline with a title block and a few drawn lines.
-fn sheet(number: u32) -> AnyElement {
+/// A sheet outline with a few drawn lines and, when it is `numbered`, a title block.
+fn sheet(number: u32, numbered: bool) -> AnyElement {
     let p = palette();
     let line = |top: f32, width: f32| {
         div()
@@ -59,25 +60,27 @@ fn sheet(number: u32) -> AnyElement {
         .child(line(14., 36.))
         .child(line(24., 22.))
         .child(line(34., 44.))
-        .child(
-            div()
-                .absolute()
-                .right_0()
-                .bottom_0()
-                .px(px(theme::metrics().s4))
-                .border_l_1()
-                .border_t_1()
-                .border_color(p.border)
-                .child(text::small(format!("{:03}", number + 1))),
-        )
+        .when(numbered, |sheet| {
+            sheet.child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .px(px(theme::metrics().s4))
+                    .border_l_1()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(text::small(format!("{:03}", number + 1))),
+            )
+        })
         .into_any_element()
 }
 
-fn tile(key: u32, loading: bool) -> AnyElement {
-    if loading {
+fn tile(key: u32, numbered: bool) -> AnyElement {
+    if key % LOADING == 3 {
         tile_placeholder()
     } else {
-        sheet(key)
+        sheet(key, numbered)
     }
 }
 
@@ -88,7 +91,7 @@ impl GalleryPage {
         let selected = tiles.sheets.read(cx).selection().len();
         let sheets = TileGrid::new("sheets", &tiles.sheets)
             .tile_size(72.)
-            .tile(|key, _| tile(*key, key % LOADING == 3))
+            .tile(|key, _| tile(*key, true))
             .label(|key| format!("Sheet {:03}", key + 1).into())
             .badge(Corner::TopRight, |key| {
                 (key % REVISED == 1).then(|| Badge::new("B", Tone::Warning).into_any_element())
@@ -114,7 +117,8 @@ impl GalleryPage {
             .on_drop_files(FileTypes::new(["dwg", "pdf"]), |_, _, _, _| {});
         let huge = TileGrid::new("huge", &tiles.huge)
             .tile_size(40.)
-            .tile(|key, _| tile(*key, key % LOADING == 3));
+            .tile(|key, _| tile(*key, false))
+            .label(|key| format!("{:03}", key + 1).into());
         let first = sample_group("Drag to reorder, Ctrl and Shift click, arrow keys, right-click")
             .child(
                 text::row()
