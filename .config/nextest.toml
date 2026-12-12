@@ -1,0 +1,11 @@
+[profile.default]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "2s", terminate-after = 15 }
+
+# Allowlist for tests that need more than 2 s. Each entry names the test, its budget and an
+# issue, and needs the owner's yes. The list only shrinks.
+#
+# [[profile.default.overrides]]
+# filter = "test(=module::test_name)"  # issue #123
+# slow-timeout = { period = "10s", terminate-after = 3 }
