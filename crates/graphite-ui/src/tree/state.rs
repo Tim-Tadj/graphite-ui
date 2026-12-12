@@ -474,7 +474,7 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
         event: &TableEvent<K>,
         cx: &mut Context<Self>,
     ) {
-        cx.emit(match event.clone() {
+        let event = match event.clone() {
             TableEvent::Commit {
                 row,
                 column,
@@ -485,7 +485,10 @@ impl<K: Ord + Clone + 'static> TreeState<K> {
             TableEvent::Sort(sort) => TreeEvent::Sort(sort),
             TableEvent::SelectionChanged => TreeEvent::SelectionChanged,
             TableEvent::Activated(key) => TreeEvent::Activated(key),
-        });
+            // A tree has no groups and keeps its own branches.
+            TableEvent::GroupToggled { .. } | TableEvent::RowToggled { .. } => return,
+        };
+        cx.emit(event);
         self.changed(cx);
     }
 

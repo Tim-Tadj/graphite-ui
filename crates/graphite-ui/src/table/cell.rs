@@ -208,7 +208,7 @@ impl<K: Ord + Clone + 'static> RowCells<K> {
     pub fn new(table: &Entity<TableState<K>>, key: &K, window: &Window, cx: &App) -> Self {
         let state = table.read(cx);
         let focused = state.focus.contains_focused(window, cx);
-        let cursor = focused && state.selection.is_cursor(key);
+        let cursor = focused && state.header_cursor.is_none() && state.selection.is_cursor(key);
         let on_row = |row: &K| row == key;
         Self {
             table: table.clone(),
@@ -269,6 +269,7 @@ impl<K: Ord + Clone + 'static> RowCells<K> {
             column,
             width,
             grid: false,
+            indent: 0.,
             locked: false,
             marked: self.selected || self.cursor,
             active: self.active == Some(index),
@@ -296,6 +297,8 @@ pub(crate) struct Slot<'a, K> {
     pub column: &'a Column,
     pub width: f32,
     pub grid: bool,
+    /// Extra space before the content, for the children of a nested row.
+    pub indent: f32,
     /// The row is disabled.
     pub locked: bool,
     /// The row is hovered-equivalent: selected or under the cursor.
@@ -367,6 +370,9 @@ impl<K: Ord + Clone + 'static> Slot<'_, K> {
                 .items_center()
                 .size_full()
                 .px(px(theme::metrics().s8))
+                .when(self.indent > 0., |this| {
+                    this.pl(px(theme::metrics().s8 + self.indent))
+                })
                 .gap(px(theme::metrics().s4))
                 .border_1()
                 .border_color(if self.active {

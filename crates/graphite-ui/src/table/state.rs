@@ -1,6 +1,7 @@
 //! What a table keeps between renders: selection, sort, column widths, scroll
 //! positions, and the one cell being edited through a shared input.
 use super::column::{CellValue, Column, Sort, Step, column_widths, resized_width, step_cell};
+use super::group::{self, Group, Item, Layout};
 use crate::clipboard::{self, COPY};
 use crate::commands::{CommandState, Commands};
 use crate::menu::{Menu, MenuPopup};
@@ -11,8 +12,10 @@ use gpui_kit::{
     FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollHandle, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, point, px,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+
+mod grouped;
 
 /// What a table reports to the application that owns its data.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +34,16 @@ pub enum TableEvent<K> {
     /// A sortable header was clicked; the application reorders its rows.
     Sort(Sort),
     SelectionChanged,
+    /// A group header was collapsed or expanded.
+    GroupToggled {
+        group: SharedString,
+        collapsed: bool,
+    },
+    /// A row with children was expanded or collapsed.
+    RowToggled {
+        row: K,
+        expanded: bool,
+    },
     /// A double-click on a row, or Enter in a table without editors.
     Activated(K),
 }
@@ -97,6 +110,13 @@ pub struct TableState<K> {
     requested: Option<(K, SharedString)>,
     /// A row to scroll into view once this frame's rows are known.
     reveal: Option<K>,
+    groups: Option<Rc<[Group]>>,
+    levels: Option<Rc<[u8]>>,
+    collapsed: HashSet<SharedString>,
+    expanded: BTreeSet<K>,
+    pub(crate) layout: Rc<Layout>,
+    /// The group whose header holds the keyboard cursor.
+    pub(crate) header_cursor: Option<usize>,
     drafts: Vec<Draft<K>>,
     resize: Option<(Pixels, f32)>,
     /// The cells of the rows at the given positions, as text, for `edit.copy`.
@@ -147,6 +167,12 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             widths: Rc::new([]),
             requested: None,
             reveal: None,
+            groups: None,
+            levels: None,
+            collapsed: HashSet::new(),
+            expanded: BTreeSet::new(),
+            layout: Rc::new(Layout::default()),
+            header_cursor: None,
             drafts: Vec::new(),
             resize: None,
             copy: None,
@@ -236,6 +262,11 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.keys.iter().position(|key| key == row)
     }
 
+    /// Where a row is among the lines on show, `None` while it is hidden.
+    fn line_of(&self, row: &K) -> Option<usize> {
+        self.layout.position(Item::Row(self.position(row)?))
+    }
+
     /// Takes this frame's columns and row order; returns the column widths.
     pub(crate) fn sync(
         &mut self,
@@ -246,6 +277,10 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.host = Some(host);
         self.columns = columns;
         self.keys = keys;
+        if let Some(index) = self.reveal.as_ref().and_then(|row| self.position(row)) {
+            self.unhide(index);
+        }
+        self.layout = Rc::new(self.build_layout());
         self.widths = column_widths(&self.columns, &self.resized(), self.viewport).into();
         if let Some((row, id)) = self.requested.take()
             && let Some(column) = self.columns.iter().position(|column| column.id == id)
@@ -262,12 +297,16 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             .as_ref()
             .map(|pending| self.position(&pending.row))
         {
-            Some(Some(index)) => self.scroll.scroll_to_item(index, ScrollStrategy::Nearest),
+            Some(Some(index)) => {
+                if let Some(line) = self.layout.position(Item::Row(index)) {
+                    self.scroll.scroll_to_item(line, ScrollStrategy::Nearest)
+                }
+            }
             Some(None) => self.pending = None,
             None => {}
         }
-        if let Some(index) = self.reveal.take().and_then(|row| self.position(&row)) {
-            self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        if let Some(line) = self.reveal.take().and_then(|row| self.line_of(&row)) {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
         }
         self.widths.clone()
     }
@@ -296,7 +335,8 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     }
 
     pub(super) fn click_row(&mut self, row: K, event: &ClickEvent, cx: &mut Context<Self>) {
-        let keys = self.keys.clone();
+        let keys = self.visible_keys();
+        self.header_cursor = None;
         self.active_column = None;
         let modifiers = event.modifiers();
         let activated = event.click_count() > 1 && !modifiers.shift && !modifiers.secondary(cx);
@@ -666,6 +706,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             .filter(|_| !modifiers.control && !modifiers.platform)
             .filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
         let handled = match (keystroke.key.as_str(), cursor) {
+            _ if active.is_none() && self.grouped_key(event, !editable.is_empty(), cx) => true,
             ("left" | "right", _) if plain && !editable.is_empty() => {
                 self.active_column = sideways(keystroke.key == "right");
                 if let Some(column) = self.active_column {
@@ -686,12 +727,15 @@ impl<K: Ord + Clone + 'static> TableState<K> {
                 true
             }
             _ => {
-                let keys = self.keys.clone();
+                let keys = self.visible_keys();
                 match (self.selection.key_down(event, &keys, cx), seed, active) {
                     (Some(cursor), _, _) => {
+                        self.header_cursor = None;
                         if let Some(position) = cursor {
-                            self.scroll
-                                .scroll_to_item(position, ScrollStrategy::Nearest);
+                            self.scroll.scroll_to_item(
+                                self.line_of_visible(position),
+                                ScrollStrategy::Nearest,
+                            );
                         }
                         cx.emit(TableEvent::SelectionChanged);
                         true

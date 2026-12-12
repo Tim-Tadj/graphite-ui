@@ -12,6 +12,7 @@ mod icons;
 mod inputs;
 mod layout;
 mod lists;
+mod markups;
 mod media;
 mod menus;
 mod more;
@@ -95,6 +96,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
         &[
             (LISTS, "Lists"),
             (TABLES, "Tables"),
+            (MARKUPS, "Markups list"),
             (TREES, "Trees"),
             (FACTS, "Facts and placeholders"),
             (CHARTS, "Stats and charts"),
@@ -140,7 +142,8 @@ const TOOLS: usize = 22;
 const RULERS: usize = 23;
 const SCROLLBARS: usize = 24;
 const SWATCHES: usize = 26;
-const PAGES: usize = 27;
+const MARKUPS: usize = 27;
+const PAGES: usize = 28;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 27] = [
     ("select", 0),
@@ -237,6 +240,7 @@ pub struct GalleryPage {
     editor: Entity<EditorState>,
     lists: Lazy<lists::Lists>,
     tables: Lazy<tables::Tables>,
+    markups: Lazy<markups::Markups>,
     trees: Lazy<trees::Trees>,
     menus: Lazy<menus::Menus>,
     inputs: Lazy<inputs::Inputs>,
@@ -331,6 +335,7 @@ impl GalleryPage {
             editor: ui::code_editor_state(SAMPLE_CODE, || None, window, cx),
             lists: Lazy::default(),
             tables: Lazy::default(),
+            markups: Lazy::default(),
             trees: Lazy::default(),
             menus: Lazy::default(),
             inputs: Lazy::default(),
@@ -375,6 +380,10 @@ impl GalleryPage {
             TABLES => {
                 self.tables
                     .get_or_insert_with(|| tables::Tables::new(window, cx));
+            }
+            MARKUPS => {
+                self.markups
+                    .get_or_insert_with(|| markups::Markups::new(window, cx));
             }
             MENUS => {
                 self.menus
@@ -610,6 +619,7 @@ impl Render for GalleryPage {
             3 => columns(self.overlays(window, cx), window),
             LISTS => columns(self.lists(window, cx), window),
             TABLES => self.tables(window, cx),
+            MARKUPS => self.markups(cx),
             TREES => self.trees(window, cx),
             MENUS => columns(self.menus(cx), window),
             INPUTS => columns(self.inputs(window, cx), window),

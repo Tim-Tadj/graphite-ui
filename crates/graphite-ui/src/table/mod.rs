@@ -2,11 +2,14 @@
 //! language, with selection, sorting, column resizing and in-place cell editors.
 mod cell;
 mod column;
+mod group;
+mod group_header;
 mod header;
 mod state;
 
 pub use cell::{Cell, TableRow};
 pub use column::{Align, CellValue, Column, Sort};
+pub use group::Group;
 pub use state::{TableEvent, TableState};
 
 pub(crate) use cell::{RowCells, Slot};
@@ -16,13 +19,16 @@ pub(crate) use state::{CopyRows, Target};
 use crate::RunCommand;
 use crate::clipboard::{is_copy_command, is_copy_key};
 use crate::row::{RowFrame, RowState};
-use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
+use crate::scroll::{self, Handle, Markers, ScrollbarExt, ScrollbarStyle};
+use crate::theme::{self, Tone};
 use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     Role, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
 };
+use group::{Item, Layout};
+use group_header::GroupHeader;
 use header::ResizeColumn;
 use std::ops::Range;
 use std::rc::Rc;
@@ -42,6 +48,9 @@ pub struct Table<K: Ord + Clone + 'static> {
     grid: bool,
     separators: bool,
     empty: Option<AnyElement>,
+    groups: Option<Rc<[Group]>>,
+    levels: Option<Rc<[u8]>>,
+    markers: Option<(Rc<dyn Fn(&App) -> Vec<f32>>, Tone)>,
     scrollbar: ScrollbarStyle,
 }
 
@@ -63,6 +72,9 @@ impl<K: Ord + Clone + 'static> Table<K> {
             grid: false,
             separators: true,
             empty: None,
+            groups: None,
+            levels: None,
+            markers: None,
             scrollbar: ScrollbarStyle::default(),
         }
     }
@@ -93,6 +105,28 @@ impl<K: Ord + Clone + 'static> Table<K> {
         self.separators = separators;
         self
     }
+    /// Splits the rows into groups, each under a sticky header with a
+    /// checkbox, a count and a summary. The groups take the keys of
+    /// [`Table::rows`] in order, `len` rows each; a collapsed group renders
+    /// none of its rows.
+    pub fn group_by(mut self, groups: impl IntoIterator<Item = Group>) -> Self {
+        self.groups = Some(groups.into_iter().collect());
+        self
+    }
+    /// The depth of each row, 0 for a top-level row: a row owns the deeper
+    /// rows after it. Rows with children get a disclosure and start closed;
+    /// children are indented. Depths count within a group.
+    pub fn levels(mut self, levels: impl Into<Rc<[u8]>>) -> Self {
+        self.levels = Some(levels.into());
+        self
+    }
+    /// Ticks on the vertical bar, such as search hits, as fractions of the
+    /// scrollable length, read on each render; [`TableState::marks`] gives
+    /// them for a set of rows, after collapsing.
+    pub fn markers(mut self, at: impl Fn(&App) -> Vec<f32> + 'static, tone: Tone) -> Self {
+        self.markers = Some((Rc::new(at), tone));
+        self
+    }
     /// Shown under the header while there are no rows.
     pub fn empty(mut self, empty: impl IntoElement) -> Self {
         self.empty = Some(empty.into_any_element());
@@ -106,13 +140,42 @@ struct Rows<K> {
     columns: Rc<[Column]>,
     widths: Rc<[f32]>,
     keys: Rc<[K]>,
+    layout: Rc<Layout>,
+    groups: Option<Rc<[Group]>>,
+    levels: Option<Rc<[u8]>>,
     striped: bool,
     grid: bool,
     separators: bool,
 }
 
 impl<K: Ord + Clone + 'static> Rows<K> {
-    fn row(&self, index: usize, row: TableRow, window: &mut Window, cx: &mut App) -> AnyElement {
+    fn header(&self, at: usize, window: &Window, cx: &App) -> Option<AnyElement> {
+        let group = self.groups.as_ref()?.get(at)?;
+        let state = self.table.read(cx);
+        let active = state.focus.contains_focused(window, cx);
+        Some(
+            GroupHeader {
+                table: &self.table,
+                group,
+                index: at,
+                collapsed: state.is_group_collapsed(&group.id),
+                check: state.group_state(at),
+                cursor: active && state.header_cursor == Some(at),
+                active,
+            }
+            .render(),
+        )
+    }
+
+    /// The row at `index` of the keys, drawn as the `position`th line.
+    fn row(
+        &self,
+        index: usize,
+        position: usize,
+        row: TableRow,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let key = &self.keys[index];
         let state = RowCells::new(&self.table, key, window, cx);
         state.resolve(
@@ -126,6 +189,16 @@ impl<K: Ord + Clone + 'static> Rows<K> {
         let label = row.cells.iter().find_map(Cell::label);
         let disabled = row.disabled;
         let mut cells = row.cells.into_iter();
+        let level = self
+            .levels
+            .as_ref()
+            .map(|levels| usize::from(levels.get(index).copied().unwrap_or(0)));
+        let indent = level.map_or(0., |level| (level + 1) as f32 * theme::metrics().indent);
+        let nests = self
+            .levels
+            .as_ref()
+            .is_some_and(|levels| group::has_children(levels, index));
+        let open = self.table.read(cx).is_row_expanded(key);
         let cells: Vec<AnyElement> = self
             .columns
             .iter()
@@ -133,6 +206,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .map(|(column, spec)| {
                 Slot {
                     grid: self.grid,
+                    indent: if column == 0 { indent } else { 0. },
                     locked: disabled,
                     ..state.slot(column, spec, self.widths[column])
                 }
@@ -142,13 +216,18 @@ impl<K: Ord + Clone + 'static> Rows<K> {
 
         let (table, clicked) = (self.table.clone(), key.clone());
         let height = crate::theme::components().table.row;
+        let disclosure = nests.then(|| self.disclosure(index, level.unwrap_or(0), open));
         RowFrame::new(("row", index), height, Role::Row)
             .state(RowState {
                 selected: state.selected,
                 cursor: state.row_cursor(),
                 active: state.focused,
                 disabled,
-                striped: self.striped && index % 2 == 1,
+                striped: self.striped && position % 2 == 1,
+            })
+            .when(self.layout.structured(), |this| {
+                let depth = level.unwrap_or(0) + 1 + usize::from(self.groups.is_some());
+                this.branch(nests.then_some(open), depth)
             })
             .separator(self.separators)
             .when_some(label, |this, label| this.label(label))
@@ -156,6 +235,29 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                 table.update(cx, |table, cx| table.click_row(clicked.clone(), event, cx))
             })))
             .children(cells)
+            .children(disclosure)
+            .into_any_element()
+    }
+
+    /// The chevron in the gutter before a parent row's first cell.
+    fn disclosure(&self, index: usize, level: usize, open: bool) -> AnyElement {
+        let table = self.table.clone();
+        let indent = theme::metrics().indent;
+        div()
+            .id(("disclosure", index))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(level as f32 * indent))
+            .w(px(indent))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                table.update(cx, |table, cx| table.toggle_row(index, cx));
+            })
+            .child(crate::row::chevron(open))
             .into_any_element()
     }
 }
@@ -164,10 +266,14 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let host = window.current_view();
         let (columns, keys) = (self.columns.clone(), self.keys.clone());
-        let widths = self
-            .state
-            .update(cx, |state, _| state.sync(columns, keys, host));
+        let (groups, levels) = (self.groups.clone(), self.levels.clone());
+        let widths = self.state.update(cx, |state, _| {
+            state.set_structure(groups, levels);
+            state.sync(columns, keys, host)
+        });
         let state = self.state.read(cx);
+        let layout = state.layout.clone();
+        let markers = self.markers.map(|(at, tone)| Markers::new(at(cx), tone));
         let scroll = state.scroll.clone();
         let header = Header {
             table: &self.state,
@@ -178,13 +284,20 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         }
         .render();
         let total = widths.iter().sum::<f32>();
-        let count = self.keys.len();
+        let count = layout.len();
         let shown = self.columns.len();
+        let sticky = self
+            .groups
+            .is_some()
+            .then(|| self.state.read(cx).top_line());
         let rows = Rows {
             table: self.state.clone(),
             columns: self.columns,
             widths,
             keys: self.keys,
+            layout: layout.clone(),
+            groups: self.groups,
+            levels: self.levels,
             striped: self.striped,
             grid: self.grid,
             separators: self.separators,
@@ -203,15 +316,49 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             })
         });
         self.state.update(cx, |state, _| state.copy = copy);
+        let pinned = sticky.and_then(|top| {
+            let (group, next) = layout.sticky(top)?;
+            let row = crate::theme::components().table.row;
+            let scrolled = -f32::from(scroll.0.borrow().base_handle.offset().y).min(0.);
+            let push = ((next as f32 * row - scrolled) - row).min(0.);
+            let header = rows.header(group, window, cx)?;
+            Some(
+                div()
+                    .absolute()
+                    .top(px(push))
+                    .left_0()
+                    .w(px(total))
+                    .child(header),
+            )
+        });
         let mut body = uniform_list("rows", count, move |range, window, cx| {
-            let built = match &render {
-                Some(render) => render(range.clone(), window, cx),
-                None => Vec::new(),
-            };
-            range
-                .zip(built)
-                .map(|(index, row)| rows.row(index, row, window, cx))
-                .collect::<Vec<_>>()
+            let mut lines = Vec::with_capacity(range.len());
+            let mut at = range.start;
+            while at < range.end {
+                match rows.layout.at(at) {
+                    Item::Header(group) => {
+                        lines.extend(rows.header(group, window, cx));
+                        at += 1;
+                    }
+                    Item::Row(first) => {
+                        let run = (at + 1..range.end)
+                            .take_while(|next| {
+                                rows.layout.at(*next) == Item::Row(first + next - at)
+                            })
+                            .count()
+                            + 1;
+                        let built = match &render {
+                            Some(render) => render(first..first + run, window, cx),
+                            None => Vec::new(),
+                        };
+                        for (offset, row) in built.into_iter().enumerate() {
+                            lines.push(rows.row(first + offset, at + offset, row, window, cx));
+                        }
+                        at += run;
+                    }
+                }
+            }
+            lines
         })
         .track_scroll(&scroll)
         .flex_1()
@@ -219,17 +366,32 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         let (cleared, keyed) = (self.state.clone(), self.state.clone());
         body.interactivity()
             .on_click(move |_, _, cx| cleared.update(cx, |table, cx| table.click_empty(cx)));
+        let nested = layout.structured();
+        let body = match pinned {
+            Some(pinned) => div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+                .child(pinned)
+                .into_any_element(),
+            None => body.into_any_element(),
+        };
         Shell {
             id: self.id,
             state: self.state,
-            role: Role::Grid,
+            role: if nested { Role::TreeGrid } else { Role::Grid },
             header: Some(header),
-            body: body.into_any_element(),
+            body,
             width: total,
             empty: self.empty.filter(|_| count == 0),
             on_key: Box::new(move |event, _, cx| {
                 keyed.update(cx, |table, cx| table.key_down(event, cx))
             }),
+            markers,
             scrollbar: self.scrollbar,
         }
         .render(cx)
@@ -248,6 +410,7 @@ pub(crate) struct Shell<K> {
     pub width: f32,
     pub empty: Option<AnyElement>,
     pub on_key: crate::list::KeyAction,
+    pub markers: Option<Markers>,
     pub scrollbar: ScrollbarStyle,
 }
 
@@ -351,11 +514,19 @@ impl<K: Ord + Clone + 'static> Shell<K> {
                                 .child(empty),
                         )
                     }),
-                Some(Handle::new(&scroll).below(px(top)).step(px(row))),
+                Some(
+                    Handle::new(&scroll)
+                        .below(px(top))
+                        .step(px(row))
+                        .markers(self.markers),
+                ),
                 Some(Handle::new(&h_scroll).content_width(px(fit)).step(px(row))),
             ))
     }
 }
+
+#[cfg(test)]
+mod grouped_tests;
 
 #[cfg(test)]
 mod tests {
