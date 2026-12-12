@@ -93,7 +93,7 @@ impl GalleryPage {
             .badge(Corner::TopRight, |key| {
                 (key % REVISED == 1).then(|| Badge::new("B", Tone::Warning).into_any_element())
             })
-            .badge(Corner::BottomLeft, |key| {
+            .badge(Corner::TopLeft, |key| {
                 (key % 11 == 4)
                     .then(|| Badge::new("Issued", Tone::Success).dot().into_any_element())
             })

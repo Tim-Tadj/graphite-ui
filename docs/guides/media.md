@@ -105,7 +105,6 @@ double click, or one click with `activate_on_click`) to react.
 
 ```rust
 let state = cx.new(TileGridState::<PageId>::new);
-state.update(cx, |s, cx| s.set_keys(ids, cx));
 TileGrid::new("pages", &state)
     .tile_size(96.)
     .tile(|id, tile| thumbnail_or_placeholder(id, tile))
@@ -114,12 +113,8 @@ TileGrid::new("pages", &state)
     .on_reorder(|moved, at, _, cx| apply(moved, at, cx))
 ```
 
-The grid keys tiles by identity and builds only the rows in view, so ten
-thousand tiles scroll like ten. The `tile` closure draws one square and
-returns `tile_placeholder()` while its picture loads; read `tile.selected`,
-`current`, `focused` and `dragging` to draw state. `badge(Corner, ..)` and
-the current ring are laid over the tile apart from it. Arrows, Home, End, Page
-keys and Enter move through the wrapped grid. `reorder(&mut keys, moved, at)`
-applies `on_reorder`, dragged near an edge the grid scrolls, Escape cancels.
-`on_context_menu(|keys, ..| Menu)` and `on_drop_files(types, |paths, at, ..|)`
-cover the menu and files dropped from the desktop; labels are the accessible names.
+Tiles are keyed by identity (`state.set_keys`); only the rows in view are built. The `tile`
+closure draws one square, `tile_placeholder()` until its picture loads; badges
+and the current ring sit over it. `reorder(&mut keys, moved, at)` applies
+`on_reorder`. See `on_context_menu` and `on_drop_files` for the menu and
+files dropped from the desktop; labels are the accessible names.

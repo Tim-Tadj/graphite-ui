@@ -142,7 +142,7 @@ const TOOLS: usize = 22;
 const RULERS: usize = 23;
 const SCROLLBARS: usize = 24;
 const SWATCHES: usize = 26;
-const TILES: usize = 28;
+const TILES: usize = 27;
 const PAGES: usize = 28;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 27] = [

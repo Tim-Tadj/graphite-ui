@@ -467,7 +467,7 @@ fn marker_cell(at: usize, count: usize, columns: usize) -> (usize, usize) {
 fn edge_speed(y: f32, height: f32) -> f32 {
     let strip = EDGE.min(height / 3.);
     let depth = |into: f32| (into / strip).clamp(0., 1.) * TOP_SPEED;
-    depth(strip - y) * -1. + depth(y - (height - strip))
+    depth(y - (height - strip)) - depth(strip - y)
 }
 
 /// Whether dropping the tiles at `positions` (ascending) before index `at`
@@ -1059,9 +1059,11 @@ mod tests {
         }
     }
 
+    type Moved = (Vec<u32>, usize);
+
     struct Host {
         state: Entity<TileGridState<u32>>,
-        reordered: Rc<RefCell<Vec<(Vec<u32>, usize)>>>,
+        reordered: Rc<RefCell<Vec<Moved>>>,
         activated: Rc<RefCell<Vec<u32>>>,
     }
 
