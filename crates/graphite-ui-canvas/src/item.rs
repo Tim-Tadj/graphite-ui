@@ -79,6 +79,8 @@ pub enum HandleCursor {
     Crosshair,
     /// A pointing hand, over something a click follows, such as a link.
     Hand,
+    /// An open hand, over what a drag pans; `Move` is the closed one.
+    Grab,
     /// An I-beam, over text that can be selected.
     Text,
 }

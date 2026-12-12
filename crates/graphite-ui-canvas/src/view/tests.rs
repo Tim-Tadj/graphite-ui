@@ -1265,3 +1265,171 @@ fn traversal_and_glide_under_reduced_motion(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn ui_sh_102_103_104_middle_and_space_drags_pan_over_every_tool(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::measure::{MeasureKind, MeasureTool};
+    use crate::tools::{PanTool, PointTool, SelectTool, ZoomTool};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let none = Mods::NONE;
+    type Make = fn() -> Box<dyn Tool<Space2d>>;
+    // (tool, a click that starts a shape first)
+    let tools: [(&str, Make, bool); 7] = [
+        ("select", || Box::new(SelectTool::new()), false),
+        ("pan", || Box::new(PanTool::new()), false),
+        ("zoom", || Box::new(ZoomTool::default()), false),
+        ("point", || Box::new(PointTool::default()), false),
+        (
+            "measure",
+            || Box::new(MeasureTool::new(MeasureKind::Length)),
+            false,
+        ),
+        (
+            "polyline",
+            || Box::new(DrawTool::new(DrawKind::Polyline)),
+            false,
+        ),
+        (
+            "polyline drawing",
+            || Box::new(DrawTool::new(DrawKind::Polyline)),
+            true,
+        ),
+    ];
+    let drag =
+        |c: &mut CanvasView, button, from: DVec2, by: DVec2, cx: &mut Context<CanvasView>| {
+            let down = ViewInput::Down {
+                button,
+                position: from,
+                modifiers: none,
+                clicks: 1,
+            };
+            c.input(down, cx);
+            for step in 1..=4 {
+                let position = from + by * step as f64 / 4.;
+                c.input(
+                    ViewInput::Move {
+                        position,
+                        modifiers: none,
+                    },
+                    cx,
+                );
+            }
+            let up = ViewInput::Up {
+                button,
+                position: from + by,
+                modifiers: none,
+            };
+            c.input(up, cx);
+        };
+    let by = DVec2::new(30., -10.);
+    for (name, make, drawing) in tools {
+        for held in [false, true] {
+            let moved = canvas.update(cx, |c, cx| {
+                c.set_tool(make(), cx);
+                let from = c.world_to_screen(DVec2::new(70., 100.));
+                if drawing {
+                    let at = c.world_to_screen(DVec2::new(0., 100.));
+                    drag(c, Button::Left, at, DVec2::ZERO, cx);
+                }
+                let before = c.state.view.center;
+                if held {
+                    let key = "space".into();
+                    c.input(
+                        ViewInput::KeyDown {
+                            key,
+                            modifiers: none,
+                        },
+                        cx,
+                    );
+                    drag(c, Button::Left, from, by, cx);
+                    c.input(
+                        ViewInput::KeyUp {
+                            key: "space".into(),
+                        },
+                        cx,
+                    );
+                } else {
+                    drag(c, Button::Middle, from, by, cx);
+                }
+                (before - c.state.view.center) * c.state.view.scale
+            });
+            assert!(
+                moved.distance(by) < 1e-6,
+                "{name}, space {held}: panned {moved}"
+            );
+        }
+    }
+    // In Select a left drag never pans, from empty space or from an item.
+    for start in [DVec2::new(70., 100.), DVec2::new(20., 20.)] {
+        let moved = canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(SelectTool::new()), cx);
+            let before = c.state.view.center;
+            drag(c, Button::Left, c.world_to_screen(start), by, cx);
+            before != c.state.view.center
+        });
+        assert!(!moved, "a left drag from {start} panned");
+    }
+}
+
+#[gpui::test]
+fn ui_sh_103_117_a_pan_mid_drag_keeps_the_box_and_esc_ends_a_pan(cx: &mut TestAppContext) {
+    use crate::tools::SelectTool;
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let none = Mods::NONE;
+    let press = |c: &mut CanvasView, button, world: DVec2, cx: &mut Context<CanvasView>| {
+        let position = c.world_to_screen(world);
+        let down = ViewInput::Down {
+            button,
+            position,
+            modifiers: none,
+            clicks: 1,
+        };
+        c.input(down, cx);
+    };
+    let to = |c: &mut CanvasView, world: DVec2, cx: &mut Context<CanvasView>| {
+        let position = c.world_to_screen(world);
+        c.input(
+            ViewInput::Move {
+                position,
+                modifiers: none,
+            },
+            cx,
+        );
+        position
+    };
+    let up = |c: &mut CanvasView, button, position, cx: &mut Context<CanvasView>| {
+        let up = ViewInput::Up {
+            button,
+            position,
+            modifiers: none,
+        };
+        c.input(up, cx);
+    };
+    // (a middle pan during the box, Esc after a middle press whose release was lost, selected)
+    for (pan, lost, selected) in [(true, false, 1), (false, true, 2)] {
+        let ids = canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(SelectTool::new()), cx);
+            let target = if selected == 1 { 0. } else { 100. };
+            if lost {
+                press(c, Button::Middle, DVec2::new(70., 60.), cx);
+                c.cancel(cx);
+            }
+            press(c, Button::Left, DVec2::new(target - 10., -10.), cx);
+            to(c, DVec2::new(target + 45., 50.), cx);
+            if pan {
+                // Drag the content 30 pixels left under the middle button.
+                press(c, Button::Middle, DVec2::new(70., 60.), cx);
+                let at = to(c, DVec2::new(40., 60.), cx);
+                up(c, Button::Middle, at, cx);
+            }
+            let at = to(c, DVec2::new(target + 45., 50.), cx);
+            up(c, Button::Left, at, cx);
+            let rows = c.state.selection().rows().iter();
+            rows.map(|k| k.1.0).collect::<Vec<_>>()
+        });
+        assert_eq!(ids, vec![selected], "pan {pan}, lost release {lost}");
+    }
+}

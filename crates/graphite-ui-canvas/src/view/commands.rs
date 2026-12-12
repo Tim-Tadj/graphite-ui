@@ -231,7 +231,9 @@ impl CanvasView {
             bound = true;
             self.navigate(&action, cx);
         }
-        if bound || self.glide.is_some() {
+        // A middle or held-key press counts as the gesture, moved or not.
+        let navigating = self.navigating.take().is_some();
+        if bound || navigating || self.glide.is_some() {
             self.glide = None;
             self.inertia.stop();
             self.box_start = None;

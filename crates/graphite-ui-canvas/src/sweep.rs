@@ -423,7 +423,7 @@ mod tests {
     use crate::item::{Item, ItemId, Polyline, Rect};
     use crate::layer::{ItemLayer, LayerId, LayerProps, Placement};
     use crate::paint::{Length, ShapeStyle, Stroke, Token};
-    use crate::tools::SelectTool;
+    use crate::tools::{PanTool, SelectTool};
     use glam::DAffine2;
     use graphite_ui_view::{Button, Modifiers, Tool, ToolEvent, View2d, ViewInput};
 
@@ -774,6 +774,54 @@ mod tests {
                 |op| matches!(op, crate::drawing::Op::Shape { style, .. } if style.fill.is_some()),
             );
             assert_eq!(fills, filled, "{name}");
+        }
+    }
+
+    #[test]
+    fn ui_sh_106_a_pan_click_reports_the_item_and_selects_nothing() {
+        let mut cx = state(vec![(
+            1,
+            filled(rect(10., 10., 20., 20.)),
+            Placement::default(),
+        )]);
+        let none = Modifiers::NONE;
+        // (click through, release point, clicked)
+        for (through, to, clicked) in [
+            (true, (16., 15.), true),
+            (true, (40., 40.), false),
+            (false, (15., 15.), false),
+        ] {
+            let mut tool = PanTool::new().click_through(through);
+            cx.events.clear();
+            let from = DVec2::splat(15.);
+            let down = ViewInput::Down {
+                button: Button::Left,
+                position: from,
+                modifiers: none,
+                clicks: 1,
+            };
+            input(&mut tool, &mut cx, down);
+            let to = DVec2::new(to.0, to.1);
+            input(
+                &mut tool,
+                &mut cx,
+                ViewInput::Move {
+                    position: to,
+                    modifiers: none,
+                },
+            );
+            let up = ViewInput::Up {
+                button: Button::Left,
+                position: to,
+                modifiers: none,
+            };
+            input(&mut tool, &mut cx, up);
+            let got = cx
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::Clicked(_)));
+            assert_eq!(got, clicked, "through {through} to {to}");
+            assert!(cx.selection().is_empty());
         }
     }
 }
