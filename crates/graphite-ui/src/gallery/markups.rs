@@ -239,7 +239,10 @@ impl GalleryPage {
         let keys: Rc<[usize]> = rows.into();
         let order = keys.clone();
         let table = state.table.clone();
-        let selected = table.read(cx).selection().len();
+        let selected = {
+            let chosen = table.read(cx).selection();
+            keys.iter().filter(|key| chosen.contains(*key)).count()
+        };
         let marked = hits.clone();
         let grid = Table::new("markups", &state.table)
             .columns([
