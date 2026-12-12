@@ -1091,16 +1091,41 @@ mod tests {
         // (name, trailing element, tabs in a title bar, act, body builds, trailing built)
         for (name, trailing, elsewhere, act, body, repainted) in [
             ("a draw keeps the body", true, false, Draw, 0, true),
-            ("a trailing repaint keeps the body", true, false, Repaint, 0, true),
-            ("tabs elsewhere: a trailing repaint keeps the body", true, true, Repaint, 0, true),
-            ("a ribbon notify builds the body", true, false, Notify, 1, true),
-            ("collapsing leaves only the trailing element", true, false, Collapse, 0, true),
-            ("without a trailing element every draw builds the body", false, false, Draw, 1, false),
+            ("a repaint keeps the body", true, false, Repaint, 0, true),
+            (
+                "a repaint keeps the body, tabs elsewhere",
+                true,
+                true,
+                Repaint,
+                0,
+                true,
+            ),
+            ("a notify builds the body", true, false, Notify, 1, true),
+            (
+                "collapsing builds only the trailing element",
+                true,
+                false,
+                Collapse,
+                0,
+                true,
+            ),
+            (
+                "no trailing element: every draw builds the body",
+                false,
+                false,
+                Draw,
+                1,
+                false,
+            ),
         ] {
             let (ribbon, window) = cx.add_window_view(|window, cx| {
                 let ribbon = Ribbon::new(window, cx)
                     .tab(RibbonTab::new("home", "Home").group(RibbonGroup::new("One")));
-                let ribbon = if elsewhere { ribbon.without_tab_row() } else { ribbon };
+                let ribbon = if elsewhere {
+                    ribbon.without_tab_row()
+                } else {
+                    ribbon
+                };
                 if trailing {
                     ribbon.trailing(|_, _| div().into_any_element())
                 } else {
