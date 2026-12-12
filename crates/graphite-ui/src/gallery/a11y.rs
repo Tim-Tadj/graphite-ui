@@ -105,11 +105,11 @@ fn gap(element: &ElementSnapshot) -> Option<&'static str> {
     }
 }
 
-/// Draws each page, then each overlay on its page, and lists every control
-/// without a role or a name.
-fn audit(cx: &mut TestAppContext, runs: &[(usize, Option<&str>)]) -> Vec<String> {
+/// Draws a page, then an overlay on it, and lists every control without a role
+/// or a name.
+fn audit(cx: &mut TestAppContext, tab: usize, overlay: Option<&str>) -> Vec<String> {
     let mut found = Vec::new();
-    for &(tab, overlay) in runs {
+    {
         let mut window =
             testing::open_view(cx, move |window, cx| GalleryPage::new(tab, window, cx));
         if let Some(name) = overlay {
@@ -129,29 +129,60 @@ fn audit(cx: &mut TestAppContext, runs: &[(usize, Option<&str>)]) -> Vec<String>
     found
 }
 
-#[gpui_kit::test]
-fn every_page_control_has_a_role_and_a_name(cx: &mut TestAppContext) {
-    let runs: Vec<_> = (0..PAGES).map(|tab| (tab, None)).collect();
-    let found = audit(cx, &runs);
+fn assert_clean(found: Vec<String>) {
     assert!(
         found.is_empty(),
-        "{} gaps:\n{}",
+        "{} gaps:
+{}",
         found.len(),
-        found.join("\n")
+        found.join(
+            "
+"
+        )
     );
 }
 
-#[gpui_kit::test]
-fn every_overlay_control_has_a_role_and_a_name(cx: &mut TestAppContext) {
-    let runs: Vec<_> = OVERLAYS
-        .iter()
-        .map(|(name, tab)| (*tab, Some(*name)))
-        .collect();
-    let found = audit(cx, &runs);
-    assert!(
-        found.is_empty(),
-        "{} gaps:\n{}",
-        found.len(),
-        found.join("\n")
-    );
+/// One test per page and per overlay, so nextest runs them in parallel.
+macro_rules! cases {
+    ($pages:ident, $overlays:ident; pages { $($page:ident = $tab:expr),* $(,)? } overlays { $($overlay:ident = $name:expr),* $(,)? }) => {
+        const $pages: &[usize] = &[$($tab),*];
+        const $overlays: &[&str] = &[$($name),*];
+        mod page_controls {
+            use super::*;
+            $(
+                #[gpui_kit::test]
+                fn $page(cx: &mut TestAppContext) {
+                    assert_clean(audit(cx, $tab, None));
+                }
+            )*
+        }
+        mod overlay_controls {
+            use super::*;
+            $(
+                #[gpui_kit::test]
+                fn $overlay(cx: &mut TestAppContext) {
+                    let tab = overlay_page($name).expect("a known overlay");
+                    assert_clean(audit(cx, tab, Some($name)));
+                }
+            )*
+        }
+    };
+}
+
+cases! {
+    TESTED_PAGES, TESTED_OVERLAYS;
+    pages {
+        page_00=0, page_01=1, page_02=2, page_03=3, page_04=4, page_05=5, page_06=6, page_07=7, page_08=8, page_09=9, page_10=10, page_11=11, page_12=12, page_13=13, page_14=14, page_15=15, page_16=16, page_17=17, page_18=18, page_19=19, page_20=20, page_21=21, page_22=22, page_23=23, page_24=24, page_25=25, page_26=26,
+    }
+    overlays {
+        select="select", dialog="dialog", toast="toast", notice="notice", toast_stack="toast-stack", message_prompt="message-prompt", message_danger="message-danger", wizard="wizard", tool_window="tool-window", notification_center="notification-center", tasks="tasks", dialog_nested="dialog-nested", menu="menu", context_menu="context-menu", combobox="combobox", color_picker="color-picker", date_picker="date-picker", swatch_menu="swatch-menu", style_gallery="style-gallery", popover="popover", confirm="confirm", sheet="sheet", command_palette="command-palette", menu_bar="menu-bar", ribbon_collapsed="ribbon-collapsed", hover_card="hover-card", classic_select="classic-select",
+    }
+}
+
+#[test]
+fn every_page_and_overlay_has_a_test() {
+    let pages: Vec<usize> = (0..PAGES).collect();
+    assert_eq!(TESTED_PAGES, pages, "add a case for the new page");
+    let overlays: Vec<&str> = OVERLAYS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(TESTED_OVERLAYS, overlays, "add a case for the new overlay");
 }
