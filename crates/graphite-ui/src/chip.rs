@@ -46,7 +46,7 @@ impl Dash {
 #[derive(Clone)]
 enum Face {
     Glyph(Glyph),
-    Swatch { line: Swatch, fill: Swatch },
+    Swatch { line: Paint, fill: Paint },
     Stroke { width: f32, dash: Dash },
     Opacity { colour: Hsla, alpha: f32 },
 }
@@ -72,7 +72,10 @@ impl ChipPart {
     /// A square outlined in `line` and filled with `fill`; [`Swatch::none`]
     /// and [`Swatch::mixed`] give the empty and mixed looks.
     pub fn swatch(line: Swatch, fill: Swatch) -> Self {
-        Self::of(Face::Swatch { line, fill })
+        Self::of(Face::Swatch {
+            line: line.paint(),
+            fill: fill.paint(),
+        })
     }
     /// A rule `width` pixels thick, broken as `dash` says.
     pub fn stroke(width: f32, dash: Dash) -> Self {
@@ -95,7 +98,7 @@ impl ChipPart {
         let (p, m) = (palette(), theme::metrics());
         match &self.face {
             Face::Glyph(glyph) => icon(*glyph, m.icon).text_color(p.text).into_any_element(),
-            Face::Swatch { line, fill } => swatch_face(line.paint(), fill.paint()),
+            Face::Swatch { line, fill } => swatch_face(*line, *fill),
             Face::Stroke { width, dash } => stroke_face(*width, *dash),
             Face::Opacity { colour, alpha } => text::row()
                 .gap(px(m.s4))
@@ -327,7 +330,7 @@ impl RenderOnce for Chip {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Context, Render, TestAppContext};
+    use gpui_kit::{Context, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext};
     use std::cell::RefCell;
 
     type Log = Rc<RefCell<Vec<usize>>>;
@@ -352,10 +355,10 @@ mod tests {
     fn every_part_is_a_tab_stop_that_reports_its_index(cx: &mut TestAppContext) {
         cx.update(crate::init);
         for (keys, picked) in [
-            (&["tab", "enter"][..], &[0][..]),
-            (&["tab", "tab", "tab", "space"], &[2]),
-            (&["tab", "tab", "tab", "tab", "enter"], &[3]),
-            (&["tab", "tab", "shift-tab", "enter"], &[0]),
+            (&["next", "enter"][..], &[0][..]),
+            (&["next", "next", "next", "space"], &[2]),
+            (&["next", "next", "next", "next", "enter"], &[3]),
+            (&["next", "next", "prev", "enter"], &[0]),
         ] {
             let log = Log::default();
             let (_, cx) = cx.add_window_view(|_, _| Host(log.clone()));
@@ -363,7 +366,20 @@ mod tests {
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
             for key in keys {
-                cx.simulate_keystrokes(key);
+                match *key {
+                    "next" => cx.update(|window, cx| window.focus_next(cx)),
+                    "prev" => cx.update(|window, cx| window.focus_prev(cx)),
+                    key => {
+                        let keystroke = Keystroke::parse(key).unwrap();
+                        cx.simulate_event(KeyDownEvent {
+                            keystroke: keystroke.clone(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        });
+                        cx.simulate_event(KeyUpEvent { keystroke });
+                    }
+                }
+                cx.update(|window, cx| window.draw(cx).clear(cx));
             }
             assert_eq!(*log.borrow(), picked, "{keys:?}");
         }

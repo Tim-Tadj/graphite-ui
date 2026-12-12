@@ -68,7 +68,8 @@ fn chips(page: &GalleryPage, cx: &mut Context<GalleryPage>) -> impl IntoElement 
         });
     let _ = page;
     text::column()
-        .gap(px(theme::metrics().s12))
+        .items_start()
+        .gap(px(theme::metrics().s16))
         .child(full("chip-tool").name("Tool defaults"))
         .child(
             full("chip-selection")
