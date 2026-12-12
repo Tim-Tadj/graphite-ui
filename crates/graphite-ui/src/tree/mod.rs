@@ -265,6 +265,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
             on_key: Box::new(move |event, _, cx| {
                 keyed.update(cx, |tree, cx| tree.key_down(event, cx))
             }),
+            markers: None,
             scrollbar: self.scrollbar,
         }
         .render(cx)
