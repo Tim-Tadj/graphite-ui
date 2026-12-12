@@ -312,8 +312,8 @@ pub(crate) enum Join {
 /// two, and paths end on a double click, a right click, Enter or a click
 /// on a loop's first point (a ring shows there in reach); Backspace takes
 /// the last point back. Points snap, Shift holds a line to steps of an
-/// angle and a box to a square, and Alt draws a box from its centre. The
-/// shape is reported as `CanvasEvent::Drawn`, after the canvas added it to
+/// angle and a box to a square, and Alt draws a box from its centre; a
+/// freehand click is a dot. The shape is reported as `CanvasEvent::Drawn`, after the canvas added it to
 /// the tool's layer as one history step.
 pub struct DrawTool {
     kind: DrawKind,
@@ -510,9 +510,12 @@ impl DrawTool {
             cx.request_draw(drawn, item, self.layer);
             return;
         }
-        if points.len() < 2 {
+        let Some(&first) = points.first() else {
             return;
-        }
+        };
+        // A click is a dot.
+        let click = points.iter().all(|p| p.distance(first) <= DRAG * unit);
+        let points = if click { vec![first] } else { points };
         if self.joining.is_none() {
             self.strokes.clear();
         }
@@ -520,8 +523,17 @@ impl DrawTool {
         self.ended = self.now;
         let mut path = Path::new();
         for stroke in &self.strokes {
-            let samples: Vec<_> = stroke.iter().map(|p| InkSample::new(*p, 0.)).collect();
-            path.segs.extend(fit_ink(&samples, unit).segs);
+            let part = match stroke[..] {
+                [at] => Path::new()
+                    .move_to(at + DVec2::X * unit)
+                    .arc(at, DVec2::splat(unit), 0., std::f64::consts::TAU)
+                    .close(),
+                _ => {
+                    let samples: Vec<_> = stroke.iter().map(|p| InkSample::new(*p, 0.)).collect();
+                    fit_ink(&samples, unit)
+                }
+            };
+            path.segs.extend(part.segs);
         }
         let stroke = self.style.stroke.clone();
         let stroke = stroke.unwrap_or_else(|| Stroke::new(Token::Text, Length::Pixels(1.5)));
@@ -898,6 +910,13 @@ mod tests {
                 Gesture::Points,
                 drag(a, b, none).to_vec(),
                 Some(vec![a, p(b.x, a.y), b, p(a.x, b.y)]),
+            ),
+            (
+                "305 a freehand click is a dot",
+                DrawKind::Freehand,
+                Gesture::Points,
+                drag(a, a + p(1., 1.), none).to_vec(),
+                Some(vec![a]),
             ),
             (
                 "108 the held key moves the shape being dragged",

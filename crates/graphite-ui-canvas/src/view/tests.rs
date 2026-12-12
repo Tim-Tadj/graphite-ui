@@ -1703,12 +1703,17 @@ fn ui_sh_102_104_mk_206_space_up_ends_the_pan_and_a_pan_is_never_a_tap(cx: &mut 
             .iter()
             .any(|e| matches!(e, CanvasEvent::KeyTapped { key, .. } if key == "space"))
     };
-    // Down and up in one update: the tap's hold limit runs on the wall clock.
-    let events = events_of(&canvas, cx, |c, cx| {
-        key(c, "space", true, cx);
-        key(c, "space", false, cx);
-    });
-    assert!(tapped(&events), "a tap");
+    // (seconds Space is held, tapped)
+    for (held, tap) in [(0.1, true), (0.6, false)] {
+        let events = events_of(&canvas, cx, |c, cx| {
+            c.frozen = Some(10.);
+            key(c, "space", true, cx);
+            c.frozen = Some(10. + held);
+            key(c, "space", false, cx);
+            c.frozen = None;
+        });
+        assert_eq!(tapped(&events), tap, "held {held} s");
+    }
     let mut moved = (DVec2::ZERO, DVec2::ZERO);
     let events = events_of(&canvas, cx, |c, cx| {
         c.set_tool(Box::new(SelectTool::new()), cx);
@@ -1759,4 +1764,80 @@ fn ui_sh_102_104_mk_206_space_up_ends_the_pan_and_a_pan_is_never_a_tap(cx: &mut 
     assert!(moved.0.length() > 1., "Space and the left button pan");
     assert_eq!(moved.1, DVec2::ZERO, "no pan once Space is up");
     assert!(!tapped(&events), "a pan is never a tap");
+}
+
+#[gpui::test]
+fn issue_67_focus_loss_keeps_placed_points_and_drops_a_held_drag(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use graphite_ui_view::{Button, Modifiers as Mods};
+    let (canvas, cx) = scene(cx);
+    let press = |c: &mut CanvasView, at: DVec2, down: bool, cx: &mut Context<CanvasView>| {
+        let (position, modifiers) = (c.world_to_screen(at), Mods::NONE);
+        c.input(
+            match down {
+                true => ViewInput::Down {
+                    button: Button::Left,
+                    position,
+                    modifiers,
+                    clicks: 1,
+                },
+                false => ViewInput::Up {
+                    button: Button::Left,
+                    position,
+                    modifiers,
+                },
+            },
+            cx,
+        );
+    };
+    let p = DVec2::new;
+    // (kind, presses (point, down) before and after the window loses focus, points drawn)
+    type Row = (
+        DrawKind,
+        Vec<(DVec2, bool)>,
+        Vec<(DVec2, bool)>,
+        Option<usize>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            DrawKind::Polyline,
+            vec![
+                (p(200., 0.), true),
+                (p(200., 0.), false),
+                (p(220., 20.), true),
+                (p(220., 20.), false),
+            ],
+            vec![(p(240., 0.), true), (p(240., 0.), false)],
+            Some(3),
+        ),
+        (
+            DrawKind::Rectangle,
+            vec![(p(200., 0.), true)],
+            vec![(p(240., 40.), false)],
+            None,
+        ),
+    ];
+    for (kind, before, after, made) in rows {
+        canvas.update(cx, |c, cx| {
+            c.set_tool(Box::new(DrawTool::new(kind)), cx);
+            for (at, down) in before {
+                press(c, at, down, cx);
+            }
+        });
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let events = events_of(&canvas, cx, |c, cx| {
+            for (at, down) in after {
+                press(c, at, down, cx);
+            }
+            key(c, "enter", true, cx);
+        });
+        let drawn = events.iter().find_map(|e| match e {
+            CanvasEvent::Drawn(d) => Some(d.points.len()),
+            _ => None,
+        });
+        assert_eq!(drawn, made, "{kind:?}");
+    }
 }

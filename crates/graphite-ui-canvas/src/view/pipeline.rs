@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 
 impl CanvasView {
     pub(super) fn now(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(frozen) = self.frozen {
+            return frozen;
+        }
         self.started.elapsed().as_secs_f64()
     }
     /// Whether zooms are drawn live: the GPU rasterises tiles and the

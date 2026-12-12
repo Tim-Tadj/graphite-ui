@@ -343,6 +343,9 @@ pub struct CanvasView {
     palette: Palette,
     fit_pending: bool,
     started: Instant,
+    /// Seconds `now` reads in tests that must not race the wall clock.
+    #[cfg(test)]
+    frozen: Option<f64>,
     transition: Option<Transition<View2d>>,
     stats: CanvasStats,
     history: Option<Entity<UndoStack>>,
@@ -493,6 +496,8 @@ impl CanvasView {
             palette: palette(),
             fit_pending: true,
             started: Instant::now(),
+            #[cfg(test)]
+            frozen: None,
             transition: None,
             stats: CanvasStats::default(),
             history: None,
