@@ -37,7 +37,7 @@ enum Look {
 }
 
 /// What a swatch stands for, without its square.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Paint {
     Colour(Hsla),
     None,

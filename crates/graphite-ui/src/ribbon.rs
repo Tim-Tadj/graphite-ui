@@ -8,10 +8,11 @@ use super::menu::{Build, Menu, MenuButton, context_menu, dropdown, dropdown_at};
 use super::text::{self, TextExt};
 use crate::IconButton;
 use crate::QuickAccess;
+use crate::commands::CommandState;
 use crate::icons::{Glyph, icon};
 use crate::motion;
 use crate::strings::Text;
-use crate::swatch::Swatch;
+use crate::swatch::{Paint, Swatch};
 use crate::theme::{self, palette};
 use crate::title_bar::{Place, TipMap, badge, tip_for, tip_room};
 use gpui_kit::base::TestSupportExt;
@@ -26,7 +27,7 @@ use gpui_kit::{
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, WeakEntity, Window,
     anchored, canvas, deferred, div, point, px, size,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -72,6 +73,15 @@ impl Item {
     fn own_column(&self, compact: bool) -> bool {
         matches!(self, Item::Rows(..))
             || (!compact && matches!(self, Item::Large(..) | Item::LargeSplit(..)))
+    }
+
+    /// Whether `command` is this item's, or one of its rows'.
+    fn mentions(&self, command: &SharedString) -> bool {
+        match self {
+            Item::Icons(commands) => commands.contains(command),
+            Item::Rows(rows) => rows.iter().flatten().any(|item| item.mentions(command)),
+            item => item.command() == Some(command),
+        }
     }
 
     /// The first command, whose glyph a collapsed group shows by default.
@@ -339,6 +349,11 @@ struct Press {
 /// on a tab or the trailing chevron collapses it to the tab row; a tab clicked
 /// while collapsed shows its groups over the page until a click outside them,
 /// a command or Escape.
+///
+/// Each group is drawn again only when what its buttons show changes: a
+/// label, glyph, shortcut, enabled or checked state, or swatch. A group with a
+/// control is drawn every time. Embed the ribbon as a plain child: a cached
+/// view drawn again draws every view inside it again.
 pub struct Ribbon {
     tabs: Vec<RibbonTab>,
     active: SharedString,
@@ -403,8 +418,119 @@ impl Render for Trailing {
 struct RibbonBody {
     ribbon: WeakEntity<Ribbon>,
     fit: Rc<RefCell<Fit>>,
+    /// A view for each group drawn, by its index in the tab.
+    groups: Vec<GroupSlot>,
     /// Notifying the ribbon builds the body again.
     _follow: Subscription,
+}
+
+/// One group as a view of its own, drawn again only when what it shows
+/// changes; a group with a control is drawn every time.
+struct GroupView {
+    ribbon: WeakEntity<Ribbon>,
+    index: usize,
+    group: RibbonGroup,
+    stage: Stage,
+    extras: Extras,
+    /// Its width when last laid out, which a cached draw is given.
+    width: Rc<Cell<f32>>,
+}
+
+impl Render for GroupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        counts::bump(counts::Part::Group);
+        let width = self.width.clone();
+        let group = render_group(
+            self.index,
+            &self.group,
+            self.stage,
+            &self.ribbon,
+            &self.extras,
+            window,
+            cx,
+        );
+        div().relative().flex_none().h_full().child(group).child(
+            canvas(
+                move |bounds, _, _| width.set(f32::from(bounds.size.width)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+}
+
+struct GroupSlot {
+    index: usize,
+    /// What it was last drawn with; `None` draws it again.
+    key: Option<GroupKey>,
+    view: Entity<GroupView>,
+}
+
+/// A button as a group draws it.
+#[derive(Clone, PartialEq)]
+struct ButtonFace {
+    label: SharedString,
+    glyph: Option<SharedString>,
+    shortcut: Option<SharedString>,
+    state: Option<CommandState>,
+    swatch: Option<(SharedString, Paint)>,
+}
+
+/// Everything a group's drawing depends on.
+#[derive(Clone, PartialEq)]
+struct GroupKey {
+    tab: SharedString,
+    stage: Stage,
+    faces: Vec<ButtonFace>,
+    tips: (TipMap, TipMap),
+    open: bool,
+    quick: bool,
+    theme: (theme::Palette, theme::Metrics, theme::Typography),
+}
+
+/// The faces of a group's buttons, in order; `None` for a group with a
+/// control, which only drawing can read.
+fn faces(group: &RibbonGroup, window: &Window, cx: &App) -> Option<Vec<ButtonFace>> {
+    fn walk(items: &[Item], out: &mut Vec<ButtonFace>, window: &Window, cx: &App) -> bool {
+        let face = |id: &SharedString, swatch: Option<&Face>| {
+            let command = crate::Commands::get(id, window, cx);
+            ButtonFace {
+                label: command
+                    .as_ref()
+                    .map_or_else(|| id.clone(), |c| c.label().clone()),
+                glyph: command.as_ref().and_then(|c| c.glyph()),
+                shortcut: (command.as_ref())
+                    .and_then(|c| c.shortcut_keys())
+                    .map(|k| SharedString::from(k.to_string())),
+                state: command.and(crate::Commands::state(id, None, window, cx)),
+                swatch: swatch.map(|f| {
+                    let swatch = f(cx);
+                    (swatch.label(), swatch.paint())
+                }),
+            }
+        };
+        for item in items {
+            match item {
+                Item::Large(id, _)
+                | Item::Small(id)
+                | Item::SmallMenu(id, _)
+                | Item::LargeSplit(id, _) => out.push(face(id, None)),
+                Item::Split(id, _, swatch) => out.push(face(id, swatch.as_ref())),
+                Item::Icons(ids) => out.extend(ids.iter().map(|id| face(id, None))),
+                Item::Rows(rows) => {
+                    if !rows.iter().all(|row| walk(row, out, window, cx)) {
+                        return false;
+                    }
+                }
+                Item::Control(_) => return false,
+            }
+        }
+        true
+    }
+    let mut out = Vec::new();
+    walk(&group.items, &mut out, window, cx).then_some(out)
 }
 
 /// What the widths of a tab's groups were measured for.
@@ -413,6 +539,8 @@ struct FitKey {
     tab: SharedString,
     /// The indices of the groups on show.
     shown: Vec<usize>,
+    /// The labels they show, so that a longer label measures again.
+    labels: Vec<Vec<SharedString>>,
     metrics: theme::Metrics,
     typography: theme::Typography,
 }
@@ -515,9 +643,10 @@ mod counts {
     pub enum Part {
         Body,
         Trailing,
+        Group,
     }
 
-    thread_local!(static BUILDS: Cell<[usize; 2]> = const { Cell::new([0; 2]) });
+    thread_local!(static BUILDS: Cell<[usize; 3]> = const { Cell::new([0; 3]) });
 
     pub fn bump(part: Part) {
         BUILDS.with(|builds| {
@@ -527,8 +656,8 @@ mod counts {
         });
     }
 
-    /// How often the body and the trailing element have been built.
-    pub fn builds() -> [usize; 2] {
+    /// How often the body, the trailing element and any group have been built.
+    pub fn builds() -> [usize; 3] {
         BUILDS.with(Cell::get)
     }
 }
@@ -553,6 +682,7 @@ impl Ribbon {
         let body = cx.new(|cx| RibbonBody {
             ribbon,
             fit: Rc::default(),
+            groups: Vec::new(),
             _follow: cx.observe(&me, |_, _, cx| cx.notify()),
         });
         let trailing = cx.new(|_| Trailing { slot: slot.clone() });
@@ -581,8 +711,6 @@ impl Ribbon {
     }
     /// An element at the right end of the tab row, built by `f` and kept when
     /// the ribbon is collapsed. [`Ribbon::repaint_trailing`] draws it again.
-    /// With a trailing element the tab on show is built again only when the
-    /// ribbon is notified or the tab changes, not on every draw of its parent.
     pub fn trailing(self, f: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
         *self.slot.borrow_mut() = Some(Rc::new(f));
         self
@@ -599,7 +727,8 @@ impl Ribbon {
         self
     }
     /// The ribbon's tabs as an element of their own, for a title bar. They
-    /// fold into one dropdown when the window is narrow.
+    /// fold into one dropdown when the window is narrow. A cached view that
+    /// holds them must observe the ribbon, or a tab picked shows late.
     pub fn tab_strip(ribbon: &Entity<Ribbon>) -> RibbonTabStrip {
         RibbonTabStrip {
             ribbon: ribbon.clone(),
@@ -1092,11 +1221,17 @@ impl Render for RibbonBody {
             .collect();
         let count = groups.len();
         let ribbon = self.ribbon.clone();
+        let shown_faces: Vec<_> = (groups.iter())
+            .map(|(_, group)| faces(group, window, cx))
+            .collect();
         let collapses = groups.iter().any(|(_, g)| g.collapse_order.is_some());
         if collapses {
             let key = FitKey {
-                tab,
+                tab: tab.clone(),
                 shown: groups.iter().map(|(index, _)| *index).collect(),
+                labels: (shown_faces.iter())
+                    .map(|faces| faces.iter().flatten().map(|f| f.label.clone()).collect())
+                    .collect(),
                 metrics: theme::metrics(),
                 typography: theme::typography(),
             };
@@ -1137,6 +1272,63 @@ impl Render for RibbonBody {
             .absolute()
             .size_full()
         });
+        let theme = (palette(), theme::metrics(), theme::typography());
+        let mut slots = std::mem::take(&mut self.groups);
+        let mut children = Vec::with_capacity(2 * count);
+        for (shown, ((index, group), faces)) in groups.into_iter().zip(shown_faces).enumerate() {
+            let stage = level.map_or(Stage::Full, |level| fit.borrow().stage(shown, level));
+            let key = faces.map(|faces| GroupKey {
+                tab: tab.clone(),
+                stage,
+                open: (extras.open.as_ref())
+                    .is_some_and(|open| group.items.iter().any(|item| item.mentions(open))),
+                faces,
+                tips: (extras.tips.clone(), extras.arrows.clone()),
+                quick: extras.quick.is_some(),
+                theme,
+            });
+            let at = slots.iter().position(|slot| slot.index == index);
+            let mut slot = match at {
+                Some(at) => slots.swap_remove(at),
+                None => GroupSlot {
+                    index,
+                    key: None,
+                    view: cx.new(|_| GroupView {
+                        ribbon: ribbon.clone(),
+                        index,
+                        group: group.clone(),
+                        stage,
+                        extras: Extras::default(),
+                        width: Rc::new(Cell::new(f32::NAN)),
+                    }),
+                },
+            };
+            let width = slot.view.read(cx).width.get();
+            let view = AnyView::from(slot.view.clone());
+            let element = if key.is_some() && slot.key == key && width.is_finite() {
+                view.cached(StyleRefinement::default().w(px(width)).h_full().flex_none())
+                    .into_any_element()
+            } else {
+                slot.view.update(cx, |view, _| {
+                    (view.group, view.stage) = (group, stage);
+                    view.extras = extras.clone();
+                });
+                slot.key = key;
+                view.into_any_element()
+            };
+            children.push(element);
+            // Full height between groups, not the icon-high default.
+            if shown + 1 < count {
+                children.push(
+                    text::v_divider()
+                        .h_auto()
+                        .mx_0()
+                        .my(px(theme::metrics().s2))
+                        .into_any_element(),
+                );
+            }
+            self.groups.push(slot);
+        }
         text::row()
             .relative()
             .size_full()
@@ -1147,32 +1339,7 @@ impl Render for RibbonBody {
             .py(px(theme::metrics().s4))
             .bg(p.surface)
             .children(watch)
-            .children(
-                groups
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(shown, (index, group))| {
-                        // Full height between groups, not the icon-high default.
-                        let divider = (shown + 1 < count).then(|| {
-                            text::v_divider()
-                                .h_auto()
-                                .mx_0()
-                                .my(px(theme::metrics().s2))
-                                .into_any_element()
-                        });
-                        let stage =
-                            level.map_or(Stage::Full, |level| fit.borrow().stage(shown, level));
-                        [
-                            Some(render_group(
-                                index, &group, stage, &ribbon, &extras, window, cx,
-                            )),
-                            divider,
-                        ]
-                        .into_iter()
-                        .flatten()
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            .children(children)
     }
 }
 
@@ -1226,13 +1393,9 @@ impl Render for Ribbon {
                 .child(self.collapse_button(cx))
         });
         let showing = !self.collapsed || self.peeking;
-        let view = AnyView::from(self.body.clone());
-        let view = if self.slot.borrow().is_some() {
-            view.cached(StyleRefinement::default().size_full())
-                .into_any_element()
-        } else {
-            view.into_any_element()
-        };
+        // Not cached itself: a cached view drawn again draws everything in it
+        // again, and the groups inside are the cached views.
+        let view = AnyView::from(self.body.clone()).into_any_element();
         // Beside the body, not in it, so repainting the trailing element
         // leaves the cached body alone.
         let body = showing.then(|| {
@@ -1860,33 +2023,40 @@ mod tests {
         }
     }
 
-    /// What each step builds again, beside a group that collapses: the body,
-    /// and whether the trailing element.
+    /// What each step builds again, beside a group that collapses: how many
+    /// groups, and whether the trailing element.
     #[gpui_kit::test]
-    fn the_trailing_element_repaints_without_the_body(cx: &mut TestAppContext) {
+    fn groups_and_the_trailing_element_build_only_when_they_change(cx: &mut TestAppContext) {
         testing::init(cx);
+        let enabled = Rc::new(Cell::new(true));
+        let read = enabled.clone();
+        cx.update(|cx| {
+            let one = crate::Command::new("one", "One").enabled_when(move |_, _| read.get());
+            crate::Commands::register([one], cx).detach();
+        });
         #[derive(Clone, Copy)]
         enum Act {
             Draw,
             Repaint,
             Notify,
             Collapse,
+            Disable,
         }
         use Act::*;
-        // (name, trailing element, tabs in a title bar, act, body builds, trailing built)
-        for (name, trailing, elsewhere, act, body, repainted) in [
-            ("a draw keeps the body", true, false, Draw, 0, true),
-            ("a repaint keeps the body", true, false, Repaint, 0, true),
+        // (name, trailing element, tabs in a title bar, act, groups built, trailing built)
+        for (name, trailing, elsewhere, act, groups, repainted) in [
+            ("a draw keeps the groups", true, false, Draw, 0, true),
+            ("a repaint keeps the groups", true, false, Repaint, 0, true),
             ("a draw, tabs elsewhere", true, true, Draw, 0, true),
+            ("a repaint, tabs elsewhere", true, true, Repaint, 0, true),
             (
-                "a repaint keeps the body, tabs elsewhere",
+                "a notify keeps unchanged groups",
                 true,
-                true,
-                Repaint,
+                false,
+                Notify,
                 0,
                 true,
             ),
-            ("a notify builds the body", true, false, Notify, 1, true),
             (
                 "collapsing builds only the trailing element",
                 true,
@@ -1896,14 +2066,24 @@ mod tests {
                 true,
             ),
             (
-                "no trailing element: every draw builds the body",
+                "no trailing element: a draw keeps the groups",
                 false,
                 false,
                 Draw,
-                1,
+                0,
+                false,
+            ),
+            // Once as it changes, uncached, and once more as it is cached again.
+            (
+                "a command's state builds its group",
+                false,
+                false,
+                Disable,
+                2,
                 false,
             ),
         ] {
+            enabled.set(true);
             let (ribbon, window) = cx.add_window_view(|window, cx| {
                 let ribbon = Ribbon::new(window, cx).tab(
                     RibbonTab::new("home", "Home")
@@ -1921,7 +2101,10 @@ mod tests {
                     ribbon
                 }
             });
-            window.update(|window, cx| window.draw(cx).clear(cx));
+            // A group is cached from its second draw.
+            for _ in 0..2 {
+                window.update(|window, cx| window.draw(cx).clear(cx));
+            }
             let before = counts::builds();
             window.update(|_, cx| {
                 ribbon.update(cx, |ribbon, cx| match act {
@@ -1929,12 +2112,178 @@ mod tests {
                     Repaint => ribbon.repaint_trailing(cx),
                     Notify => cx.notify(),
                     Collapse => ribbon.set_collapsed(true, cx),
+                    Disable => {
+                        enabled.set(false);
+                        cx.notify()
+                    }
                 })
             });
             window.update(|window, cx| window.draw(cx).clear(cx));
             let now = counts::builds();
-            let seen = (now[0] - before[0], now[1] > before[1]);
-            assert_eq!(seen, (body, repainted), "{name}");
+            let seen = (now[2] - before[2], now[1] > before[1]);
+            assert_eq!(seen, (groups, repainted), "{name}");
+        }
+    }
+
+    /// After each change, the ribbon whose groups are cached shows what a
+    /// ribbon built fresh with the same inputs shows.
+    #[gpui_kit::test]
+    fn cached_groups_show_what_a_fresh_ribbon_shows(cx: &mut TestAppContext) {
+        use crate::title_bar::KeyTip;
+        use gpui_kit::{VisualTestContext, size};
+        testing::init(cx);
+        // Key tips fade in; held still, a frame shows them at once.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Disable,
+            Check,
+            Relabel,
+            Recolour,
+            Tips,
+            Narrow,
+            Dark,
+        }
+        #[derive(Clone)]
+        struct Inputs {
+            enabled: Rc<Cell<bool>>,
+            checked: Rc<Cell<bool>>,
+            label: Rc<Cell<&'static str>>,
+            red: Rc<Cell<bool>>,
+            tips: Rc<Cell<bool>>,
+        }
+        let inputs = Inputs {
+            enabled: Rc::new(Cell::new(true)),
+            checked: Rc::new(Cell::new(false)),
+            label: Rc::new(Cell::new("One")),
+            red: Rc::new(Cell::new(false)),
+            tips: Rc::new(Cell::new(false)),
+        };
+        cx.update(|cx| {
+            let (enabled, checked, label) = (
+                inputs.enabled.clone(),
+                inputs.checked.clone(),
+                inputs.label.clone(),
+            );
+            let commands = [
+                crate::Command::new("one", "One")
+                    .enabled_when(move |_, _| enabled.get())
+                    .label_when(move |_, _| label.get().into()),
+                crate::Command::new("two", "Two").checked_when(move |_, _| checked.get()),
+                crate::Command::new("paint", "Paint"),
+            ];
+            crate::Commands::register(commands, cx).detach();
+        });
+        fn tips(ribbon: &mut Ribbon) {
+            let tip = |keys: &str| KeyTip {
+                keys: SharedString::from(keys.to_string()),
+                generation: 1,
+            };
+            ribbon.tips.1 = vec![("one".into(), tip("O")), ("paint".into(), tip("P"))];
+            ribbon.tips.2 = vec![("paint".into(), tip("A"))];
+        }
+        fn build(inputs: &Inputs, window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
+            let red = inputs.red.clone();
+            let mut ribbon = Ribbon::new(window, cx).tab(
+                RibbonTab::new("home", "Home")
+                    .group(RibbonGroup::new("One").large("one").small("two"))
+                    .group(
+                        RibbonGroup::new("Paint")
+                            .collapse_order(1)
+                            .split_swatch(
+                                "paint",
+                                move |_| {
+                                    let hue = if red.get() { 0. } else { 0.6 };
+                                    Swatch::new(gpui_kit::hsla(hue, 0.8, 0.5, 1.))
+                                },
+                                |_, _| Menu::new(),
+                            )
+                            .large("two"),
+                    ),
+            );
+            if inputs.tips.get() {
+                tips(&mut ribbon);
+            }
+            ribbon
+        }
+        fn open<'a>(
+            inputs: &Inputs,
+            width: gpui_kit::Pixels,
+            cx: &'a mut TestAppContext,
+        ) -> (Entity<Ribbon>, &'a mut VisualTestContext) {
+            let inputs = inputs.clone();
+            let (ribbon, window) = cx.add_window_view(move |window, cx| build(&inputs, window, cx));
+            window.simulate_resize(size(width, px(300.)));
+            (ribbon, window)
+        }
+        // Draws as the platform does, without the refresh that bypasses caches.
+        let draw = |window: &mut VisualTestContext| {
+            window.run_until_parked();
+            window.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let shown = |window: &mut VisualTestContext| {
+            window.update(|window, _| {
+                // Entity ids differ between windows; the rest must match.
+                let mut shown: Vec<_> = gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .map(|s| {
+                        let text = format!("{s:?}");
+                        text.split("View(EntityId(")
+                            .enumerate()
+                            .map(|(i, part)| {
+                                if i == 0 {
+                                    part
+                                } else {
+                                    part.split_once(")), ").map_or(part, |p| p.1)
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .collect();
+                // What a snapshot leaves out, such as a key tip or a colour.
+                shown.extend(window.painted_quads().iter().map(|q| format!("{q:?}")));
+                shown.sort();
+                shown
+            })
+        };
+        use Act::*;
+        for act in [Disable, Check, Relabel, Recolour, Tips, Narrow, Dark] {
+            inputs.enabled.set(true);
+            inputs.checked.set(false);
+            inputs.label.set("One");
+            inputs.red.set(false);
+            inputs.tips.set(false);
+            cx.update(|cx| theme::set_appearance(theme::Appearance::Light, cx));
+            let (ribbon, window) = open(&inputs, px(900.), cx);
+            for _ in 0..3 {
+                draw(window);
+            }
+            let mut width = px(900.);
+            match act {
+                Disable => inputs.enabled.set(false),
+                Check => inputs.checked.set(true),
+                Relabel => inputs.label.set("A much longer label"),
+                Recolour => inputs.red.set(true),
+                Tips => {
+                    inputs.tips.set(true);
+                    ribbon.update(window, |ribbon, _| tips(ribbon));
+                }
+                Narrow => {
+                    width = px(160.);
+                    window.simulate_resize(size(width, px(300.)));
+                }
+                Dark => window.update(|_, cx| theme::set_appearance(theme::Appearance::Dark, cx)),
+            }
+            ribbon.update(window, |_, cx| cx.notify());
+            for _ in 0..3 {
+                draw(window);
+            }
+            let cached = shown(window);
+            let (_, fresh) = open(&inputs, width, cx);
+            for _ in 0..3 {
+                draw(fresh);
+            }
+            assert_eq!(cached, shown(fresh), "{act:?}");
         }
     }
 
