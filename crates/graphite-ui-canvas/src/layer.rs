@@ -641,8 +641,8 @@ impl ItemLayer {
         self.top_id = self.top_id.max(id.0);
         let mut entry = self.entry(item, placement);
         entry.hidden = self.is_hidden(id);
-        self.change.dirty = self.change.dirty.union(entry.bounds);
-        self.tree.insert(node(id, &entry.bounds));
+        let bounds = entry.bounds;
+        self.change.dirty = self.change.dirty.union(bounds);
         let rank = Ranked::of(id, &entry);
         let old = self.entries.insert(id, entry);
         if let Some(ranked) = self.followed() {
@@ -655,11 +655,18 @@ impl ItemLayer {
         match old {
             Some(old) => {
                 self.forget(&old);
-                self.tree.remove(&node(id, &old.bounds));
+                // A restyle keeps the bounds, and the index needs no change.
+                if old.bounds != bounds {
+                    self.tree.remove(&node(id, &old.bounds));
+                    self.tree.insert(node(id, &bounds));
+                }
                 self.change.dirty = self.change.dirty.union(old.bounds);
                 self.change.replaced.push(id);
             }
-            None => self.change.added.push(id),
+            None => {
+                self.tree.insert(node(id, &bounds));
+                self.change.added.push(id);
+            }
         }
     }
     pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
@@ -1220,6 +1227,11 @@ mod tests {
         let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
         layer.region(big, Containment::Inside, &mut inside);
         assert_eq!(inside, vec![ItemId(2)]);
+        // A replacement in the same bounds, as a restyle is, is found once.
+        layer.insert_placed(ItemId(2), square(20.), Placement::default());
+        let mut again = Vec::new();
+        layer.region(big, Containment::Inside, &mut again);
+        assert_eq!(again, vec![ItemId(2)]);
     }
 
     #[test]
