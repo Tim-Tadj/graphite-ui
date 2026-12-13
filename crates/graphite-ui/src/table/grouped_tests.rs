@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 struct Markups {
     table: Entity<TableState<usize>>,
     lens: Vec<usize>,
+    /// The row keys, kept across renders; else made afresh each render.
+    keys: Option<Rc<[usize]>>,
     levels: Option<Rc<[u8]>>,
     /// No groups, for the benchmark's baseline.
     plain: bool,
@@ -37,12 +39,17 @@ impl Render for Markups {
         let table = Table::new("markups", &self.table)
             .columns([Column::new("subject", "Subject").flex()])
             .markers(|_| vec![0.5], Tone::Warning)
-            .rows((0..self.rows()).collect::<Vec<_>>(), move |range, _, _| {
-                built.set(built.get() + range.len());
-                range
-                    .map(|row| TableRow::new().cell(format!("Markup {row}")))
-                    .collect()
-            });
+            .rows(
+                self.keys
+                    .clone()
+                    .unwrap_or_else(|| (0..self.rows()).collect()),
+                move |range, _, _| {
+                    built.set(built.get() + range.len());
+                    range
+                        .map(|row| TableRow::new().cell(format!("Markup {row}")))
+                        .collect()
+                },
+            );
         let table = if self.plain {
             table
         } else {
@@ -73,6 +80,7 @@ fn open<'a>(
     let (view, cx) = cx.add_window_view(|window, cx| Markups {
         table: cx.new(|cx| TableState::new(window, cx)),
         lens,
+        keys: None,
         levels: levels.map(Rc::from),
         plain: false,
         check: true,
@@ -314,4 +322,100 @@ fn a_group_draws_its_checkbox_unless_told_not_to(cx: &mut TestAppContext) {
     });
     redraw(cx);
     assert_eq!(boxes(cx), 0);
+}
+
+/// The kept layout, key lookups, scrollbar marks and group checkboxes
+/// against ones worked out from scratch, over random edits: keys reordered
+/// or kept, groups resized, rows nested, groups folded, rows opened, rows
+/// revealed and the selection changed.
+#[gpui_kit::test]
+fn kept_layout_and_lookups_match_a_rebuild_over_random_edits(cx: &mut TestAppContext) {
+    const ROWS: usize = 12;
+    let (view, table, cx) = open(&[6, 6], None, cx);
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for step in 0..60 {
+        let (pick, a, b) = (next(7), next(ROWS), next(ROWS));
+        match pick {
+            0 => view.update(cx, |view, cx| {
+                let mut keys: Vec<usize> = (0..ROWS).collect();
+                keys.swap(a, b);
+                view.keys = (b % 4 != 0).then(|| keys.into());
+                cx.notify();
+            }),
+            1 => view.update(cx, |view, cx| {
+                let cut = a.max(1);
+                view.lens = match b % 3 {
+                    0 => vec![ROWS],
+                    _ => vec![cut, ROWS - cut],
+                };
+                cx.notify();
+            }),
+            2 => view.update(cx, |view, cx| {
+                let levels = (0..ROWS).map(|row| ((row * 7 + a) % 3) as u8);
+                view.levels = (b % 4 != 0).then(|| levels.collect());
+                cx.notify();
+            }),
+            3 => table.update(cx, |table, cx| {
+                let group = format!("p{}", a % 2);
+                let folded = table.is_group_collapsed(&group);
+                table.set_group_collapsed(group, !folded, cx);
+            }),
+            4 => table.update(cx, |table, cx| {
+                let open = table.is_row_expanded(&a);
+                table.set_row_expanded(a, !open, cx);
+            }),
+            5 => table.update(cx, |table, cx| {
+                let rows = (0..ROWS).filter(|row| (row * 5 + a) % (b + 2) == 0);
+                table.select(|selection| selection.set(rows.collect()), cx)
+            }),
+            _ => table.update(cx, |table, cx| table.scroll_to(a, cx)),
+        }
+        redraw(cx);
+        let (keys, groups) = view.read_with(cx, |view, _| {
+            let keys: Rc<[usize]> = view.keys.clone().unwrap_or_else(|| (0..ROWS).collect());
+            (keys, view.lens.len())
+        });
+        table.read_with(cx, |table, _| {
+            let lines = |layout: &Layout| (0..layout.len()).map(|at| layout.at(at)).collect();
+            let fresh: Vec<Item> = lines(&table.build_layout());
+            assert_eq!(lines(&table.layout), fresh, "step {step}: the layout");
+            let items = (0..ROWS)
+                .map(Item::Row)
+                .chain((0..groups).map(Item::Header));
+            for item in items {
+                let expected = fresh.iter().position(|at| *at == item);
+                assert_eq!(
+                    table.layout.position(item),
+                    expected,
+                    "step {step}: {item:?}"
+                );
+            }
+            for key in 0..ROWS {
+                let expected = keys.iter().position(|k| *k == key);
+                assert_eq!(table.position(&key), expected, "step {step}: key {key}");
+            }
+            let hits = table.selection.rows();
+            let marks: Vec<f32> = (0..fresh.len())
+                .filter(|line| matches!(fresh[*line], Item::Row(row) if hits.contains(&keys[row])))
+                .map(|line| line as f32 / fresh.len().max(1) as f32)
+                .collect();
+            assert_eq!(table.marks(hits), marks, "step {step}: the marks");
+            for group in 0..groups {
+                let rows = &keys[table.layout.group_rows(group)];
+                let selected = rows.iter().filter(|key| hits.contains(*key)).count();
+                let expected = group::check_state(selected, rows.len());
+                assert_eq!(
+                    table.group_state(group),
+                    expected,
+                    "step {step}: group {group}"
+                );
+            }
+        });
+    }
 }

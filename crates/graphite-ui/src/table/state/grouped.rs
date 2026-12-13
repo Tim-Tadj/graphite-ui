@@ -1,7 +1,7 @@
 //! What a grouped or nested table adds to its state: collapsed groups and
 //! expanded rows, the checkbox of a group, and the keys of the tree grid.
 use super::{
-    BTreeSet, Context, Group, Item, KeyDownEvent, Layout, Rc, ScrollStrategy, SharedString,
+    BTreeSet, Built, Context, Group, Item, KeyDownEvent, Layout, Rc, ScrollStrategy, SharedString,
     TableEvent, TableState, group,
 };
 use gpui_kit::base::CheckboxState;
@@ -14,7 +14,26 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.levels = levels;
     }
 
-    pub(super) fn build_layout(&self) -> Layout {
+    pub(super) fn group_lens(&self) -> Vec<(SharedString, usize)> {
+        let groups = self.groups.iter().flat_map(|groups| groups.iter());
+        groups.map(|group| (group.id.clone(), group.len)).collect()
+    }
+
+    /// Whether `built` is what this frame's layout would be built from:
+    /// nested rows open by key, so then the keys must be the same too.
+    pub(super) fn builds(&self, built: &Built<K>) -> bool {
+        let keys = match &self.levels {
+            Some(_) => Rc::ptr_eq(&built.keys, &self.keys),
+            None => built.keys.len() == self.keys.len(),
+        };
+        let levels = match (&built.levels, &self.levels) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        keys && levels && built.structure == self.structure && built.groups == self.group_lens()
+    }
+
+    pub(crate) fn build_layout(&self) -> Layout {
         Layout::build(
             self.keys.len(),
             self.groups.as_deref(),
@@ -27,12 +46,12 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     /// Opens the group and the ancestors that hide a row.
     pub(super) fn unhide(&mut self, row: usize) {
         if let Some(group) = self.layout_group(row) {
-            self.collapsed.remove(&group);
+            self.structure += u64::from(self.collapsed.remove(&group));
         }
         if let Some(levels) = &self.levels {
             let mut at = row;
             while let Some(parent) = group::parent(levels, at) {
-                self.expanded.insert(self.keys[parent].clone());
+                self.structure += u64::from(self.expanded.insert(self.keys[parent].clone()));
                 at = parent;
             }
         }
@@ -88,6 +107,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             self.collapsed.remove(&group)
         };
         if changed {
+            self.structure += 1;
             cx.emit(TableEvent::GroupToggled { group, collapsed });
             self.changed(cx);
         }
@@ -104,6 +124,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             self.expanded.remove(&row)
         };
         if changed {
+            self.structure += 1;
             cx.emit(TableEvent::RowToggled { row, expanded });
             self.changed(cx);
         }
@@ -125,17 +146,23 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         }
     }
 
-    /// The group's checkbox from how many of its rows are selected.
+    /// The group's checkbox from how many of its rows are selected,
+    /// counted over the selection or the group, whichever is smaller.
     pub(crate) fn group_state(&self, at: usize) -> CheckboxState {
-        let rows = &self.keys[self.layout.group_rows(at)];
-        let selected = match self.selection.len() {
-            0 => 0,
-            _ => rows
+        let range = self.layout.group_rows(at);
+        let mut selected = 0;
+        if self.selection.len() < range.len() {
+            for key in self.selection.rows() {
+                self.each_row(key, |row| selected += usize::from(range.contains(&row)));
+            }
+        } else {
+            let rows = &self.keys[range.clone()];
+            selected = rows
                 .iter()
                 .filter(|key| self.selection.contains(*key))
-                .count(),
-        };
-        group::check_state(selected, rows.len())
+                .count();
+        }
+        group::check_state(selected, range.len())
     }
 
     /// A click or Space on a group's checkbox: fills the group unless it is
@@ -156,13 +183,14 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     /// on show; a hit in a collapsed group has no line and is left out.
     pub fn marks(&self, hits: &BTreeSet<K>) -> Vec<f32> {
         let lines = self.layout.len().max(1) as f32;
-        (0..self.layout.len())
-            .filter(|line| match self.layout.at(*line) {
-                Item::Row(row) => hits.contains(&self.keys[row]),
-                Item::Header(_) => false,
-            })
-            .map(|line| line as f32 / lines)
-            .collect()
+        let mut marked = Vec::with_capacity(hits.len());
+        for hit in hits {
+            self.each_row(hit, |row| {
+                marked.extend(self.layout.position(Item::Row(row)))
+            });
+        }
+        marked.sort_unstable();
+        marked.into_iter().map(|line| line as f32 / lines).collect()
     }
 
     /// The first line on show, from the scroll position.
