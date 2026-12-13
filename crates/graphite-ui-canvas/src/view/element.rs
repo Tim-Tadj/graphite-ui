@@ -113,6 +113,7 @@ impl Render for CanvasView {
             self.palette = current;
             self.revisions.all();
             self.plan = None;
+            self.retire_sprites();
         }
         if !self.hooks.is_empty() {
             let now = self.now();

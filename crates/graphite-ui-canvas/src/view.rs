@@ -399,6 +399,9 @@ pub struct CanvasView {
     gather_rate: f64,
     /// Milliseconds per device pixel the last new whole-view image took to paint.
     upload_rate: f64,
+    /// Where the last frame placed the world on screen: cells of a tint are
+    /// rasterised only while it stays put, not each frame of a pan or zoom.
+    last_to_screen: DAffine2,
     minimap: Option<Entity<crate::Minimap>>,
     pointer: Option<DVec2>,
     /// Shared with each [`PointerWatch`]; pointer moves repaint only while one is held.
@@ -523,6 +526,7 @@ impl CanvasView {
             patches: Vec::new(),
             gather_rate: 0.,
             upload_rate: 0.,
+            last_to_screen: DAffine2::IDENTITY,
             sprites: HashMap::new(),
             images: HashMap::new(),
             inertia: Inertia::default(),
@@ -887,6 +891,7 @@ impl CanvasView {
     /// Replaces the overlay of selection, hover and handles.
     pub fn set_decorations(&mut self, decorations: Box<dyn Decorations>, cx: &mut Context<Self>) {
         self.state.decorations = decorations;
+        *self.state.selection_tint.get_mut() = Default::default();
         cx.notify();
     }
     pub fn set_controller(&mut self, controller: Box<dyn CameraController<Space2d>>) {

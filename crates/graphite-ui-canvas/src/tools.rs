@@ -544,11 +544,15 @@ fn sweep_to(press: &mut Press, position: DVec2, preview: bool, cx: &mut CanvasSt
         |a: DVec2, b: DVec2| WorldRect::from_points(box_corners(a, b).map(|c| cx.to_world(c)));
     // Where the region changed since the last sweep, from which only the
     // items there are tested again.
+    let mut near = None;
     let changed = match press.swept {
         Some((last, view, _)) if view == *cx.view() => {
             if lasso {
-                // A new vertex flips what lies in the triangle it adds.
+                // A new vertex flips what lies in the triangle it adds, and
+                // only that: testing every item in its bounds would take
+                // half the page each move for a lasso drawn round it.
                 let added = *press.outline.last().unwrap_or(&anchor);
+                near = Some([anchor, corner, added]);
                 vec![WorldRect::from_points([anchor, corner, added])]
             } else {
                 let (p, lo, hi) = (start, last.min(position), last.max(position));
@@ -577,7 +581,8 @@ fn sweep_to(press: &mut Press, position: DVec2, preview: bool, cx: &mut CanvasSt
     }
     let op = cx.selection_policy.op(modifiers, &gesture);
     let containment = cx.containment.resolve(&gesture);
-    cx.sweep(&region, &changed, containment, op, preview);
+    let near = near.as_ref().map(|n| &n[..]);
+    cx.sweep_near(&region, &changed, near, containment, op, preview);
     let dashed = press.marquee.is_none()
         && cx.containment == Containment::Directional
         && containment == Containment::Touching;

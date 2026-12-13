@@ -11,7 +11,7 @@ use crate::layer::{CanvasLayer, LayerId, LayerProps, Placement};
 use crate::measure::Measurement;
 use crate::plan::LayerEntry;
 use crate::segments::{Placed, SegmentHit, snap_placed};
-use crate::sweep::{ItemFilter, Sweep};
+use crate::sweep::{ItemFilter, SelectionTint, Sweep};
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
@@ -22,6 +22,7 @@ use graphite_ui_view::{
     Snapped, Snapping, TriggerKind, View2d, ViewInput, ViewQueries, ViewSpace, nice_step,
 };
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -244,6 +245,8 @@ pub struct CanvasState {
     /// Which items selection may take and which go together.
     pub item_filter: Box<dyn ItemFilter>,
     pub(crate) sweep: Option<Sweep>,
+    /// The outlines of a large selection, kept from frame to frame.
+    pub(crate) selection_tint: RefCell<SelectionTint>,
     pub decorations: Box<dyn Decorations>,
     /// Something tools changed needs a repaint.
     pub(crate) dirty: bool,
@@ -326,6 +329,7 @@ impl Default for CanvasState {
             fit_request: None,
             lifted: Vec::new(),
             stateful: Vec::new(),
+            selection_tint: RefCell::default(),
             hidden: HashMap::new(),
             stale: Vec::new(),
             snapping,
@@ -865,12 +869,11 @@ impl CanvasState {
                 && edited != Some(*key)
         };
         let idle = self.lifted.is_empty() && edited.is_none();
+        // A large selection is outlined from `selection_drawings` instead.
+        let outlined = !self.tints_selection();
         DecorationCx {
-            selected: self
-                .selection
-                .rows()
-                .iter()
-                .filter(|k| plain(k))
+            selected: (self.selection.rows().iter())
+                .filter(|k| outlined && plain(k))
                 .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
                 .collect(),
             hovered: self

@@ -1,5 +1,5 @@
 use crate::drawing::{Drawing, Painter};
-use crate::geom::{WorldRect, linear_scale};
+use crate::geom::{WorldRect, linear_scale, rect_meets_polygon};
 use crate::item::{Hit, Item, ItemId, PaintCx};
 use crate::paint::{Length, ShapeStyle};
 use crate::region::{Cover, SelectRegion};
@@ -275,6 +275,17 @@ pub trait CanvasLayer: Any {
             Some((id, cx.cover_rect(&bounds, true, 0.)))
         }));
     }
+    /// [`Self::cover_items`] for the items that what they draw may bring
+    /// within the closed polygon `near`, such as the triangle a new lasso
+    /// vertex adds; by default every item within its bounds.
+    fn cover_items_near(
+        &self,
+        region: &SelectRegion,
+        near: &[DVec2],
+        out: &mut Vec<(ItemId, Cover)>,
+    ) {
+        self.cover_items(region, WorldRect::from_points(near.iter().copied()), out);
+    }
     /// An item's world bounds, for selection and hover outlines.
     fn item_bounds(&self, _item: ItemId) -> Option<WorldRect> {
         None
@@ -537,6 +548,47 @@ pub struct ItemLayer {
 }
 
 impl ItemLayer {
+    /// How `region` covers each item that what it draws may bring within
+    /// `within`, and with `near`, within that polygon too.
+    fn cover_within(
+        &self,
+        region: &SelectRegion,
+        within: WorldRect,
+        near: Option<&[DVec2]>,
+        out: &mut Vec<(ItemId, Cover)>,
+    ) {
+        // A pixel more, for rounding.
+        let (world, pixels) = self.overhang;
+        let reach = world + (pixels + 1.) * region.units_per_pixel();
+        let within = within.inflate(reach);
+        let mut cover = |id: ItemId, entry: &Entry| {
+            if near.is_some_and(|near| !rect_meets_polygon(&entry.bounds.inflate(reach), near)) {
+                return;
+            }
+            out.push((
+                id,
+                entry.item.cover(&region.placed(entry.placement.transform)),
+            ));
+        };
+        // Over much of the layer one pass beats the index.
+        let area = |r: WorldRect| r.size().x * r.size().y;
+        if area(within.intersect(self.bounds())) > area(self.bounds()) / 4. {
+            for (id, entry) in &self.entries {
+                if entry.bounds.intersects(&within) {
+                    cover(*id, entry);
+                }
+            }
+            return;
+        }
+        for node in self
+            .tree
+            .locate_in_envelope_intersecting(&envelope(&within))
+        {
+            if let Some(entry) = self.entries.get(&node.id) {
+                cover(node.id, entry);
+            }
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -937,33 +989,16 @@ impl CanvasLayer for ItemLayer {
         within: WorldRect,
         out: &mut Vec<(ItemId, Cover)>,
     ) {
-        // A pixel more, for rounding.
-        let (world, pixels) = self.overhang;
-        let within = within.inflate(world + (pixels + 1.) * region.units_per_pixel());
-        let mut cover = |id: ItemId, entry: &Entry| {
-            out.push((
-                id,
-                entry.item.cover(&region.placed(entry.placement.transform)),
-            ));
-        };
-        // Over much of the layer one pass beats the index.
-        let area = |r: WorldRect| r.size().x * r.size().y;
-        if area(within.intersect(self.bounds())) > area(self.bounds()) / 4. {
-            for (id, entry) in &self.entries {
-                if entry.bounds.intersects(&within) {
-                    cover(*id, entry);
-                }
-            }
-            return;
-        }
-        for node in self
-            .tree
-            .locate_in_envelope_intersecting(&envelope(&within))
-        {
-            if let Some(entry) = self.entries.get(&node.id) {
-                cover(node.id, entry);
-            }
-        }
+        self.cover_within(region, within, None, out);
+    }
+    fn cover_items_near(
+        &self,
+        region: &SelectRegion,
+        near: &[DVec2],
+        out: &mut Vec<(ItemId, Cover)>,
+    ) {
+        let within = WorldRect::from_points(near.iter().copied());
+        self.cover_within(region, within, Some(near), out);
     }
     fn item_bounds(&self, item: ItemId) -> Option<WorldRect> {
         self.entries.get(&item).map(|e| e.bounds)

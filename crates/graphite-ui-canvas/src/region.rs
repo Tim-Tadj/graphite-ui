@@ -1,6 +1,6 @@
 //! Selection regions: a box or lasso in world units, and how one covers the
 //! drawn shape of an item, stroke included.
-use crate::geom::{WorldRect, linear_scale, polygon_contains};
+use crate::geom::{WorldRect, crosses_rect, linear_scale, polygon_contains};
 use crate::paint::{Length, Stroke};
 use glam::{DAffine2, DVec2};
 use graphite_ui_view::Containment;
@@ -242,25 +242,6 @@ impl RegionCx<'_> {
         }
         self.cover(&[(&rect.corners(), true)], filled, half_width)
     }
-}
-
-/// Whether the segment `a`..`b` passes through the rectangle.
-fn crosses_rect(a: DVec2, b: DVec2, rect: &WorldRect) -> bool {
-    let (mut low, mut high) = (0f64, 1f64);
-    let d = b - a;
-    for axis in 0..2 {
-        if d[axis] == 0. {
-            if a[axis] < rect.min[axis] || a[axis] > rect.max[axis] {
-                return false;
-            }
-            continue;
-        }
-        let t0 = (rect.min[axis] - a[axis]) / d[axis];
-        let t1 = (rect.max[axis] - a[axis]) / d[axis];
-        low = low.max(t0.min(t1));
-        high = high.min(t0.max(t1));
-    }
-    low <= high
 }
 
 /// The distance between the segments `a`..`b` and `c`..`d`; zero where they cross.
