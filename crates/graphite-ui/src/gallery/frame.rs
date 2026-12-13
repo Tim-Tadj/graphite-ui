@@ -3,8 +3,8 @@
 use super::{CATEGORIES, GalleryPage, command_items, said};
 use crate::theme;
 use crate::{
-    Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem, PaletteCommand, Ribbon,
-    RibbonGroup, RibbonTab,
+    AppMenuButton, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem,
+    PaletteCommand, Ribbon, RibbonGroup, RibbonTab,
 };
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, WeakEntity, Window};
 
@@ -15,6 +15,7 @@ const EDIT: [&str; 3] = ["gallery.cut", "gallery.copy", "gallery.paste"];
 
 pub(super) struct Frame {
     pub(super) menu_bar: Entity<MenuBar>,
+    pub(super) app_menu: Entity<AppMenuButton>,
     pub(super) ribbon: Entity<Ribbon>,
     _commands: Subscription,
 }
@@ -106,6 +107,10 @@ fn view_menu(window: &mut Window, cx: &mut App) -> Menu {
     let menu = command_items(Menu::new(), [DARK, PALETTE], window, cx)
         .separator()
         .label("Pages");
+    page_submenus(menu, window, cx)
+}
+
+fn page_submenus(menu: Menu, window: &Window, cx: &App) -> Menu {
     CATEGORIES.iter().fold(menu, |menu, (category, pages)| {
         let ids: Vec<String> = pages.iter().map(|(page, _)| page_id(*page)).collect();
         let list = command_items(Menu::new(), ids.iter().map(String::as_str), window, cx);
@@ -113,6 +118,14 @@ fn view_menu(window: &mut Window, cx: &mut App) -> Menu {
             MenuItem::new(*category).icon(category_glyph(category)),
             list,
         )
+    })
+}
+
+fn app_menu(window: &mut Window, cx: &mut Context<AppMenuButton>) -> AppMenuButton {
+    AppMenuButton::new(Glyph::Layers, window, cx).menu(|window, cx| {
+        let menu = command_items(Menu::new(), [PALETTE, DARK, SIDEBAR], window, cx).separator();
+        let menu = page_submenus(menu, window, cx).separator();
+        command_items(menu, ["gallery.about", "gallery.close"], window, cx)
     })
 }
 
@@ -191,9 +204,11 @@ impl Frame {
                     command_items(Menu::new(), ["gallery.about"], window, cx)
                 })
         });
+        let app_menu = cx.new(|cx| app_menu(window, cx));
         let ribbon = cx.new(|cx| ribbon(window, cx));
         Self {
             menu_bar,
+            app_menu,
             ribbon,
             _commands: commands,
         }

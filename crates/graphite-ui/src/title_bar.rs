@@ -2,7 +2,11 @@
 //! [`TitleBar`] in [`bar`]. Kit's `AppMenuBar` reads the platform's action
 //! menus, so the bar follows its key context, role and hover switching over
 //! our `Menu`.
+mod app_menu;
 mod bar;
+#[cfg(test)]
+mod host;
+pub use app_menu::AppMenuButton;
 pub use bar::{Fold, TitleBar};
 
 use super::commands::{FocusMenuBar, on_window_action};

@@ -148,7 +148,7 @@ const TILES: usize = 27;
 const MARKUPS: usize = 28;
 const PAGES: usize = 29;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 27] = [
+pub const OVERLAYS: [(&str, usize); 28] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -173,6 +173,7 @@ pub const OVERLAYS: [(&str, usize); 27] = [
     ("sheet", SURFACES),
     ("command-palette", FINDERS),
     ("menu-bar", CHROME),
+    ("app-menu", CHROME),
     ("ribbon-collapsed", CHROME),
     ("hover-card", MORE),
     ("classic-select", SCROLLBARS),
@@ -477,6 +478,12 @@ impl GalleryPage {
                     bar.update(cx, |bar, cx| bar.open_menu(2, window, cx))
                 });
             }
+            "app-menu" => {
+                let button = self.frame.app_menu.clone();
+                return window.defer(cx, move |window, cx| {
+                    button.update(cx, |button, cx| button.open(window, cx));
+                });
+            }
             "ribbon-collapsed" => {
                 let ribbon = self.chrome.ribbon();
                 return ribbon.update(cx, |ribbon, cx| ribbon.set_collapsed(true, cx));
@@ -665,7 +672,7 @@ impl Render for GalleryPage {
         crate::command_scope(ui::page())
             .child(
                 TitleBar::new()
-                    .icon(ui::Glyph::Layers)
+                    .app_menu(self.frame.app_menu.clone())
                     .menu_bar(&self.frame.menu_bar)
                     .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
                     .title(title),
