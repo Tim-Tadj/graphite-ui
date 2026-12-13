@@ -123,14 +123,14 @@ impl RenderOnce for ShortcutSheet {
 pub struct HotkeyChanged(pub Vec<SharedString>);
 
 #[derive(Debug, PartialEq, Eq)]
-enum Pick {
+pub(crate) enum Pick {
     Ignore,
     Cancel,
     Clear,
     Keys(String),
 }
 
-fn decide(stroke: &Keystroke) -> Pick {
+pub(crate) fn decide(stroke: &Keystroke) -> Pick {
     let bare = !(stroke.modifiers.control
         || stroke.modifiers.alt
         || stroke.modifiers.shift

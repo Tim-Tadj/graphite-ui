@@ -61,7 +61,9 @@ mod scroll;
 mod section;
 mod select;
 mod selection;
+mod settings;
 mod shell;
+mod shortcut_editor;
 mod shortcuts;
 mod sidebar;
 mod split;
@@ -168,10 +170,12 @@ pub use select::{
     combobox, combobox_state, select, select_state,
 };
 pub use selection::{RowSelection, Selection};
+pub use settings::{SettingRow, SettingsSection, SettingsState, SettingsView};
 pub use shell::{
     AppState, DockPlacement, DockTabs, RailPanel, Region, Shell, ShellEvent, ShellPanel,
     WindowState,
 };
+pub use shortcut_editor::{ShortcutEditor, ShortcutEditorState, ShortcutsChanged};
 pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
 pub use sidebar::{Sidebar, SidebarGroup, SidebarItem};
 pub use split::{Pane, PaneGroup, SplitSizes, split};

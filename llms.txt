@@ -9,7 +9,7 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 Guides say what an area is for, which component to pick and how to wire it; the catalogue has one row per component.
 
 - [Getting started](docs/guides/getting-started.md): add the crates, features, init, theme, first window, the gallery
-- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`; [translating text](docs/guides/i18n.md): `strings`, `Text`; [undo and history](docs/guides/undo.md): `UndoStack`, `Edit`, `HistoryList`
+- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`, `ShortcutEditor`; [translating text](docs/guides/i18n.md): `strings`, `Text`; [undo and history](docs/guides/undo.md): `UndoStack`, `Edit`, `HistoryList`
 - [Overlays](docs/guides/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, notification centre
 - [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
 - [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders
@@ -52,7 +52,7 @@ Guides say what an area is for, which component to pick and how to wire it; the 
 - [Open commands](docs/guides/app-chrome.md): on the thing under the pointer → `context_menu`; icon row → `Toolbar`; everything by typing → `CommandPalette`; one definition for all of these → `Commands`; window menus → `TitleBar` with a `MenuBar`; many commands in tabs → `Ribbon`
 - [Undo, redo and a dirty marker](docs/guides/undo.md): `UndoStack` of `Edit`s, bound with `UndoStack::commands`; list the steps → `HistoryList`
 - [Show position or progress](docs/components/navigation.md): place in a hierarchy → `Breadcrumb`; steps of a task → `Stepper`; pages of results → `Pagination`
-- [Lay out a page](docs/guides/feedback-layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`; collapsible groups → `Section` or `Accordion`
+- [Lay out a page](docs/guides/feedback-layout.md): `page` → `PageBar`, `workspace` of `panel`s or a `split`, `ActionBar`, `StatusBar`; settings → `FormSection` of `FormRow`, or a settings window → `SettingsView`; collapsible groups → `Section` or `Accordion`
 - [Classic or hidden scrollbars](docs/guides/theming.md): app-wide → `spec.components.scrollbar = ScrollbarStyle::classic()`; one component → `.classic_scrollbar()` or `.scrollbar(ScrollbarStyle::hidden())`
 - [Validate and submit a form](docs/guides/forms.md): values, dirty, errors, submit gating → `Form` with `Validator`s and `bind_input`; data that arrives later → `Loadable` and `LoadView`
 - [Show 3D points, surfaces or lines](docs/guides/viewport-3d.md): `Viewport3d` over a `Scene` of points, `Mesh` and `LineSet` layers, inside a `ViewportPane` for overlays; its layers in a panel → `LayerPanel`; navigation like CAD, Blender, a map or a game → `presets3d`; measure or select → `MeasureTool`, `SelectTool`; cut it open → `Section`, `SectionTool`, `Layer::solid`; vector fields → `Layer::glyphs`; values on a 3D grid → `Layer::volume`; CAD models from STEP or BREP → `Body`, `BodySource` in the optional `graphite-ui-occt`, picks to faces → `Body::resolve`

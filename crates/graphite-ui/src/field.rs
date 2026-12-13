@@ -186,6 +186,7 @@ pub struct Toggle {
     label: SharedString,
     checked: bool,
     disabled: bool,
+    bare: bool,
     on_click: Option<Toggled>,
 }
 
@@ -196,6 +197,7 @@ fn toggle(switch: bool, id: ElementId, label: SharedString, checked: bool) -> To
         label,
         checked,
         disabled: false,
+        bare: false,
         on_click: None,
     }
 }
@@ -217,6 +219,12 @@ impl Toggle {
         self.on_click = Some(Box::new(f));
         self
     }
+    /// Shows no text beside the control, for a row that already names it;
+    /// the label stays its accessible name.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
 }
 
 impl RenderOnce for Toggle {
@@ -235,9 +243,11 @@ impl RenderOnce for Toggle {
                         .small()
                         .when_some(self.on_click, |this, f| this.on_click(f)),
                 )
-                .child(text::body(self.label).when(disabled, |this| {
-                    this.opacity(theme::palette().alpha.disabled)
-                }));
+                .when(!self.bare, |this| {
+                    this.child(text::body(self.label).when(disabled, |this| {
+                        this.opacity(theme::palette().alpha.disabled)
+                    }))
+                });
         }
         text::row()
             .flex_none()
@@ -246,7 +256,7 @@ impl RenderOnce for Toggle {
             })
             .child(
                 Checkbox::new(self.id)
-                    .label(self.label)
+                    .when(!self.bare, |this| this.label(self.label))
                     .checked(self.checked)
                     .disabled(disabled)
                     .when_some(self.on_click, |this, f| this.on_click(f)),
