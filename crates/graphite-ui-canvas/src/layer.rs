@@ -120,6 +120,8 @@ pub struct DrawSink {
     /// Drawings with text left out by `DrawQuery::max_texts`, or drawn into
     /// tiles without their pixel-sized text where too many would crowd.
     pub over_limit: usize,
+    /// Past this many drawings the caller drops the lot.
+    pub(crate) most: Option<usize>,
 }
 
 impl DrawSink {
@@ -131,6 +133,11 @@ impl DrawSink {
     }
     pub fn is_empty(&self) -> bool {
         self.drawings.is_empty()
+    }
+    /// Whether the caller wants no more drawings: it drops what it got, so
+    /// a layer may stop early.
+    pub fn is_full(&self) -> bool {
+        self.most.is_some_and(|most| self.drawings.len() > most)
     }
 }
 
@@ -289,6 +296,10 @@ pub trait CanvasLayer: Any {
     /// An item's world bounds, for selection and hover outlines.
     fn item_bounds(&self, _item: ItemId) -> Option<WorldRect> {
         None
+    }
+    /// Whether an item is kept but hidden: selection leaves it and cannot take it.
+    fn is_hidden(&self, _item: ItemId) -> bool {
+        false
     }
     /// What changed since the last call; a layer that cannot say returns `All`.
     fn take_dirty(&mut self) -> Dirty {
@@ -472,6 +483,8 @@ struct Entry {
     text_scale: Cell<Option<f64>>,
     /// The highest priority of its text, once recorded; `None` without text.
     priority: Cell<Option<i32>>,
+    /// Left out of the canvas by [`ItemLayer::set_hidden`], but kept.
+    hidden: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -574,7 +587,7 @@ impl ItemLayer {
         let area = |r: WorldRect| r.size().x * r.size().y;
         if area(within.intersect(self.bounds())) > area(self.bounds()) / 4. {
             for (id, entry) in &self.entries {
-                if entry.bounds.intersects(&within) {
+                if !entry.hidden && entry.bounds.intersects(&within) {
                     cover(*id, entry);
                 }
             }
@@ -584,7 +597,7 @@ impl ItemLayer {
             .tree
             .locate_in_envelope_intersecting(&envelope(&within))
         {
-            if let Some(entry) = self.entries.get(&node.id) {
+            if let Some(entry) = self.shown(&node.id) {
                 cover(node.id, entry);
             }
         }
@@ -621,10 +634,13 @@ impl ItemLayer {
     pub fn insert(&mut self, id: ItemId, item: impl Item) {
         self.insert_placed(id, Arc::new(item), Placement::default());
     }
+    /// Adds an item, or replaces the one with the same id; a replaced item
+    /// stays hidden if it was.
     pub fn insert_placed(&mut self, id: ItemId, item: Arc<dyn Item>, placement: Placement) {
         self.by_priority.take();
         self.top_id = self.top_id.max(id.0);
-        let entry = self.entry(item, placement);
+        let mut entry = self.entry(item, placement);
+        entry.hidden = self.is_hidden(id);
         self.change.dirty = self.change.dirty.union(entry.bounds);
         self.tree.insert(node(id, &entry.bounds));
         let rank = Ranked::of(id, &entry);
@@ -672,6 +688,31 @@ impl ItemLayer {
     pub fn ids(&self) -> impl Iterator<Item = ItemId> + '_ {
         self.entries.keys().copied()
     }
+    /// Hides or shows items in place: a hidden item keeps its place in the
+    /// index, its recorded drawing and its draw order, and is left out of
+    /// drawing, picking, selection and [`CanvasLayer::item_bounds`] until it
+    /// is shown again. Only the tiles under the items that changed are
+    /// redrawn. Returns how many changed.
+    pub fn set_hidden(&mut self, ids: impl IntoIterator<Item = ItemId>, hidden: bool) -> usize {
+        let mut changed = 0;
+        for id in ids {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            if std::mem::replace(&mut entry.hidden, hidden) != hidden {
+                self.change.dirty = self.change.dirty.union(entry.bounds);
+                changed += 1;
+            }
+        }
+        changed
+    }
+    pub fn is_hidden(&self, id: ItemId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.hidden)
+    }
+    /// The item, unless it is hidden.
+    fn shown(&self, id: &ItemId) -> Option<&Entry> {
+        self.entries.get(id).filter(|e| !e.hidden)
+    }
 
     /// The kept draw order for one more edit to follow, unless a bulk
     /// edit is under way: then it is dropped and the next wide draw sorts once.
@@ -714,6 +755,7 @@ impl ItemLayer {
             drawing: RefCell::new(None),
             bare: RefCell::new(None),
             proxy: RefCell::new(None),
+            hidden: false,
         }
     }
 
@@ -829,7 +871,7 @@ impl ItemLayer {
         let mut found = Vec::new();
         let mut over = 0;
         for (id, bounds) in index.iter() {
-            if bounds.intersects(region) {
+            if bounds.intersects(region) && !self.is_hidden(*id) {
                 if found.len() < max {
                     found.push(*id);
                 } else {
@@ -857,7 +899,7 @@ impl ItemLayer {
         ranked
             .iter()
             .filter(|r| r.bounds.intersects(region))
-            .filter_map(|r| Some((r.id, self.entries.get(&r.id)?)))
+            .filter_map(|r| Some((r.id, self.shown(&r.id)?)))
             .collect()
     }
 
@@ -865,7 +907,7 @@ impl ItemLayer {
         let mut found: Vec<_> = self
             .tree
             .locate_in_envelope_intersecting(&envelope(region))
-            .filter_map(|n| Some((n.id, self.entries.get(&n.id)?)))
+            .filter_map(|n| Some((n.id, self.shown(&n.id)?)))
             .collect();
         if !sort {
             return found;
@@ -914,6 +956,9 @@ impl CanvasLayer for ItemLayer {
         // Only text sized in pixels is thinned; a layer with none skips the pass.
         let winners = (!query.texts_only && pixel_text).then(|| self.text_winners(query, level));
         for (id, entry) in found {
+            if out.is_full() {
+                break;
+            }
             if query.is_hidden(id)
                 || query.texts_only && entry.text_scale.get().is_some_and(f64::is_finite)
             {
@@ -952,7 +997,7 @@ impl CanvasLayer for ItemLayer {
     fn pick(&self, at: DVec2, tolerance: f64, out: &mut Vec<LayerHit>) {
         let probe = WorldRect::new(at, at).inflate(tolerance);
         for node in self.tree.locate_in_envelope_intersecting(&envelope(&probe)) {
-            let Some(entry) = self.entries.get(&node.id) else {
+            let Some(entry) = self.shown(&node.id) else {
                 continue;
             };
             let to_item = entry.placement.transform.inverse();
@@ -974,7 +1019,7 @@ impl CanvasLayer for ItemLayer {
     }
     fn region(&self, rect: WorldRect, containment: Containment, out: &mut Vec<ItemId>) {
         for node in self.tree.locate_in_envelope_intersecting(&envelope(&rect)) {
-            let Some(entry) = self.entries.get(&node.id) else {
+            let Some(entry) = self.shown(&node.id) else {
                 continue;
             };
             let inside = rect.contains_rect(&entry.bounds);
@@ -1001,7 +1046,10 @@ impl CanvasLayer for ItemLayer {
         self.cover_within(region, within, Some(near), out);
     }
     fn item_bounds(&self, item: ItemId) -> Option<WorldRect> {
-        self.entries.get(&item).map(|e| e.bounds)
+        self.shown(&item).map(|e| e.bounds)
+    }
+    fn is_hidden(&self, item: ItemId) -> bool {
+        ItemLayer::is_hidden(self, item)
     }
     fn take_dirty(&mut self) -> Dirty {
         let change = std::mem::take(&mut self.change);
@@ -1014,7 +1062,7 @@ impl CanvasLayer for ItemLayer {
     fn fresh_items(&self) -> Vec<ItemId> {
         let fresh = self.change.added.iter().chain(&self.change.replaced);
         let mut fresh: Vec<ItemId> = fresh
-            .filter(|id| self.entries.contains_key(id))
+            .filter(|id| self.shown(id).is_some())
             .copied()
             .collect();
         fresh.sort_unstable();
@@ -1030,7 +1078,7 @@ impl CanvasLayer for ItemLayer {
             .map(|e| (e.item.clone(), e.placement))
     }
     fn item_drawing(&self, item: ItemId, cx: &PaintCx) -> Option<Arc<Drawing>> {
-        let entry = self.entries.get(&item)?;
+        let entry = self.shown(&item)?;
         if cx.state.is_plain() || !entry.item.paints_state() {
             return Some(self.drawing(entry, cx.lod));
         }
@@ -1067,7 +1115,7 @@ impl CanvasLayer for ItemLayer {
         let candidates = self
             .entries
             .iter()
-            .filter(|(_, e)| current.is_none_or(|c| Self::draw_order(e, c) == wanted));
+            .filter(|(_, e)| !e.hidden && current.is_none_or(|c| Self::draw_order(e, c) == wanted));
         if forward {
             candidates.min_by(|a, b| Self::draw_order(a.1, b.1))
         } else {
@@ -1172,6 +1220,53 @@ mod tests {
         let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
         layer.region(big, Containment::Inside, &mut inside);
         assert_eq!(inside, vec![ItemId(2)]);
+    }
+
+    #[test]
+    fn hidden_items_keep_their_place_and_leave_every_query() {
+        let mut layer = ItemLayer::from_items((1..=3).map(|i| {
+            let at = Placement::at(DVec2::new(i as f64 * 20., 0.));
+            (ItemId(i), square(0.), at)
+        }));
+        let all = WorldRect::new(DVec2::splat(-100.), DVec2::splat(100.));
+        let lod = LodPolicy::default();
+        let seen = |layer: &ItemLayer| {
+            let mut sink = DrawSink::default();
+            let query = DrawQuery {
+                region: all,
+                pixels_per_unit: 1.,
+                lod: &lod,
+                texts_only: false,
+                max_texts: usize::MAX,
+                hidden: &[],
+            };
+            layer.draw(&query, &mut sink);
+            let (mut picked, mut inside) = (Vec::new(), Vec::new());
+            layer.pick(DVec2::new(45., 5.), 0., &mut picked);
+            layer.region(all, Containment::Inside, &mut inside);
+            inside.sort();
+            let next = layer.next_item(Some(ItemId(1)), true);
+            let bounds = layer.item_bounds(ItemId(2)).is_some();
+            (sink.len(), picked.len(), inside, next, bounds)
+        };
+        let before = seen(&layer);
+        assert_eq!(layer.set_hidden([ItemId(2), ItemId(9)], true), 1);
+        assert_eq!(layer.set_hidden([ItemId(2)], true), 0, "already hidden");
+        let square_two = WorldRect::new(DVec2::new(40., 0.), DVec2::new(50., 10.));
+        assert_eq!(layer.take_dirty(), Dirty::Region(square_two));
+        let hidden = (2, 0, vec![ItemId(1), ItemId(3)], Some(ItemId(3)), false);
+        assert_eq!(seen(&layer), hidden);
+        // A replacement stays hidden, and showing it brings it back in its place.
+        layer.insert_placed(ItemId(2), square(40.), Placement::default());
+        assert!(layer.is_hidden(ItemId(2)) && layer.fresh_items().is_empty());
+        assert_eq!(seen(&layer), hidden);
+        layer.insert_placed(ItemId(2), square(0.), Placement::at(DVec2::new(40., 0.)));
+        assert_eq!(layer.set_hidden([ItemId(2)], false), 1);
+        let (drawn, picked, inside, _, bounds) = seen(&layer);
+        assert_eq!(
+            (drawn, picked, inside, bounds),
+            (before.0, before.1, before.2, before.4)
+        );
     }
 
     #[test]

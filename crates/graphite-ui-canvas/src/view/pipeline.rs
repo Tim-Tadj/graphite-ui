@@ -104,6 +104,7 @@ impl CanvasView {
     }
     /// Turns what layers changed into tile revisions.
     pub(super) fn collect_changes(&mut self) {
+        let mut deselected = false;
         for entry in &mut self.state.layers {
             let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
@@ -131,10 +132,24 @@ impl CanvasView {
             }
             if dirty != crate::layer::Dirty::None {
                 let (layer, items) = (entry.id, &entry.layer);
+                // An item hidden in place leaves the selection, so commands pass it by.
+                let hidden: Vec<ItemKey> = (self.state.selection.rows())
+                    .range((layer, crate::item::ItemId(0))..=(layer, crate::item::ItemId(u64::MAX)))
+                    .filter(|key| items.is_hidden(key.1))
+                    .copied()
+                    .collect();
+                if !hidden.is_empty() {
+                    self.state.selection.remove(&hidden);
+                    deselected = true;
+                }
                 // Outlined items may have moved under a large selection's outlines.
                 let tint = self.state.selection_tint.get_mut();
-                if tint.outlines(layer) {
-                    *tint = Default::default();
+                match dirty {
+                    _ if !tint.outlines(layer) => {}
+                    crate::layer::Dirty::Region(rect) => {
+                        tint.changed(layer, rect, |id| items.item_bounds(id))
+                    }
+                    _ => *tint = Default::default(),
                 }
                 self.bridges
                     .retain(|b| b.key.0 != layer || items.item_bounds(b.key.1).is_some());
@@ -159,6 +174,9 @@ impl CanvasView {
             if dirty != crate::layer::Dirty::None {
                 self.plan = None;
             }
+        }
+        if deselected {
+            self.state.emit(CanvasEvent::SelectionChanged);
         }
     }
 
@@ -748,7 +766,7 @@ impl CanvasView {
             .tile_bounds(load.key.at)
             .inflate(TILE_OVERHANG / grid.scale);
         let layers = layers.clone();
-        let (raster_layers, counts) = self.raster_layers(&layers, region, grid.scale);
+        let (raster_layers, counts) = self.raster_layers(&layers, region, grid.scale, None);
         let items = counts.drawn;
         let key = load.key;
         if raster_layers.is_empty() {
@@ -793,17 +811,22 @@ impl CanvasView {
         .detach();
     }
 
-    /// The drawings of a tile set's layers over `region`, as the rasteriser takes them.
+    /// The drawings of a tile set's layers over `region`, as the rasteriser
+    /// takes them; with `most`, the layers may stop once they pass that many.
     pub(super) fn raster_layers(
         &self,
         layers: &[usize],
         region: WorldRect,
         ppu: f64,
+        most: Option<usize>,
     ) -> (Vec<RasterLayer>, Counts) {
         let (mut raster_layers, mut counts) = (Vec::new(), Counts::default());
         for &index in layers {
             let entry = &self.state.layers[index];
-            let mut sink = DrawSink::default();
+            let mut sink = DrawSink {
+                most: most.map(|most| most.saturating_sub(counts.drawn)),
+                ..DrawSink::default()
+            };
             let query = DrawQuery {
                 region,
                 pixels_per_unit: ppu,
@@ -901,7 +924,7 @@ impl CanvasView {
             let began = Instant::now();
             let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
             let mut counts;
-            (job.layers, counts) = self.raster_layers(&layers, visible, view.scale);
+            (job.layers, counts) = self.raster_layers(&layers, visible, view.scale, None);
             let items = counts.drawn;
             let deferred = defer_smallest(&mut job.layers, budget, &view_transform(&view, size));
             self.view_items = (items, deferred);

@@ -83,6 +83,8 @@ pub(crate) struct Tint {
     /// World units on a side of a cell.
     size: f64,
     cells: HashMap<[i64; 2], TintCell>,
+    /// The cell each item was recorded in, so that one that moves leaves it.
+    homes: Keys<[i64; 2]>,
     /// The items whose tint changed since the cells were brought up to
     /// date; `None` when every cell must be worked out again.
     pending: Option<Vec<ItemKey>>,
@@ -114,6 +116,29 @@ impl SelectionTint {
             .range(first..)
             .next()
             .is_some_and(|k| k.0 == layer)
+    }
+    /// Items of `layer` changed within `dirty`, and `bounds` tells where
+    /// each now is: only the cells of outlined items there are recorded
+    /// again. One that is gone records them all.
+    pub(crate) fn changed(
+        &mut self,
+        layer: LayerId,
+        dirty: WorldRect,
+        bounds: impl Fn(ItemId) -> Option<WorldRect>,
+    ) {
+        let Some(pending) = &mut self.tint.pending else {
+            return;
+        };
+        let keys = self
+            .rows
+            .range((layer, ItemId(0))..=(layer, ItemId(u64::MAX)));
+        for key in keys {
+            match bounds(key.1) {
+                Some(at) if at.intersects(&dirty) => pending.push(*key),
+                Some(_) => {}
+                None => return *self = Self::default(),
+            }
+        }
     }
 }
 
@@ -151,6 +176,12 @@ impl Tint {
                         let Some(at) = cell_of(key) else {
                             continue;
                         };
+                        if let Some(home) = self.homes.insert(key, at).filter(|home| *home != at)
+                            && let Some(left) = self.cells.get_mut(&home)
+                        {
+                            left.keys.retain(|k| *k != key);
+                            touched.insert(home);
+                        }
                         let cell = self.cells.entry(at).or_insert_with(|| TintCell {
                             keys: Vec::new(),
                             drawing: Arc::default(),
@@ -158,7 +189,11 @@ impl Tint {
                         });
                         cell.keys.retain(|k| *k != key);
                         if shown.contains(&key) {
-                            cell.keys.push(key);
+                            // In order, as a cell recorded from scratch holds them.
+                            let at = cell.keys.partition_point(|k| *k < key);
+                            cell.keys.insert(at, key);
+                        } else {
+                            self.homes.remove(&key);
                         }
                         touched.insert(at);
                     }
@@ -176,9 +211,11 @@ impl Tint {
             }
             _ => {
                 let mut wanted: HashMap<[i64; 2], Vec<ItemKey>> = HashMap::new();
+                self.homes.clear();
                 for key in shown {
                     if let Some(at) = cell_of(*key) {
                         wanted.entry(at).or_default().push(*key);
+                        self.homes.insert(*key, at);
                     }
                 }
                 self.size = size;
@@ -242,9 +279,11 @@ fn resolved(containment: Containment) -> Containment {
 
 impl CanvasState {
     /// Whether selection may take an item: its layer is visible, pickable
-    /// and unlocked, and the [`ItemFilter`] allows it.
+    /// and unlocked, the item is not hidden, and the [`ItemFilter`] allows it.
     pub fn is_selectable(&self, key: ItemKey) -> bool {
-        self.is_editable(key) && self.item_filter.selectable(key)
+        self.is_editable(key)
+            && !self.layer(key.0).is_some_and(|e| e.layer.is_hidden(key.1))
+            && self.item_filter.selectable(key)
     }
     /// The selectable items that go with `key`, itself first.
     pub fn unit(&self, key: ItemKey) -> Vec<ItemKey> {
@@ -958,6 +997,35 @@ mod tests {
                 assert_eq!(outlined(&cx), expected, "{count} selected, frame {frame}");
             }
         }
+        // An outlined item that moves records again only the cells it left
+        // and entered, and they match cells recorded from scratch.
+        let mut cx = state(squares.clone().collect());
+        cx.select(SelectOp::Replace, &all);
+        for _ in 0..3 {
+            outlined(&cx);
+        }
+        let moved = WorldRect::new(DVec2::new(60., 1.), DVec2::new(68., 9.));
+        let layer = cx.layers[0].layer.as_mut() as &mut dyn std::any::Any;
+        let items = layer.downcast_mut::<ItemLayer>().expect("an item layer");
+        items.insert_placed(ItemId(0), filled(moved), Placement::default());
+        let dirty = crate::layer::CanvasLayer::take_dirty(items);
+        let crate::layer::Dirty::Region(dirty) = dirty else {
+            panic!("a region changed")
+        };
+        let bounds = |id| cx.layers[0].layer.item_bounds(id);
+        cx.selection_tint.borrow_mut().changed(LAYER, dirty, bounds);
+        assert_eq!(outlined(&cx), (0, 400, 2), "the cells left and entered");
+        let kept = cx.selection_drawings().expect("cells");
+        *cx.selection_tint.get_mut() = SelectionTint {
+            deferred: true,
+            ..SelectionTint::default()
+        };
+        let fresh = cx.selection_drawings().expect("cells");
+        assert!(
+            kept.len() == fresh.len()
+                && kept.iter().all(|(k, _)| fresh.iter().any(|(f, _)| f == k)),
+            "as recorded from scratch"
+        );
         // A layer removed under the outlines takes its items' outlines along.
         let other = LayerId(1);
         let more = ItemLayer::from_items(squares.clone().map(|(id, i, p)| (ItemId(id), i, p)));
