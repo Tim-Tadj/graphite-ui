@@ -12,6 +12,7 @@ use crate::motion;
 use crate::strings::Text;
 use crate::swatch::Swatch;
 use crate::theme::{self, palette};
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::base::{Tab as BaseTab, Tabs as BaseTabs};
 use gpui_kit::component::IconNamed;
@@ -1157,6 +1158,7 @@ impl Render for Ribbon {
         let announce = self.announced.clone().map(|said| {
             div()
                 .id("ribbon-announce")
+                .test_support()
                 .role(Role::Status)
                 .aria_label(said)
                 .absolute()
@@ -1619,9 +1621,11 @@ mod tests {
         }
     }
 
-    /// What each step builds again: the body, and whether the trailing element.
+    /// What each step builds again, beside a group that collapses: the body,
+    /// and whether the trailing element.
     #[gpui_kit::test]
     fn the_trailing_element_repaints_without_the_body(cx: &mut TestAppContext) {
+        testing::init(cx);
         #[derive(Clone, Copy)]
         enum Act {
             Draw,
@@ -1634,6 +1638,7 @@ mod tests {
         for (name, trailing, elsewhere, act, body, repainted) in [
             ("a draw keeps the body", true, false, Draw, 0, true),
             ("a repaint keeps the body", true, false, Repaint, 0, true),
+            ("a draw, tabs elsewhere", true, true, Draw, 0, true),
             (
                 "a repaint keeps the body, tabs elsewhere",
                 true,
@@ -1661,8 +1666,11 @@ mod tests {
             ),
         ] {
             let (ribbon, window) = cx.add_window_view(|window, cx| {
-                let ribbon = Ribbon::new(window, cx)
-                    .tab(RibbonTab::new("home", "Home").group(RibbonGroup::new("One")));
+                let ribbon = Ribbon::new(window, cx).tab(
+                    RibbonTab::new("home", "Home")
+                        .group(RibbonGroup::new("One").large("one"))
+                        .group(RibbonGroup::new("Two").collapse_order(1).large("two")),
+                );
                 let ribbon = if elsewhere {
                     ribbon.without_tab_row()
                 } else {
@@ -1827,18 +1835,19 @@ mod tests {
             width: 2000.,
         });
         let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
-        // The status node is a plain element, outside the test registry.
         let said = |window: &mut testing::TestWindow<Sized>| {
-            window.update(|_, cx| ribbon.read(cx).announced.clone())
+            window
+                .find(By::role(Role::Status, "Table tools tab shown"))
+                .is_some()
         };
-        assert_eq!(said(&mut window), None);
+        assert!(!said(&mut window));
         window.update(|_, cx| {
             ribbon.update(cx, |ribbon, cx| {
                 ribbon.show_contextual("table", true, Focus::Keep, cx)
             })
         });
         window.draw();
-        assert_eq!(said(&mut window).as_deref(), Some("Table tools tab shown"));
+        assert!(said(&mut window), "the shown tab is announced");
         assert_eq!(
             window.update(|_, cx| ribbon.read(cx).active().clone()),
             "home"
@@ -1876,6 +1885,6 @@ mod tests {
             })
         });
         window.draw();
-        assert_eq!(said(&mut window), None);
+        assert!(!said(&mut window));
     }
 }
