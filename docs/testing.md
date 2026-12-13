@@ -7,7 +7,7 @@ concurrency. A pull request runs only the crates its diff affects.
 diff vs origin/main --> owning crates --> + workspace dependents --> fmt, clippy, nextest
      |
      +-- Cargo.toml, Cargo.lock, rust-toolchain.toml, clippy.toml,
-         .config/nextest.toml or the script changed --> full workspace
+         .config/nextest.toml or a build script changed --> full workspace
 ```
 
 ## What to run
@@ -16,6 +16,7 @@ diff vs origin/main --> owning crates --> + workspace dependents --> fmt, clippy
 | --- | --- | --- |
 | While editing | `cargo nextest run -p <crate> <module>::` | one module |
 | Before a PR; reviewer on the rebased branch | `scripts/test.ps1` | affected crates |
+| Rerun failing tests | `scripts/test.ps1 -Filter 'test(=mod::name)'` | affected crates; only matching tests run |
 | Nightly on main, release, dependency or toolchain bump | `scripts/test.ps1 -Full` | whole workspace |
 
 Affected mode:
@@ -45,14 +46,24 @@ cargo-nextest, configured in `.config/nextest.toml`:
 
 ## Build cost
 
-The script sets these for its own process only; it changes no global config.
+`scripts/build-env.ps1` sets these for its own process only; it changes no global config.
+It serves `test.ps1` and the capture scripts.
 
-- sccache as `RUSTC_WRAPPER` when installed. Registry and git dependencies hit across
-  worktrees; workspace crates miss by design.
+```
+worktree <--junction-- %LOCALAPPDATA%\tstack\target\<repo>\src-N --cargo--> dir-N (warm)
+```
+
+- Warm shared target dirs: every worktree of a repo builds in one of `dir-0..dir-N`, held
+  by a lock for the whole run (tests included), preferring the dir it used last. Cargo runs
+  from the junction `src-N`, so paths and `CARGO_MANIFEST_DIR` match across worktrees and
+  only crates whose files differ rebuild. Cargo trusts mtimes, so a file whose content
+  differs from any build that may still be in the dir is touched first.
+- sccache as `RUSTC_WRAPPER` when installed, for a cold dir.
 - `rust-lld` as the linker when the toolchain ships it and a probe link works, else the default.
-- `CARGO_BUILD_JOBS=10`, `CARGO_INCREMENTAL=0`.
-- Machine-wide build slots: at most 2 scripts compile at once (lock files in
+- `CARGO_BUILD_JOBS=7`, `CARGO_INCREMENTAL=0`.
+- Machine-wide build slots: at most 3 scripts compile at once (lock files in
   `%LOCALAPPDATA%\tstack`); others wait and print so. Tests run outside the slot.
+- Deleting `%LOCALAPPDATA%\tstack\target` while no script runs is safe; it costs a cold build.
 - Never `cargo clean` to fix a failure; never run two cargo commands at once in one worktree.
 
 ## Test rules
