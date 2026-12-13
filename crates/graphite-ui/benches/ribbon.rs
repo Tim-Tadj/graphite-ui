@@ -138,7 +138,8 @@ fn frames(change: fn(&mut Host, bool, &mut Context<Host>)) -> Vec<Duration> {
     for i in 0..400 {
         let start = Instant::now();
         win.update_view(|host, _, cx| change(host, i % 2 == 0, cx));
-        win.draw();
+        // A frame as the platform asks for one: what changed, not a refresh.
+        win.update(|window, cx| window.draw(cx).clear(cx));
         // The first rounds warm glyphs and layouts.
         if i >= 40 {
             times.push(start.elapsed());
