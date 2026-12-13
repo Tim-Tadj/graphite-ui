@@ -2725,6 +2725,11 @@ fn ui_me_301_keys_typed_into_an_entry_beat_shortcuts(cx: &mut TestAppContext) {
         }))
     });
     let canvas = host.read_with(cx, |h, _| h.0.clone());
+    // Focus listeners hear only an active window; a zoom jumps at once.
+    cx.update(|window, cx| {
+        window.activate_window();
+        cx.set_reduce_motion(true);
+    });
     let focus = |cx: &mut VisualTestContext| {
         cx.update(|window, cx| {
             let focus = canvas.read(cx).focus.clone();
