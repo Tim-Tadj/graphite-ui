@@ -674,9 +674,12 @@ impl CanvasView {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        let entry = self.state.layers.iter_mut().find(|l| l.id == id)?;
+        let index = self.state.layers.iter().position(|l| l.id == id)?;
+        let entry = &mut self.state.layers[index];
         let layer = (entry.layer.as_mut() as &mut dyn std::any::Any).downcast_mut::<T>()?;
         let result = edit(layer);
+        // A layer may change its items without reporting a dirty area.
+        self.state.snap_layer_changed(index);
         self.collect_changes();
         self.plan = None;
         // Emits a selection that lost hidden items.

@@ -106,7 +106,8 @@ impl CanvasView {
     /// Turns what layers changed into tile revisions.
     pub(super) fn collect_changes(&mut self) {
         let mut deselected = false;
-        for entry in &mut self.state.layers {
+        let mut changed = Vec::new();
+        for (index, entry) in self.state.layers.iter_mut().enumerate() {
             let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
             let raster = entry
@@ -174,8 +175,11 @@ impl CanvasView {
             }
             if dirty != crate::layer::Dirty::None {
                 self.plan = None;
-                self.state.snap_epoch += 1;
+                changed.push(index);
             }
+        }
+        for index in changed {
+            self.state.snap_layer_changed(index);
         }
         if deselected {
             self.state.emit(CanvasEvent::SelectionChanged);

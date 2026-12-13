@@ -668,8 +668,9 @@ impl CanvasView {
         ops: &[ItemOp],
         cx: &mut Context<Self>,
     ) -> Option<Vec<ItemOp>> {
-        let entry = self.state.layers.iter_mut().find(|l| l.id == layer)?;
-        let inverse = entry.layer.apply(ops)?;
+        let index = self.state.layers.iter().position(|l| l.id == layer)?;
+        let inverse = self.state.layers[index].layer.apply(ops)?;
+        self.state.snap_layer_changed(index);
         self.collect_changes();
         self.plan = None;
         cx.notify();

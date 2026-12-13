@@ -7,7 +7,7 @@ use crate::paint::{Length, Marker, ShapeStyle, Stroke, Token};
 use crate::segments::{SEGMENT_KINDS, SegmentSnap, snap_candidates_placed};
 use crate::state::{CanvasState, ItemKey, Space2d};
 use glam::DVec2;
-use graphite_ui_view::{Axes, Snap, SnapKind, SnapProvider, SnapQuery, Snapped};
+use graphite_ui_view::{Axes, Containment, Snap, SnapKind, SnapProvider, SnapQuery, Snapped};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -40,12 +40,19 @@ impl CanvasState {
         cache.insert(fresh).clone()
     }
     /// `Item::snap_points` of the snap targets, in world coordinates.
-    fn snap_target_points(&self) -> Arc<[DVec2]> {
+    pub(crate) fn snap_target_points(&self) -> Arc<[DVec2]> {
         let cached = self.snap_cache();
         if let Some(points) = cached.points {
             return points;
         }
-        let points: Arc<[DVec2]> = (cached.targets.iter())
+        let points = self.snap_points_of(&cached.targets);
+        if let Some(cache) = self.snap_cache.borrow_mut().as_mut() {
+            cache.points = Some(points.clone());
+        }
+        points
+    }
+    pub(crate) fn snap_points_of(&self, targets: &[(ItemKey, WorldRect)]) -> Arc<[DVec2]> {
+        (targets.iter())
             .filter_map(|(key, _)| {
                 let (item, placement) = self.item(*key)?;
                 let to_world = placement.transform;
@@ -56,11 +63,22 @@ impl CanvasState {
                 )
             })
             .flatten()
-            .collect();
-        if let Some(cache) = self.snap_cache.borrow_mut().as_mut() {
-            cache.points = Some(points.clone());
+            .collect()
+    }
+    /// After layer `index` changed: the kept targets go when it may hold one
+    /// of them. A layer with no item in the kept area, such as an overlay
+    /// that reports a change every frame, leaves them.
+    pub(crate) fn snap_layer_changed(&mut self, index: usize) {
+        let (Some(kept), Some(entry)) = (self.snap_cache.get_mut(), self.layers.get(index)) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        entry
+            .layer
+            .region(kept.key.0, Containment::Touching, &mut ids);
+        if !ids.is_empty() || kept.targets.iter().any(|(key, _)| key.0 == entry.id) {
+            self.snap_epoch += 1;
         }
-        points
     }
 }
 
