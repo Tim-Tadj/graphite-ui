@@ -29,7 +29,7 @@ pub use cache::{
 pub use controls::{QualityBadge, ScaleBar, StatsOverlay, ZoomControl};
 pub use frame::{Clock, FrameHook, ViewInfo, run_hooks};
 #[cfg(feature = "wgpu")]
-pub use gpu::{GpuContext, GpuFault, GpuPreference, Mapping};
+pub use gpu::{GpuContext, GpuFault, GpuPreference, Mapping, vulkan_first};
 pub use input::{
     ActionId, ActionParams, Binding, Button, Conflict, DefaultClassifier, DeviceClass,
     DeviceClassifier, InputBindings, Modifiers, MotionAxis, ScrollDelta, ScrollSample, TouchPhase,

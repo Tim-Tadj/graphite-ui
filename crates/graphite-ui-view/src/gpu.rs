@@ -305,6 +305,31 @@ impl GpuContext {
     }
 }
 
+/// `open` with Vulkan as wgpu's only backend on Windows, then with every
+/// backend if `opened` says that failed: DX12 compiles shaders with FXC for
+/// tens of seconds (#83), Vulkan in one. For tests that open the GPU; an
+/// explicit `WGPU_BACKEND` is kept.
+///
+/// # Safety
+///
+/// It sets the environment: no other thread may read or write it meanwhile.
+#[doc(hidden)]
+pub unsafe fn vulkan_first<T>(open: impl Fn() -> T, opened: impl Fn(&T) -> bool) -> T {
+    if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
+        return open();
+    }
+    // SAFETY: the caller keeps other threads off the environment.
+    unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
+    let on_vulkan = open();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("WGPU_BACKEND") };
+    if opened(&on_vulkan) {
+        on_vulkan
+    } else {
+        open()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
