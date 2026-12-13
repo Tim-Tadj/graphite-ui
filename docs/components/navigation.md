@@ -71,9 +71,10 @@ Examples: the gallery window itself, [`gallery/frame.rs`](../../crates/graphite-
 | `HistoryList` | The stack's steps under a "Start" row, the position selected and redo steps marked; a click undoes or redoes up to it. | [`history.rs`](../../crates/graphite-ui/src/history.rs) |
 | `Ribbon`, `RibbonTab`, `RibbonGroup`, `RibbonRows`, `RibbonRow`, `RibbonTabStrip`, `Focus`, `ToggleRibbon` | Tabs of labelled groups: large, small, split (with a swatch bar), icon-toggle and menu buttons from the registry, rows of small items, small controls, launchers, conditional groups, a trailing element, contextual tabs with a glyph and tint, groups that collapse to icons then a dropdown as it narrows; collapses with Ctrl+F1 or a double-click. | [`ribbon.rs`](../../crates/graphite-ui/src/ribbon.rs) |
 
-An open menu-bar menu and the collapsed ribbon:
+An open menu-bar menu, the app menu on the title bar icon and the collapsed ribbon:
 
 ![Menu bar](../images/gallery/overlay-menu-bar-light.png)
+![App menu](../images/gallery/overlay-app-menu-light.png)
 ![Collapsed ribbon](../images/gallery/overlay-ribbon-collapsed-light.png)
 
 ## Application shell
