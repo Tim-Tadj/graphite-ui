@@ -15,6 +15,7 @@ pub struct Group {
     pub(crate) count: Option<usize>,
     pub(crate) summary: Option<SharedString>,
     pub(crate) lead: Option<Rc<dyn Fn() -> AnyElement>>,
+    pub(crate) check: bool,
 }
 
 impl Group {
@@ -28,6 +29,7 @@ impl Group {
             count: None,
             summary: None,
             lead: None,
+            check: true,
         }
     }
     /// The number the header shows, when it is not the number of rows: a group
@@ -42,6 +44,12 @@ impl Group {
     /// The header's summary cell, at its end: sums, a total.
     pub fn summary(mut self, summary: impl Into<SharedString>) -> Self {
         self.summary = Some(summary.into());
+        self
+    }
+    /// Whether the header draws its select-all checkbox, on by default. Turn
+    /// it off for rows that have no checkboxes of their own.
+    pub fn check(mut self, check: bool) -> Self {
+        self.check = check;
         self
     }
     /// A glyph or colour chip between the checkbox and the label.

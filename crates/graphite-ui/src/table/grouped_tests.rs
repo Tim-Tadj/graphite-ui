@@ -16,6 +16,7 @@ struct Markups {
     levels: Option<Rc<[u8]>>,
     /// No groups, for the benchmark's baseline.
     plain: bool,
+    check: bool,
     built: Rc<Counter<usize>>,
 }
 
@@ -29,7 +30,9 @@ impl Render for Markups {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let built = self.built.clone();
         let groups = self.lens.iter().enumerate().map(|(at, len)| {
-            Group::new(format!("p{at}"), format!("Page {at}"), *len).summary("1 m")
+            Group::new(format!("p{at}"), format!("Page {at}"), *len)
+                .summary("1 m")
+                .check(self.check)
         });
         let table = Table::new("markups", &self.table)
             .columns([Column::new("subject", "Subject").flex()])
@@ -72,6 +75,7 @@ fn open<'a>(
         lens,
         levels: levels.map(Rc::from),
         plain: false,
+        check: true,
         built: Rc::default(),
     });
     let table = view.read_with(cx, |view, _| view.table.clone());
@@ -290,4 +294,24 @@ fn the_marker_strip_sits_beside_the_content_not_over_it(cx: &mut TestAppContext)
         markers.left(),
         content.right()
     );
+}
+
+#[gpui_kit::test]
+fn a_group_draws_its_checkbox_unless_told_not_to(cx: &mut TestAppContext) {
+    let (view, _, cx) = open(&[2], None, cx);
+    let boxes = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| {
+            gpui_base::test_support::snapshots(window)
+                .iter()
+                .filter(|e| e.label() == Some("Select Page 0"))
+                .count()
+        })
+    };
+    assert!(boxes(cx) > 0);
+    view.update(cx, |view, cx| {
+        view.check = false;
+        cx.notify();
+    });
+    redraw(cx);
+    assert_eq!(boxes(cx), 0);
 }
