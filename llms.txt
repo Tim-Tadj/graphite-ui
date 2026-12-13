@@ -9,7 +9,7 @@ Import components from the crate root (`use graphite_ui::{Button, List, ...}` or
 Guides say what an area is for, which component to pick and how to wire it; the catalogue has one row per component.
 
 - [Getting started](docs/guides/getting-started.md): add the crates, features, init, theme, first window, the gallery
-- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`, `ShortcutEditor`; [translating text](docs/guides/i18n.md): `strings`, `Text`; [undo and history](docs/guides/undo.md): `UndoStack`, `Edit`, `HistoryList`
+- [App chrome](docs/guides/app-chrome.md): `Commands`, `command_scope`, `TitleBar`, `MenuBar`, `KeyTips`, `Ribbon`, `Toolbar`, `CommandPalette` wired end to end; [shortcuts and rebinding](docs/guides/keymap.md): `Keymap`, `ShortcutSheet`, `HotkeyInput`, `ShortcutEditor`; [translating text](docs/guides/i18n.md): `strings`, `Text`; [undo and history](docs/guides/undo.md): `UndoStack`, `Edit`, `HistoryList`
 - [Overlays](docs/guides/overlays.md): dialogs, message boxes, wizards, tool windows, sheets, popovers, toasts, notification centre
 - [Inputs](docs/guides/inputs.md): buttons, choices, text, number, date, colour and tag fields, toggles, validation
 - [Data display](docs/guides/data-display.md): lists, tables, trees, facts, stats, placeholders

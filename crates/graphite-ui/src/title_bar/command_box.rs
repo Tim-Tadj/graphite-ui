@@ -1,6 +1,6 @@
 //! The command box of a title bar: a field-looking button that opens the
 //! command palette under itself. It holds no search of its own.
-use super::{BAR_SQUARE, Fold};
+use super::{BAR_SQUARE, Fold, KeyTips, Place, badge};
 use crate::CommandPalette;
 use crate::button::{Join, Variant, control, tooltip};
 use crate::display::key_label;
@@ -10,8 +10,8 @@ use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use gpui_kit::component::IconNamed;
 use gpui_kit::{
-    App, Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
-    Styled, Window, canvas, div, px,
+    App, Bounds, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
+    SharedString, Styled, Window, canvas, div, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,6 +30,7 @@ pub struct CommandBox {
     build: Build,
     shortcut: SharedString,
     folded: Option<bool>,
+    tips: Option<Entity<KeyTips>>,
 }
 
 impl CommandBox {
@@ -43,6 +44,7 @@ impl CommandBox {
             build: Rc::new(build),
             shortcut: "ctrl-k".into(),
             folded: None,
+            tips: None,
         }
     }
 
@@ -58,6 +60,12 @@ impl CommandBox {
         self.folded = Some(folded);
         self
     }
+
+    /// Q opens it while `tips` show.
+    pub fn key_tips(mut self, tips: &Entity<KeyTips>) -> Self {
+        self.tips = Some(tips.clone());
+        self
+    }
 }
 
 impl RenderOnce for CommandBox {
@@ -71,6 +79,16 @@ impl RenderOnce for CommandBox {
         });
         let (track, read) = (at.read(cx).clone(), at.read(cx).clone());
         let build = self.build;
+        let tip = self.tips.and_then(|tips| {
+            let link = tips.read(cx).link();
+            link.seen.set(true);
+            let tip = link.tip.borrow().clone()?;
+            let (build, at) = (build.clone(), read.clone());
+            let open: super::key_tips::Open =
+                Rc::new(move |window, cx| build(window, cx).open_below(at.get(), window, cx));
+            *link.open.borrow_mut() = Some(open);
+            Some(tip)
+        });
         let button = control(
             Self::ID.into(),
             Variant::Ghost,
@@ -99,6 +117,7 @@ impl RenderOnce for CommandBox {
                 .child(text::spacer())
                 .child(text::small(hint.clone()).faint())
         };
+        let key_tip = tip;
         let tip = if folded {
             format!("{label} ({hint})").into()
         } else {
@@ -109,6 +128,7 @@ impl RenderOnce for CommandBox {
             .flex_none()
             .relative()
             .child(tooltip(face, Some(tip)))
+            .children(key_tip.map(|tip| badge(&tip, Place::Below, cx)))
             .child(
                 canvas(move |bounds, _, _| track.set(bounds), |_, (), _, _| {})
                     .absolute()

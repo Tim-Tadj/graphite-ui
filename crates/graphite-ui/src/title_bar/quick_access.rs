@@ -27,6 +27,7 @@ pub struct QuickAccess {
     defaults: Vec<SharedString>,
     folded: Option<bool>,
     on_change: Option<Changed>,
+    pub(super) key_tips: super::TipMap,
 }
 
 impl QuickAccess {
@@ -46,6 +47,7 @@ impl QuickAccess {
             defaults,
             folded: None,
             on_change: None,
+            key_tips: Vec::new(),
         }
     }
 
@@ -136,6 +138,14 @@ impl QuickAccess {
     fn shown(&self, window: &Window, cx: &App) -> Vec<SharedString> {
         let known = |id: &&SharedString| Commands::get(id, window, cx).is_some();
         self.ids.iter().filter(known).cloned().collect()
+    }
+
+    /// The ids that key tips number: the buttons drawn, none while folded.
+    pub(super) fn tip_ids(&self, window: &Window, cx: &App) -> Vec<SharedString> {
+        if self.folded.unwrap_or_else(|| Fold::of(window).quick_access) {
+            return Vec::new();
+        }
+        self.shown(window, cx)
     }
 
     /// The ribbon's context menu entry for `command`: add it, or take it out.
@@ -253,9 +263,12 @@ impl Render for QuickAccess {
                 CommandButton::command(Self::button_id(id), id, ButtonSize::Bar, None, window, cx);
             let (nudge, list, menu) = (quick.clone(), shown.clone(), quick.clone());
             let key = id.clone();
+            let tip = super::tip_for(&self.key_tips, id);
             let slot = div()
                 .id(ElementId::Name(format!("quick-access-slot-{id}").into()))
+                .relative()
                 .child(button)
+                .children(tip.map(|tip| super::badge(tip, super::Place::Below, cx)))
                 .on_key_down(move |event, _, cx| {
                     let stroke = &event.keystroke;
                     let to = match (stroke.modifiers.alt, stroke.key.as_str()) {

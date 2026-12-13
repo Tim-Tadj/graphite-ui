@@ -151,7 +151,7 @@ const MARKUPS: usize = 28;
 const SETTINGS: usize = 29;
 const PAGES: usize = 30;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 28] = [
+pub const OVERLAYS: [(&str, usize); 30] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -177,6 +177,8 @@ pub const OVERLAYS: [(&str, usize); 28] = [
     ("command-palette", FINDERS),
     ("menu-bar", CHROME),
     ("app-menu", CHROME),
+    ("key-tips", CHROME),
+    ("key-tips-ribbon", CHROME),
     ("ribbon-collapsed", CHROME),
     ("hover-card", MORE),
     ("classic-select", SCROLLBARS),
@@ -493,6 +495,18 @@ impl GalleryPage {
                     button.update(cx, |button, cx| button.open(window, cx));
                 });
             }
+            "key-tips" | "key-tips-ribbon" => {
+                let tips = self.frame.key_tips.clone();
+                let tab = name == "key-tips-ribbon";
+                return window.defer(cx, move |window, cx| {
+                    tips.update(cx, |tips, cx| {
+                        tips.show(window, cx);
+                        if tab {
+                            tips.type_key("h", window, cx);
+                        }
+                    })
+                });
+            }
             "ribbon-collapsed" => {
                 let ribbon = self.chrome.ribbon();
                 return ribbon.update(cx, |ribbon, cx| ribbon.set_collapsed(true, cx));
@@ -682,12 +696,17 @@ impl Render for GalleryPage {
         crate::command_scope(ui::page())
             .child(
                 TitleBar::new()
+                    .key_tips(&self.frame.key_tips)
                     .app_menu(self.frame.app_menu.clone())
                     .menu_bar(&self.frame.menu_bar)
                     .leading(self.frame.quick.clone())
                     .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
                     .title(title)
-                    .trailing(ui::CommandBox::new(frame::palette).shortcut("ctrl-shift-p")),
+                    .trailing(
+                        ui::CommandBox::new(frame::palette)
+                            .shortcut("ctrl-shift-p")
+                            .key_tips(&self.frame.key_tips),
+                    ),
             )
             .child(self.frame.ribbon.clone())
             .child(PageBar::new("Component gallery").leading(page_path(self.tab)))

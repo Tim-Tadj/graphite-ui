@@ -3,7 +3,7 @@
 use super::{CATEGORIES, GalleryPage, command_items, said};
 use crate::theme;
 use crate::{
-    AppMenuButton, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem,
+    AppMenuButton, Command, CommandPalette, Commands, Glyph, KeyTips, Menu, MenuBar, MenuItem,
     PaletteCommand, QuickAccess, Ribbon, RibbonGroup, RibbonTab,
 };
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, WeakEntity, Window};
@@ -18,6 +18,7 @@ pub(super) struct Frame {
     pub(super) app_menu: Entity<AppMenuButton>,
     pub(super) quick: Entity<QuickAccess>,
     pub(super) ribbon: Entity<Ribbon>,
+    pub(super) key_tips: Entity<KeyTips>,
     _commands: Subscription,
 }
 
@@ -193,9 +194,19 @@ fn ribbon(quick: &Entity<QuickAccess>, window: &mut Window, cx: &mut Context<Rib
 
 impl Frame {
     /// Made before any other menu bar or ribbon of the window, so F10, Alt and
-    /// Ctrl+F1 reach these.
+    /// Ctrl+F1 reach these; the key tips before the menu bar, so Alt and F10
+    /// show them.
     pub(super) fn new(window: &mut Window, cx: &mut Context<GalleryPage>) -> Self {
         let commands = register(cx.weak_entity(), window, cx);
+        let app_menu = cx.new(|cx| app_menu(window, cx));
+        let quick = cx.new(|_| QuickAccess::new([SIDEBAR, DARK, PALETTE]));
+        let ribbon = cx.new(|cx| ribbon(&quick, window, cx));
+        let key_tips = cx.new(|cx| {
+            KeyTips::new(window, cx)
+                .app_menu(&app_menu)
+                .quick_access(&quick)
+                .ribbon(&ribbon)
+        });
         let menu_bar = cx.new(|cx| {
             MenuBar::new(window, cx)
                 .menu("File", |window, cx| {
@@ -209,14 +220,12 @@ impl Frame {
                     command_items(Menu::new(), ["gallery.about"], window, cx)
                 })
         });
-        let app_menu = cx.new(|cx| app_menu(window, cx));
-        let quick = cx.new(|_| QuickAccess::new([SIDEBAR, DARK, PALETTE]));
-        let ribbon = cx.new(|cx| ribbon(&quick, window, cx));
         Self {
             menu_bar,
             app_menu,
             quick,
             ribbon,
+            key_tips,
             _commands: commands,
         }
     }

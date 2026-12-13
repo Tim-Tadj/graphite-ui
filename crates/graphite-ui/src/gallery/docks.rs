@@ -225,7 +225,7 @@ impl Docks {
                 Region::new("menu", "Menu bar", move |_, cx| {
                     Some(bar.read(cx).focus_handle(cx))
                 })
-                .at(0),
+                .at(Region::TITLE_BAR),
             );
             let documents = DOCUMENTS.map(|name| {
                 let key = document_key(name);

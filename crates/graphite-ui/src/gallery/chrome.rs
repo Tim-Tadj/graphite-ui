@@ -920,6 +920,7 @@ impl GalleryPage {
             .child(app)
             .child(narrow)
             .child(title_bars(&chrome.tabs, &chrome.app_menus, &chrome.quick, window))
+            .child(key_tips(&self.frame.key_tips))
             .child(undo)
             .child(
                 div()
@@ -993,6 +994,32 @@ fn title_bars(
             .child(bar(0, true, false))
             .child(bar(1, false, false))
             .child(bar(2, true, true)),
+    )
+}
+
+/// Buttons that show the window bar's key tips, as Alt or F10 would.
+fn key_tips(tips: &Entity<crate::KeyTips>) -> AnyElement {
+    let button = |id: &'static str, label: &'static str, tab: bool| {
+        let tips = tips.clone();
+        ui::Button::new(id, label)
+            .small()
+            .on_click(move |_, window, cx| {
+                tips.update(cx, |tips, cx| {
+                    tips.show(window, cx);
+                    if tab {
+                        tips.type_key("h", window, cx);
+                    }
+                })
+            })
+    };
+    sample(
+        "Key tips",
+        sample_group("Alt or F10 letters the window's own bar: F the app menu, digits quick access, a letter per tab, Q the command box; a tab's letter then letters its commands, and Esc steps back")
+            .child(
+                text::row()
+                    .child(button("chrome-key-tips", "Show key tips", false))
+                    .child(button("chrome-key-tips-tab", "Show the Home tab's key tips", true)),
+            ),
     )
 }
 

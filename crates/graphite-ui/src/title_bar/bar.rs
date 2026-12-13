@@ -2,7 +2,7 @@
 //! controls and the drag surface. On Windows the bar declares its regions to
 //! the system (drag, minimise, maximise, close) so snap layouts, the system
 //! menu and double-click work natively; elsewhere it moves the window itself.
-use super::MenuBar;
+use super::{KeyTips, MenuBar};
 use crate::icons::icon_at;
 use crate::text;
 use crate::theme::{self, palette};
@@ -76,6 +76,7 @@ pub struct TitleBar {
     leading: Vec<AnyElement>,
     center: Vec<AnyElement>,
     trailing: Vec<AnyElement>,
+    key_tips: Option<Entity<KeyTips>>,
 }
 
 impl Default for TitleBar {
@@ -91,6 +92,7 @@ impl Default for TitleBar {
             leading: Vec::new(),
             center: Vec::new(),
             trailing: Vec::new(),
+            key_tips: None,
         }
     }
 }
@@ -145,6 +147,11 @@ impl TitleBar {
     /// In the middle, after the title.
     pub fn center(mut self, element: impl IntoElement) -> Self {
         self.center.push(element.into_any_element());
+        self
+    }
+    /// The window's key-tip layer, drawn over the bar while tips show.
+    pub fn key_tips(mut self, tips: &Entity<KeyTips>) -> Self {
+        self.key_tips = Some(tips.clone());
         self
     }
     /// Before the window controls, such as a command box or an account button.
@@ -366,6 +373,7 @@ impl RenderOnce for TitleBar {
                     .into_iter()
                     .map(|control| control.button(self.height, active)),
             )
+            .children(self.key_tips)
             .when(strip, |this| {
                 this.child(
                     drag_surface("title-bar-strip", moving)

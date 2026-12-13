@@ -191,8 +191,10 @@ struct Registry {
     next: usize,
     entries: Vec<Entry>,
     providers: Vec<(usize, FocusHandle, Provide)>,
-    chrome: Vec<(usize, WindowId, TypeId, ChromeHandler)>,
+    /// Kept in [`Rank`] order.
+    chrome: Vec<(usize, WindowId, TypeId, ChromeHandler, Rank)>,
     alt_used: Vec<WindowId>,
+    alt_down: Vec<WindowId>,
     keymap: Keymap,
     issues: Vec<KeymapIssue>,
 }
@@ -552,6 +554,15 @@ fn conflicts(used: &[(String, SharedString, SharedString)]) -> impl Iterator<Ite
         .into_iter()
 }
 
+/// Who answers a window-wide action first, whatever order the parts were
+/// made in: a menu in use, then key tips, then the rest in order made.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    InUse,
+    KeyTips,
+    Rest,
+}
+
 /// Lets a part of `window` answer the window-wide action `A` for as long as
 /// the subscription lives; `f` returns whether it acted, and the first part
 /// that acts ends the search.
@@ -560,12 +571,38 @@ pub(crate) fn on_window_action<A: Action>(
     cx: &mut App,
     f: impl Fn(&mut Window, &mut App) -> bool + 'static,
 ) -> Subscription {
+    on_window_action_at::<A>(Rank::Rest, window, cx, f)
+}
+
+pub(crate) fn on_window_action_at<A: Action>(
+    rank: Rank,
+    window: &Window,
+    cx: &mut App,
+    f: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) -> Subscription {
     let registry = shared(cx);
-    let token = registry.borrow_mut().token();
+    let mut chrome = registry.borrow_mut();
+    let token = chrome.token();
     let id = window.window_handle().window_id();
-    let entry = (token, id, TypeId::of::<A>(), Rc::new(f) as ChromeHandler);
-    registry.borrow_mut().chrome.push(entry);
+    let entry = (
+        token,
+        id,
+        TypeId::of::<A>(),
+        Rc::new(f) as ChromeHandler,
+        rank,
+    );
+    let at = chrome.chrome.partition_point(|c| c.4 <= rank);
+    chrome.chrome.insert(at, entry);
+    drop(chrome);
     removal(cx, move |registry| registry.chrome.retain(|c| c.0 != token))
+}
+
+/// Leaving the window with Alt held, as Alt+Tab does, leaves a bare Alt
+/// pending that ends when the window is next active: it is not a menu key.
+pub(crate) fn alt_away(window: &mut Window, cx: &mut App) {
+    if !window.is_window_active() && window_flag(window, cx, |r| &mut r.alt_down, None) {
+        alt_used(window, cx, Some(true));
+    }
 }
 
 fn run_window_action<A: Action>(window: &mut Window, cx: &mut App) -> bool {
@@ -591,13 +628,24 @@ fn answer<A: Action>(window: &mut Window, cx: &mut App) {
 }
 
 fn alt_used(window: &Window, cx: &mut App, used: Option<bool>) -> bool {
+    window_flag(window, cx, |r| &mut r.alt_used, used)
+}
+
+/// Sets or clears a per-window flag of the registry; returns what it was.
+fn window_flag(
+    window: &Window,
+    cx: &mut App,
+    list: fn(&mut Registry) -> &mut Vec<WindowId>,
+    set: Option<bool>,
+) -> bool {
     let here = window.window_handle().window_id();
     let registry = shared(cx);
     let mut registry = registry.borrow_mut();
-    let was = registry.alt_used.contains(&here);
-    match used {
-        Some(true) if !was => registry.alt_used.push(here),
-        Some(false) => registry.alt_used.retain(|w| *w != here),
+    let list = list(&mut registry);
+    let was = list.contains(&here);
+    match set {
+        Some(true) if !was => list.push(here),
+        Some(false) => list.retain(|w| *w != here),
         _ => {}
     }
     was
@@ -622,6 +670,11 @@ pub fn command_scope<E: InteractiveElement>(element: E) -> E {
             answer::<OpenAppMenu>(window, cx)
         })
         .on_action(|_: &DismissChrome, window, cx| answer::<DismissChrome>(window, cx))
+        // Kept for leaving the window, by when the window's own modifiers
+        // have been read afresh from the platform.
+        .on_modifiers_changed(|event, window, cx| {
+            window_flag(window, cx, |r| &mut r.alt_down, Some(event.modifiers.alt));
+        })
         // A bare Alt that ends an Alt+click or Alt+drag is not a menu key.
         .capture_any_mouse_down(|event, window, cx| {
             if event.modifiers.alt {
@@ -649,6 +702,7 @@ fn forget_window(id: WindowId, cx: &mut App) {
         registry.entries = kept;
         registry.chrome.retain(|c| c.1 != id);
         registry.alt_used.retain(|w| *w != id);
+        registry.alt_down.retain(|w| *w != id);
         gone
     };
     if !gone.is_empty() {
