@@ -26,7 +26,7 @@ param(
         'trees'                    = '1600x1290'
         'panes-and-sidebars'       = '1280x1400'
         'files-and-clipboard'      = '1280x1040'
-        'application-chrome'       = '1280x1120'
+        'application-chrome'       = '1280x1640'
         'more-components'          = '1280x1240'
         'scrollbars'               = '1280x1100'
         'player'                   = '960x600'
