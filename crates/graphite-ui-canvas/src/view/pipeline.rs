@@ -104,6 +104,7 @@ impl CanvasView {
     }
     /// Turns what layers changed into tile revisions.
     pub(super) fn collect_changes(&mut self) {
+        let mut deselected = false;
         for entry in &mut self.state.layers {
             let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
@@ -131,6 +132,16 @@ impl CanvasView {
             }
             if dirty != crate::layer::Dirty::None {
                 let (layer, items) = (entry.id, &entry.layer);
+                // An item hidden in place leaves the selection, so commands pass it by.
+                let hidden: Vec<ItemKey> = (self.state.selection.rows())
+                    .range((layer, crate::item::ItemId(0))..=(layer, crate::item::ItemId(u64::MAX)))
+                    .filter(|key| items.is_hidden(key.1))
+                    .copied()
+                    .collect();
+                if !hidden.is_empty() {
+                    self.state.selection.remove(&hidden);
+                    deselected = true;
+                }
                 // Outlined items may have moved under a large selection's outlines.
                 let tint = self.state.selection_tint.get_mut();
                 match dirty {
@@ -163,6 +174,9 @@ impl CanvasView {
             if dirty != crate::layer::Dirty::None {
                 self.plan = None;
             }
+        }
+        if deselected {
+            self.state.emit(CanvasEvent::SelectionChanged);
         }
     }
 

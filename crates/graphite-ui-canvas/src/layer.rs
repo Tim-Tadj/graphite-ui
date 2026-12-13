@@ -297,6 +297,10 @@ pub trait CanvasLayer: Any {
     fn item_bounds(&self, _item: ItemId) -> Option<WorldRect> {
         None
     }
+    /// Whether an item is kept but hidden: selection leaves it and cannot take it.
+    fn is_hidden(&self, _item: ItemId) -> bool {
+        false
+    }
     /// What changed since the last call; a layer that cannot say returns `All`.
     fn take_dirty(&mut self) -> Dirty {
         Dirty::None
@@ -1043,6 +1047,9 @@ impl CanvasLayer for ItemLayer {
     }
     fn item_bounds(&self, item: ItemId) -> Option<WorldRect> {
         self.shown(&item).map(|e| e.bounds)
+    }
+    fn is_hidden(&self, item: ItemId) -> bool {
+        ItemLayer::is_hidden(self, item)
     }
     fn take_dirty(&mut self) -> Dirty {
         let change = std::mem::take(&mut self.change);

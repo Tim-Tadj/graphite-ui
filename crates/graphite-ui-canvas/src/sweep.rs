@@ -279,9 +279,11 @@ fn resolved(containment: Containment) -> Containment {
 
 impl CanvasState {
     /// Whether selection may take an item: its layer is visible, pickable
-    /// and unlocked, and the [`ItemFilter`] allows it.
+    /// and unlocked, the item is not hidden, and the [`ItemFilter`] allows it.
     pub fn is_selectable(&self, key: ItemKey) -> bool {
-        self.is_editable(key) && self.item_filter.selectable(key)
+        self.is_editable(key)
+            && !self.layer(key.0).is_some_and(|e| e.layer.is_hidden(key.1))
+            && self.item_filter.selectable(key)
     }
     /// The selectable items that go with `key`, itself first.
     pub fn unit(&self, key: ItemKey) -> Vec<ItemKey> {

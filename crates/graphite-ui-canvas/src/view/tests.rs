@@ -1224,6 +1224,40 @@ fn command_state_follows_the_canvas(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn issue_118_hidden_items_leave_the_selection_and_cannot_join_it(cx: &mut TestAppContext) {
+    let (canvas, cx) = scene(cx);
+    let keys = [1, 2].map(|id| (LayerId(0), ItemId(id)));
+    let selected = |canvas: &Entity<CanvasView>, cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            c.state
+                .selection
+                .rows()
+                .iter()
+                .map(|k| k.1.0)
+                .collect::<Vec<_>>()
+        })
+    };
+    let hide = |hidden: bool| {
+        move |c: &mut CanvasView, cx: &mut Context<CanvasView>| {
+            c.update_layer::<ItemLayer, _>(LayerId(0), cx, |l| l.set_hidden([ItemId(1)], hidden));
+        }
+    };
+    canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &keys, cx));
+    let events = events_of(&canvas, cx, hide(true));
+    assert!(events.contains(&CanvasEvent::SelectionChanged));
+    assert_eq!(selected(&canvas, cx), [2]);
+    canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &keys, cx));
+    assert_eq!(
+        selected(&canvas, cx),
+        [2],
+        "a hidden item cannot be selected"
+    );
+    events_of(&canvas, cx, hide(false));
+    canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &keys, cx));
+    assert_eq!(selected(&canvas, cx), [1, 2]);
+}
+
+#[gpui::test]
 fn traversal_and_glide_under_reduced_motion(cx: &mut TestAppContext) {
     let (canvas, cx) = scene(cx);
     for (command, expected) in [(ids::NEXT, 1), (ids::NEXT, 2), (ids::PREVIOUS, 1)] {
