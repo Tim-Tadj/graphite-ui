@@ -126,6 +126,8 @@ impl CanvasView {
                 }
             }
             if dirty != crate::layer::Dirty::None {
+                // Items may have moved under a large selection's outlines.
+                *self.state.selection_tint.get_mut() = Default::default();
                 let (layer, items) = (entry.id, &entry.layer);
                 self.bridges
                     .retain(|b| b.key.0 != layer || items.item_bounds(b.key.1).is_some());

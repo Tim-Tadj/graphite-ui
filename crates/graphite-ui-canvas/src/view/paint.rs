@@ -204,8 +204,13 @@ impl CanvasView {
                 let under = bridge.bounds.inflate(reach);
                 bridge.revision > held_from || waiting_areas.iter().any(|a| a.intersects(&under))
             });
+            let steady =
+                std::mem::replace(&mut self.last_to_screen, plan.to_screen) == plan.to_screen;
+            let large = (self.state.preview_rows()).is_some_and(|p| p.len() > MOST_NATIVE);
             if let Some(cells) = self.state.preview_drawings() {
-                self.paint_preview(&cells, &painting(1.), bounds, window, cx);
+                self.paint_tint(&cells, large, steady, &painting(1.), bounds, window, cx);
+            } else if let Some(cells) = self.state.selection_drawings() {
+                self.paint_tint(&cells, true, steady, &painting(1.), bounds, window, cx);
             }
             for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
                 self.images.insert(id, (image, true));
@@ -427,24 +432,24 @@ impl CanvasView {
         (drawn, pending, uploaded, counts)
     }
 
-    /// Paints the cells of a box or lasso preview: a large one as images of
-    /// its settled cells, rasterised a few a frame, and the rest natively.
-    fn paint_preview(
+    /// Paints the cells of a preview or a large selection: a `large` one as
+    /// images of its settled cells, rasterised a few a frame while the view
+    /// is `steady`, and the rest natively.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tint(
         &mut self,
         cells: &[(Arc<Drawing>, bool)],
+        large: bool,
+        steady: bool,
         painting: &Painting,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let large = self
-            .state
-            .preview_rows()
-            .is_some_and(|p| p.len() > MOST_NATIVE);
         let began = Instant::now();
         let mut native = Vec::new();
         for (drawing, fresh) in cells {
-            let raster = began.elapsed().as_secs_f64() * 1e3 < PREVIEW_RASTER_MS;
+            let raster = steady && began.elapsed().as_secs_f64() * 1e3 < PREVIEW_RASTER_MS;
             if large && !fresh && self.paint_sprite(drawing, painting, bounds, raster, window) {
                 continue;
             }

@@ -156,6 +156,32 @@ pub(crate) fn polygon_contains(points: &[DVec2], p: DVec2) -> bool {
     inside
 }
 
+/// Whether the segment `a`..`b` passes through the rectangle.
+pub(crate) fn crosses_rect(a: DVec2, b: DVec2, rect: &WorldRect) -> bool {
+    let (mut low, mut high) = (0f64, 1f64);
+    let d = b - a;
+    for axis in 0..2 {
+        if d[axis] == 0. {
+            if a[axis] < rect.min[axis] || a[axis] > rect.max[axis] {
+                return false;
+            }
+            continue;
+        }
+        let t0 = (rect.min[axis] - a[axis]) / d[axis];
+        let t1 = (rect.max[axis] - a[axis]) / d[axis];
+        low = low.max(t0.min(t1));
+        high = high.min(t0.max(t1));
+    }
+    low <= high
+}
+
+/// Whether a rectangle meets a closed polygon: holds a point of its inside or its outline.
+pub(crate) fn rect_meets_polygon(rect: &WorldRect, points: &[DVec2]) -> bool {
+    let n = points.len();
+    (0..n).any(|i| crosses_rect(points[i], points[(i + 1) % n], rect))
+        || (n > 2 && polygon_contains(points, rect.min))
+}
+
 /// The point of a closed polygon farthest from its edges (its pole of
 /// inaccessibility), where an area's caption reads as belonging to it even
 /// in a thin or concave shape; the centre of its bounds when it has no area,
