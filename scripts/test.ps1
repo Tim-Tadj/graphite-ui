@@ -3,9 +3,10 @@
 Runs fmt, clippy and nextest on the crates the diff against origin/main affects
 (changed crates plus their workspace dependents). -Full runs the whole workspace;
 -Filter passes a nextest filterset, such as 'test(=module::name)'.
+-Check runs only fmt and clippy (no test build).
 See docs/testing.md.
 #>
-param([switch]$Full, [string]$Base = 'origin/main', [string]$Filter = '')
+param([switch]$Full, [string]$Base = 'origin/main', [string]$Filter = '', [switch]$Check)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $features = @('--all-features')
@@ -58,8 +59,10 @@ $env:CARGO_TARGET_DIR = $target.Dir
 Set-Location $target.Src
 try {
     Run 'clippy' { cargo clippy --locked @scope @features --all-targets -- -D warnings }
+    if ($Check) { if (-not $failed) { Complete-TargetDir $target } } else {
     Run 'build tests' { cargo nextest run --locked @scope @features --tests --no-run }
     if (-not $failed) { Complete-TargetDir $target }
+    }
 } finally { $slot.Dispose() }
 # Each test is its own process; opening a GPU device in each stalls the driver past the timeout.
 # Views under test draw on the CPU; tests that check the GPU open it themselves (group `gpu`).
@@ -68,7 +71,7 @@ $renderers = 'GRAPHITE_CANVAS_RASTERIZER', 'GRAPHITE_3D_RENDERER'
 $saved = $renderers | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }
 $renderers | ForEach-Object { [Environment]::SetEnvironmentVariable($_, 'cpu') }
 try {
-    if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --tests --no-tests=pass @filterArgs } }
+    if (-not $failed -and -not $Check) { Run 'nextest' { cargo nextest run --locked @scope @features --tests --no-tests=pass @filterArgs } }
 } finally {
     foreach ($i in 0..1) { [Environment]::SetEnvironmentVariable($renderers[$i], $saved[$i]) }
     Set-Location $root; $target.Lock.Dispose()

@@ -16,6 +16,7 @@ diff vs origin/main --> owning crates --> + workspace dependents --> fmt, clippy
 | --- | --- | --- |
 | While editing | `cargo nextest run -p <crate> <module>::` | one module |
 | Before a PR; reviewer on the rebased branch | `scripts/test.ps1` | affected crates |
+| Fast lint loop (no test build) | `scripts/test.ps1 -Check` | affected crates; fmt and clippy only |
 | Rerun failing tests | `scripts/test.ps1 -Filter 'test(=mod::name)'` | affected crates; only matching tests run |
 | Nightly on main, release, dependency or toolchain bump | `scripts/test.ps1 -Full` | whole workspace |
 
