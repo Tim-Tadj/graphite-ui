@@ -27,6 +27,7 @@ pub struct AppMenuButton {
     build: Option<Build>,
     popup: Option<Entity<MenuPopup>>,
     dismiss: Option<Subscription>,
+    pub(super) key_tip: Option<super::KeyTip>,
     _keys: Subscription,
 }
 
@@ -45,6 +46,7 @@ impl AppMenuButton {
             build: None,
             popup: None,
             dismiss: None,
+            key_tip: None,
             _keys: keys,
         }
     }
@@ -134,10 +136,13 @@ impl Render for AppMenuButton {
         .on_click(cx.listener(|button, _, window, cx| {
             button.open(window, cx);
         }));
+        let tip = self.key_tip.as_ref();
         div()
             .occlude()
             .flex_none()
+            .relative()
             .child(tooltip(button, Some(label)))
+            .children(tip.map(|tip| super::badge(tip, super::Place::Below, cx)))
             .when_some(self.popup.clone(), |this, popup| {
                 this.child(deferred(
                     anchored()

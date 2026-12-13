@@ -47,6 +47,11 @@ harness = false
 required-features = ["test-support"]
 
 [[bench]]
+name = "key_tips"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
 name = "settings"
 harness = false
 required-features = ["test-support"]

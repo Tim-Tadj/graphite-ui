@@ -69,15 +69,18 @@ Examples: the gallery window itself, [`gallery/frame.rs`](../../crates/graphite-
 | `AppMenuButton` | The title bar's app-icon button: opens one `Menu` built from the registry (`Menu::command`); Alt+F (`OpenAppMenu`) opens it from anywhere in a `command_scope`; on macOS `AppMenuButton::use_native_menu` hands the menu to the system bar and hides the button. | [`title_bar/app_menu.rs`](../../crates/graphite-ui/src/title_bar/app_menu.rs) |
 | `QuickAccess` | The title bar's quick-access toolbar, an entity holding command ids: 28 px icon buttons, a customise menu (every command with an icon, Reset), right-click Remove and Move, Alt+Left/Right and Delete on a focused button; `Ribbon::quick_access` adds "Add to quick access" to the ribbon's context menu; `on_change` reports the ids to persist, `set` applies stored ones; folds into its menu under 900 px (`Fold`). | [`title_bar/quick_access.rs`](../../crates/graphite-ui/src/title_bar/quick_access.rs) |
 | `CommandBox` | The title bar's search face: a 240 px field with the shortcut hint, or a 28 px icon button under 1100 px (`Fold`), that opens the `CommandPalette` its builder makes (`CommandPalette::open_below` puts it under the button). It holds no search of its own; bind the shortcut as a command. | [`title_bar/command_box.rs`](../../crates/graphite-ui/src/title_bar/command_box.rs) |
+| `KeyTips` | The title bar's key tips: Alt or F10 badges F on the app menu, 1 to 9 on quick access, a letter per ribbon tab (from its label, or `RibbonTab::key_tip`) and Q on the command box; a tab's letter badges its commands (`Command::key_tip`, two letters where needed). Esc steps back, a click, focus loss or another key closes. Badges are drawn by the targets in the deferred layer, cost nothing while hidden and have no accessible role. | [`title_bar/key_tips.rs`](../../crates/graphite-ui/src/title_bar/key_tips.rs) |
 | `MenuBar`, `FocusMenuBar` | Top-level `Menu`s: click to open, hover to switch, arrows to move, F10 or Alt to focus, Escape to close; also works as a strip. | [`title_bar.rs`](../../crates/graphite-ui/src/title_bar.rs) |
 | `UndoStack`, `Edit`, `UndoEvent` | An undo stack that only orders and calls the application's closures: push labelled edits, merge by key, group a transaction, cap the depth, mark the saved position. `UndoStack::commands` gives `edit.undo` and `edit.redo` with labels such as "Undo Move"; one stack per document or app-wide. See the [undo guide](../guides/undo.md). | [`undo.rs`](../../crates/graphite-ui/src/undo.rs) |
 | `HistoryList` | The stack's steps under a "Start" row, the position selected and redo steps marked; a click undoes or redoes up to it. | [`history.rs`](../../crates/graphite-ui/src/history.rs) |
 | `Ribbon`, `RibbonTab`, `RibbonGroup`, `RibbonRows`, `RibbonRow`, `RibbonTabStrip`, `Focus`, `ToggleRibbon` | Tabs of labelled groups: large, small, split (with a swatch bar), icon-toggle and menu buttons from the registry, rows of small items, small controls, launchers, conditional groups, a trailing element, contextual tabs with a glyph and tint, groups that collapse to icons then a dropdown as it narrows; collapses with Ctrl+F1 or a double-click. | [`ribbon.rs`](../../crates/graphite-ui/src/ribbon.rs) |
 
-An open menu-bar menu, the app menu on the title bar icon and the collapsed ribbon:
+An open menu-bar menu, the app menu on the title bar icon, key tips on the title bar and on a tab, and the collapsed ribbon:
 
 ![Menu bar](../images/gallery/overlay-menu-bar-light.png)
 ![App menu](../images/gallery/overlay-app-menu-light.png)
+![Key tips](../images/gallery/overlay-key-tips-light.png)
+![Key tips on a tab](../images/gallery/overlay-key-tips-ribbon-light.png)
 ![Collapsed ribbon](../images/gallery/overlay-ribbon-collapsed-light.png)
 
 ## Application shell
@@ -94,4 +97,4 @@ tabs and layouts are Kit's, the look is Graphite's.
 | `ShellPanel`, `RailPanel` | One titled view in the dock: a document or a pinned panel, with a key that names it in saved layouts; a pinned one also takes a rail icon, a shortcut hint and a count badge. | [`shell/panel.rs`](../../crates/graphite-ui/src/shell/panel.rs) |
 | `DockTabs` | How a dock picks its panels: tabs, or one icon each on a rail that stays when the dock collapses, with drag to move and a context menu. Moves report `ShellEvent::PanelMoved`; `Shell::reset_layout` restores the first layout. See the [panels guide](../guides/panels.md). | [`shell/rail.rs`](../../crates/graphite-ui/src/shell/rail.rs) |
 | `AppState`, `WindowState` | One serialisable value: window bounds, maximised flag, display and dock layout. The application stores the JSON; a missing display opens centred on the primary one. | [`shell/state.rs`](../../crates/graphite-ui/src/shell/state.rs) |
-| `Region` | A part of the window F6 and Shift+F6 move focus to, in order: menu bar, ribbon, panels, documents, or your own. | [`shell/regions.rs`](../../crates/graphite-ui/src/shell/regions.rs) |
+| `Region` | A part of the window F6 and Shift+F6 move focus to, in order: title bar (`Region::TITLE_BAR`), ribbon, panels, documents, or your own. | [`shell/regions.rs`](../../crates/graphite-ui/src/shell/regions.rs) |

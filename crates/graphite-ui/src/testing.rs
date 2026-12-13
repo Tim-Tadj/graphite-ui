@@ -323,6 +323,12 @@ impl<V: Render> TestWindow<V> {
         self.cx.simulate_keystrokes(keys);
     }
 
+    /// Holds `modifiers` down, or with `Modifiers::none()` lets go, as a
+    /// keyboard reports it: Alt down then none is a tap of Alt alone.
+    pub fn modifiers(&mut self, modifiers: Modifiers) {
+        self.cx.simulate_modifiers_change(modifiers);
+    }
+
     /// Presses and releases Enter, which activates the focused button; `press`
     /// sends only the key going down.
     pub fn activate(&mut self) {

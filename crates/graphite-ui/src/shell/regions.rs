@@ -5,8 +5,8 @@ use std::rc::Rc;
 type Focus = Rc<dyn Fn(&Window, &App) -> Option<FocusHandle>>;
 
 /// Order of the regions the shell adds itself; give an application region a
-/// smaller one to come before them (a title bar, a ribbon) or a larger one to
-/// follow them (a status bar).
+/// smaller one to come before them (a ribbon) or a larger one to follow them
+/// (a status bar). The title bar comes first, at [`Region::TITLE_BAR`].
 pub const LEFT: i32 = 20;
 pub const DOCUMENTS: i32 = 30;
 pub const RIGHT: i32 = 40;
@@ -23,6 +23,9 @@ pub struct Region {
 }
 
 impl Region {
+    /// The order of the title bar, which F6 visits first.
+    pub const TITLE_BAR: i32 = 0;
+
     pub fn new(
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
