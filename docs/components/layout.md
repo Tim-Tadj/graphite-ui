@@ -29,6 +29,8 @@ in the [forms guide](../guides/forms.md).
 | Component | For | Module |
 | --- | --- | --- |
 | `FormSection` | A titled, collapsible panel of form rows. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
+| `SettingsView`, `SettingsSection`, `SettingRow` | A settings body: a searchable section list, rows of label, description and one control with marks for changed, locked and restart, `reveal(key)` and a footer. | [`settings.rs`](../../crates/graphite-ui/src/settings.rs) |
+| `SettingsState` | The entity holding the search, scroll and the row being revealed. | [`settings.rs`](../../crates/graphite-ui/src/settings.rs) |
 | `FormRow` | A label column with a hint beside its control, and the one error presentation; stacks when compact. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
 | `validated` | That error presentation for a field outside a form. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
 | `Form`, `FormEvent` | Values, initial values, dirty, touched and error per field, with reset and submit gating; reports changes and the values to submit. | [`form_model.rs`](../../crates/graphite-ui/src/form_model.rs) |
@@ -82,3 +84,9 @@ An open `select` under classic bars:
 | `ScrollbarGutter` | A reserved gutter only while overflowing (default) or always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollbarVisibility` | While scrolling, on hover or always; reserved bars default to always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `RenderScrollbar`, `ScrollbarHook`, `ScrollbarParts` | A bar the application draws in the place graphite gives it, while the content overflows. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+
+## Settings and shortcuts
+
+![Settings and shortcuts](../images/gallery/settings-and-shortcuts-light.png)
+
+Example: [`gallery/settings.rs`](../../crates/graphite-ui/src/gallery/settings.rs); `ShortcutEditor` is in [navigation](navigation.md).

@@ -12,6 +12,7 @@ The gallery's menus page rebinds Grid with a recorder, beside a cheat sheet.
 | Save and load the user's choices | `Keymap::to_text`, `Keymap::parse` |
 | Know what clashes or is invalid | the `KeymapIssue`s it returns, `Commands::issues` |
 | Let users press the keys they want | `HotkeyInput` on a `HotkeyState` |
+| Let users edit every shortcut, with conflicts and reset | `ShortcutEditor` on a `ShortcutEditorState`; save `Commands::keymap(cx).to_text()` on `ShortcutsChanged` |
 | List every shortcut | `ShortcutSheet` |
 
 ## 1. Set a keymap

@@ -46,6 +46,20 @@ pub fn marked_all(
     text: impl Into<SharedString>,
     marks: impl IntoIterator<Item = Range<usize>>,
 ) -> Div {
+    let (size, height) = (theme::typography().body, theme::typography().body_line);
+    line(tinted(text.into(), marks), size, height)
+}
+
+/// [`marked_all`] in the small, muted style of a hint.
+pub fn marked_small(
+    text: impl Into<SharedString>,
+    marks: impl IntoIterator<Item = Range<usize>>,
+) -> Div {
+    let (size, height) = (theme::typography().small, theme::typography().small_line);
+    line(tinted(text.into(), marks), size, height).text_color(palette().muted)
+}
+
+fn tinted(text: SharedString, marks: impl IntoIterator<Item = Range<usize>>) -> StyledText {
     let p = palette();
     let style = HighlightStyle {
         color: Some(p.accent),
@@ -53,7 +67,6 @@ pub fn marked_all(
         background_color: Some(p.accent.opacity(p.alpha.mark)),
         ..HighlightStyle::default()
     };
-    let text: SharedString = text.into();
     let mut marks: Vec<Range<usize>> = marks
         .into_iter()
         .filter(|mark| {
@@ -69,12 +82,7 @@ pub fn marked_all(
         end = end.max(mark.end);
         kept
     });
-    let text = StyledText::new(text).with_highlights(marks.into_iter().map(|mark| (mark, style)));
-    line(
-        text,
-        theme::typography().body,
-        theme::typography().body_line,
-    )
+    StyledText::new(text).with_highlights(marks.into_iter().map(|mark| (mark, style)))
 }
 
 pub fn label(text: impl Into<SharedString>) -> Div {

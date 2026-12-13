@@ -81,3 +81,24 @@ self.sheets.view(|sheets| (!sheets.is_empty()).then(|| list(sheets)))
 Set `Loadable::Loading` before you start, then `Ready` or `Failed(message)`
 when the task ends. Default texts come from `strings::Text`, so they follow the
 app's locale.
+
+## A settings window
+
+`SettingsView` is the body of a settings window: a search box over a list of
+sections, and rows of label, description and one control, such as a switch or a
+`Segmented`. Rebuild the rows at every render; the `SettingsState` entity keeps
+search and scroll. `modified` shows a dot, `on_reset` its reset arrow, `locked`
+a lock and `needs_restart` a restart mark. `state.reveal(key, window, cx)`
+scrolls to a row and flashes it, except under reduced motion. Example:
+[`gallery/settings.rs`](../../crates/graphite-ui/src/gallery/settings.rs).
+
+```rust
+SettingsView::new("settings", &state)
+    .section(SettingsSection::new("files", "Files", Glyph::Save).row(
+        SettingRow::new("files.compression", "Save compression")
+            .description("Fast saves quicker; Smaller makes smaller files")
+            .control(Segmented::new("compression", "Save compression", 0)
+                .option("Fast").option("Smaller"))
+            .modified(false)))
+    .footer(Button::new("restart", "Restart now").primary())
+```
