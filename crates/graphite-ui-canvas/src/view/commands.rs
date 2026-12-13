@@ -726,6 +726,7 @@ impl CanvasView {
         let id = LayerId(self.next_layer);
         self.next_layer += 1;
         self.state.layers.push(LayerEntry { id, props, layer });
+        self.state.snap_epoch += 1;
         self.revisions.all();
         self.plan = None;
         id

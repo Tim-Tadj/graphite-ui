@@ -78,6 +78,7 @@ impl CanvasView {
     }
     pub(super) fn invalidate(&mut self, cx: &mut Context<Self>) {
         self.revisions.all();
+        self.state.snap_epoch += 1;
         self.plan = None;
         cx.notify();
     }
@@ -173,6 +174,7 @@ impl CanvasView {
             }
             if dirty != crate::layer::Dirty::None {
                 self.plan = None;
+                self.state.snap_epoch += 1;
             }
         }
         if deselected {
