@@ -34,9 +34,12 @@ pub struct InlineEntry {
     ghost: SharedString,
     parse: Parse,
     trailing: Option<Rc<dyn Fn() -> AnyElement>>,
-    on_commit: Option<Rc<dyn Fn(f64, &mut App)>>,
-    on_cancel: Option<Rc<dyn Fn(&mut App)>>,
+    on_commit: Option<Commit>,
+    on_cancel: Option<Cancel>,
 }
+
+type Commit = Rc<dyn Fn(f64, &mut App)>;
+type Cancel = Rc<dyn Fn(&mut App)>;
 
 impl InlineEntry {
     pub fn new(value: impl Into<SharedString>) -> Self {
