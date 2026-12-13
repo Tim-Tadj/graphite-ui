@@ -4,9 +4,10 @@
 use super::command_button::{After, ButtonSize, CommandButton};
 use super::commands::{DismissChrome, ToggleRibbon, on_window_action};
 use super::display::key_label;
-use super::menu::{Build, Menu, MenuButton, dropdown};
+use super::menu::{Build, Menu, MenuButton, context_menu, dropdown};
 use super::text::{self, TextExt};
 use crate::IconButton;
+use crate::QuickAccess;
 use crate::icons::{Glyph, icon};
 use crate::motion;
 use crate::strings::Text;
@@ -338,6 +339,7 @@ pub struct Ribbon {
     /// The tabs are drawn elsewhere, by [`Ribbon::tab_strip`].
     tabs_elsewhere: bool,
     pressed: Option<Press>,
+    quick: Option<Entity<QuickAccess>>,
     /// The tab of the last click, so a double-click across two tabs is two clicks.
     last_click: Option<SharedString>,
     body: Entity<RibbonBody>,
@@ -536,6 +538,7 @@ impl Ribbon {
             tabs_focus: cx.focus_handle(),
             tabs_elsewhere: false,
             pressed: None,
+            quick: None,
             last_click: None,
             body,
             slot,
@@ -570,6 +573,12 @@ impl Ribbon {
             folded: None,
             inactive: None,
         }
+    }
+    /// Adds "Add to quick access" (or "Remove from quick access") to the
+    /// right-click menu of every command button.
+    pub fn quick_access(mut self, quick: &Entity<QuickAccess>) -> Self {
+        self.quick = Some(quick.clone());
+        self
     }
     pub fn tab(mut self, tab: RibbonTab) -> Self {
         if self.tabs.is_empty() {
@@ -954,9 +963,11 @@ impl Render for RibbonBody {
         #[cfg(test)]
         counts::bump(counts::Part::Body);
         let p = palette();
-        let (tab, groups) = self
-            .ribbon
-            .upgrade()
+        let ribbon = self.ribbon.upgrade();
+        let quick = ribbon
+            .as_ref()
+            .and_then(|ribbon| ribbon.read(cx).quick.clone());
+        let (tab, groups) = ribbon
             .map(|ribbon| ribbon.read(cx).active_groups())
             .unwrap_or_default();
         let groups: Vec<_> = groups
@@ -1037,7 +1048,9 @@ impl Render for RibbonBody {
                         let stage =
                             level.map_or(Stage::Full, |level| fit.borrow().stage(shown, level));
                         [
-                            Some(render_group(index, &group, stage, &ribbon, window, cx)),
+                            Some(render_group(
+                                index, &group, stage, &ribbon, &quick, window, cx,
+                            )),
                             divider,
                         ]
                         .into_iter()
@@ -1061,7 +1074,7 @@ fn measure(
             .iter()
             .map(|(index, group)| {
                 STAGES.map(|stage| {
-                    let mut element = render_group(*index, group, stage, ribbon, window, cx);
+                    let mut element = render_group(*index, group, stage, ribbon, &None, window, cx);
                     f32::from(element.layout_as_root(space, window, cx).width)
                 })
             })
@@ -1284,6 +1297,7 @@ fn render_group(
     group: &RibbonGroup,
     stage: Stage,
     ribbon: &WeakEntity<Ribbon>,
+    quick: &Option<Entity<QuickAccess>>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1292,9 +1306,17 @@ fn render_group(
         weak.update(cx, |ribbon, cx| ribbon.close_peek(cx)).ok();
     });
     if stage == Stage::Dropdown {
-        return collapsed_group(index, group, after, window, cx);
+        return collapsed_group(index, group, after, quick, window, cx);
     }
-    group_columns(index, group, stage == Stage::Icons, after, window, cx)
+    group_columns(
+        index,
+        group,
+        stage == Stage::Icons,
+        after,
+        quick,
+        window,
+        cx,
+    )
 }
 
 /// The group's items in columns over its label; `compact` draws every button
@@ -1304,6 +1326,7 @@ fn group_columns(
     group: &RibbonGroup,
     compact: bool,
     after: After,
+    quick: &Option<Entity<QuickAccess>>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1322,7 +1345,7 @@ fn group_columns(
     };
     for (at, item) in group.items.iter().enumerate() {
         let id = |part: &str| ElementId::Name(format!("ribbon-{index}-{at}-{part}").into());
-        let element = render_item(item, &id, &after, compact, window, cx);
+        let element = render_item(item, &id, &after, compact, quick, window, cx);
         if item.own_column(compact) {
             flush(&mut stack, &mut columns);
             columns.push(element);
@@ -1377,6 +1400,7 @@ fn collapsed_group(
     index: usize,
     group: &RibbonGroup,
     after: After,
+    quick: &Option<Entity<QuickAccess>>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1396,7 +1420,7 @@ fn collapsed_group(
         group.label.clone(),
     )
     .menu();
-    let group = group.clone();
+    let (group, quick) = (group.clone(), quick.clone());
     let popover = crate::overlay::popover(
         ElementId::Name(format!("ribbon-{index}-dropdown").into()),
         face,
@@ -1420,7 +1444,9 @@ fn collapsed_group(
             .id("ribbon-dropdown-group")
             .role(Role::Group)
             .aria_label(group.label.clone())
-            .child(group_columns(index, &group, false, close, window, cx))
+            .child(group_columns(
+                index, &group, false, close, &quick, window, cx,
+            ))
     });
     text::column()
         .flex_none()
@@ -1435,6 +1461,7 @@ fn render_item(
     id: &dyn Fn(&str) -> ElementId,
     after: &After,
     compact: bool,
+    quick: &Option<Entity<QuickAccess>>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -1442,18 +1469,32 @@ fn render_item(
         let size = if compact { ButtonSize::Icon } else { size };
         CommandButton::command(id(command), command, size, Some(after.clone()), window, cx)
     };
+    let offer = |element: AnyElement, key: ElementId, command: &SharedString, large: bool| {
+        let Some(quick) = quick.clone() else {
+            return element;
+        };
+        let command = command.clone();
+        let slot = div().id(key).when(large, Styled::h_full).child(element);
+        context_menu(slot, move |_, cx| QuickAccess::offer(&quick, &command, cx)).into_any_element()
+    };
     match item {
         Item::Large(command, None) => {
-            button(command, ButtonSize::Large, window, cx).into_any_element()
+            let face = button(command, ButtonSize::Large, window, cx).into_any_element();
+            offer(face, id("quick"), command, true)
         }
         Item::Large(command, Some(build)) => {
             let face = button(command, ButtonSize::Large, window, cx).menu();
-            dropdown(id("menu"), face, false, Some(build.clone())).into_any_element()
+            let face = dropdown(id("menu"), face, false, Some(build.clone())).into_any_element();
+            offer(face, id("quick"), command, true)
         }
-        Item::Small(command) => button(command, ButtonSize::Small, window, cx).into_any_element(),
+        Item::Small(command) => {
+            let face = button(command, ButtonSize::Small, window, cx).into_any_element();
+            offer(face, id("quick"), command, false)
+        }
         Item::SmallMenu(command, build) => {
             let face = button(command, ButtonSize::Small, window, cx).menu();
-            dropdown(id("menu"), face, false, Some(build.clone())).into_any_element()
+            let face = dropdown(id("menu"), face, false, Some(build.clone())).into_any_element();
+            offer(face, id("quick"), command, false)
         }
         Item::Split(command, build, swatch) => {
             let action = button(command, ButtonSize::Small, window, cx);
@@ -1469,19 +1510,19 @@ fn render_item(
                 label,
             )
             .disabled(action.disabled);
-            text::row()
+            let face = text::row()
                 .gap_0()
                 .child(action)
                 .child(dropdown(id("more"), chevron, false, Some(build.clone())))
-                .into_any_element()
+                .into_any_element();
+            offer(face, id("quick"), command, false)
         }
         Item::Icons(commands) => text::row()
             .gap_0()
-            .children(
-                commands
-                    .iter()
-                    .map(|command| button(command, ButtonSize::Icon, window, cx)),
-            )
+            .children(commands.iter().map(|command| {
+                let face = button(command, ButtonSize::Icon, window, cx).into_any_element();
+                offer(face, id(&format!("quick-{command}")), command, false)
+            }))
             .into_any_element(),
         Item::Rows(rows) => text::column()
             .items_start()
@@ -1491,7 +1532,7 @@ fn render_item(
                     .gap_0()
                     .children(items.iter().enumerate().map(|(at, item)| {
                         let id = |part: &str| id(&format!("r{row}-{at}-{part}"));
-                        render_item(item, &id, after, compact, window, cx)
+                        render_item(item, &id, after, compact, quick, window, cx)
                     }))
             }))
             .into_any_element(),

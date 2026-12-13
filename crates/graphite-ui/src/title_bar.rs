@@ -6,8 +6,13 @@ mod app_menu;
 mod bar;
 #[cfg(test)]
 mod host;
+mod quick_access;
 pub use app_menu::AppMenuButton;
 pub use bar::{Fold, TitleBar};
+pub use quick_access::QuickAccess;
+
+/// The side of the square buttons the bar holds, in logical pixels.
+pub(crate) const BAR_SQUARE: f32 = 28.;
 
 use super::commands::{FocusMenuBar, on_window_action};
 use super::menu::{Build, Menu, MenuPopup};

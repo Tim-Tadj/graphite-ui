@@ -1,13 +1,13 @@
 //! A mock application window: title bar with menus, ribbon, workspace and
 //! status bar, all reading one command registry.
 use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group};
-use crate::AppMenuButton;
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Chip, ChipPart, Command, CommandPalette, Commands, Dash, Focus, Glyph, Menu,
     MenuBar, MenuItem, PaletteCommand, Ribbon, RibbonGroup, RibbonTab, StatusBar, Swatch, TextExt,
     TitleBar, Tone, Toolbar, text,
 };
+use crate::{AppMenuButton, QuickAccess};
 use crate::{Edit, HistoryList, UndoStack};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
@@ -236,6 +236,8 @@ pub struct Chrome {
     narrow: [Entity<Ribbon>; 3],
     /// One app-menu button for each title bar sample.
     app_menus: [Entity<AppMenuButton>; 3],
+    /// Likewise a quick-access toolbar, the last one folded.
+    quick: [Entity<QuickAccess>; 3],
     _commands: Subscription,
 }
 
@@ -577,10 +579,16 @@ impl Chrome {
         });
         let units = ui::select_state(&UNITS, 0, window, cx);
         let (select, lineweights) = (units.clone(), drafting.clone());
+        let quick = [false, false, true].map(|folded| {
+            let ids = ["file.save", "edit.undo", "edit.redo"];
+            cx.new(|_| QuickAccess::new(ids).folded(folded))
+        });
+        let first = quick[0].clone();
         let ribbon = cx.new(|cx| {
             let me = cx.weak_entity();
             let (shown, repaint) = (drafting.clone(), drafting.clone());
             Ribbon::new(window, cx)
+                .quick_access(&first)
                 .trailing(move |_, cx| chip(&repaint, cx).into_any_element())
                 .tab(
                     RibbonTab::new("home", "Home")
@@ -749,6 +757,7 @@ impl Chrome {
                     })
             }),
             narrow: [(); 3].map(|_| collapsing_ribbon(window, cx)),
+            quick,
             app_menus: [(); 3].map(|()| cx.new(|cx| mock_app_menu(window, cx))),
             _commands: commands,
         }
@@ -907,7 +916,7 @@ impl GalleryPage {
             .gap(px(theme::metrics().s8))
             .child(app)
             .child(narrow)
-            .child(title_bars(&chrome.tabs, &chrome.app_menus))
+            .child(title_bars(&chrome.tabs, &chrome.app_menus, &chrome.quick))
             .child(undo)
             .child(
                 div()
@@ -946,7 +955,11 @@ impl GalleryPage {
 
 /// A title bar as a window draws it, active and then inactive, with a
 /// quick-access strip and tabs on the left, the title, and a command box.
-fn title_bars(tabs: &Entity<Ribbon>, app_menus: &[Entity<AppMenuButton>; 3]) -> AnyElement {
+fn title_bars(
+    tabs: &Entity<Ribbon>,
+    app_menus: &[Entity<AppMenuButton>; 3],
+    quick: &[Entity<QuickAccess>; 3],
+) -> AnyElement {
     let p = palette();
     let bar = |at: usize, active: bool, folded: bool| {
         let command = text::row()
@@ -966,6 +979,7 @@ fn title_bars(tabs: &Entity<Ribbon>, app_menus: &[Entity<AppMenuButton>; 3]) -> 
             .embedded()
             .active(active)
             .app_menu(app_menus[at].clone())
+            .leading(quick[at].clone())
             .leading(strip)
             .title("A-101 Plan.pdf")
             .center(text::dot(Tone::Warning))

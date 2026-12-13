@@ -28,6 +28,8 @@ pub(crate) enum ButtonSize {
     Small,
     /// A square icon.
     Icon,
+    /// A square icon as big as a title bar's quick-access button.
+    Bar,
     /// The narrow chevron of a split button.
     Chevron,
 }
@@ -205,6 +207,9 @@ impl RenderOnce for CommandButton {
                 Some(bar) => bar_icon(glyph, bar).into_any_element(),
                 None => icon_at(glyph, theme::metrics().icon_sm).into_any_element(),
             }),
+            ButtonSize::Bar => this
+                .size(px(crate::title_bar::BAR_SQUARE))
+                .child(icon_at(self.glyph, theme::metrics().icon)),
             ButtonSize::Chevron => this
                 .h(px(theme::metrics().control_sm))
                 .w(px(theme::metrics().s16))
