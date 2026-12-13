@@ -214,12 +214,13 @@ impl RenderOnce for Segmented {
                 .px(px(theme::metrics().s8))
                 .rounded(px(theme::metrics().radius - theme::metrics().segment_inset))
                 .text_color(p.muted)
+                // An accent fill, so the choice reads at a glance in both themes.
                 .styles(|styles| {
                     styles.selected(|style| {
                         style
-                            .bg(p.surface)
-                            .border_color(p.border_strong)
-                            .text_color(p.text)
+                            .bg(p.accent)
+                            .border_color(p.accent)
+                            .text_color(p.on_accent)
                     })
                 })
                 .when(!disabled && Some(index) != selected, |this| {
