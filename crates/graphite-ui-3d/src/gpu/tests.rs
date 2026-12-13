@@ -285,7 +285,8 @@ fn cameras(scene: &Scene) -> Vec<(String, Camera)> {
 }
 
 fn renderers() -> Option<(WgpuRenderer, SoftwareRenderer)> {
-    match WgpuRenderer::new() {
+    // SAFETY: nextest runs each test alone in its process, on one thread so far.
+    match unsafe { graphite_ui_view::vulkan_first(WgpuRenderer::new, Result::is_ok) } {
         Ok(gpu) => {
             on_gpu(&gpu, "opened");
             Some((gpu, SoftwareRenderer::with_threads(2)))
@@ -314,8 +315,8 @@ fn on_gpu(gpu: &WgpuRenderer, case: &str) {
     );
 }
 
+/// Runs in every suite, in the `gpu` test group; it skips without an adapter.
 #[test]
-#[ignore = "needs a hardware GPU adapter; run with --ignored"]
 fn the_gpu_draws_what_the_cpu_draws() {
     let Some((mut gpu, mut cpu)) = renderers() else {
         return;

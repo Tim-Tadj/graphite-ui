@@ -62,3 +62,4 @@ gallery page: nothing in it draws.
 | --- | --- | --- |
 | `RenderBackend`, `CpuReason` | The backend a view draws with, or why it is on the CPU. | [`backend.rs`](../../crates/graphite-ui-view/src/backend.rs) |
 | `GpuContext`, `GpuPreference`, `GpuFault`, `Mapping`, `wgpu` | With the `wgpu` feature: one device per process shared by every view, typed slots for each crate's pipelines, staging buffers, readback mapping, and the fault that sends views to the CPU. | [`gpu.rs`](../../crates/graphite-ui-view/src/gpu.rs) |
+| `vulkan_first` | With the `test-support` feature: tests that open the GPU try Vulkan before DX12 on Windows (#83). | [`gpu.rs`](../../crates/graphite-ui-view/src/gpu.rs) |

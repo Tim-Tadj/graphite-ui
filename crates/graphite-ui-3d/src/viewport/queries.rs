@@ -19,9 +19,7 @@ impl Queries<'_> {
     pub(super) fn marched(&self, at: DVec2, depth: f32) -> Option<Pick> {
         let (shown, extent) = (self.shown?, self.extent?);
         let list = &shown.list;
-        let item = list
-            .items
-            .iter()
+        let item = (list.items.iter().chain(&list.unmarched))
             .find(|item| item.pass == DrawPass::Volumes)?;
         let (Geometry::Volume(volume), Coloring::Attribute { table, range, .. }) =
             (&item.geometry, &item.style.color)

@@ -455,8 +455,15 @@ fn golden_drawings_match() {
 fn gpu_matches_the_golden_table() {
     use graphite_ui_canvas::VelloGpu;
     use graphite_ui_view::{CpuReason, GpuPreference, RenderBackend};
-    let rasterizer = VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
-    match rasterizer.open() {
+    let open = || {
+        let rasterizer = VelloGpu::new(GpuPreference::Auto, Arc::new(SystemText::new()));
+        let backend = rasterizer.open();
+        (rasterizer, backend)
+    };
+    let on_gpu = |(_, backend): &(_, RenderBackend)| matches!(backend, RenderBackend::Gpu { .. });
+    // SAFETY: nextest runs each test alone in its process, on one thread so far.
+    let (rasterizer, backend) = unsafe { graphite_ui_view::vulkan_first(open, on_gpu) };
+    match backend {
         RenderBackend::Gpu { adapter, .. } => eprintln!("parity on {adapter}"),
         RenderBackend::Cpu(reason @ (CpuReason::DeviceFailed | CpuReason::OutOfMemory)) => {
             panic!("{}", reason.describe())

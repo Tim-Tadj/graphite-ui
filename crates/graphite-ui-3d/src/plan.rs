@@ -279,6 +279,8 @@ pub struct DrawList {
     /// Selected pick ids, one bit each, 32 to a word; empty when nothing
     /// is selected.
     pub selected: Arc<[u32]>,
+    /// Ray-marches left for the view at rest: not drawn, but still picked.
+    pub unmarched: Vec<DrawItem>,
 }
 
 /// A node of a streamed layer.
@@ -582,6 +584,8 @@ struct Candidate {
     eye_relative: DAffine3,
     style: Arc<(DrawStyle, f32)>,
     lod: usize,
+    /// Picked but not drawn.
+    unmarched: bool,
 }
 
 /// Turns scenes into draw lists. Every number it reads is in `lod` and
@@ -772,6 +776,7 @@ impl Planner {
                     quality.push(name, Degraded::Reduced, Cause::Capability);
                 }
                 let (lod, waiting) = (std::cell::Cell::new(0), std::cell::Cell::new(0.));
+                let unmarched = std::cell::Cell::new(false);
                 for (instance, place) in layer.placements() {
                     let place = place * stretch(&layer.content);
                     let mut add = |kind: Kind,
@@ -824,6 +829,7 @@ impl Planner {
                                 * DAffine3::from_translation(origin),
                             style: style.clone(),
                             lod: lod.get(),
+                            unmarched: unmarched.get(),
                         });
                     };
                     let pickable = layer.pickable;
@@ -963,16 +969,18 @@ impl Planner {
                                     // The march waits for the view to rest.
                                     waiting.set(waiting.get() + self.unit(Kind::Volumes));
                                     let outline = LineSet::bounding_box(volume.bounds());
+                                    let mut box_style = own.clone();
                                     let color = match &own.0.color {
                                         Coloring::Attribute { table, .. } => table[table.len() / 2],
                                         _ => crate::scene::NO_COLOR,
                                     };
-                                    own.0.color = Coloring::Uniform(color);
-                                    own.0.size = view.scale;
-                                    own.0.volume = VolumeDraw::default();
+                                    box_style.0.color = Coloring::Uniform(color);
+                                    box_style.0.size = view.scale;
+                                    box_style.0.volume = VolumeDraw::default();
                                     let lines = Geometry::Lines(Arc::new(outline.clone()));
-                                    add_lines(&mut add, &lines, &outline, &Arc::new(own), pickable);
-                                    continue;
+                                    let box_style = Arc::new(box_style);
+                                    add_lines(&mut add, &lines, &outline, &box_style, pickable);
+                                    unmarched.set(true);
                                 }
                                 Support::Reduced => {
                                     quality.push(name, Degraded::Reduced, Cause::CpuBackend);
@@ -994,6 +1002,7 @@ impl Planner {
                                 &Arc::new(own),
                                 pickable,
                             );
+                            unmarched.set(false);
                         }
                         Geometry::Glyphs(glyphs) => {
                             let glyph = &style.0.glyph;
@@ -1031,6 +1040,8 @@ impl Planner {
         // Meshes and lines are never thinned: chunks that overspend the
         // budget wait. While the view moves the largest mesh chunks on
         // screen go first; lines take what is left, the smallest waiting.
+        let (unmarched, mut candidates): (Vec<Candidate>, Vec<Candidate>) =
+            candidates.into_iter().partition(|c| c.unmarched);
         let mut deferred = vec![false; candidates.len()];
         let mut spare = budgets.draw_units;
         for (kind, defers) in [(Kind::Meshes, interactive), (Kind::Lines, true)] {
@@ -1085,6 +1096,27 @@ impl Planner {
         };
         let mut sorted: Vec<&Candidate> = candidates.iter().collect();
         sorted.sort_by_key(|c| order(c));
+        let item = |candidate: &Candidate, style, count, pass, pick_base| {
+            let layer = &scene.layers()[candidate.layer];
+            DrawItem {
+                layer: candidate.layer,
+                id: layer.id,
+                name: layer.name.clone(),
+                node: candidate.node,
+                instance: candidate.instance,
+                geometry: candidate.geometry.clone(),
+                chunk: candidate.chunk,
+                count,
+                pass,
+                eye_relative: candidate.eye_relative,
+                style,
+                pick_base,
+                pickable: candidate.pickable,
+                clipped: candidate.clipped,
+                lod: candidate.lod,
+                dynamic: layer.dynamic,
+            }
+        };
         let (mut items, mut spans) = (Vec::new(), Vec::new());
         let (mut base, mut lit_below) = (0_u32, 0_u32);
         let mut drawn = Aabb::EMPTY;
@@ -1105,7 +1137,6 @@ impl Planner {
                 quality.push(name, Degraded::Deferred, Cause::GpuLimit);
                 continue;
             };
-            let layer = &scene.layers()[candidate.layer];
             let (resolved, size) = &*candidate.style;
             let mut style = resolved.clone();
             style.size = if candidate.kind == Kind::Points {
@@ -1124,29 +1155,13 @@ impl Planner {
                 len: end - base,
                 pickable: candidate.pickable,
             });
-            items.push(DrawItem {
-                layer: candidate.layer,
-                id: layer.id,
-                name: layer.name.clone(),
-                node: candidate.node,
-                instance: candidate.instance,
-                geometry: candidate.geometry.clone(),
-                chunk: candidate.chunk,
-                count,
-                pass: match candidate.kind {
-                    _ if see_through(candidate) => Pass::Transparent,
-                    Kind::Lines => Pass::Lines,
-                    Kind::Volumes if marched(candidate) => Pass::Volumes,
-                    _ => Pass::Opaque,
-                },
-                eye_relative: candidate.eye_relative,
-                style,
-                pick_base: base,
-                pickable: candidate.pickable,
-                clipped: candidate.clipped,
-                lod: candidate.lod,
-                dynamic: layer.dynamic,
-            });
+            let pass = match candidate.kind {
+                _ if see_through(candidate) => Pass::Transparent,
+                Kind::Lines => Pass::Lines,
+                Kind::Volumes if marched(candidate) => Pass::Volumes,
+                _ => Pass::Opaque,
+            };
+            items.push(item(candidate, style, count, pass, base));
             base = end;
             if candidate.kind == Kind::Points && !see_through(candidate) {
                 lit_below = end;
@@ -1171,6 +1186,15 @@ impl Planner {
             listing,
             cuts,
             selected,
+            unmarched: (unmarched.iter())
+                .map(|c| {
+                    let style = DrawStyle {
+                        size: c.style.1,
+                        ..c.style.0.clone()
+                    };
+                    item(c, style, c.len, Pass::Volumes, 0)
+                })
+                .collect(),
         }
     }
 
@@ -1518,7 +1542,7 @@ pub(crate) mod tests {
     use crate::scene::PointStyle;
     use crate::source::MemorySource;
     use glam::{DVec3, Vec3};
-    use std::time::Instant;
+    use std::time::Duration;
 
     pub(crate) fn lattice(side: usize, at: DVec3) -> PointCloud {
         let positions: Vec<Vec3> = (0..side * side)
@@ -2103,11 +2127,11 @@ pub(crate) mod tests {
         ));
         let view = looking_down(DVec3::new(50., 50., 0.), 120.);
         let planner = Planner::default();
-        // The quickest of a few runs: another thread taking the core for
-        // a while says nothing of the planner.
-        let mut ms = f64::INFINITY;
-        for _ in 0..5 {
-            let started = Instant::now();
+        // The mean of this thread's CPU time: other processes taking the
+        // cores say nothing of the planner. Runs add up to a span many times
+        // the clock's tick.
+        let (started, mut runs) = (cpu_time(), 0);
+        while runs < 5 || cpu_time() - started < Duration::from_millis(250) {
             let list = planner.plan(
                 &scene,
                 view,
@@ -2116,10 +2140,59 @@ pub(crate) mod tests {
                 PlanMode::Interactive,
                 &(),
             );
-            ms = ms.min(started.elapsed().as_secs_f64() * 1e3);
             assert_eq!(list.stats.points.chunks, 10_000);
+            runs += 1;
         }
-        let limit = if cfg!(debug_assertions) { 50. } else { 1. };
+        let ms = (cpu_time() - started).as_secs_f64() * 1e3 / f64::from(runs);
+        let limit = if cfg!(debug_assertions) { 30. } else { 1. };
         assert!(ms < limit, "{ms:.2} ms");
+    }
+
+    /// The CPU time of this thread.
+    #[cfg(windows)]
+    fn cpu_time() -> Duration {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn GetThreadTimes(
+                thread: isize,
+                creation: *mut [u32; 2],
+                exit: *mut [u32; 2],
+                kernel: *mut [u32; 2],
+                user: *mut [u32; 2],
+            ) -> i32;
+        }
+        let mut times = [[0_u32; 2]; 4];
+        let [creation, exit, kernel, user] = times.each_mut().map(std::ptr::from_mut);
+        // SAFETY: the current thread's pseudo-handle and four FILETIMEs to write.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
+        assert_ne!(ok, 0, "GetThreadTimes");
+        let ticks = |[low, high]: [u32; 2]| u64::from(low) | u64::from(high) << 32;
+        Duration::from_nanos((ticks(times[2]) + ticks(times[3])) * 100)
+    }
+
+    /// The CPU time of this thread.
+    #[cfg(unix)]
+    fn cpu_time() -> Duration {
+        #[repr(C)]
+        struct Timespec {
+            seconds: std::ffi::c_long,
+            nanos: std::ffi::c_long,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: std::ffi::c_int, at: *mut Timespec) -> std::ffi::c_int;
+        }
+        const THREAD_CPU: std::ffi::c_int = if cfg!(target_vendor = "apple") { 16 } else { 3 };
+        let mut at = Timespec {
+            seconds: 0,
+            nanos: 0,
+        };
+        // SAFETY: a valid clock id and a timespec to write.
+        assert_eq!(
+            unsafe { clock_gettime(THREAD_CPU, &mut at) },
+            0,
+            "clock_gettime"
+        );
+        Duration::new(at.seconds as u64, at.nanos as u32)
     }
 }
