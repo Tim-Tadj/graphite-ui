@@ -77,7 +77,7 @@ FormRow::new("Name").hint("Letters and digits").child(text_field(&self.name))
 
 ## Toggles and validation
 
-`checkbox(id, label, checked)` and `switch(..)` take `on_click(|on: &bool, ..|)`.
+`checkbox(id, label, checked)` and `switch(..)` take `on_click(|on: &bool, ..|)`; `.bare()` hides the text beside one that a row already names.
 Group labelled controls in a `FormSection` of `FormRow`s; `FormRow::error(Some(msg))`
 shows the one error presentation (ring and message). Outside a form, wrap a
 control with `validated(control, error)`. Validate when the user leaves the field

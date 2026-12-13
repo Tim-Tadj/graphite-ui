@@ -16,6 +16,7 @@ use crate::strings::Text;
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
 use crate::{InputEvent, InputState};
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, RenderOnce, Role,
@@ -309,6 +310,7 @@ impl RenderOnce for ShortcutEditor {
                 let enter = begin.clone();
                 let field = frame(focused || mine.is_some(), false, window, cx)
                     .id(keyed("shortcut", &id))
+                    .test_support()
                     .track_focus(&focus.clone().tab_stop(true))
                     .role(Role::Button)
                     .aria_label(label)
@@ -440,7 +442,7 @@ impl RenderOnce for ShortcutEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::open_view;
+    use crate::testing::{By, open_view};
     use crate::{Command, command_scope};
     use gpui_kit::{Context, ParentElement, Render, TestAppContext};
 
@@ -512,25 +514,22 @@ mod tests {
                 cx,
             )
         });
-        win.draw();
+        win.update_view(|_, _, cx| cx.notify());
         let view = win.view().clone();
         let state = win.update(|_, cx| view.read(cx).0.clone());
-        let begin = |win: &mut crate::testing::TestWindow<Host>, id: &'static str| {
-            win.update(|window, cx| {
-                state.update(cx, |s, cx| {
-                    let focus = cx.focus_handle();
-                    s.begin(id, &focus, window, cx)
-                })
-            });
+        let begin = |win: &mut crate::testing::TestWindow<Host>, label: &str| {
+            let name = Text::ShortcutsChange.fill(&[("command", &label)]);
+            win.click(By::role(Role::Button, name));
+            win.update(|_, cx| assert!(state.read(cx).capturing(), "{label}"));
         };
 
-        begin(&mut win, "view.grid");
+        begin(&mut win, "Grid");
         win.press("ctrl-k");
         win.press("ctrl-g");
         win.press("enter");
         assert_eq!(bindings("view.grid", &mut win), ["ctrl-k ctrl-g"]);
 
-        begin(&mut win, "view.grid");
+        begin(&mut win, "Grid");
         win.press("ctrl-s");
         win.press("enter");
         win.update(|_, cx| assert!(matches!(state.read(cx).mode, Mode::Confirm { .. })));
@@ -542,7 +541,7 @@ mod tests {
         win.press("escape");
         assert_eq!(bindings("file.save", &mut win), ["ctrl-s"]);
 
-        begin(&mut win, "view.grid");
+        begin(&mut win, "Grid");
         win.press("ctrl-s");
         win.press("enter");
         win.press("enter");

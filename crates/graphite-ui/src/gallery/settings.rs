@@ -108,15 +108,17 @@ impl GalleryPage {
                 SettingRow::new("files.journal", "Recovery journal")
                     .description("Keep a journal so a crash loses nothing")
                     .control(
-                        ui::switch("journal", "Recovery journal", journal).on_click({
-                            let demo = flip.clone();
-                            move |on, _, cx| {
-                                demo.update(cx, |d, cx| {
-                                    d.journal = !*on;
-                                    cx.notify();
-                                })
-                            }
-                        }),
+                        ui::switch("journal", "Recovery journal", journal)
+                            .bare()
+                            .on_click({
+                                let demo = flip.clone();
+                                move |on, _, cx| {
+                                    demo.update(cx, |d, cx| {
+                                        d.journal = !*on;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
                     )
                     .modified(!journal)
                     .on_reset(reset(|d| d.journal = true)),
@@ -124,7 +126,11 @@ impl GalleryPage {
             .row(
                 SettingRow::new("files.network", "Network-drive files")
                     .description("Read into memory when opened")
-                    .control(ui::switch("network", "Network-drive files", true).disabled(true))
+                    .control(
+                        ui::switch("network", "Network-drive files", true)
+                            .bare()
+                            .disabled(true),
+                    )
                     .locked("Set by your administrator"),
             );
         let general = SettingsSection::new("general", "General", Glyph::Settings).row(
