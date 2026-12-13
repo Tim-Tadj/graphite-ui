@@ -9,7 +9,11 @@ use crate::paint::{Length, Path, ShapeStyle, Stroke, Token};
 use crate::snapping::{EDGE, SPACING};
 use crate::state::{CanvasState, ItemKey, Space2d};
 use crate::tools::snap_marks;
+use crate::typed::{
+    Constraint, EntryKey, Parse, Pill, TypedShown, Typing, fix, hold, plain_number,
+};
 use glam::DVec2;
+use graphite_ui::gpui_kit::SharedString;
 use graphite_ui::strings::Text;
 use graphite_ui_view::{Button, Flow, Modifiers, SnapKind, Snapped, Tool, ToolEvent, ViewInput};
 use std::sync::Arc;
@@ -191,7 +195,7 @@ pub struct Drawn {
 }
 
 /// Points placed one by one on snapped positions, as the draw and measure
-/// tools gather them.
+/// tools gather them, with the typed entry that can fix the next one.
 pub(crate) struct Placing {
     pub points: Vec<DVec2>,
     pub hover: Option<DVec2>,
@@ -200,6 +204,19 @@ pub(crate) struct Placing {
     pub snapped: Option<Snapped<DVec2>>,
     /// The angle Shift holds a direction to multiples of.
     pub angle_step: f64,
+    /// Typing a number while a shape is in progress opens an entry.
+    pub typed: bool,
+    pub typing: Option<Typing>,
+    pub parse: Parse,
+    /// Shown after the typed length, as its unit.
+    pub unit: SharedString,
+    /// Real units to a canvas unit on each axis, for a typed length.
+    pub per_unit: DVec2,
+    /// The pointer and modifiers of the last placement, which a keystroke
+    /// places again.
+    pub pointer: Option<(DVec2, Modifiers)>,
+    /// Ortho, polar tracking or a typed angle held the last placement.
+    pub held: bool,
 }
 
 impl Default for Placing {
@@ -210,13 +227,22 @@ impl Default for Placing {
             pressed: None,
             snapped: None,
             angle_step: std::f64::consts::FRAC_PI_4,
+            typed: false,
+            typing: None,
+            parse: plain_number(),
+            unit: SharedString::default(),
+            per_unit: DVec2::ONE,
+            pointer: None,
+            held: false,
         }
     }
 }
 
 impl Placing {
-    /// The snapped world point under `position`; Shift holds it to a square
-    /// box from the last point when `boxed`, else to a step of the angle.
+    /// The world point under `position`, held in this order, the first
+    /// that applies winning: a typed entry, Shift (to a square box from
+    /// the last point when `boxed`, else to a step of the angle), a snap,
+    /// then ortho or polar tracking.
     pub fn place(
         &mut self,
         position: DVec2,
@@ -224,6 +250,7 @@ impl Placing {
         boxed: bool,
         cx: &CanvasState,
     ) -> DVec2 {
+        self.pointer = Some((position, modifiers));
         let world = cx.to_world(position);
         // A point of the content holds both axes before anything weaker
         // moves one of them off it.
@@ -232,21 +259,91 @@ impl Placing {
             .map(|kinds| cx.snap(vec![world], kinds.to_vec()))
             .find(|snapped| snapped.used.iter().any(Option::is_some));
         let at = world + snapped.as_ref().map_or(DVec2::ZERO, |s| s.offset);
-        self.snapped = snapped;
-        match self.points.last() {
-            Some(&from) if modifiers.shift => {
+        self.held = false;
+        let Some(&from) = self.points.last() else {
+            self.snapped = snapped;
+            return at;
+        };
+        let at = if modifiers.shift {
+            self.snapped = None;
+            constrain(boxed, from, at, self.angle_step)
+        } else if snapped.is_some() {
+            self.snapped = snapped;
+            at
+        } else {
+            self.snapped = None;
+            let (at, held) = hold(from, at, cx.ortho_lock, &cx.polar_angles);
+            self.held = held;
+            at
+        };
+        let fixed = self
+            .typing
+            .as_ref()
+            .and_then(|t| t.constraints(&self.parse));
+        match fixed {
+            Some(fixed) if !fixed.is_empty() => {
                 self.snapped = None;
-                constrain(boxed, from, at, self.angle_step)
+                self.held |= fixed.iter().any(|c| matches!(c, Constraint::Angle(_)));
+                fix(from, at, &fixed, self.per_unit)
             }
             _ => at,
         }
     }
-    /// Adds a point and anchors the next one's snapping on it.
+    /// Places again under the last pointer, as a keystroke in the entry or
+    /// a change of lock moves the free end.
+    pub fn replace(&mut self, boxed: bool, cx: &CanvasState) {
+        let pointer = self.pointer.or_else(|| {
+            let from = self.points.last()?;
+            Some((cx.to_screen(*from), Modifiers::NONE))
+        });
+        if let Some((position, modifiers)) = pointer {
+            self.hover = Some(self.place(position, modifiers, boxed, cx));
+        }
+    }
+    /// Adds a point, closes the entry and anchors the next one's snapping on it.
     pub fn add(&mut self, at: DVec2, cx: &mut CanvasState) {
         if self.points.last() != Some(&at) {
             self.points.push(at);
         }
+        self.typing = None;
         cx.prepare_snapping(Some(at));
+    }
+    /// Text typed with a shape in progress: opens the entry or adds to it.
+    pub fn type_text(&mut self, text: &str) -> bool {
+        if !self.typed || self.points.is_empty() {
+            return false;
+        }
+        match &mut self.typing {
+            Some(typing) => typing.text(text),
+            None => match Typing::open(text) {
+                Some(typing) => self.typing = Some(typing),
+                None => return false,
+            },
+        }
+        true
+    }
+    /// A named key for the open entry.
+    pub fn entry_key(&mut self, key: &str) -> EntryKey {
+        let Some(typing) = &mut self.typing else {
+            return EntryKey::Pass;
+        };
+        let done = typing.key(key, &self.parse);
+        if done == EntryKey::Closed {
+            self.typing = None;
+        }
+        done
+    }
+    /// The open entry fixes the next point.
+    pub fn fixing(&self) -> bool {
+        let fixed = self
+            .typing
+            .as_ref()
+            .and_then(|t| t.constraints(&self.parse));
+        fixed.is_some_and(|fixed| !fixed.is_empty())
+    }
+    /// The entry as the pill shows it.
+    pub fn shown_entry(&self) -> Option<TypedShown> {
+        Some(self.typing.as_ref()?.shown(&self.unit))
     }
     /// The points with the pointer's after them.
     pub fn shown(&self) -> Vec<DVec2> {
@@ -257,7 +354,9 @@ impl Placing {
     /// Takes the points and forgets the gesture.
     pub fn take(&mut self, cx: &mut CanvasState) -> Vec<DVec2> {
         (self.hover, self.pressed, self.snapped) = (None, None, None);
+        self.typing = None;
         cx.set_overlay(None);
+        cx.set_pill(None);
         cx.prepare_snapping(None);
         std::mem::take(&mut self.points)
     }
@@ -378,6 +477,25 @@ impl DrawTool {
         self.placing.angle_step = radians;
         self
     }
+    /// A digit, sign, decimal separator or `<` typed mid-shape opens an
+    /// entry beside the pointer that fixes the next segment's length in
+    /// canvas units and angle in degrees (`5`, `5<45`, `<45`); Tab moves
+    /// between them, Enter places the point, Esc closes the entry.
+    pub fn typed_input(mut self, on: bool) -> Self {
+        self.placing.typed = on && self.kind != DrawKind::Freehand;
+        self
+    }
+    /// Reads the typed length, with any unit typed after it, in canvas
+    /// units; plain numbers by default.
+    pub fn typed_parse(mut self, parse: impl Fn(&str) -> Option<f64> + 'static) -> Self {
+        self.placing.parse = Arc::new(parse);
+        self
+    }
+    /// The unit shown faintly after the typed length.
+    pub fn typed_unit(mut self, unit: impl Into<SharedString>) -> Self {
+        self.placing.unit = unit.into();
+        self
+    }
     pub fn gesture(mut self, gesture: Gesture) -> Self {
         self.gesture = gesture;
         self
@@ -439,7 +557,7 @@ impl DrawTool {
     fn hover(&mut self, position: DVec2, modifiers: Modifiers, dragged: bool, cx: &CanvasState) {
         let cloud = self.kind == DrawKind::Cloud && dragged;
         self.centred = modifiers.alt && (self.is_box() || cloud);
-        self.closing = self.closes(position, cx);
+        self.closing = self.closes(position, cx) && !self.placing.fixing();
         let at = if self.closing {
             self.placing.snapped = None;
             self.placing.points[0]
@@ -484,6 +602,26 @@ impl DrawTool {
             painter.pop_transform();
         }
         cx.set_overlay(Some(painter.finish()));
+        // Markup tools show no readout, only an entry being typed (UI-MK-112).
+        let entry = self.placing.shown_entry();
+        let pill = self.placing.hover.filter(|_| entry.is_some());
+        cx.set_pill(pill.map(|at| Pill {
+            at,
+            from: self.placing.points.last().copied(),
+            lines: Vec::new(),
+            entry,
+        }));
+    }
+    /// Places the free end again under the pointer and shows it.
+    fn replace(&mut self, cx: &mut CanvasState) {
+        match self.last {
+            Some((position, modifiers)) => {
+                let dragged = self.dragging() && self.placing.points.len() == 1;
+                self.hover(position, modifiers, dragged, cx);
+            }
+            None => self.placing.replace(self.is_box(), cx),
+        }
+        self.show(cx);
     }
     fn add(&mut self, at: DVec2, dragged: bool, cx: &mut CanvasState) {
         self.placing.add(at, cx);
@@ -690,6 +828,25 @@ impl Tool<Space2d> for DrawTool {
                 self.moving = None;
                 Flow::Consumed
             }
+            ViewInput::Text(text) if self.placing.type_text(text) => {
+                self.replace(cx);
+                Flow::Consumed
+            }
+            ViewInput::KeyDown { key, .. } if self.placing.typing.is_some() => {
+                match self.placing.entry_key(key) {
+                    EntryKey::Pass => return Flow::Pass,
+                    EntryKey::Edited | EntryKey::Closed => self.replace(cx),
+                    EntryKey::Commit => {
+                        self.replace(cx);
+                        let at = self.placing.hover.unwrap_or_default();
+                        self.add(at, false, cx);
+                        if !self.placing.points.is_empty() {
+                            self.show(cx);
+                        }
+                    }
+                }
+                Flow::Consumed
+            }
             ViewInput::KeyDown { key, .. } if !self.placing.points.is_empty() => match &**key {
                 "enter" => {
                     self.finish(false, cx);
@@ -719,11 +876,17 @@ impl Tool<Space2d> for DrawTool {
             self.show(cx);
         }
     }
+    /// Closes an open typed entry first, keeping the shape; then drops it.
     fn cancel(&mut self, cx: &mut CanvasState) -> bool {
+        if self.placing.typing.take().is_some() {
+            self.replace(cx);
+            return true;
+        }
         (self.closing, self.moving, self.right) = (false, None, false);
         !self.placing.take(cx).is_empty()
     }
     fn deactivate(&mut self, cx: &mut CanvasState) {
+        self.placing.typing = None;
         self.cancel(cx);
     }
 }

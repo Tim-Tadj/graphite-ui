@@ -40,6 +40,7 @@ mod text;
 mod text_edit;
 mod tiles;
 mod tools;
+mod typed;
 mod view;
 
 pub use bitmap::{CanvasImage, ImageSampling};
@@ -62,7 +63,10 @@ pub use layer::{
     CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
     LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
 };
-pub use measure::{Calibration, DecimalUnits, MeasureKind, MeasureTool, Measurement, UnitFormat};
+pub use measure::{
+    Calibration, DecimalUnits, MeasureKind, MeasureTool, Measurement, Progress, Readout,
+    ReadoutLine, UnitFormat,
+};
 pub use minimap::Minimap;
 pub use paint::{
     Align, Baseline, Blend, Cap, Dash, Fill, Join, Length, Marker, Paint, Path, Shadow, ShapeStyle,
@@ -89,7 +93,8 @@ pub use sweep::ItemFilter;
 pub use text::{AutoFit, FontBytes, GlyphRun, ShapedText, SystemText, TextEngine, TextItem};
 pub use tiles::TileKey;
 pub use tools::{PanTool, PointTool, SelectTool, ToolCursor, ToolMode, ZoomTool};
-pub use view::{CanvasOptions, CanvasPane, CanvasView, PointerWatch};
+pub use typed::{Constraint, Parse};
+pub use view::{Anchor, CanvasOptions, CanvasPane, CanvasView, InlineEntry, PointerWatch};
 
 pub use glam;
 

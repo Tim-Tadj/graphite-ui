@@ -116,7 +116,9 @@ impl Keymap {
 pub(crate) fn split_bindings(keys: &str) -> Vec<SharedString> {
     let (mut bindings, mut chord) = (Vec::new(), Vec::new());
     for token in keys.split_whitespace() {
-        let ends = token.len() > 1 && token.ends_with(',') && !token.ends_with("-,");
+        // `ctrl-,` is the comma key; `ctrl--,` is the minus key and a separator.
+        let comma_key = token.ends_with("-,") && !token.ends_with("--,");
+        let ends = token.len() > 1 && token.ends_with(',') && !comma_key;
         chord.push(if ends {
             &token[..token.len() - 1]
         } else {
@@ -204,6 +206,7 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
             ("ctrl-k ctrl-s, f5,", vec!["ctrl-k ctrl-s", "f5"]),
             ("ctrl-,", vec!["ctrl-,"]),
             ("ctrl-,, f5", vec!["ctrl-,", "f5"]),
+            ("secondary--, -", vec!["secondary--", "-"]),
             (",", vec![","]),
         ] {
             assert_eq!(split_bindings(text), expected, "{text}");

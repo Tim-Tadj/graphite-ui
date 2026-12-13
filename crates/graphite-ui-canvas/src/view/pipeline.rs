@@ -253,8 +253,12 @@ impl CanvasView {
 
     /// Handles input as the pointer and keys deliver it, in pixels from the
     /// canvas's top left: for scripted tours, tests and captures.
+    /// `ViewInput::Text` goes to an open prompt, then the tools, as typed text does.
     pub fn input(&mut self, input: ViewInput, cx: &mut Context<Self>) {
-        self.handle(input, cx);
+        match &input {
+            ViewInput::Text(text) => _ = self.type_text(text, cx),
+            _ => self.handle(input, cx),
+        }
     }
 
     pub(super) fn handle(&mut self, input: ViewInput, cx: &mut Context<Self>) {
@@ -277,8 +281,10 @@ impl CanvasView {
             cx.notify();
         }
         if matches!(input, ViewInput::Down { .. }) {
-            // A press on the canvas leaves the text editor, as a loss of focus does.
+            // A press on the canvas leaves the text editor, as a loss of focus
+            // does, and cancels a prompt.
             self.commit_text_edit(cx);
+            self.cancel_prompt(cx);
         }
         match input {
             ViewInput::Down { .. } => self.pressed += 1,

@@ -7,7 +7,9 @@ use crate::geom::{circle_through, signed_area};
 use crate::paint::{Length, Paint, Path, ShapeStyle, Stroke, TextStyle, Token};
 use crate::state::{CanvasEvent, CanvasState, Space2d};
 use crate::tools::snap_marks;
+use crate::typed::{Constraint, EntryKey, Pill, page_angle};
 use glam::DVec2;
+use graphite_ui::IconNamed;
 use graphite_ui::gpui_kit::SharedString;
 use graphite_ui::strings::Text;
 use graphite_ui_view::{Button, Flow, Tool, ToolEvent, ViewInput};
@@ -250,6 +252,19 @@ impl Measurement {
     /// Its lines, points and reading, as the tool shows them; for an
     /// overlay or an item of the application's own.
     pub fn paint(&self, painter: &mut Painter, scale: &Calibration, format: &dyn UnitFormat) {
+        self.paint_parts(painter, scale, Some(format));
+    }
+    /// The point placed last: the end of its last loop.
+    pub fn last_point(&self) -> Option<DVec2> {
+        self.holes.last().unwrap_or(&self.points).last().copied()
+    }
+    /// Its lines and points, and the reading when `format` writes one.
+    fn paint_parts(
+        &self,
+        painter: &mut Painter,
+        scale: &Calibration,
+        format: Option<&dyn UnitFormat>,
+    ) {
         let Some(&first) = self.points.first() else {
             return;
         };
@@ -295,6 +310,9 @@ impl Measurement {
             painter.ellipse(DVec2::ZERO, DVec2::splat(3.), &dot);
             painter.pop_transform();
         }
+        let Some(format) = format else {
+            return;
+        };
         let reading = self.readout(scale, format);
         if !reading.is_empty() && (n > 1 || self.kind == MeasureKind::Count) {
             painter.push_pixels(label);
@@ -307,15 +325,77 @@ impl Measurement {
     }
 }
 
+/// The measurement being placed, as a readout callback sees it.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Progress {
+    /// The points so far with the free end after them.
+    pub measurement: Measurement,
+    /// The live segment, from the last point placed to the free end.
+    pub segment: Option<(DVec2, DVec2)>,
+    /// The live segment's length in real units.
+    pub length: f64,
+    /// Its direction in degrees counter-clockwise from +X on the page.
+    pub angle: f64,
+    /// Ortho, polar tracking or a typed angle holds the direction, so the
+    /// readout shows the angle with the length (UI-ME-305).
+    pub held: bool,
+    /// What the open typed entry fixes; empty while none parses.
+    pub fixed: Vec<Constraint>,
+    pub scale: Calibration,
+}
+
+/// One line of the readout beside the pointer: a kind glyph and its text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadoutLine {
+    /// The glyph's icon path.
+    pub glyph: Option<SharedString>,
+    pub text: SharedString,
+}
+
+/// The readout beside the pointer, at most two lines in use: the live
+/// segment, then the result so far. A typed entry takes the first line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Readout {
+    pub lines: Vec<ReadoutLine>,
+}
+
+impl Readout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// A line led by a kind glyph.
+    pub fn line(mut self, glyph: impl IconNamed, text: impl Into<SharedString>) -> Self {
+        self.lines.push(ReadoutLine {
+            glyph: Some(glyph.path()),
+            text: text.into(),
+        });
+        self
+    }
+    /// A line of text alone.
+    pub fn text(mut self, text: impl Into<SharedString>) -> Self {
+        self.lines.push(ReadoutLine {
+            glyph: None,
+            text: text.into(),
+        });
+        self
+    }
+}
+
+type ReadoutFn = Arc<dyn Fn(&Progress) -> Readout>;
+
 /// Places a [`Measurement`] by clicks on snapped points, rubber-banding to
 /// the pointer with a live reading, and reports it as
 /// `CanvasEvent::Measured`. Shift holds a side to steps of an angle and
 /// Backspace takes the last point back. Closing a loop with Alt held keeps
-/// the measurement open for a hole.
+/// the measurement open for a hole. With [`Self::typed_input`], a number
+/// typed mid-shape fixes the next segment's length and angle.
 pub struct MeasureTool {
     kind: MeasureKind,
     scale: Calibration,
     format: Arc<dyn UnitFormat>,
+    readout: Option<ReadoutFn>,
+    start: Option<DVec2>,
     /// Loops already closed: the outline, then holes.
     loops: Vec<Vec<DVec2>>,
     placing: Placing,
@@ -327,18 +407,51 @@ impl MeasureTool {
             kind,
             scale: Calibration::default(),
             format: Arc::new(DecimalUnits::default()),
+            readout: None,
+            start: None,
             loops: Vec::new(),
             placing: Placing::default(),
         }
     }
-    /// The scale of the sheet measured on.
+    /// The scale of the sheet measured on; a typed length is in its units.
     pub fn scale(mut self, scale: Calibration) -> Self {
         self.scale = scale;
+        self.placing.per_unit = scale.per_unit;
         self
     }
     /// How the live reading is written.
     pub fn format(mut self, format: Arc<dyn UnitFormat>) -> Self {
         self.format = format;
+        self
+    }
+    /// Shows `readout` beside the pointer in place of the reading drawn
+    /// on the line, called on each pointer move and keystroke.
+    pub fn readout(mut self, readout: impl Fn(&Progress) -> Readout + 'static) -> Self {
+        self.readout = Some(Arc::new(readout));
+        self
+    }
+    /// A digit, sign, decimal separator or `<` typed mid-shape opens an
+    /// entry beside the pointer: `5`, `5<45` or `<45`; Tab moves between
+    /// length and angle, Enter places the point, Esc closes the entry.
+    pub fn typed_input(mut self, on: bool) -> Self {
+        self.placing.typed = on;
+        self
+    }
+    /// Reads the typed length, with any unit typed after it, in the
+    /// scale's real units; plain numbers by default.
+    pub fn typed_parse(mut self, parse: impl Fn(&str) -> Option<f64> + 'static) -> Self {
+        self.placing.parse = Arc::new(parse);
+        self
+    }
+    /// The unit shown faintly after the typed length.
+    pub fn typed_unit(mut self, unit: impl Into<SharedString>) -> Self {
+        self.placing.unit = unit.into();
+        self
+    }
+    /// Starts with `point` placed, as the next measurement of a run starts
+    /// where the last one ended (UI-ME-307).
+    pub fn start_from(mut self, point: DVec2) -> Self {
+        self.start = Some(point);
         self
     }
     /// The angle Shift holds sides to multiples of; 45 degrees by default.
@@ -362,14 +475,67 @@ impl MeasureTool {
             holes: loops.collect(),
         }
     }
+    /// The measurement so far as the readout sees it.
+    fn progress(&self, measurement: Measurement) -> Progress {
+        let segment = self.placing.points.last().copied().zip(self.placing.hover);
+        let reach = segment.map_or(DVec2::ZERO, |(a, b)| b - a);
+        let typing = self.placing.typing.as_ref();
+        let fixed = typing
+            .and_then(|t| t.constraints(&self.placing.parse))
+            .unwrap_or_default();
+        // A typed angle stands even while the segment has no length.
+        let angle = fixed.iter().find_map(|c| match c {
+            Constraint::Angle(degrees) => Some(*degrees),
+            Constraint::Length(_) => None,
+        });
+        Progress {
+            measurement,
+            segment,
+            length: self.scale.apply(reach).length(),
+            angle: angle.unwrap_or_else(|| page_angle(reach)),
+            held: self.placing.held,
+            fixed,
+            scale: self.scale,
+        }
+    }
     fn show(&self, cx: &mut CanvasState) {
         let mut painter = Painter::new();
-        self.measurement(self.placing.shown())
-            .paint(&mut painter, &self.scale, &*self.format);
+        let measurement = self.measurement(self.placing.shown());
+        let format = self.readout.is_none().then_some(&*self.format);
+        measurement.paint_parts(&mut painter, &self.scale, format);
         if let Some(snapped) = &self.placing.snapped {
             snap_marks(snapped, &mut painter);
         }
         cx.set_overlay(Some(painter.finish()));
+        let entry = self.placing.shown_entry();
+        let lines = match &self.readout {
+            Some(readout) => readout(&self.progress(measurement)).lines,
+            None => Vec::new(),
+        };
+        let pill = self
+            .placing
+            .hover
+            .filter(|_| entry.is_some() || !lines.is_empty());
+        cx.set_pill(pill.map(|at| Pill {
+            at,
+            from: self.placing.points.last().copied(),
+            lines,
+            entry,
+        }));
+    }
+    /// Places the free end again under the pointer and shows it.
+    fn replace(&mut self, cx: &mut CanvasState) {
+        self.placing.replace(false, cx);
+        self.show(cx);
+    }
+    /// Places `at` as the next point, finishing a measurement it completes.
+    fn add(&mut self, at: DVec2, cx: &mut CanvasState) {
+        self.placing.add(at, cx);
+        if self.kind.points() == Some(self.placing.points.len()) {
+            self.finish(false, cx);
+        } else {
+            self.show(cx);
+        }
     }
     /// Ends the loop being placed, and the measurement unless `more`.
     fn finish(&mut self, more: bool, cx: &mut CanvasState) {
@@ -382,8 +548,10 @@ impl MeasureTool {
         let whole = current.len() >= self.kind.least() || !self.kind.closed();
         let measurement = self.measurement(if whole { current } else { Vec::new() });
         self.loops.clear();
-        if measurement.is_complete() {
-            cx.emit(CanvasEvent::Measured(measurement));
+        if measurement.is_complete()
+            && let Some(last) = measurement.last_point()
+        {
+            cx.emit(CanvasEvent::Measured { measurement, last });
             cx.finish_tool(None);
         }
     }
@@ -395,6 +563,9 @@ impl Tool<Space2d> for MeasureTool {
     }
     fn activate(&mut self, cx: &mut CanvasState) {
         cx.prepare_snapping(None);
+        if let Some(start) = self.start.take() {
+            self.placing.add(start, cx);
+        }
     }
     fn event(&mut self, event: &ToolEvent<DVec2>, cx: &mut CanvasState) -> Flow {
         match &event.input {
@@ -423,12 +594,7 @@ impl Tool<Space2d> for MeasureTool {
                     return Flow::Consumed;
                 }
                 let at = self.placing.place(*position, *modifiers, false, cx);
-                self.placing.add(at, cx);
-                if self.kind.points() == Some(self.placing.points.len()) {
-                    self.finish(false, cx);
-                } else {
-                    self.show(cx);
-                }
+                self.add(at, cx);
                 Flow::Consumed
             }
             ViewInput::Up {
@@ -443,6 +609,22 @@ impl Tool<Space2d> for MeasureTool {
                     let at = self.placing.place(*position, *modifiers, false, cx);
                     self.placing.add(at, cx);
                     self.finish(false, cx);
+                }
+                Flow::Consumed
+            }
+            ViewInput::Text(text) if self.placing.type_text(text) => {
+                self.replace(cx);
+                Flow::Consumed
+            }
+            ViewInput::KeyDown { key, .. } if self.placing.typing.is_some() => {
+                match self.placing.entry_key(key) {
+                    EntryKey::Pass => return Flow::Pass,
+                    EntryKey::Edited | EntryKey::Closed => self.replace(cx),
+                    EntryKey::Commit => {
+                        self.placing.replace(false, cx);
+                        let at = self.placing.hover.unwrap_or_default();
+                        self.add(at, cx);
+                    }
                 }
                 Flow::Consumed
             }
@@ -461,13 +643,19 @@ impl Tool<Space2d> for MeasureTool {
             _ => Flow::Pass,
         }
     }
+    /// Closes an open typed entry first, keeping the shape; then drops it.
     fn cancel(&mut self, cx: &mut CanvasState) -> bool {
+        if self.placing.typing.take().is_some() {
+            self.replace(cx);
+            return true;
+        }
         let had = !self.placing.take(cx).is_empty() || !self.loops.is_empty();
         self.loops.clear();
         had
     }
     fn deactivate(&mut self, cx: &mut CanvasState) {
-        self.cancel(cx);
+        self.placing.take(cx);
+        self.loops.clear();
     }
 }
 

@@ -2,9 +2,8 @@
 
 Three tools place points by clicks on a [canvas](canvas-2d.md): `DrawTool`
 makes shapes, `MeasureTool` reads lengths, areas and angles, and both snap
-to the line work of your content through `SegmentSnap`. The canvas keeps no
-document of its own: shapes go into an `ItemLayer` you name and
-measurements are reported for you to keep. The
+to the line work of your content through `SegmentSnap`. Shapes go into an
+`ItemLayer` you name; measurements are reported for you to keep. The
 [`drafting`](../../crates/graphite-ui-canvas/examples/drafting.rs) example
 does all three on a floor plan. Catalogue: [2D canvas](../components/canvas-2d.md).
 
@@ -43,13 +42,11 @@ cx.subscribe(&canvas, |_, _, event: &CanvasEvent, _| {
 .detach();
 ```
 
-Each finished shape is added to the layer as one step of the canvas's
-[history](canvas-2d-editing.md), under an id the layer has free, and then
-reported as `CanvasEvent::Drawn` with its points and its `ItemKey`. Without
-a layer, or with `CanvasOptions::apply_edits` off, it is only reported:
-build the item with `DrawKind::item` from the points when you add it
-yourself. The built-in items carry handles, so a drawn line or rectangle
-reshapes with `SelectTool` at once.
+Each finished shape is added to the layer as one [history](canvas-2d-editing.md)
+step and reported as `CanvasEvent::Drawn` with its points and `ItemKey`.
+Without a layer, or with `CanvasOptions::apply_edits` off, it is only
+reported; build the item with `DrawKind::item`. Built-in items carry
+handles, so a drawn shape reshapes with `SelectTool` at once.
 
 `gesture` picks how presses become points: `Points` (above), `Drag` (the
 drag is the shape) or `ClickOrDrag` (a click makes a default size). Alt
@@ -73,9 +70,11 @@ factor or one per axis for a sheet stretched one way, and
 ```rust
 let scale = Calibration::uniform(0.02); // 50 canvas units to the metre
 let format: Arc<dyn UnitFormat> = Arc::new(DecimalUnits::new("m", 2));
-let tool = MeasureTool::new(MeasureKind::Area).scale(scale).format(format);
+let tool = MeasureTool::new(MeasureKind::Area).scale(scale).format(format)
+    .typed_input(true).typed_unit("m")
+    .readout(|p| Readout::new().line(Glyph::Ruler, format!("{:.2} m", p.length)));
 canvas.update(cx, |canvas, cx| canvas.set_tool(Box::new(tool), cx));
-// On CanvasEvent::Measured(measurement):
+// On CanvasEvent::Measured { measurement, last }:
 let square_metres = measurement.value(&scale);
 ```
 
@@ -88,11 +87,15 @@ let square_metres = measurement.value(&scale);
 | `Radius` | three | the radius of the circle through them |
 | `Count` | any, ended by hand | how many |
 
-End a loop with Alt held (Alt and Enter, or Alt and a double click) to go
-on with a hole in the same measurement. The tool shows the reading as the
-pointer moves and reports the result as `CanvasEvent::Measured`; nothing is
-added to a layer. To keep one on the canvas, wrap it in an `Item` whose
-`paint` calls `Measurement::paint`, as the example's `Dimension` does.
+End a loop with Alt held to go on with a hole. The result arrives as
+`CanvasEvent::Measured` with its last point, where `start_from` begins the
+next; nothing is added to a layer: wrap it in an `Item` whose `paint` calls
+`Measurement::paint`, as the example's `Dimension` does. With `typed_input`
+(here and on `DrawTool`) a number typed mid-shape, `5`, `5<45` or `<45`,
+read by `typed_parse`, fixes the next segment; Tab, Enter and Esc work the
+entry. A typed value beats Shift, Shift a snap, and a snap the view's
+`set_ortho_lock` and `set_polar_angles`. `prompt_at` asks for one value
+with an `InlineEntry` at an `Anchor`.
 
 ## Snapping to content
 
@@ -109,12 +112,9 @@ canvas.update(cx, |canvas, _| {
 });
 ```
 
-`SegmentSnap` is among the default providers and looks only at the
-segments near the pointer, so a million of them cost microseconds a move.
-Within the snap radius it prefers an endpoint, a crossing, a midpoint or a
-centre; then the foot of the perpendicular from the point placed before;
-then the nearest point of a segment. The draw and measure tools show which
-with a mark: a square, a cross, a triangle, a circle, a guide line and a
-diamond. Limit the kinds with a `SnapQuery`'s `kinds` and `SEGMENT_KINDS`,
-or ask the index yourself with `CanvasState::snap_to_segments` or
-`SegmentIndex::snap`.
+`SegmentSnap`, a default provider, looks only at segments near the pointer:
+a million cost microseconds a move. Within the snap radius it prefers an
+endpoint, crossing, midpoint or centre, then the perpendicular foot from
+the last point, then the nearest point of a segment, each shown by its
+mark. Limit the kinds with a `SnapQuery`'s `kinds` and `SEGMENT_KINDS`, or
+ask `CanvasState::snap_to_segments` or `SegmentIndex::snap` yourself.

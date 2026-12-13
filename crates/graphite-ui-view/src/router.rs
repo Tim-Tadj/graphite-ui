@@ -40,6 +40,10 @@ pub enum ViewInput {
     KeyUp {
         key: Cow<'static, str>,
     },
+    /// Text a key typed, as a layout and the modifiers make it (`<` for
+    /// Shift+comma on a US layout): offered to tools before its key down,
+    /// which follows only when no tool took the text.
+    Text(Cow<'static, str>),
     /// The modifier keys now down; each one pressed or released acts as a
     /// held key named `ctrl`, `alt`, `shift` or `platform`.
     Modifiers(Modifiers),
@@ -472,6 +476,7 @@ impl InputRouter {
                     })
                 })
                 .collect(),
+            ViewInput::Text(_) => Vec::new(),
         }
     }
 

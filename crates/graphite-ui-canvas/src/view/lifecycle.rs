@@ -158,6 +158,12 @@ impl CanvasView {
         for action in self.router.cancel() {
             self.run_action(action, cx);
         }
+        // A prompt cancels, as a press elsewhere does; a typed entry
+        // closes, keeping its shape, as Esc closes it.
+        self.cancel_prompt(cx);
+        if self.state.typing() {
+            self.tools.active_mut().cancel(&mut self.state);
+        }
         if pressed > usize::from(navigating) {
             self.tools.active_mut().cancel(&mut self.state);
         }
