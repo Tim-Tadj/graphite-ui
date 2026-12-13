@@ -86,7 +86,7 @@ let ribbon = cx.new(|cx| {
 });
 ```
 
-Groups: `large`, `small`, `small_split`, `split_swatch`, `small_menu`, `large_menu`, `icons`,
+Groups: `large`, `large_split`, `small`, `small_split`, `split_swatch`, `small_menu`, `large_menu`, `icons`,
 `control`, `rows`, `launcher`, `visible_when`; `collapse_order` steps to icons, then a dropdown.
 
 ## 4. Toolbar and palette

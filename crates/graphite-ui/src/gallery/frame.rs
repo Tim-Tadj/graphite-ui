@@ -164,7 +164,9 @@ fn ribbon(quick: &Entity<QuickAccess>, window: &mut Window, cx: &mut Context<Rib
     let home = RibbonTab::new("home", "Home")
         .group(
             RibbonGroup::new("Clipboard")
-                .large(EDIT[2])
+                .large_split(EDIT[2], |_, _| {
+                    Menu::new().item(MenuItem::new("Paste special…"))
+                })
                 .small(EDIT[0])
                 .small(EDIT[1]),
         )

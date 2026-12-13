@@ -224,9 +224,14 @@ impl SettingsState {
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value(query, window, cx));
+        // set_value raises no change event, so the filter is applied here.
+        self.query = query.to_owned().into();
+        self.flash = None;
+        cx.notify();
     }
 
-    /// Clears the search, scrolls to the row `key` and flashes it; under
+    /// Clears the search, scrolls to the row `key`'s section heading and
+    /// flashes the row; under
     /// reduced motion it scrolls and does not flash. The caller opens the
     /// window first when this follows a command such as "Settings: name".
     pub fn reveal(&mut self, key: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
@@ -465,8 +470,9 @@ impl RenderOnce for SettingsView {
         let mut target = self.state.update(cx, |state, _| state.scroll_to.take());
         let mut children: Vec<AnyElement> = Vec::new();
         for Visible { section, rows } in sections {
+            let heading = children.len();
             if matches!(&target, Some(Target::Section(id)) if *id == section.id) {
-                scroll.scroll_to_top_of_item(children.len());
+                scroll.scroll_to_top_of_item(heading);
                 target = None;
             }
             children.push(
@@ -479,7 +485,7 @@ impl RenderOnce for SettingsView {
             );
             for (row, hit) in rows {
                 if matches!(&target, Some(Target::Row(key)) if *key == row.key) {
-                    scroll.scroll_to_top_of_item(children.len());
+                    scroll.scroll_to_top_of_item(heading);
                     target = None;
                 }
                 let flash = flash.as_ref().filter(|(k, _)| *k == row.key).map(|f| f.1);
@@ -644,6 +650,36 @@ mod tests {
                 .flat_map(|v| v.rows.iter().map(|(r, _)| r.key.to_string()))
                 .collect();
             assert_eq!(keys, expected, "{query}");
+        }
+    }
+
+    struct Host(Entity<SettingsState>);
+    impl gpui_kit::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            SettingsView::new("settings", &self.0).section(
+                SettingsSection::new("a", "Appearance", Glyph::Settings)
+                    .row(SettingRow::new("theme", "Theme")),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn set_query_filters_and_reveal_clears_it(cx: &mut gpui_kit::TestAppContext) {
+        let mut window = crate::testing::open_view(cx, |window, cx| {
+            Host(cx.new(|cx| SettingsState::new(window, cx)))
+        });
+        for (reveal, expected) in [(false, "dark"), (true, "")] {
+            let query = window.update_view(|host, window, cx| {
+                host.0.update(cx, |state, cx| {
+                    if reveal {
+                        state.reveal("theme", window, cx);
+                    } else {
+                        state.set_query("dark", window, cx);
+                    }
+                    state.query().to_owned()
+                })
+            });
+            assert_eq!(query, expected);
         }
     }
 }

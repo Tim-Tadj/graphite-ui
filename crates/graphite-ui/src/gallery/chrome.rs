@@ -516,6 +516,12 @@ fn zoom_menu(_: &mut Window, _: &mut App) -> Menu {
     Menu::new().choice(["Extents", "Window", "Previous"], Some(0), |_, _, _| {})
 }
 
+fn paste_menu(_: &mut Window, _: &mut App) -> Menu {
+    Menu::new()
+        .item(MenuItem::new("Paste special…"))
+        .item(MenuItem::new("Paste in place"))
+}
+
 fn save_menu(_: &mut Window, _: &mut App) -> Menu {
     Menu::new()
         .item(MenuItem::new("Save as…"))
@@ -604,7 +610,7 @@ impl Chrome {
                         .group(
                             RibbonGroup::new("Clipboard")
                                 .launcher(said("Clipboard options"))
-                                .large("edit.paste")
+                                .large_split("edit.paste", paste_menu)
                                 .small("edit.undo")
                                 .small("edit.redo")
                                 .small("edit.copy")

@@ -60,6 +60,7 @@ enum Item {
     Small(SharedString),
     SmallMenu(SharedString, Build),
     Split(SharedString, Build, Option<Face>),
+    LargeSplit(SharedString, Build),
     Icons(Vec<SharedString>),
     Control(Element),
     Rows(Vec<Vec<Item>>),
@@ -69,7 +70,8 @@ impl Item {
     /// Large buttons and stacks of rows take a column of their own; the rest,
     /// and large buttons drawn as icons, stack three to a column.
     fn own_column(&self, compact: bool) -> bool {
-        matches!(self, Item::Rows(..)) || (!compact && matches!(self, Item::Large(..)))
+        matches!(self, Item::Rows(..))
+            || (!compact && matches!(self, Item::Large(..) | Item::LargeSplit(..)))
     }
 
     /// The first command, whose glyph a collapsed group shows by default.
@@ -78,7 +80,8 @@ impl Item {
             Item::Large(command, _)
             | Item::Small(command)
             | Item::SmallMenu(command, _)
-            | Item::Split(command, ..) => Some(command),
+            | Item::Split(command, ..)
+            | Item::LargeSplit(command, _) => Some(command),
             Item::Icons(commands) => commands.first(),
             Item::Rows(rows) => rows.iter().flatten().find_map(Item::command),
             Item::Control(_) => None,
@@ -220,6 +223,18 @@ impl RibbonGroup {
     ) -> Self {
         let build: Build = Rc::new(build);
         self.items.push(Item::Large(command.into(), Some(build)));
+        self
+    }
+    /// A large button that runs its command, with a menu arrow under it that
+    /// opens the alternatives; the halves are separate tab stops. A group that
+    /// steps down to icons shows it as [`small_split`](Self::small_split).
+    pub fn large_split(
+        mut self,
+        command: impl Into<SharedString>,
+        build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
+    ) -> Self {
+        self.items
+            .push(Item::LargeSplit(command.into(), Rc::new(build)));
         self
     }
     /// Rows of small items side by side, in a column of their own, as Office's
@@ -670,7 +685,8 @@ impl Ribbon {
                 match item {
                     Item::Large(command, None)
                     | Item::Small(command)
-                    | Item::Split(command, ..) => out.push(command.clone()),
+                    | Item::Split(command, ..)
+                    | Item::LargeSplit(command, _) => out.push(command.clone()),
                     Item::Icons(commands) => out.extend(commands.iter().cloned()),
                     Item::Rows(rows) => rows.iter().for_each(|row| walk(row, out)),
                     _ => {}
@@ -1578,6 +1594,30 @@ fn render_item(
             let face = button(command, ButtonSize::Small, window, cx).menu();
             let face = dropdown(id("menu"), face, false, Some(build.clone())).into_any_element();
             offer(face, id("quick"), command, false, cx)
+        }
+        Item::LargeSplit(command, build) if !compact => {
+            let m = theme::metrics();
+            let action = button(command, ButtonSize::Large, window, cx);
+            let label = Text::MoreOptions.fill(&[("label", &action.label)]);
+            let arrow = CommandButton::new(
+                id("more"),
+                ButtonSize::LargeChevron,
+                Glyph::ChevronDown.path(),
+                label,
+            )
+            .disabled(action.disabled);
+            let face = text::column()
+                .items_stretch()
+                .gap_0()
+                .h_full()
+                .child(div().h(px(body() - m.s16)).child(action))
+                .child(dropdown(id("more"), arrow, false, Some(build.clone())))
+                .into_any_element();
+            offer(face, id("quick"), command, true, cx)
+        }
+        Item::LargeSplit(command, build) => {
+            let small = Item::Split(command.clone(), build.clone(), None);
+            render_item(&small, id, after, compact, extras, window, cx)
         }
         Item::Split(command, build, swatch) => {
             let action = button(command, ButtonSize::Small, window, cx);
