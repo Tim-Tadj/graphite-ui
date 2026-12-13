@@ -99,6 +99,9 @@ struct TintCell {
 pub(crate) struct SelectionTint {
     rows: BTreeSet<ItemKey>,
     tint: Tint,
+    /// The first frame of a selection made other than by a release is
+    /// outlined natively, as it costs no more; the cells follow.
+    deferred: bool,
 }
 
 impl Tint {
@@ -383,6 +386,7 @@ impl CanvasState {
             *self.selection_tint.get_mut() = SelectionTint {
                 rows: sweep.rows,
                 tint,
+                deferred: true,
             };
         }
         let mut hits: Vec<ItemKey> = sweep.hits.into_iter().collect();
@@ -418,8 +422,12 @@ impl CanvasState {
     /// preview, which [`Self::decoration_cx`] outlines.
     pub(crate) fn selection_drawings(&self) -> Option<Vec<(Arc<Drawing>, bool)>> {
         let mut cache = self.selection_tint.borrow_mut();
-        if !self.tints_selection() {
+        let previewing = self.sweep.as_ref().is_some_and(|s| s.previewing);
+        if previewing || self.selection.len() <= MOST_NATIVE {
             *cache = SelectionTint::default();
+            return None;
+        }
+        if !std::mem::replace(&mut cache.deferred, true) {
             return None;
         }
         // Items that paint their own state, or are lifted, have no outline.
@@ -441,7 +449,9 @@ impl CanvasState {
                 .collect();
             &filtered
         };
-        let SelectionTint { rows: was, tint } = &mut *cache;
+        let SelectionTint {
+            rows: was, tint, ..
+        } = &mut *cache;
         if was != shown {
             if let Some(pending) = &mut tint.pending {
                 pending.extend(was.symmetric_difference(shown).copied());
@@ -452,9 +462,9 @@ impl CanvasState {
         }
         Some(tint.update(self, shown))
     }
-    /// Whether the selection's outlines come from [`Self::selection_drawings`].
+    /// Whether the selection's outlines came from [`Self::selection_drawings`] this frame.
     pub(crate) fn tints_selection(&self) -> bool {
-        self.sweep.as_ref().is_none_or(|s| !s.previewing) && self.selection.len() > MOST_NATIVE
+        self.selection_tint.borrow().tint.pending.is_some()
     }
 
     /// Tests the selectable items that may meet `area` against `region`,
@@ -920,15 +930,17 @@ mod tests {
             let fresh = cells.iter().filter(|(_, fresh)| *fresh).count();
             (cx.decoration_cx().selected.len(), by_cell, fresh)
         };
-        // (how many selected, then outlined on the first frame and the next)
-        for (count, first, next) in [
-            (100, (100, 0, 0), (100, 0, 0)),
-            (400, (0, 400, 16), (0, 400, 0)),
+        // (how many selected, then outlined on each of the first three frames)
+        let small = (100, 0, 0);
+        for (count, frames) in [
+            (100, [small, small, small]),
+            (400, [(400, 0, 0), (0, 400, 16), (0, 400, 0)]),
         ] {
             let mut cx = state(squares.clone().collect());
             cx.select(SelectOp::Replace, &all[..count]);
-            assert_eq!(outlined(&cx), first, "{count} selected, first frame");
-            assert_eq!(outlined(&cx), next, "{count} selected, next frame");
+            for (frame, expected) in frames.into_iter().enumerate() {
+                assert_eq!(outlined(&cx), expected, "{count} selected, frame {frame}");
+            }
         }
         let mut cx = state(squares.collect());
         cx.pick_policy = Box::new(graphite_ui_view::NearestPick { radius: 0.1 });
