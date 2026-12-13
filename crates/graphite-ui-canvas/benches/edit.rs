@@ -18,11 +18,16 @@ const ITEMS: u64 = (SIDE * SIDE) as u64;
 const ROUNDS: usize = 30;
 
 fn mixed(i: usize, at: DVec2) -> Arc<dyn Item> {
-    let stroke = Stroke::new(Token::Text, Length::World(0.5));
+    painted(i, at, Token::Accent)
+}
+
+/// Item `i` at `at`, its shapes in `paint`.
+fn painted(i: usize, at: DVec2, paint: Token) -> Arc<dyn Item> {
+    let stroke = Stroke::new(paint, Length::World(0.5));
     match i % 3 {
         0 => Arc::new(Rect::new(
             WorldRect::new(at, at + DVec2::splat(7.)),
-            ShapeStyle::filled(Token::Accent).stroke(stroke),
+            ShapeStyle::filled(paint).stroke(stroke),
         )),
         1 => Arc::new(Polyline::new(
             [(0., 0.), (3., 7.), (5., 1.), (7., 6.)]
@@ -74,6 +79,21 @@ fn replace(count: usize) -> Edit {
     })
 }
 
+/// `count` items in place, in another colour each round: their bounds stay.
+fn restyle(count: usize) -> Edit {
+    Box::new(move |layer, round| {
+        let paint = [Token::Accent, Token::Text][round % 2];
+        for k in 0..count {
+            let i = (k * 7919 + round) % ITEMS as usize;
+            layer.insert_placed(
+                ItemId(i as u64),
+                painted(i, at(i), paint),
+                Placement::default(),
+            );
+        }
+    })
+}
+
 fn main() {
     let mut app = TestAppContext::single();
     app.update(graphite_ui::init);
@@ -115,6 +135,7 @@ fn main() {
         ("replace 1", vec![replace(1)], 0),
         ("replace 1 of 1,000 selected", vec![replace(1)], 1000),
         ("replace 1,000", vec![replace(1000)], 0),
+        ("restyle 1,000", vec![restyle(1000)], 0),
         ("10,000 removed, then inserted", vec![remove, insert], 0),
         ("10,000 hidden, then shown", vec![hide, show], 0),
     ];

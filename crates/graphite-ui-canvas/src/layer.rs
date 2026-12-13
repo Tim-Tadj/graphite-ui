@@ -641,8 +641,8 @@ impl ItemLayer {
         self.top_id = self.top_id.max(id.0);
         let mut entry = self.entry(item, placement);
         entry.hidden = self.is_hidden(id);
-        self.change.dirty = self.change.dirty.union(entry.bounds);
-        self.tree.insert(node(id, &entry.bounds));
+        let bounds = entry.bounds;
+        self.change.dirty = self.change.dirty.union(bounds);
         let rank = Ranked::of(id, &entry);
         let old = self.entries.insert(id, entry);
         if let Some(ranked) = self.followed() {
@@ -655,11 +655,18 @@ impl ItemLayer {
         match old {
             Some(old) => {
                 self.forget(&old);
-                self.tree.remove(&node(id, &old.bounds));
+                // A restyle keeps the bounds, and the index needs no change.
+                if old.bounds != bounds {
+                    self.tree.remove(&node(id, &old.bounds));
+                    self.tree.insert(node(id, &bounds));
+                }
                 self.change.dirty = self.change.dirty.union(old.bounds);
                 self.change.replaced.push(id);
             }
-            None => self.change.added.push(id),
+            None => {
+                self.tree.insert(node(id, &bounds));
+                self.change.added.push(id);
+            }
         }
     }
     pub fn remove(&mut self, id: ItemId) -> Option<Arc<dyn Item>> {
@@ -1180,6 +1187,31 @@ mod tests {
     }
 
     #[test]
+    fn replacements_keep_the_index_exactly_in_step_with_the_items() {
+        let restyled = |at: f64| -> Arc<dyn Item> {
+            let rect = WorldRect::new(DVec2::splat(at), DVec2::splat(at + 10.));
+            Arc::new(Rect::new(rect, ShapeStyle::filled(Token::Danger)))
+        };
+        let mut layer = ItemLayer::from_items([(ItemId(1), square(0.), Placement::default())]);
+        // (item, placement) put under id 1 in turn
+        let steps: [(Arc<dyn Item>, Placement); 6] = [
+            (restyled(0.), Placement::default()),
+            (square(1e-12), Placement::default()),
+            (square(0.), Placement::at(DVec2::new(f64::EPSILON, 0.))),
+            (square(0.), Placement::at(DVec2::new(50., 0.))),
+            (square(0.), Placement::at(DVec2::new(50., 0.)).z(2.)),
+            (square(0.), Placement::default()),
+        ];
+        for (i, (item, placement)) in steps.into_iter().enumerate() {
+            layer.insert_placed(ItemId(1), item, placement);
+            let indexed: Vec<_> = layer.tree.iter().map(|n| (n.id, n.min, n.max)).collect();
+            let bounds = layer.item_bounds(ItemId(1)).unwrap();
+            let expected = vec![(ItemId(1), bounds.min.to_array(), bounds.max.to_array())];
+            assert_eq!(indexed, expected, "step {i}");
+        }
+    }
+
+    #[test]
     fn picks_take_the_topmost_and_transactions_report_the_dirty_area() {
         let mut layer = ItemLayer::from_items([
             (ItemId(1), square(0.), Placement::default()),
@@ -1220,6 +1252,11 @@ mod tests {
         let big = WorldRect::new(DVec2::splat(-1.), DVec2::splat(31.));
         layer.region(big, Containment::Inside, &mut inside);
         assert_eq!(inside, vec![ItemId(2)]);
+        // A replacement in the same bounds, as a restyle is, is found once.
+        layer.insert_placed(ItemId(2), square(20.), Placement::default());
+        let mut again = Vec::new();
+        layer.region(big, Containment::Inside, &mut again);
+        assert_eq!(again, vec![ItemId(2)]);
     }
 
     #[test]
