@@ -136,7 +136,7 @@ pub(crate) type CopyRows = Rc<dyn Fn(&[usize], &mut Window, &mut App) -> Vec<Vec
 /// What a layout was built from, so that a frame that changes none of it keeps it.
 struct Built<K> {
     keys: Rc<[K]>,
-    groups: Vec<(SharedString, usize)>,
+    groups: Option<Vec<(SharedString, usize)>>,
     levels: Option<Rc<[u8]>>,
     structure: u64,
 }

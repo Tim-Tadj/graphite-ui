@@ -419,3 +419,23 @@ fn kept_layout_and_lookups_match_a_rebuild_over_random_edits(cx: &mut TestAppCon
         });
     }
 }
+
+/// No groups and grouping by an empty list lay out differently, so a switch
+/// between them with the same rows builds the layout again.
+#[gpui_kit::test]
+fn an_empty_group_list_is_not_the_same_as_none(cx: &mut TestAppContext) {
+    let (view, table, cx) = open(&[], None, cx);
+    for plain in [false, true, false] {
+        view.update(cx, |view, cx| {
+            view.keys = Some((0..4).collect());
+            view.plain = plain;
+            cx.notify();
+        });
+        redraw(cx);
+        table.read_with(cx, |table, _| {
+            let fresh = table.build_layout();
+            let shape = |l: &Layout| (l.structured(), l.len());
+            assert_eq!(shape(&table.layout), shape(&fresh), "plain {plain}");
+        });
+    }
+}

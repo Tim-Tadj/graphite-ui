@@ -14,9 +14,9 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.levels = levels;
     }
 
-    pub(super) fn group_lens(&self) -> Vec<(SharedString, usize)> {
-        let groups = self.groups.iter().flat_map(|groups| groups.iter());
-        groups.map(|group| (group.id.clone(), group.len)).collect()
+    pub(super) fn group_lens(&self) -> Option<Vec<(SharedString, usize)>> {
+        let groups = self.groups.as_deref()?;
+        Some(groups.iter().map(|g| (g.id.clone(), g.len)).collect())
     }
 
     /// Whether `built` is what this frame's layout would be built from:
