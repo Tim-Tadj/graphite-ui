@@ -68,6 +68,8 @@ function Get-SourceState([string]$Root) {
 # match across worktrees. Cargo trusts mtimes, so a file whose content differs from any build
 # that may still be in the dir is touched. The dir last used by this worktree is preferred.
 function Enter-TargetDir([string]$Root) {
+    $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    if (-not (Test-Path -LiteralPath "$Root\Cargo.toml" -PathType Leaf)) { throw "not a cargo worktree: $Root" }
     $common = Invoke-Git $Root rev-parse --path-format=absolute --git-common-dir
     $base = Join-Path $env:LOCALAPPDATA "tstack\target\$(Split-Path -Leaf (Split-Path -Parent $common))"
     New-Item -ItemType Directory -Force $base | Out-Null
@@ -90,6 +92,7 @@ function Enter-TargetDir([string]$Root) {
     if (-not ($junction -and @($junction.Target)[0] -eq $Root)) {
         if ($junction) { cmd /c rmdir "$src" | Out-Null }
         cmd /c mklink /J "$src" "$Root" | Out-Null
+        if (-not (Test-Path -LiteralPath "$src\Cargo.toml")) { throw "could not link $src to $Root" }
     }
     New-Item -ItemType Directory -Force $dir | Out-Null
     $now = Get-SourceState $Root
