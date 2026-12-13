@@ -25,7 +25,7 @@ Affected mode:
 2. Owning crate: longest manifest directory prefix, from `cargo metadata --no-deps`.
 3. Add every workspace crate that depends on one of them, transitively, dev-dependencies included.
 4. `cargo fmt --all -- --check`, then for the set `cargo clippy --all-targets -- -D warnings`
-   and `cargo nextest run --lib --tests` (both with `--all-features`; examples and benches are type-checked, not linked).
+   and `cargo nextest run --tests` (both with `--all-features`; examples and benches are type-checked, not linked).
 5. Only docs changed (no crate owns a changed file): no cargo, `scripts/check-docs.ps1` only.
 
 The script prints the scope, linker, wall time and every `SLOW` line, and exits non-zero on

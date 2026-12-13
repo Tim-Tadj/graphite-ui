@@ -58,7 +58,7 @@ $env:CARGO_TARGET_DIR = $target.Dir
 Set-Location $target.Src
 try {
     Run 'clippy' { cargo clippy --locked @scope @features --all-targets -- -D warnings }
-    Run 'build tests' { cargo nextest run --locked @scope @features --lib --tests --no-run }
+    Run 'build tests' { cargo nextest run --locked @scope @features --tests --no-run }
     if (-not $failed) { Complete-TargetDir $target }
 } finally { $slot.Dispose() }
 # Each test is its own process; opening a GPU device in each stalls the driver past the timeout.
@@ -68,7 +68,7 @@ $renderers = 'GRAPHITE_CANVAS_RASTERIZER', 'GRAPHITE_3D_RENDERER'
 $saved = $renderers | ForEach-Object { [Environment]::GetEnvironmentVariable($_) }
 $renderers | ForEach-Object { [Environment]::SetEnvironmentVariable($_, 'cpu') }
 try {
-    if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --lib --tests --no-tests=pass @filterArgs } }
+    if (-not $failed) { Run 'nextest' { cargo nextest run --locked @scope @features --tests --no-tests=pass @filterArgs } }
 } finally {
     foreach ($i in 0..1) { [Environment]::SetEnvironmentVariable($renderers[$i], $saved[$i]) }
     Set-Location $root; $target.Lock.Dispose()
