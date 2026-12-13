@@ -131,6 +131,10 @@ fn app_menu(window: &mut Window, cx: &mut Context<AppMenuButton>) -> AppMenuButt
 }
 
 fn open_palette(window: &mut Window, cx: &mut App) {
+    palette(window, cx).open(window, cx)
+}
+
+pub(super) fn palette(window: &Window, cx: &App) -> CommandPalette {
     let commands = |ids: &mut dyn Iterator<Item = String>, window: &Window, cx: &App| {
         ids.map(|id| PaletteCommand::command(&id, window, cx))
             .collect::<Vec<_>>()
@@ -153,7 +157,6 @@ fn open_palette(window: &mut Window, cx: &mut App) {
     CommandPalette::new("Go to a page or run a command")
         .group("Pages", pages)
         .group("Commands", view)
-        .open(window, cx);
 }
 
 fn ribbon(quick: &Entity<QuickAccess>, window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {

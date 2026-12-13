@@ -7,7 +7,7 @@ use crate::{
     MenuBar, MenuItem, PaletteCommand, Ribbon, RibbonGroup, RibbonTab, StatusBar, Swatch, TextExt,
     TitleBar, Tone, Toolbar, text,
 };
-use crate::{AppMenuButton, QuickAccess};
+use crate::{AppMenuButton, CommandBox, QuickAccess};
 use crate::{Edit, HistoryList, UndoStack};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
@@ -534,7 +534,11 @@ fn menu_bar(window: &mut Window, cx: &mut App) -> Entity<MenuBar> {
 }
 
 /// The palette lists every command with its state as of opening.
-pub(super) fn open_palette(window: &mut Window, cx: &mut App) {
+fn open_palette(window: &mut Window, cx: &mut App) {
+    palette_of(window, cx).open(window, cx)
+}
+
+fn palette_of(window: &Window, cx: &App) -> CommandPalette {
     let group = |ids: &[&str], window: &Window, cx: &App| -> Vec<PaletteCommand> {
         ids.iter()
             .map(|id| PaletteCommand::command(id, window, cx))
@@ -563,7 +567,6 @@ pub(super) fn open_palette(window: &mut Window, cx: &mut App) {
         .group("File and edit", file)
         .group("View", view)
         .group("Run", run)
-        .open(window, cx);
 }
 
 impl Chrome {
@@ -916,7 +919,7 @@ impl GalleryPage {
             .gap(px(theme::metrics().s8))
             .child(app)
             .child(narrow)
-            .child(title_bars(&chrome.tabs, &chrome.app_menus, &chrome.quick))
+            .child(title_bars(&chrome.tabs, &chrome.app_menus, &chrome.quick, window))
             .child(undo)
             .child(
                 div()
@@ -959,21 +962,14 @@ fn title_bars(
     tabs: &Entity<Ribbon>,
     app_menus: &[Entity<AppMenuButton>; 3],
     quick: &[Entity<QuickAccess>; 3],
+    window: &Window,
 ) -> AnyElement {
     let p = palette();
+    let narrow = crate::Fold::of(window).command_icon;
     let bar = |at: usize, active: bool, folded: bool| {
-        let command = text::row()
-            .w(px(180.))
-            .h(px(theme::metrics().control_sm))
-            .px(px(theme::metrics().s8))
-            .rounded(px(theme::metrics().radius))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.sunken)
-            .child(ui::icon(Glyph::Search, theme::metrics().icon).faint())
-            .child(text::small("Search").faint())
-            .child(text::spacer())
-            .child(text::small("Ctrl+K").faint());
+        let command = CommandBox::new(palette_of)
+            .shortcut("ctrl-shift-p")
+            .folded(narrow || at == 2);
         let strip = Ribbon::tab_strip(tabs).folded(folded).inactive(!active);
         let bar = TitleBar::new()
             .embedded()

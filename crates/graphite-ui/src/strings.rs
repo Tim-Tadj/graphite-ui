@@ -66,6 +66,7 @@ texts! {
     TabShown, "ribbon.tab_shown", "{label} tab shown";
     AppMenu, "chrome.app_menu", "Application menu";
     QuickAccess, "chrome.quick_access", "Quick access";
+    SearchCommands, "chrome.search_commands", "Search commands";
     CustomiseQuickAccess, "chrome.quick_access_customise", "Customise quick access";
     AddToQuickAccess, "chrome.quick_access_add", "Add to quick access";
     RemoveFromQuickAccess, "chrome.quick_access_remove", "Remove from quick access";

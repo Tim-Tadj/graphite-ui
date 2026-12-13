@@ -75,7 +75,7 @@ pub(super) fn open(
     (window, underlay)
 }
 
-/// Clicks `id`, then bare bar, and returns how many presses leaked through
+/// Clicks `id`, closes what it opened, then bare bar, and returns how many presses leaked through
 /// to the underlay each time.
 pub(super) fn leaks(
     window: &mut TestWindow<Bar>,
@@ -89,6 +89,9 @@ pub(super) fn leaks(
         .center();
     window.click(id);
     let on_item = underlay.take();
+    // Whatever the click opened closes before the bare-bar click.
+    window.press("escape");
+    window.settle();
     window.click_at(point(px(900.), at.y));
     [on_item, underlay.take()]
 }
