@@ -176,7 +176,8 @@ pub(crate) fn matches(terms: &[String], label: &str, description: &str, key: &st
 
 #[derive(Clone)]
 enum Target {
-    Row(SharedString),
+    /// `fresh`: the last layout is of the rows now shown, so its bounds can be trusted.
+    Row(SharedString, bool),
     Section(SharedString),
 }
 
@@ -230,18 +231,19 @@ impl SettingsState {
         cx.notify();
     }
 
-    /// Clears the search, scrolls to the row `key`'s section heading and
-    /// flashes the row; under
+    /// Clears the search, scrolls to the row `key` with its section heading
+    /// when both fit in view, else to the row alone, and flashes the row; under
     /// reduced motion it scrolls and does not flash. The caller opens the
     /// window first when this follows a command such as "Settings: name".
     pub fn reveal(&mut self, key: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
         let key = key.into();
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
+        let fresh = self.query.is_empty();
         self.query = SharedString::default();
         self.flashes += 1;
         self.flash = (!motion::reduced(cx)).then(|| (key.clone(), self.flashes));
-        self.scroll_to = Some(Target::Row(key));
+        self.scroll_to = Some(Target::Row(key, fresh));
     }
 
     /// The row now flashing, if any.
@@ -484,8 +486,25 @@ impl RenderOnce for SettingsView {
                     .into_any_element(),
             );
             for (row, hit) in rows {
-                if matches!(&target, Some(Target::Row(key)) if *key == row.key) {
-                    scroll.scroll_to_top_of_item(heading);
+                if let Some(Target::Row(key, fresh)) = &target
+                    && *key == row.key
+                {
+                    let at = children.len();
+                    let span = fresh
+                        .then(|| {
+                            Some((
+                                scroll.bounds_for_item(heading)?,
+                                scroll.bounds_for_item(at)?,
+                            ))
+                        })
+                        .flatten()
+                        .map(|(head, row)| row.bottom() - head.top());
+                    match span {
+                        Some(span) if span <= scroll.bounds().size.height => {
+                            scroll.scroll_to_top_of_item(heading)
+                        }
+                        _ => scroll.scroll_to_item(at),
+                    }
                     target = None;
                 }
                 let flash = flash.as_ref().filter(|(k, _)| *k == row.key).map(|f| f.1);
@@ -656,10 +675,49 @@ mod tests {
     struct Host(Entity<SettingsState>);
     impl gpui_kit::Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            SettingsView::new("settings", &self.0).section(
-                SettingsSection::new("a", "Appearance", Glyph::Settings)
-                    .row(SettingRow::new("theme", "Theme")),
-            )
+            let long = (0..60).fold(
+                SettingsSection::new("b", "Long", Glyph::Settings),
+                |s, i| s.row(SettingRow::new(format!("b{i}"), format!("Row {i}"))),
+            );
+            SettingsView::new("settings", &self.0)
+                .section(
+                    SettingsSection::new("a", "Short", Glyph::Settings)
+                        .row(SettingRow::new("a0", "First")),
+                )
+                .section(long)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reveal_shows_the_row_and_its_heading_only_when_both_fit(cx: &mut gpui_kit::TestAppContext) {
+        let mut window = crate::testing::open_view(cx, |window, cx| {
+            Host(cx.new(|cx| SettingsState::new(window, cx)))
+        });
+        // Children: 0 heading Short, 1 a0, 2 heading Long, 3 + i for b{i}.
+        for (key, row, heading, heading_shown) in [
+            ("a0", 1, 0, true),
+            ("b59", 62, 2, false),
+            ("b1", 4, 2, true),
+        ] {
+            window.update_view(|host, window, cx| {
+                host.0.update(cx, |state, cx| state.reveal(key, window, cx))
+            });
+            window.draw();
+            window.draw();
+            let scroll = window.update_view(|host, _, cx| host.0.read(cx).scroll.clone());
+            let view = scroll.bounds();
+            let inside = |ix: usize| {
+                let b = scroll.bounds_for_item(ix).expect("laid out") + scroll.offset();
+                b.top() >= view.top() - px(2.) && b.bottom() <= view.bottom()
+            };
+            eprintln!(
+                "{key}: view {view:?} row {:?} head {:?} off {:?}",
+                scroll.bounds_for_item(row),
+                scroll.bounds_for_item(heading),
+                scroll.offset()
+            );
+            assert!(inside(row), "{key}: row");
+            assert_eq!(inside(heading), heading_shown, "{key}: heading");
         }
     }
 

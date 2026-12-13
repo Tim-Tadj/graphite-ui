@@ -354,12 +354,26 @@ pub(super) fn dropdown<T: Selectable + IntoElement + 'static>(
     end: bool,
     build: Option<Build>,
 ) -> impl IntoElement {
+    dropdown_at(id, button, end, build, false)
+}
+
+/// A dropdown that opens as it draws when `open` is set, as for a key tip; it
+/// is the user's again on the next draw.
+pub(super) fn dropdown_at<T: Selectable + IntoElement + 'static>(
+    id: ElementId,
+    button: T,
+    end: bool,
+    build: Option<Build>,
+    open: bool,
+) -> impl IntoElement {
     let anchor = if end {
         Anchor::TopRight
     } else {
         Anchor::TopLeft
     };
-    Popover::new(ElementId::Name(format!("dropdown-menu:{id:?}").into()))
+    let popover = Popover::new(ElementId::Name(format!("dropdown-menu:{id:?}").into()));
+    let popover = if open { popover.open(true) } else { popover };
+    popover
         .appearance(false)
         .overlay_closable(false)
         .trigger(button)
