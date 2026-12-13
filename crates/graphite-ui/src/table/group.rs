@@ -2,6 +2,7 @@
 //! a header before each group, and the tri-state of a group's checkbox.
 use gpui_kit::base::CheckboxState;
 use gpui_kit::{AnyElement, SharedString};
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -76,6 +77,8 @@ pub(crate) struct Layout {
     ranges: Vec<Range<usize>>,
     /// Where each group's header sits among the items.
     headers: Vec<usize>,
+    /// The line of each row, `usize::MAX` while hidden, made when first asked.
+    lines: OnceCell<Vec<usize>>,
 }
 
 impl Layout {
@@ -144,6 +147,7 @@ impl Layout {
             items: Some(items),
             ranges,
             headers,
+            lines: OnceCell::new(),
         }
     }
 
@@ -165,7 +169,19 @@ impl Layout {
 
     pub fn position(&self, item: Item) -> Option<usize> {
         match (&self.items, item) {
-            (Some(items), _) => items.iter().position(|at| *at == item),
+            (Some(items), Item::Row(row)) => {
+                let lines = self.lines.get_or_init(|| {
+                    let mut lines = vec![usize::MAX; self.rows];
+                    for (line, item) in items.iter().enumerate() {
+                        if let Item::Row(row) = item {
+                            lines[*row] = line;
+                        }
+                    }
+                    lines
+                });
+                lines.get(row).copied().filter(|line| *line != usize::MAX)
+            }
+            (Some(_), Item::Header(group)) => self.headers.get(group).copied(),
             (None, Item::Row(row)) => Some(row).filter(|row| *row < self.rows),
             (None, Item::Header(_)) => None,
         }

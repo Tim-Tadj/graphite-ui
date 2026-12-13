@@ -12,6 +12,7 @@ use gpui_kit::{
     FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollHandle, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, point, px,
 };
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -115,6 +116,11 @@ pub struct TableState<K> {
     collapsed: HashSet<SharedString>,
     expanded: BTreeSet<K>,
     pub(crate) layout: Rc<Layout>,
+    built: Option<Built<K>>,
+    /// Counts changes to `collapsed` and `expanded`.
+    structure: u64,
+    /// The keys in order with their positions, made when first looked up.
+    index: RefCell<Option<Vec<(K, usize)>>>,
     /// The group whose header holds the keyboard cursor.
     pub(crate) header_cursor: Option<usize>,
     drafts: Vec<Draft<K>>,
@@ -126,6 +132,14 @@ pub struct TableState<K> {
 }
 
 pub(crate) type CopyRows = Rc<dyn Fn(&[usize], &mut Window, &mut App) -> Vec<Vec<String>>>;
+
+/// What a layout was built from, so that a frame that changes none of it keeps it.
+struct Built<K> {
+    keys: Rc<[K]>,
+    groups: Option<Vec<(SharedString, usize)>>,
+    levels: Option<Rc<[u8]>>,
+    structure: u64,
+}
 
 impl<K: 'static> EventEmitter<TableEvent<K>> for TableState<K> {}
 
@@ -172,6 +186,9 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             collapsed: HashSet::new(),
             expanded: BTreeSet::new(),
             layout: Rc::new(Layout::default()),
+            built: None,
+            structure: 0,
+            index: RefCell::new(None),
             header_cursor: None,
             drafts: Vec::new(),
             resize: None,
@@ -258,8 +275,30 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         self.changed(cx);
     }
 
-    fn position(&self, row: &K) -> Option<usize> {
-        self.keys.iter().position(|key| key == row)
+    fn index(&self) -> Ref<'_, [(K, usize)]> {
+        if self.index.borrow().is_none() {
+            let mut index: Vec<(K, usize)> = self.keys.iter().cloned().zip(0..).collect();
+            index.sort_unstable();
+            *self.index.borrow_mut() = Some(index);
+        }
+        Ref::map(self.index.borrow(), |index| {
+            index.as_deref().unwrap_or_default()
+        })
+    }
+
+    /// Calls `found` with each position of `key` among the keys, first to last.
+    pub(crate) fn each_row(&self, key: &K, mut found: impl FnMut(usize)) {
+        let index = self.index();
+        let start = index.partition_point(|(at, _)| at < key);
+        for (_, row) in index[start..].iter().take_while(|(at, _)| at == key) {
+            found(*row);
+        }
+    }
+
+    pub(crate) fn position(&self, row: &K) -> Option<usize> {
+        let mut first = None;
+        self.each_row(row, |at| _ = first.get_or_insert(at));
+        first
     }
 
     /// Where a row is among the lines on show, `None` while it is hidden.
@@ -276,11 +315,22 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     ) -> Rc<[f32]> {
         self.host = Some(host);
         self.columns = columns;
+        if !Rc::ptr_eq(&self.keys, &keys) {
+            self.index.take();
+        }
         self.keys = keys;
         if let Some(index) = self.reveal.as_ref().and_then(|row| self.position(row)) {
             self.unhide(index);
         }
-        self.layout = Rc::new(self.build_layout());
+        if !self.built.as_ref().is_some_and(|built| self.builds(built)) {
+            self.layout = Rc::new(self.build_layout());
+            self.built = Some(Built {
+                keys: self.keys.clone(),
+                groups: self.group_lens(),
+                levels: self.levels.clone(),
+                structure: self.structure,
+            });
+        }
         self.widths = column_widths(&self.columns, &self.resized(), self.viewport).into();
         if let Some((row, id)) = self.requested.take()
             && let Some(column) = self.columns.iter().position(|column| column.id == id)
