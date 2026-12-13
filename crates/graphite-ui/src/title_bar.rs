@@ -4,11 +4,13 @@
 //! our `Menu`.
 mod app_menu;
 mod bar;
+mod command_box;
 #[cfg(test)]
 mod host;
 mod quick_access;
 pub use app_menu::AppMenuButton;
 pub use bar::{Fold, TitleBar};
+pub use command_box::CommandBox;
 pub use quick_access::QuickAccess;
 
 /// The side of the square buttons the bar holds, in logical pixels.

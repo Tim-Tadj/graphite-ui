@@ -686,7 +686,8 @@ impl Render for GalleryPage {
                     .menu_bar(&self.frame.menu_bar)
                     .leading(self.frame.quick.clone())
                     .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
-                    .title(title),
+                    .title(title)
+                    .trailing(ui::CommandBox::new(frame::palette)),
             )
             .child(self.frame.ribbon.clone())
             .child(PageBar::new("Component gallery").leading(page_path(self.tab)))

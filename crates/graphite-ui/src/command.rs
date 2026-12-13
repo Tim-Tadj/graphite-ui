@@ -8,7 +8,9 @@ use crate::theme::{self, palette};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::{Disableable, IconNamed, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{App, AppContext, ParentElement, SharedString, Styled, Window, div, px};
+use gpui_kit::{
+    App, AppContext, Bounds, ParentElement, Pixels, SharedString, Styled, Window, div, px,
+};
 use std::rc::Rc;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -154,6 +156,17 @@ impl CommandPalette {
     }
 
     pub fn open(self, window: &mut Window, cx: &mut App) {
+        self.open_at(theme::metrics().palette_top, window, cx)
+    }
+
+    /// Opens it with its top edge just under `anchor`, such as the title
+    /// bar's [`CommandBox`](crate::CommandBox); it stays centred across.
+    pub fn open_below(self, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let top = anchor.bottom() / px(1.) + theme::metrics().s4;
+        self.open_at(top, window, cx)
+    }
+
+    fn open_at(self, top: f32, window: &mut Window, cx: &mut App) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let focus = state.clone();
         let spec = Rc::new(self);
@@ -166,7 +179,7 @@ impl CommandPalette {
             });
             let p = palette();
             kit.w(px(theme::metrics().palette_width))
-                .margin_top(px(theme::metrics().palette_top))
+                .margin_top(px(top))
                 .p_0()
                 .bg(p.surface)
                 .border_color(p.border)

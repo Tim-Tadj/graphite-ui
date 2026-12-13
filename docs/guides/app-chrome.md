@@ -66,7 +66,7 @@ command_scope(page()).child(TitleBar::new().icon(Glyph::Folder).menu_bar(&menu_b
 
 Open the window with `TitleBar::window_options()` (see
 [getting-started](getting-started.md)); it sets what a client-drawn bar needs on
-each platform. `app_menu` takes an `AppMenuButton` in the icon's place (Alt+F opens it); a `QuickAccess` goes in `leading`; `leading`, `center` and `trailing` add slots (`.occlude()` anything clickable there);
+each platform. `app_menu` takes an `AppMenuButton` in the icon's place (Alt+F opens it); a `QuickAccess` goes in `leading` and a `CommandBox` in `trailing`; `leading`, `center` and `trailing` add slots (`.occlude()` anything clickable there);
 `MenuBar` also works on its own as a strip. F10 or Alt focuses it, arrows move, Escape closes.
 
 ## 3. Ribbon
