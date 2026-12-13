@@ -272,6 +272,14 @@ impl SelectTool {
             (Some(spot), _) => spot
                 .item
                 .map_or_else(|| self.editable_selection(cx), |k| vec![k]),
+            // A linked child dragged on its own moves alone.
+            (None, Some(pick))
+                if self.move_items
+                    && cx.link_of(pick.key()).is_some()
+                    && cx.is_editable(pick.key()) =>
+            {
+                vec![pick.key()]
+            }
             (None, Some(_)) if self.move_items => self.editable_selection(cx),
             _ => Vec::new(),
         };

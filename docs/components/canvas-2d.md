@@ -10,7 +10,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 
 | Component | For | Module |
 | --- | --- | --- |
-| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_tool_mode` (`ToolMode`), `rearm_last_tool`, `set_tool_cursor` (`ToolCursor`), `lose_input`, `set_cursor` and `cursor`, `text_edit_changed`; fits its content once sized and reports each size as `CanvasEvent::Resized`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
+| `CanvasView` | The entity: layers, view, input, tiles, labels, selection, snapshots, `viewport_size`, `insert_item` with undo, `tool_key`, `set_tool_mode` (`ToolMode`), `rearm_last_tool`, `set_tool_cursor` (`ToolCursor`), `lose_input`, `set_cursor` and `cursor`, `text_edit_changed`, `link` (`Link`), `transact` for one undo step; fits its content once sized and reports each size as `CanvasEvent::Resized`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasOptions` | Tile size, `LodPolicy`, tile memory, label zoom threshold, rest delay, background, statistics overlay, quality badge, zoom control, scale bar, forced rasteriser, `live_zoom`. | [`view.rs`](../../crates/graphite-ui-canvas/src/view.rs) |
 | `CanvasPane` | The canvas with GPUI children over it, free or anchored to world points. | [`view/element.rs`](../../crates/graphite-ui-canvas/src/view/element.rs) |
 | `CanvasEvent` | Pointer presses, moves and releases with their world point, hover, click, double click, context menu, selection and view changes, edits, text edits, drawn shapes, measurements, unhandled actions and rasteriser backend changes. | [`state.rs`](../../crates/graphite-ui-canvas/src/state.rs) |
@@ -80,6 +80,8 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `VelloGpu`, `RASTERIZER_VAR` | The default rasteriser (feature `raster-gpu`, on by default): vello on the shared GPU device, falling back to `VelloCpu` with a badge and an event; the variable forces `gpu` or `cpu`. | [`gpu.rs`](../../crates/graphite-ui-canvas/src/gpu.rs) |
 | `VelloCpu` | vello_cpu: no GPU, the same pixels everywhere; the test reference and the fallback. | [`raster.rs`](../../crates/graphite-ui-canvas/src/raster.rs) |
 | `TextEngine`, `SystemText`, `ShapedText`, `FontBytes` | Shapes the text rasterisers draw, with kerning; the default uses installed and registered fonts. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `TextItem`, `AutoFit` | A box that fits its text as it is typed, growing from an anchor up to a width, then wrapping; auto or fixed width judged from its size. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
+| `leader::route`, `Knee`, `Leader`, `Side` | The leader of a callout or note: a stub off the box side facing the tip, kept on its side within 8 units, a knee the user can pin. | [`leader.rs`](../../crates/graphite-ui-canvas/src/leader.rs) |
 | `GlyphRun` | Glyphs by id from the bytes of an embedded font for `Painter::glyphs`, and their outlines as a path. | [`text.rs`](../../crates/graphite-ui-canvas/src/text.rs) |
 | `TileKey` | A tile's set, scale, rotation, place and revision. | [`tiles.rs`](../../crates/graphite-ui-canvas/src/tiles.rs) |
 

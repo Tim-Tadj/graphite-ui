@@ -10,13 +10,19 @@ use crate::sweep::MOST_NATIVE;
 
 /// Milliseconds a frame spends at most on rasterising preview cells.
 const PREVIEW_RASTER_MS: f64 = 1.;
-use crate::text_edit::editor_box;
+use crate::text_edit::{AREA_INSET, box_editor, editor_box};
+/// Pixels a text box's editor wraps past the box's width: the fonts on
+/// screen measure a little apart from those that fit the box.
+const BOX_SLACK: f64 = 2.;
 use crate::tiles::{TileGrid, TileKey};
 use glam::{DAffine2, DVec2, IVec2};
 
 /// The tool cursor's dot: pixels right and down of the pointer, and its radius.
 const CURSOR_DOT: (f64, f64) = (14., 4.);
-use graphite_ui::gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use graphite_ui::gpui_kit::component::input::{
+    Enter, Escape, Input, InputEvent, InputState, Textarea, TextareaState,
+};
+use graphite_ui::gpui_kit::component::{Sizable, Size};
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, BoxShadow, ContentMask, Context, Corners, Focusable,
     InteractiveElement, IntoElement, ParentElement, Pixels, RenderImage, SharedString, Styled,
@@ -26,6 +32,23 @@ use graphite_ui::strings::Text;
 use graphite_ui_view::View2d;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Commits the editor when it really loses focus, not when it regains it,
+/// so that neither typed nor composing text is lost; repaints as it changes.
+fn watch_editor<E: EventEmitter<InputEvent> + Focusable + 'static>(
+    input: &Entity<E>,
+    window: &mut Window,
+    cx: &mut Context<CanvasView>,
+) -> Subscription {
+    cx.subscribe_in(input, window, |this, input, event, window, cx| {
+        if matches!(event, InputEvent::Blur) && !input.focus_handle(cx).is_focused(window) {
+            this.commit_text_edit(cx);
+        } else if matches!(event, InputEvent::Change) {
+            this.retype_editor(cx);
+            cx.notify();
+        }
+    })
+}
 
 impl CanvasView {
     pub(super) fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -601,7 +624,8 @@ impl CanvasView {
     }
 
     /// The text editor over the label it edits, at the label's size on
-    /// screen; it follows the view and grows with what is typed.
+    /// screen; it follows the view and grows with what is typed. Text in
+    /// a box is edited on several lines at the box's width.
     pub(super) fn editor_element(
         &mut self,
         window: &mut Window,
@@ -612,39 +636,47 @@ impl CanvasView {
             self.cancel_text_edit(cx);
         }
         if std::mem::take(&mut self.refocus)
-            && let Some((input, _)) = &self.editor
-            && input.focus_handle(cx).is_focused(window)
+            && let Some((editor, _)) = &self.editor
+            && editor.focus_handle(cx).is_focused(window)
         {
             window.focus(&self.focus, cx);
         }
         let editing = self.state.editing.as_ref()?;
         let (text, placement) = (editing.text.clone(), editing.placement);
-        let input = match &self.editor {
-            Some((input, _)) => input.clone(),
-            None => {
-                let input = cx.new(|cx| InputState::new(window, cx));
-                let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-                    // Only a real loss of focus commits, not one the editor regains.
-                    if matches!(event, InputEvent::Blur)
-                        && !input.focus_handle(cx).is_focused(window)
-                    {
-                        this.commit_text_edit(cx);
-                    } else if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                });
-                self.editor = Some((input.clone(), events));
-                input
-            }
-        };
-        if std::mem::take(&mut self.editor_fresh) {
-            input.update(cx, |state, cx| {
-                state.set_value(text.text.clone(), window, cx);
-                state.focus(window, cx);
-                state.select_all(window, cx);
-            });
+        let fits = matches!(
+            (&self.editor, text.wrap),
+            (Some((Editor::Line(_), _)), None) | (Some((Editor::Lines(_), _)), Some(_))
+        );
+        if !fits {
+            let editor = match text.wrap {
+                None => Editor::Line(cx.new(|cx| InputState::new(window, cx))),
+                Some(_) => {
+                    Editor::Lines(cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10_000)))
+                }
+            };
+            let events = match &editor {
+                Editor::Line(input) => watch_editor(input, window, cx),
+                Editor::Lines(area) => watch_editor(area, window, cx),
+            };
+            self.editor = Some((editor, events));
         }
-        let value = input.read(cx).value();
+        let editor = self.editor.as_ref()?.0.clone();
+        if std::mem::take(&mut self.editor_fresh) {
+            let value = text.text.clone();
+            match &editor {
+                Editor::Line(input) => input.update(cx, |state, cx| {
+                    state.set_value(value, window, cx);
+                    state.focus(window, cx);
+                    state.select_all(window, cx);
+                }),
+                Editor::Lines(area) => area.update(cx, |state, cx| {
+                    state.set_value(value, window, cx);
+                    state.focus(window, cx);
+                    state.select_all(window, cx);
+                }),
+            }
+        }
+        let value = editor.value(cx);
         let to_screen = self.plan.as_ref().map_or_else(
             || view_transform(&self.state.view, self.state.size),
             |p| p.to_screen,
@@ -653,19 +685,6 @@ impl CanvasView {
         let size = editor_box(&text, &placement, &to_screen, turn, 0.).size;
         let font = native::font(text.style.family.as_ref(), window);
         let color = text.style.paint.resolve(&self.palette);
-        let run = TextRun {
-            len: value.len(),
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window
-            .text_system()
-            .shape_line(value, px(size as f32), &[run], None);
-        let width = f64::from(f32::from(shaped.width));
-        let line = editor_box(&text, &placement, &to_screen, turn, width);
         let ring = vec![BoxShadow {
             color: self.palette.accent,
             offset: point(px(0.), px(0.)),
@@ -674,35 +693,90 @@ impl CanvasView {
             inset: false,
         }];
         let (commit, cancel) = (cx.entity(), cx.entity());
-        let field = Styled::h(
-            Input::new(&input).appearance(false),
-            px(line.line_height as f32),
-        )
-        .w_full()
-        .p(px(0.))
-        .font_family(font.family)
-        .text_size(px(line.size as f32))
-        .line_height(px(line.line_height as f32))
-        .text_color(color);
-        Some(
-            div()
-                .absolute()
-                .left(px(line.origin.x as f32))
-                .top(px(line.origin.y as f32))
-                .w(px((width + line.size) as f32))
-                .h(px(line.line_height as f32))
-                .bg(self.palette.surface)
-                .shadow(ring)
-                .occlude()
-                .on_action(move |_: &Enter, _, cx| {
-                    commit.update(cx, |this, cx| this.commit_text_edit(cx));
-                })
-                .on_action(move |_: &Escape, _, cx| {
-                    cancel.update(cx, |this, cx| this.cancel_text_edit(cx));
-                })
-                .child(field)
-                .into_any_element(),
-        )
+        let shell = div()
+            .absolute()
+            .bg(self.palette.surface)
+            .shadow(ring)
+            .occlude();
+        let shell = match (&editor, text.wrap) {
+            (Editor::Lines(area), Some(_)) => {
+                let fit = box_editor(&text, &placement, &to_screen, turn, BOX_SLACK)?;
+                let field = Textarea::new(area)
+                    .appearance(false)
+                    .with_size(Size::XSmall)
+                    .w(px(fit.area_width as f32))
+                    .p(px(0.))
+                    .font_family(font.family)
+                    .text_size(px(fit.size as f32))
+                    .line_height(px(fit.line_height as f32))
+                    .text_color(color);
+                let ending = commit.clone();
+                shell
+                    .left(px(fit.origin.x as f32))
+                    .top(px(fit.origin.y as f32))
+                    .w(px(fit.width as f32))
+                    .py(px(fit.padding as f32))
+                    .pl(px(fit.padding as f32))
+                    // Enter is a new line; Ctrl+Enter and Esc commit.
+                    .capture_action(move |enter: &Enter, _, cx| {
+                        if enter.secondary {
+                            ending.update(cx, |this, cx| this.commit_text_edit(cx));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_action(move |_: &Escape, _, cx| {
+                        commit.update(cx, |this, cx| this.commit_text_edit(cx));
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-AREA_INSET as f32))
+                            .w(px(fit.area_width as f32))
+                            .child(field),
+                    )
+            }
+            _ => {
+                let Editor::Line(input) = &editor else {
+                    return None;
+                };
+                let run = TextRun {
+                    len: value.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(value, px(size as f32), &[run], None);
+                let width = f64::from(f32::from(shaped.width));
+                let line = editor_box(&text, &placement, &to_screen, turn, width);
+                let field = Styled::h(
+                    Input::new(input).appearance(false),
+                    px(line.line_height as f32),
+                )
+                .w_full()
+                .p(px(0.))
+                .font_family(font.family)
+                .text_size(px(line.size as f32))
+                .line_height(px(line.line_height as f32))
+                .text_color(color);
+                shell
+                    .left(px(line.origin.x as f32))
+                    .top(px(line.origin.y as f32))
+                    .w(px((width + line.size) as f32))
+                    .h(px(line.line_height as f32))
+                    .on_action(move |_: &Enter, _, cx| {
+                        commit.update(cx, |this, cx| this.commit_text_edit(cx));
+                    })
+                    .on_action(move |_: &Escape, _, cx| {
+                        cancel.update(cx, |this, cx| this.cancel_text_edit(cx));
+                    })
+                    .child(field)
+            }
+        };
+        Some(shell.into_any_element())
     }
 
     pub(super) fn stats_line(&self) -> SharedString {

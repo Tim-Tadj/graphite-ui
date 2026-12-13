@@ -118,6 +118,10 @@ impl CanvasState {
     pub fn unit(&self, key: ItemKey) -> Vec<ItemKey> {
         let mut out = vec![key];
         self.item_filter.unit(key, &mut out);
+        if let Some(&(parent, ..)) = self.links.iter().find(|l| l.0 == key || l.1 == key) {
+            out.push(parent);
+            out.extend(self.links.iter().filter(|l| l.0 == parent).map(|l| l.1));
+        }
         let mut seen = HashSet::new();
         out.retain(|k| seen.insert(*k) && self.is_selectable(*k));
         out

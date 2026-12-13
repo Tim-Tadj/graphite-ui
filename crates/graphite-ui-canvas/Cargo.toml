@@ -37,3 +37,7 @@ gpui-pre = { workspace = true, features = ["test-support"] }
 [[bench]]
 name = "select"
 harness = false
+
+[[bench]]
+name = "text"
+harness = false

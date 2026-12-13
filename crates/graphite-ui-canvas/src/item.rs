@@ -151,6 +151,18 @@ pub struct EditableText {
     /// The anchor `paint` passes to [`Painter::text`], in item coordinates.
     pub at: DVec2,
     pub style: TextStyle,
+    /// Set for text in a box, which the editor covers: it then takes
+    /// several lines, Enter starts a new one and Esc or Ctrl+Enter commits.
+    pub(crate) wrap: Option<Wrap>,
+}
+
+/// Lines in a box: wrapped at `width` with `padding` round them, both in
+/// item units, `line_height` text sizes apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Wrap {
+    pub width: f64,
+    pub line_height: f64,
+    pub padding: f64,
 }
 
 impl EditableText {
@@ -160,7 +172,18 @@ impl EditableText {
             text: text.into(),
             at,
             style,
+            wrap: None,
         }
+    }
+    /// Lines wrapped at `width` item units, `line_height` text sizes
+    /// apart, in a box `padding` wider on every side.
+    pub fn wrap(mut self, width: f64, line_height: f64, padding: f64) -> Self {
+        self.wrap = Some(Wrap {
+            width,
+            line_height,
+            padding,
+        });
+        self
     }
 }
 
@@ -215,6 +238,24 @@ pub trait Item: 'static {
     /// outline it.
     fn paints_state(&self) -> bool {
         false
+    }
+    /// This item after the parent it is [linked](crate::CanvasView::link)
+    /// to changed, or it changed itself: a note routes its leader to the
+    /// shape again. `to_item` maps the parent's coordinates into this
+    /// item's. `None`, the default, when nothing changes.
+    fn on_linked_change(
+        &self,
+        _parent: &dyn Item,
+        _to_item: DAffine2,
+    ) -> Option<std::sync::Arc<dyn Item>> {
+        None
+    }
+    /// This item with `text` in `part`, shown while it is typed so that a
+    /// box refits and its leader follows at every keystroke; the edit
+    /// itself still ends in [`CanvasEvent::TextEdited`](crate::CanvasEvent::TextEdited).
+    /// `None`, the default, shows the item as it was until then.
+    fn retyped(&self, _part: Part, _text: &str) -> Option<std::sync::Arc<dyn Item>> {
+        None
     }
 }
 

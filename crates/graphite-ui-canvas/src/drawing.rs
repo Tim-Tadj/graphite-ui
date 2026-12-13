@@ -210,6 +210,15 @@ impl Drawing {
         out.texts = out.texts().count();
         out
     }
+    /// Without the lines of text starting at `at` and below it, as text
+    /// in a box paints them.
+    pub(crate) fn without_lines(&self, at: DVec2) -> Self {
+        let mut out = self.clone();
+        out.ops
+            .retain(|op| !matches!(op, Op::Text { at: a, .. } if a.x == at.x && a.y >= at.y));
+        out.texts = out.texts().count();
+        out
+    }
     fn space(&self, index: u32) -> Space {
         self.spaces
             .get(index as usize)
