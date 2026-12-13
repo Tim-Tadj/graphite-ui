@@ -45,17 +45,19 @@ impl<K: Ord + Clone + 'static> GroupHeader<'_, K> {
             .gap(px(m.s6))
             .px(px(m.s8))
             .child(chevron(!self.collapsed))
-            .child(
-                Check::new(
-                    ("group-check", index),
-                    self.check,
-                    Text::SelectGroup.fill(&[("group", &group.label)]),
+            .when(group.check, |this| {
+                this.child(
+                    Check::new(
+                        ("group-check", index),
+                        self.check,
+                        Text::SelectGroup.fill(&[("group", &group.label)]),
+                    )
+                    .tab_stop(false)
+                    .on_change(move |_, _, cx| {
+                        checked.update(cx, |table, cx| table.toggle_group_check(index, cx))
+                    }),
                 )
-                .tab_stop(false)
-                .on_change(move |_, _, cx| {
-                    checked.update(cx, |table, cx| table.toggle_group_check(index, cx))
-                }),
-            )
+            })
             .children(group.lead.as_ref().map(|lead| lead()))
             .child(text::label(group.label.clone()).truncate())
             .child(text::small(group.shown().to_string()))

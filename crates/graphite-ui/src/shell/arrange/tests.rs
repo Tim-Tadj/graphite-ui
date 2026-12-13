@@ -234,3 +234,39 @@ fn rail_icons_are_reached_by_arrows_and_a_drag_ends_with_escape(cx: &mut TestApp
     assert_eq!(moved.borrow()[0], ("b".to_string(), Right));
     let _ = Left;
 }
+
+/// The test font is wider than the shipped one, so this dock is wider than
+/// 240 px; with a reserved close slot the three tabs overrun it by 60 px.
+const DOCK: f32 = 260.;
+
+#[gpui_kit::test]
+fn pinned_tabs_reserve_no_close_slot(cx: &mut TestAppContext) {
+    let mut window = testing::open_view(cx, |window, cx| {
+        let shell = cx.new(|cx| Shell::new("fit-shell", window, cx));
+        shell.update(cx, |shell, cx| {
+            let panels = ["Thumbnails", "Bookmarks", "Search"]
+                .map(|title| ShellPanel::pinned(title, title, cx.new(|_| Blank), cx));
+            let doc = ShellPanel::new("doc", "Doc", cx.new(|_| Blank), cx);
+            shell.set_documents([doc], window, cx);
+            shell.set_dock(DockPlacement::Left, panels, px(DOCK), window, cx);
+        });
+        Host {
+            moved: Rc::default(),
+            _moves: cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {}),
+            shell,
+        }
+    });
+    window.settle();
+    let snapshots = window.snapshots();
+    let tabs: Vec<_> = ["Thumbnails", "Bookmarks", "Search"]
+        .map(|title| {
+            let tab = snapshots.iter().find(|e| e.label() == Some(title));
+            tab.expect(title)
+        })
+        .into();
+    let (first, last) = (tabs[0].bounds(), tabs[2].bounds());
+    assert!(
+        last.right() - first.left() <= px(DOCK),
+        "tabs overflow the dock"
+    );
+}

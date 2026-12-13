@@ -325,7 +325,7 @@ impl Tabs {
                     .line_height(px(theme::typography().body_line))
                     .child(title.clone()),
             )
-            .child(marker)
+            .when(closable || dirty, |this| this.child(marker))
             .when(selected && several, |this| {
                 this.child(
                     div()
