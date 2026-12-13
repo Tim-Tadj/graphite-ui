@@ -110,7 +110,7 @@ impl Entry {
 }
 
 /// What a strip draws: its entries (place, id, key, title, glyph, count,
-/// shortcut), the one on show, whether the dock is open and the theme.
+/// shortcut), the one on show, whether the dock is open, its label and the theme.
 #[derive(PartialEq)]
 pub(super) struct StripKey {
     placement: DockPlacement,
@@ -126,6 +126,7 @@ pub(super) struct StripKey {
     )>,
     active: Option<PanelId>,
     open: bool,
+    label: SharedString,
     theme: (theme::Palette, theme::Metrics, theme::Typography),
 }
 
@@ -171,6 +172,14 @@ impl Strip {
         self.placement != DockPlacement::Bottom
     }
 
+    fn label(&self) -> SharedString {
+        match self.placement {
+            DockPlacement::Left => Text::LeftPanel.get(),
+            DockPlacement::Right => Text::RightPanel.get(),
+            _ => Text::BottomPanel.get(),
+        }
+    }
+
     /// Where a drop on the strip itself puts the panel: at the end.
     fn drop_target(&self, frame: Stateful<Div>) -> Stateful<Div> {
         let (shell, shared, placement) = (self.shell.clone(), self.shared.clone(), self.placement);
@@ -209,6 +218,7 @@ impl Strip {
             entries: entries.collect(),
             active: self.active,
             open: self.open,
+            label: self.label(),
             theme: (palette(), theme::metrics(), theme::typography()),
         }
     }
@@ -256,11 +266,7 @@ impl Strip {
         let frame = div()
             .id(ElementId::Name(format!("rail-{place}").into()))
             .role(Role::TabList)
-            .aria_label(match self.placement {
-                DockPlacement::Left => Text::LeftPanel.get(),
-                DockPlacement::Right => Text::RightPanel.get(),
-                _ => Text::BottomPanel.get(),
-            })
+            .aria_label(self.label())
             .flex()
             .flex_none()
             .items_center()

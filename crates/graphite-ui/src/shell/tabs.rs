@@ -136,6 +136,10 @@ enum BarKey {
         node: NodeId,
         /// Index, id, title, dirty, closable and draggable of each visible tab.
         tabs: Vec<(usize, PanelId, SharedString, bool, bool, bool)>,
+        /// Every panel, hidden ones too: a drop on the spare space counts them.
+        count: usize,
+        /// The close and overflow labels, which follow the locale.
+        texts: (SharedString, SharedString),
         displayed: Option<PanelId>,
         active: usize,
         collapsed: bool,
@@ -540,6 +544,8 @@ impl TabGroupRenderer for Tabs {
         let key = BarKey::Tabs {
             node: group.node(),
             tabs: tabs.collect(),
+            count: tabs_count,
+            texts: (Text::CloseTab.get(), Text::AllTabs.get()),
             displayed,
             active: active_ix,
             collapsed,

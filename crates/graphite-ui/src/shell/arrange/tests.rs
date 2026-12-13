@@ -270,3 +270,109 @@ fn pinned_tabs_reserve_no_close_slot(cx: &mut TestAppContext) {
         "tabs overflow the dock"
     );
 }
+
+/// What the window shows: every painted rectangle and every observed element.
+fn shown_now(window: &mut TestWindow<Host>) -> (Vec<String>, Vec<String>) {
+    window.update(|w, _| {
+        let quads = w.painted_quads().into_iter().map(|q| {
+            let (b, m, c) = (q.bounds, q.content_mask.bounds, q.border_color);
+            let shape = (q.background, q.corner_radii, q.border_widths);
+            format!("{b:?} {m:?} {c:?} {shape:?}")
+        });
+        let seen = gpui_kit::base::test_support::snapshots(w).into_iter();
+        let seen = seen.map(|s| format!("{s:?}"));
+        let (mut quads, mut seen): (Vec<_>, Vec<_>) = (quads.collect(), seen.collect());
+        quads.sort();
+        seen.sort();
+        (quads, seen)
+    })
+}
+
+/// The rails and tab bars are cached views: after each change, frames drawn
+/// as the platform asks for them show what a full refresh shows.
+#[gpui_kit::test]
+fn kept_rails_and_tab_bars_match_a_fresh_draw(cx: &mut TestAppContext) {
+    let mut window = testing::open_view(cx, host);
+    let shell = window.update_view(|host, _, _| host.shell.clone());
+    let count = Rc::new(std::cell::Cell::new(None));
+    let doc = window.update(|w, cx| {
+        let badge = count.clone();
+        let a = shell.read(cx).pinned("a", cx).expect("a");
+        a.badge(move |_| badge.get(), cx);
+        let doc = ShellPanel::new("doc2", "Second", cx.new(|_| Blank), cx);
+        shell.update(cx, |shell, cx| shell.open_document(doc.clone(), w, cx));
+        doc
+    });
+    type Act = Box<dyn Fn(&Entity<Shell>, &mut Window, &mut App)>;
+    let on_doc = |edit: fn(&mut ShellPanel, &mut Context<ShellPanel>)| -> Act {
+        let doc = doc.clone();
+        Box::new(move |_, _, cx| doc.update(cx, edit))
+    };
+    let on_shell = |edit: fn(&mut Shell, &mut Window, &mut Context<Shell>)| -> Act {
+        Box::new(move |shell, w, cx| shell.update(cx, |shell, cx| edit(shell, w, cx)))
+    };
+    let badge = count.clone();
+    let acts: Vec<(&str, Act)> = vec![
+        ("nothing", Box::new(|_, _, _| {})),
+        (
+            "a document is unsaved",
+            on_doc(|d, cx| d.set_dirty(true, cx)),
+        ),
+        (
+            "a document is renamed",
+            on_doc(|d, cx| d.set_title("A longer title", cx)),
+        ),
+        (
+            "a rail panel is renamed",
+            Box::new(|shell, _, cx| {
+                let a = shell.read(cx).pinned("a", cx).expect("a");
+                a.update(cx, |a, cx| a.set_title("Renamed", cx));
+            }),
+        ),
+        (
+            "a badge appears",
+            Box::new(move |shell, _, cx| {
+                badge.set(Some(3));
+                shell.update(cx, |_, cx| cx.notify());
+            }),
+        ),
+        (
+            "the left dock collapses",
+            on_shell(|s, w, cx| s.toggle_panels(DockPlacement::Left, w, cx)),
+        ),
+        (
+            "a panel moves to the bottom",
+            on_shell(|s, w, cx| _ = s.move_panel("c", DockPlacement::Bottom, w, cx)),
+        ),
+        (
+            "a panel is hidden",
+            on_shell(|s, w, cx| s.set_panel_hidden("d", true, w, cx)),
+        ),
+        (
+            "the locale changes",
+            Box::new(|shell, _, cx| {
+                crate::strings::set(Some("qq-ZZ"), crate::strings::Text::LeftPanel, "Links");
+                crate::strings::set(Some("qq-ZZ"), crate::strings::Text::CloseTab, "Zu {title}");
+                gpui_kit::component::set_locale("qq-ZZ");
+                shell.update(cx, |_, cx| cx.notify());
+            }),
+        ),
+        (
+            "the theme turns dark",
+            Box::new(|_, _, cx| crate::theme::set_appearance(crate::theme::Appearance::Dark, cx)),
+        ),
+    ];
+    let frame = |window: &mut TestWindow<Host>| window.update(|w, cx| w.draw(cx).clear(cx));
+    frame(&mut window);
+    frame(&mut window);
+    for (name, act) in acts {
+        window.update(|w, cx| act(&shell, w, cx));
+        frame(&mut window);
+        frame(&mut window);
+        let kept = shown_now(&mut window);
+        window.draw();
+        assert_eq!(kept, shown_now(&mut window), "{name}");
+    }
+    gpui_kit::component::set_locale("en");
+    crate::strings::reset();
+}
