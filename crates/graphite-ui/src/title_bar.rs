@@ -13,13 +13,13 @@ pub use app_menu::AppMenuButton;
 pub use bar::{Fold, TitleBar};
 pub use command_box::CommandBox;
 pub use key_tips::KeyTips;
-pub(crate) use key_tips::{KeyTip, Place, TipMap, badge, tip_for};
+pub(crate) use key_tips::{KeyTip, Place, TipMap, badge, tip_for, tip_room};
 pub use quick_access::QuickAccess;
 
 /// The side of the square buttons the bar holds, in logical pixels.
 pub(crate) const BAR_SQUARE: f32 = 28.;
 
-use super::commands::{FocusMenuBar, on_window_action};
+use super::commands::{FocusMenuBar, Rank, alt_away, on_window_action, on_window_action_at};
 use super::menu::{Build, Menu, MenuPopup};
 use super::text;
 use crate::theme::{self, palette};
@@ -64,18 +64,33 @@ pub struct MenuBar {
     /// Set by a keyboard open; the menu's first item is lit once it is drawn.
     select_first: bool,
     dismiss: Option<Subscription>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 4],
 }
 
 impl MenuBar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let bar = cx.weak_entity();
-        // One bar per window answers F10 and Alt.
+        // One bar per window answers F10 and Alt: before key tips while in
+        // use, to close, and after them otherwise.
+        let in_use = bar.clone();
+        let close =
+            on_window_action_at::<FocusMenuBar>(Rank::InUse, window, cx, move |window, cx| {
+                in_use
+                    .update(cx, |bar, cx| {
+                        let used = bar.open.is_some() || bar.highlighted.is_some();
+                        if used {
+                            bar.close(window, cx);
+                        }
+                        used
+                    })
+                    .unwrap_or(false)
+            });
         let keys = on_window_action::<FocusMenuBar>(window, cx, move |window, cx| {
             bar.update(cx, |bar, cx| bar.activate(window, cx))
                 .unwrap_or(false)
         });
+        let away = cx.observe_window_activation(window, |_, window, cx| alt_away(window, cx));
         let blur = cx.on_blur(&focus, window, |bar, _, cx| {
             if bar.open.is_none() {
                 bar.highlighted = None;
@@ -93,7 +108,7 @@ impl MenuBar {
             escaping: false,
             select_first: false,
             dismiss: None,
-            _subscriptions: [keys, blur],
+            _subscriptions: [close, keys, blur, away],
         }
     }
 

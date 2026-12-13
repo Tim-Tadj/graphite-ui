@@ -6,12 +6,13 @@
 //! hears the controls as before.
 use super::{AppMenuButton, QuickAccess};
 use crate::Ribbon;
-use crate::commands::{Commands, FocusMenuBar, on_window_action};
+use crate::commands::{Commands, FocusMenuBar, Rank, alt_away, on_window_action_at};
 use crate::desktop::native_menus_installed;
 use crate::motion;
 use crate::text;
 use crate::theme::{self, palette};
 use gpui_kit::base::TestTextExt;
+use gpui_kit::component::WindowExt;
 use gpui_kit::{
     Anchor, AnchoredPositionMode, AnyElement, App, Context, ElementId, Entity, InteractiveElement,
     IntoElement, Keystroke, ParentElement, Render, SharedString, Styled, Subscription, Window,
@@ -37,13 +38,23 @@ pub(crate) fn tip_for<'a>(tips: &'a TipMap, id: &str) -> Option<&'a KeyTip> {
         .map(|(_, tip)| tip)
 }
 
-/// Where a badge sits on its target.
+/// Where a badge sits on its target, clear of its glyph and label.
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
-    /// Centred on the bottom edge: title-bar items, tabs, large buttons.
+    /// Centred under the control: title-bar items and tabs.
     Below,
-    /// On the bottom edge at the start, for small buttons stacked in rows.
-    BelowStart,
+    /// Centred on the bottom edge, between the label and the group's.
+    Bottom,
+    /// Left of the glyph and level with it: small and icon buttons. The
+    /// ribbon spaces them by [`tip_room`], so it covers no neighbour.
+    Start,
+}
+
+/// The gap a [`Place::Start`] badge of one letter needs before its button,
+/// past the padding of the one before.
+pub(crate) fn tip_room() -> f32 {
+    let (m, t) = (theme::metrics(), theme::typography());
+    t.label_line - m.s4 - m.s2 - m.s4
 }
 
 /// The badge for `tip`, to add as a child of a `relative` target.
@@ -62,16 +73,25 @@ pub(crate) fn badge(tip: &KeyTip, place: Place, cx: &App) -> AnyElement {
         .h(px(t.label_line));
     let id = ElementId::NamedInteger("key-tip".into(), tip.generation as u64);
     let face = motion::present(face, id, 0., cx).test_text(tip.keys.clone());
-    let (anchor, x) = match place {
-        Place::Below => (Anchor::TopCenter, relative(0.5)),
-        Place::BelowStart => (Anchor::TopLeft, relative(0.)),
+    let at = div().absolute().size_0();
+    let (anchor, at) = match place {
+        Place::Below => (
+            Anchor::TopCenter,
+            at.left(relative(0.5)).bottom(px(t.label_line / 2.)),
+        ),
+        // Down into the gap over the group's label, whose line has room above
+        // its ink: a large button leaves less than a badge under its label.
+        Place::Bottom => (
+            Anchor::BottomCenter,
+            at.left(relative(0.5)).bottom(px(-m.s4)),
+        ),
+        // Small and icon buttons pad their glyph by s4 or more.
+        Place::Start => (
+            Anchor::RightCenter,
+            at.left(px(m.s4 + m.s2)).top(relative(0.5)),
+        ),
     };
-    div()
-        .absolute()
-        .left(x)
-        .bottom(px(t.label_line / 2.))
-        .size_0()
-        .child(deferred(anchored().anchor(anchor).snap_to_window().child(face)).with_priority(1))
+    at.child(deferred(anchored().anchor(anchor).snap_to_window().child(face)).with_priority(1))
         .into_any_element()
 }
 
@@ -113,8 +133,10 @@ const RESERVED: [&str; 11] = ["F", "Q", "1", "2", "3", "4", "5", "6", "7", "8", 
 /// [`command_scope`](crate::command_scope) at the window root) shows: F for the
 /// app menu, 1 to 9 for quick access, a letter for each ribbon tab and Q for
 /// the command box. Esc steps back a level, then closes; a click, the window
-/// losing focus or a key that picks nothing closes. Make it before any
-/// [`MenuBar`](crate::MenuBar) of the window, so that Alt and F10 reach it.
+/// losing focus or a key that picks nothing closes. With a
+/// [`MenuBar`](crate::MenuBar) in the window, Alt and F10 show the tips
+/// unless the bar is in use, which they close. Commands of a group folded
+/// into a dropdown keep their keys but show no badge.
 pub struct KeyTips {
     app_menu: Option<Entity<AppMenuButton>>,
     quick: Option<Entity<QuickAccess>>,
@@ -125,16 +147,18 @@ pub struct KeyTips {
     link: Rc<BoxLink>,
     /// The key watch and the activation watch, only while tips show.
     live: Vec<Subscription>,
-    _keys: Subscription,
+    _keys: [Subscription; 2],
 }
 
 impl KeyTips {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let me = cx.weak_entity();
-        let keys = on_window_action::<FocusMenuBar>(window, cx, move |window, cx| {
-            me.update(cx, |tips, cx| tips.toggle(window, cx))
-                .unwrap_or(false)
-        });
+        let keys =
+            on_window_action_at::<FocusMenuBar>(Rank::KeyTips, window, cx, move |window, cx| {
+                me.update(cx, |tips, cx| tips.toggle(window, cx))
+                    .unwrap_or(false)
+            });
+        let away = cx.observe_window_activation(window, |_, window, cx| alt_away(window, cx));
         Self {
             app_menu: None,
             quick: None,
@@ -144,7 +168,7 @@ impl KeyTips {
             generation: 0,
             link: Rc::default(),
             live: Vec::new(),
-            _keys: keys,
+            _keys: [keys, away],
         }
     }
 
@@ -239,10 +263,18 @@ impl KeyTips {
         self.link.clone()
     }
 
+    /// Alt or F10: hides the tips, or closes an open app menu as a menu bar
+    /// would, or shows them unless a dialog has the window.
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.is_showing() {
             self.hide(window, cx);
             return true;
+        }
+        if let Some(button) = self.app_menu.clone().filter(|b| b.read(cx).is_open()) {
+            return button.update(cx, |button, cx| button.open(window, cx));
+        }
+        if window.has_active_dialog(cx) {
+            return false;
         }
         self.show(window, cx)
     }
@@ -557,7 +589,6 @@ mod tests {
         Command, CommandBox, CommandPalette, Glyph, PaletteCommand, RibbonGroup, RibbonTab,
         TitleBar, command_scope,
     };
-    use gpui_kit::component::WindowExt;
     use gpui_kit::{AppContext, FocusHandle, Global, Modifiers, TestAppContext};
 
     #[derive(Default)]
@@ -666,7 +697,8 @@ mod tests {
     }
 
     /// `tap` is a tap of Alt alone and `hold-f` Alt held for Alt+F, sent as
-    /// the modifier changes a keyboard makes; anything else is pressed.
+    /// the modifier changes a keyboard makes; `alt-click` and `away` (Alt+Tab
+    /// away and back) end in a bare Alt release; anything else is pressed.
     fn send(window: &mut TestWindow<Host>, keys: &str) {
         for key in keys.split(' ') {
             match key {
@@ -680,6 +712,16 @@ mod tests {
                     window.modifiers(Modifiers::none());
                 }
                 "click" => window.click_at(point(px(600.), px(300.))),
+                "alt-click" => {
+                    window.modifiers(Modifiers::alt());
+                    window.click_at_with(point(px(600.), px(300.)), Modifiers::alt());
+                    window.modifiers(Modifiers::none());
+                }
+                "away" => {
+                    window.modifiers(Modifiers::alt());
+                    window.away_and_back();
+                    window.modifiers(Modifiers::none());
+                }
                 key => window.press(key),
             }
         }
@@ -701,7 +743,8 @@ mod tests {
 
     /// UI-SH-065, UI-SH-212: Alt or F10 letters the bar, a key picks, a tab
     /// letters its commands, two-letter tips narrow, Esc steps back, and a
-    /// stray key, a click or a held Alt leave no tips. The badges draw and
+    /// stray key, a click, a held Alt, Alt+Tab back or Alt over an open menu
+    /// or palette leave no tips. The badges draw and
     /// leave what a screen reader hears unchanged.
     #[gpui_kit::test]
     fn key_tips_show_pick_step_back_and_close(cx: &mut TestAppContext) {
@@ -716,7 +759,7 @@ mod tests {
             bool,
             &'static str,
         );
-        let table: [Row; 17] = [
+        let table: [Row; 21] = [
             ("tap", BAR, None, false, false, "home"),
             ("escape", &[], None, false, false, "home"),
             ("f10", BAR, None, false, false, "home"),
@@ -734,6 +777,10 @@ mod tests {
             ("a", &[], Some("view.grid"), false, false, "view"),
             ("tap x", &[], None, false, false, "view"),
             ("tap click", &[], None, false, false, "view"),
+            ("alt-click", &[], None, false, false, "view"),
+            ("away", &[], None, false, false, "view"),
+            ("tap f tap", &[], None, false, false, "view"),
+            ("tap q tap", &[], None, false, false, "view"),
         ];
         for (keys, tips, ran, menu, palette, tab) in table {
             window.update(|_, cx| cx.default_global::<Ran>().0.clear());
@@ -764,6 +811,9 @@ mod tests {
                 assert_eq!(roles(&mut window), heard, "{keys}: heard the same");
             }
         }
+        // Focus the root again for Alt+F; the palette Alt closed may not.
+        let focus = window.update_view(|host, _, _| host.focus.clone());
+        window.update(|window, cx| focus.focus(window, cx));
         send(&mut window, "hold-f");
         let (shown, menu) = window.update_view(|host, _, cx| {
             (

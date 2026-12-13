@@ -13,7 +13,7 @@ use crate::motion;
 use crate::strings::Text;
 use crate::swatch::Swatch;
 use crate::theme::{self, palette};
-use crate::title_bar::{Place, TipMap, badge, tip_for};
+use crate::title_bar::{Place, TipMap, badge, tip_for, tip_room};
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::base::{Tab as BaseTab, Tabs as BaseTabs};
@@ -1433,7 +1433,7 @@ fn group_columns(
             div()
                 .flex()
                 .items_start()
-                .gap(px(theme::metrics().s2))
+                .gap(px(tip_room()))
                 .h(px(body()))
                 .children(columns),
         )
@@ -1532,10 +1532,10 @@ fn render_item(
     let offer =
         |element: AnyElement, key: ElementId, command: &SharedString, large: bool, cx: &App| {
             let tip = tip_for(&extras.tips, command).map(|tip| {
-                let place = if large {
-                    Place::Below
+                let place = if large && !compact {
+                    Place::Bottom
                 } else {
-                    Place::BelowStart
+                    Place::Start
                 };
                 badge(tip, place, cx)
             });
@@ -1601,7 +1601,7 @@ fn render_item(
             offer(face, id("quick"), command, false, cx)
         }
         Item::Icons(commands) => text::row()
-            .gap_0()
+            .gap(px(tip_room()))
             .children(commands.iter().map(|command| {
                 let face = button(command, ButtonSize::Icon, window, cx).into_any_element();
                 offer(face, id(&format!("quick-{command}")), command, false, cx)
@@ -1612,7 +1612,7 @@ fn render_item(
             .gap(px(theme::metrics().s2))
             .children(rows.iter().enumerate().map(|(row, items)| {
                 text::row()
-                    .gap_0()
+                    .gap(px(tip_room()))
                     .children(items.iter().enumerate().map(|(at, item)| {
                         let id = |part: &str| id(&format!("r{row}-{at}-{part}"));
                         render_item(item, &id, after, compact, extras, window, cx)

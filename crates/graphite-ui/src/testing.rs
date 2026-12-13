@@ -234,8 +234,11 @@ impl<V: Render> TestWindow<V> {
 
     /// A left click at a window point, wherever it lands.
     pub fn click_at(&mut self, at: Point<Pixels>) {
+        self.click_at_with(at, Modifiers::default());
+    }
+
+    pub fn click_at_with(&mut self, at: Point<Pixels>, modifiers: Modifiers) {
         self.draw();
-        let modifiers = Modifiers::default();
         self.cx.simulate_mouse_move(at, None, modifiers);
         self.cx.simulate_click(at, modifiers);
     }
@@ -327,6 +330,15 @@ impl<V: Render> TestWindow<V> {
     /// keyboard reports it: Alt down then none is a tap of Alt alone.
     pub fn modifiers(&mut self, modifiers: Modifiers) {
         self.cx.simulate_modifiers_change(modifiers);
+    }
+
+    /// Leaves the window and comes back, as Alt+Tab away and back does.
+    pub fn away_and_back(&mut self) {
+        self.cx.update(|window, _| window.activate_window());
+        self.cx.run_until_parked();
+        self.cx.deactivate_window();
+        self.cx.update(|window, _| window.activate_window());
+        self.cx.run_until_parked();
     }
 
     /// Presses and releases Enter, which activates the focused button; `press`
