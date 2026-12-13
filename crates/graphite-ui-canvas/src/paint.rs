@@ -492,6 +492,9 @@ pub struct TextStyle {
     pub family: Option<SharedString>,
     /// Where labels collide, the higher priority is kept.
     pub priority: i32,
+    /// An outline under the letters; text with one is drawn by the
+    /// rasteriser or as outlines, never as a thinned label.
+    pub halo: Option<Halo>,
 }
 
 impl Default for TextStyle {
@@ -506,6 +509,7 @@ impl Default for TextStyle {
             turns_with_view: false,
             family: None,
             priority: 0,
+            halo: None,
         }
     }
 }
@@ -546,6 +550,38 @@ impl TextStyle {
     pub fn priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
+    }
+    pub fn halo(mut self, halo: Halo) -> Self {
+        self.halo = Some(halo);
+        self
+    }
+}
+
+/// An em on screen smaller than this many logical pixels drops its text's
+/// halo, as an outline would bury letters that small; export always keeps it.
+pub const HALO_MIN_PIXELS: f64 = 6.;
+
+/// An outline stroked round letters, under their fill, so that text reads
+/// over the lines and fills behind it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Halo {
+    pub paint: Paint,
+    /// The stroke's full width: half of it lies outside the letters.
+    pub width: Length,
+}
+
+impl Halo {
+    pub fn new(paint: impl Into<Paint>, width: Length) -> Self {
+        Self {
+            paint: paint.into(),
+            width,
+        }
+    }
+    /// The stroke it draws: round, so that corners stay smooth.
+    pub(crate) fn stroke(&self) -> Stroke {
+        let mut stroke = Stroke::new(self.paint, self.width);
+        (stroke.join, stroke.cap) = (Join::Round, Cap::Round);
+        stroke
     }
 }
 

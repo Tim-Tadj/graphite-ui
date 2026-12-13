@@ -3,10 +3,13 @@
 use crate::bitmap::{CanvasImage, ImageSampling};
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::linear_scale;
-use crate::paint::{Blend, Cap, Fill, Join, Length, Paint, Path, Seg, ShapeStyle, Stops, Stroke};
+use crate::paint::{
+    Blend, Cap, Fill, HALO_MIN_PIXELS, Halo, Join, Length, Paint, Path, Seg, ShapeStyle, Stops,
+    Stroke,
+};
 use crate::raster::{RasterJob, text_origin};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
-use crate::text::{FontBytes, TextEngine};
+use crate::text::{FontBytes, GlyphRun, TextEngine};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::Rgba;
 use graphite_ui::theme::Palette;
@@ -325,6 +328,7 @@ impl Translate<'_> {
                         drawing.text_on_screen(style, *transform, &full, job.turn, job.pixel);
                     let logical = size / job.pixel;
                     let label = native_text
+                        && style.halo.is_none()
                         && drawing.text_in_pixels(style, *transform)
                         && is_level(angle)
                         && logical >= job.legibility;
@@ -360,6 +364,14 @@ impl Translate<'_> {
                         );
                         continue;
                     }
+                    if let Some(halo) = style.halo.filter(|_| logical >= HALO_MIN_PIXELS) {
+                        let place = DAffine2::from_translation(anchor)
+                            * DAffine2::from_angle(angle)
+                            * DAffine2::from_translation(origin);
+                        if let Some(path) = GlyphRun::from_shaped(&shaped, style.paint).outlines() {
+                            self.halo(target, &path, &place, &halo, &full, recolor);
+                        }
+                    }
                     let run: Vec<(u32, f32, f32)> = shaped
                         .glyphs
                         .iter()
@@ -369,9 +381,21 @@ impl Translate<'_> {
                     let c = self.paint(&style.paint, recolor, 1.);
                     target.glyphs(&font, size as f32, place, c, &run);
                 }
-                Op::Glyphs { run, at, transform } => {
+                Op::Glyphs {
+                    run,
+                    at,
+                    transform,
+                    halo,
+                } => {
                     let full = drawing.to_output(*transform, to_pixels, job.pixel);
-                    let place = affine(&(full * DAffine2::from_translation(*at)));
+                    let em = run.size * linear_scale(&full) / job.pixel;
+                    let placed = full * DAffine2::from_translation(*at);
+                    if let Some(halo) = halo.filter(|_| em >= HALO_MIN_PIXELS)
+                        && let Some(path) = run.outlines()
+                    {
+                        self.halo(target, &path, &placed, &halo, &full, recolor);
+                    }
+                    let place = affine(&placed);
                     let glyphs: Vec<(u32, f32, f32)> = run
                         .glyphs
                         .iter()
@@ -430,6 +454,23 @@ impl Translate<'_> {
         for _ in 0..layers {
             target.pop();
         }
+    }
+
+    /// The halo of glyph outlines placed by `place`, its width through
+    /// `full`, the text's transform.
+    fn halo(
+        &self,
+        target: &mut impl Target,
+        outlines: &Path,
+        place: &DAffine2,
+        halo: &Halo,
+        full: &DAffine2,
+        recolor: Option<&Paint>,
+    ) {
+        let stroke = halo.stroke();
+        let width = stroke_width(&stroke, full, self.job.pixel);
+        let color = self.paint(&halo.paint, recolor, 1.);
+        target.stroke(&bez(outlines, place), &stroke_style(&stroke, width), color);
     }
 
     fn fill(
