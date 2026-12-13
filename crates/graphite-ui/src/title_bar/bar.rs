@@ -68,6 +68,7 @@ impl Fold {
 pub struct TitleBar {
     height: f32,
     glyph: Option<SharedString>,
+    app_menu: Option<AnyElement>,
     menu_bar: Option<Entity<MenuBar>>,
     title: Option<SharedString>,
     active: Option<bool>,
@@ -82,6 +83,7 @@ impl Default for TitleBar {
         Self {
             height: HEIGHT,
             glyph: None,
+            app_menu: None,
             menu_bar: None,
             title: None,
             active: None,
@@ -109,6 +111,11 @@ impl TitleBar {
     }
     pub fn icon(mut self, glyph: impl IconNamed) -> Self {
         self.glyph = Some(glyph.path());
+        self
+    }
+    /// An [`AppMenuButton`](crate::AppMenuButton) in the icon's place.
+    pub fn app_menu(mut self, button: impl IntoElement) -> Self {
+        self.app_menu = Some(button.into_any_element());
         self
     }
     pub fn menu_bar(mut self, menu_bar: &Entity<MenuBar>) -> Self {
@@ -333,6 +340,7 @@ impl RenderOnce for TitleBar {
                         self.glyph
                             .map(|path| icon_at(path, m.icon).text_color(icon_ink)),
                     )
+                    .children(self.app_menu)
                     .children(self.menu_bar)
                     .children(self.leading),
             )

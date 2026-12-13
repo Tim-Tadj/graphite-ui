@@ -1,6 +1,7 @@
 //! A mock application window: title bar with menus, ribbon, workspace and
 //! status bar, all reading one command registry.
 use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group};
+use crate::AppMenuButton;
 use crate::theme::{self, palette};
 use crate::{
     self as ui, Chip, ChipPart, Command, CommandPalette, Commands, Dash, Focus, Glyph, Menu,
@@ -233,6 +234,8 @@ pub struct Chrome {
     tabs: Entity<Ribbon>,
     /// One ribbon per width in [`RIBBON_WIDTHS`].
     narrow: [Entity<Ribbon>; 3],
+    /// One app-menu button for each title bar sample.
+    app_menus: [Entity<AppMenuButton>; 3],
     _commands: Subscription,
 }
 
@@ -478,6 +481,25 @@ fn view_menu(window: &mut Window, cx: &mut App) -> Menu {
         "view.palette",
     ]);
     command_items(Menu::new().label("Drafting aids"), ids, window, cx)
+}
+
+fn mock_app_menu(window: &mut Window, cx: &mut Context<AppMenuButton>) -> AppMenuButton {
+    AppMenuButton::new(Glyph::Layers, window, cx).menu(|window, cx| {
+        let ids = [
+            "file.new",
+            "file.open",
+            "file.save",
+            "-",
+            "view.palette",
+            "-",
+        ];
+        command_items(
+            Menu::new(),
+            ids.into_iter().chain(["help.about"]),
+            window,
+            cx,
+        )
+    })
 }
 
 fn run_menu(window: &mut Window, cx: &mut App) -> Menu {
@@ -727,6 +749,7 @@ impl Chrome {
                     })
             }),
             narrow: [(); 3].map(|_| collapsing_ribbon(window, cx)),
+            app_menus: [(); 3].map(|()| cx.new(|cx| mock_app_menu(window, cx))),
             _commands: commands,
         }
     }
@@ -884,7 +907,7 @@ impl GalleryPage {
             .gap(px(theme::metrics().s8))
             .child(app)
             .child(narrow)
-            .child(title_bars(&chrome.tabs))
+            .child(title_bars(&chrome.tabs, &chrome.app_menus))
             .child(undo)
             .child(
                 div()
@@ -923,9 +946,9 @@ impl GalleryPage {
 
 /// A title bar as a window draws it, active and then inactive, with a
 /// quick-access strip and tabs on the left, the title, and a command box.
-fn title_bars(tabs: &Entity<Ribbon>) -> AnyElement {
+fn title_bars(tabs: &Entity<Ribbon>, app_menus: &[Entity<AppMenuButton>; 3]) -> AnyElement {
     let p = palette();
-    let bar = |active: bool, folded: bool| {
+    let bar = |at: usize, active: bool, folded: bool| {
         let command = text::row()
             .w(px(180.))
             .h(px(theme::metrics().control_sm))
@@ -942,7 +965,7 @@ fn title_bars(tabs: &Entity<Ribbon>) -> AnyElement {
         let bar = TitleBar::new()
             .embedded()
             .active(active)
-            .icon(Glyph::Layers)
+            .app_menu(app_menus[at].clone())
             .leading(strip)
             .title("A-101 Plan.pdf")
             .center(text::dot(Tone::Warning))
@@ -957,9 +980,9 @@ fn title_bars(tabs: &Entity<Ribbon>) -> AnyElement {
     sample(
         "Title bar and tab strip",
         sample_group("The window's own bar is the one above this page; these are embedded copies: active, inactive, and narrow with the tabs folded into a dropdown")
-            .child(bar(true, false))
-            .child(bar(false, false))
-            .child(bar(true, true)),
+            .child(bar(0, true, false))
+            .child(bar(1, false, false))
+            .child(bar(2, true, true)),
     )
 }
 

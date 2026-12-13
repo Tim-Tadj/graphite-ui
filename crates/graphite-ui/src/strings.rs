@@ -64,6 +64,7 @@ texts! {
     PinRibbon, "ribbon.pin", "Pin the ribbon";
     CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
     TabShown, "ribbon.tab_shown", "{label} tab shown";
+    AppMenu, "chrome.app_menu", "Application menu";
     Increase, "field.increase", "Increase";
     Decrease, "field.decrease", "Decrease";
     CodeEditor, "field.code_editor", "Code editor";

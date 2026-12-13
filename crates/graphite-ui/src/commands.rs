@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
-actions!(graphite_ui, [FocusMenuBar, ToggleRibbon]);
+actions!(graphite_ui, [FocusMenuBar, ToggleRibbon, OpenAppMenu]);
 
 mod keys {
     gpui_kit::actions!(graphite_ui, [AltReleased, DismissChrome]);
@@ -456,8 +456,9 @@ impl Commands {
 }
 
 /// Chrome keys that a command shortcut would shadow.
-const RESERVED: [(&str, &str); 4] = [
+const RESERVED: [(&str, &str); 5] = [
     ("f10", "FocusMenuBar"),
+    ("alt-f", "OpenAppMenu"),
     ("alt", "FocusMenuBar"),
     ("ctrl-f1", "ToggleRibbon"),
     ("escape", "DismissChrome"),
@@ -614,6 +615,11 @@ pub fn command_scope<E: InteractiveElement>(element: E) -> E {
         })
         .on_action(|_: &FocusMenuBar, window, cx| answer::<FocusMenuBar>(window, cx))
         .on_action(|_: &ToggleRibbon, window, cx| answer::<ToggleRibbon>(window, cx))
+        .on_action(|_: &OpenAppMenu, window, cx| {
+            // The Alt that opened it is not a bare Alt press.
+            alt_used(window, cx, Some(true));
+            answer::<OpenAppMenu>(window, cx)
+        })
         .on_action(|_: &DismissChrome, window, cx| answer::<DismissChrome>(window, cx))
         // A bare Alt that ends an Alt+click or Alt+drag is not a menu key.
         .capture_any_mouse_down(|event, window, cx| {
@@ -655,6 +661,7 @@ pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f10", FocusMenuBar, scope),
         KeyBinding::new("alt", AltReleased, scope),
+        KeyBinding::new("alt-f", OpenAppMenu, scope),
         KeyBinding::new("ctrl-f1", ToggleRibbon, scope),
         KeyBinding::new("escape", DismissChrome, scope),
     ]);

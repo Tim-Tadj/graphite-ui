@@ -91,8 +91,8 @@ pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
 pub use clipboard::{COPY, tsv};
 pub use command::{CommandPalette, PaletteCommand};
 pub use commands::{
-    COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, RunCommand, ToggleRibbon,
-    command_scope,
+    COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, OpenAppMenu, RunCommand,
+    ToggleRibbon, command_scope,
 };
 pub use description::{DescriptionList, LabelSide};
 pub use desktop::{add_recent_document, has_native_menus, set_native_menus};
@@ -187,7 +187,7 @@ pub use tile_grid::{
     Corner, TileEvent, TileGrid, TileGridState, TileState, reorder, tile_placeholder,
 };
 pub use timeline::{Timeline, TimelineEvent};
-pub use title_bar::{Fold, MenuBar, TitleBar};
+pub use title_bar::{AppMenuButton, Fold, MenuBar, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
 pub use undo::{Edit, UndoEvent, UndoStack};

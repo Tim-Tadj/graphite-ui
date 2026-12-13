@@ -168,6 +168,24 @@ impl Menu {
         self.entries.push(Entry::Item(item));
         self
     }
+    /// The labels of the item rows and submenu heads in order, with whether
+    /// each is disabled.
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> Vec<(SharedString, bool)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Item(item) | Entry::Submenu(item, _) => {
+                    Some((item.label.clone(), item.disabled))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    /// A row for the registered command `id`; see [`MenuItem::command`].
+    pub fn command(self, id: &str, window: &Window, cx: &App) -> Self {
+        self.item(MenuItem::command(id, window, cx))
+    }
     pub fn separator(mut self) -> Self {
         self.entries.push(Entry::Separator);
         self

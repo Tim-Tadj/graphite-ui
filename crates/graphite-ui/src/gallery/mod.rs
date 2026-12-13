@@ -665,7 +665,7 @@ impl Render for GalleryPage {
         crate::command_scope(ui::page())
             .child(
                 TitleBar::new()
-                    .icon(ui::Glyph::Layers)
+                    .app_menu(self.frame.app_menu.clone())
                     .menu_bar(&self.frame.menu_bar)
                     .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
                     .title(title),
