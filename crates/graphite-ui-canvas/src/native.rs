@@ -13,8 +13,8 @@ use crate::style::{Scale, stroke_parts};
 use crate::text::{GlyphRun, SystemText};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
-    App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, PaintQuad, Path, Pixels, Point,
-    RenderImage, SharedString, TextAlign, TextRun, Window, point, px, quad, size,
+    App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, PaintQuad, Path, PathVertex,
+    Pixels, Point, RenderImage, SharedString, TextAlign, TextRun, Window, point, px, quad, size,
 };
 use graphite_ui::theme::{self, Palette};
 use lyon_tessellation::math::point as lpoint;
@@ -167,7 +167,9 @@ fn span(r: &WorldRect) -> Span {
     }
     let [x0, y0] = (r.min / CELL).floor().to_array().map(|v| v as i32);
     let [x1, y1] = (r.max / CELL).floor().to_array().map(|v| v as i32);
-    let count = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1);
+    // Saturating: a far-off shape can span more cells than an i64 counts.
+    let count =
+        (i64::from(x1) - i64::from(x0) + 1).saturating_mul(i64::from(y1) - i64::from(y0) + 1);
     if count > WIDE {
         Span::Wide
     } else {
@@ -286,7 +288,8 @@ impl Batch {
         self.push(Prim::Image(place, image), mask, rect_of(place));
     }
 
-    /// A line of text, its box as [`level_label`] estimates it.
+    /// A line of text, its box as [`level_label`] estimates it and padded
+    /// for ink past the line box, such as accents and descenders.
     fn text(
         &mut self,
         label: PlacedLabel,
@@ -297,7 +300,8 @@ impl Batch {
         let at = DVec2::new(f32::from(origin.x).into(), f32::from(origin.y).into());
         let width = label.size * label.text.chars().count() as f64;
         let top = at + label.origin;
-        let bounds = WorldRect::new(top, top + DVec2::new(width, label.line_height));
+        let pad = DVec2::splat(label.size * 0.25);
+        let bounds = WorldRect::new(top - pad, top + DVec2::new(width, label.line_height) + pad);
         self.push(
             Prim::Text {
                 label,
@@ -410,8 +414,8 @@ impl Batch {
         let Some(first) = self.buffers.vertices.first() else {
             return;
         };
-        let bounds = WorldRect::from_points(self.buffers.vertices.iter().copied());
-        let bounds = mask.map_or(bounds, |m| bounds.intersect(rect_of(m)));
+        let extent = WorldRect::from_points(self.buffers.vertices.iter().copied());
+        let bounds = mask.map_or(extent, |m| extent.intersect(rect_of(m)));
         let key = (
             [color.h, color.s, color.l, color.a].map(f32::to_bits),
             mask_key(mask),
@@ -442,23 +446,33 @@ impl Batch {
         let Prim::Path { path, .. } = &mut self.entries[slot].prim else {
             return;
         };
+        // As `Path::push_triangle` adds them, with the bounds grown once, not
+        // per vertex: that is most of the cost of a mesh of glyphs.
         let at = |v: DVec2| point(px(v.x as f32), px(v.y as f32));
-        let st = (point(0., 1.), point(0., 1.), point(0., 1.));
-        for tri in self.buffers.indices.chunks_exact(3) {
-            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| at(self.buffers.vertices[i as usize]));
-            path.push_triangle((a, b, c), st);
-        }
+        let vertices = &self.buffers.vertices;
+        let made = self.buffers.indices.iter().map(|&i| PathVertex {
+            xy_position: at(vertices[i as usize]),
+            st_position: point(0., 1.),
+            content_mask: ContentMask::default(),
+        });
+        path.vertices.extend(made);
+        path.bounds = path
+            .bounds
+            .union(&Bounds::from_corners(at(extent.min), at(extent.max)));
     }
 
     /// Where each GPUI layer starts so that op order holds: GPUI draws a
     /// layer's quads, then its paths, text and images, so a primitive over
-    /// one of a later kind already in the layer opens the next layer.
+    /// one of a later kind already in the layer opens the next layer. It
+    /// sorts text and images of one layer by atlas texture, so they also
+    /// open one over their own kind.
     fn layer_starts(&self) -> Vec<usize> {
         let mut starts = vec![0];
         let mut cells = Cells::default();
         for (i, entry) in self.entries.iter().enumerate() {
             let kind = entry.prim.kind() as u32;
-            if entry.pieces().any(|r| cells.above(r, kind, 0)) {
+            let floor = kind - u32::from(kind >= Kind::Text as u32);
+            if entry.pieces().any(|r| cells.above(r, floor, 0)) {
                 starts.push(i);
                 cells.clear();
             }
@@ -770,6 +784,9 @@ struct Mesh {
 }
 
 impl Mesh {
+    fn bytes(&self) -> usize {
+        size_of_val(self.vertices.as_slice()) + size_of_val(self.indices.as_slice())
+    }
     /// A path filled by the non-zero rule, flattened finer than `tolerance`.
     fn of(path: &crate::paint::Path, tolerance: f64) -> Self {
         let outline = path.flatten(tolerance);
@@ -786,8 +803,11 @@ impl Mesh {
 
 /// The em size text outlines are kept at; they scale to any other.
 const EM: f64 = 64.;
-/// Meshes kept before all are let go.
-const MOST_MESHES: usize = 1024;
+/// Meshes, and their bytes, kept of each kind before all are let go.
+const MOST_MESHES: (usize, usize) = (1024, 32 << 20);
+/// The finest octave text is flattened for: a quarter pixel up to an em of
+/// 4,096 pixels, coarser past it, so one mesh stays small.
+const FINEST: i32 = 12;
 
 /// A line of text shaped at [`EM`]: its glyphs from the start of its
 /// baseline, and its extent.
@@ -798,30 +818,36 @@ struct TextMesh {
     descent: f64,
 }
 
-/// What is kept by key, `None` where it could not be made.
-type Store<K, V> = OnceLock<Mutex<HashMap<K, Option<Arc<V>>>>>;
+/// What is kept by key, `None` where it could not be made, and its bytes.
+type Store<K, V> = OnceLock<Mutex<(HashMap<K, Option<Arc<V>>>, usize)>>;
 
-/// Gets what is kept under `key`, made by `make` the first time.
+/// Gets what is kept under `key`, made by `make` the first time; `bytes`
+/// weighs it against [`MOST_MESHES`].
 fn kept<K: std::hash::Hash + Eq, V>(
     store: &'static Store<K, V>,
     key: K,
     make: impl FnOnce(&K) -> Option<V>,
+    bytes: impl Fn(&V) -> usize,
 ) -> Option<Arc<V>> {
     let store = store.get_or_init(Mutex::default);
-    let mut store = store.lock().unwrap_or_else(PoisonError::into_inner);
-    if store.len() >= MOST_MESHES && !store.contains_key(&key) {
-        store.clear();
+    let (store, weight) = &mut *store.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(made) = store.get(&key) {
+        return made.clone();
     }
-    let made = store
-        .entry(key)
-        .or_insert_with_key(|key| make(key).map(Arc::new));
-    made.clone()
+    if store.len() >= MOST_MESHES.0 || *weight >= MOST_MESHES.1 {
+        store.clear();
+        *weight = 0;
+    }
+    let made = make(&key).map(Arc::new);
+    *weight += made.as_deref().map_or(0, &bytes);
+    store.insert(key, made.clone());
+    made
 }
 
 /// The octave of an em `size` pixels high on screen, and how finely an em
 /// is flattened there: a quarter pixel, as shapes are.
 fn octave(size: f64) -> (i32, f64) {
-    let octave = size.max(1.).log2().ceil() as i32;
+    let octave = (size.max(1.).log2().ceil() as i32).min(FINEST);
     (octave, 0.25 / 2f64.powi(octave))
 }
 
@@ -846,6 +872,7 @@ fn text_mesh(text: &str, size: f64, style: &TextStyle) -> Option<(Arc<TextMesh>,
                 descent: shaped.descent,
             })
         },
+        |made| made.mesh.bytes(),
     )?;
     let (width, ascent, descent) = (shaped.width, shaped.ascent, shaped.descent);
     let origin = text_origin(style.align, style.baseline, width, ascent, descent);
@@ -854,23 +881,22 @@ fn text_mesh(text: &str, size: f64, style: &TextStyle) -> Option<(Arc<TextMesh>,
 }
 
 /// A glyph run's triangles in its own coordinates, its em `size` pixels
-/// high on screen; kept by the run and octave.
-fn run_mesh(run: &Arc<GlyphRun>, size: f64) -> Option<Arc<(Arc<GlyphRun>, Mesh)>> {
-    static KEPT: Store<(usize, i32), (Arc<GlyphRun>, Mesh)> = OnceLock::new();
+/// high on screen. Kept by its glyphs, font, size and octave: a drawing
+/// painted again each frame from the same run finds them, and the run kept
+/// with them holds those addresses for no other.
+fn run_mesh(run: &GlyphRun, size: f64) -> Option<Arc<(GlyphRun, Mesh)>> {
+    type Key = (usize, usize, u32, u64, i32);
+    static KEPT: Store<Key, (GlyphRun, Mesh)> = OnceLock::new();
     let (level, fine) = octave(size);
-    let make = |_: &(usize, i32)| Some((run.clone(), Mesh::of(&run.outlines()?, fine * run.size)));
-    let key = (Arc::as_ptr(run) as usize, level);
-    let made = kept(&KEPT, key, make)?;
-    if Arc::ptr_eq(&made.0, run) {
-        return Some(made);
-    }
-    // A run let go left its address to this one.
-    let store = KEPT.get_or_init(Mutex::default);
-    store
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&key);
-    kept(&KEPT, key, make)
+    let key = (
+        Arc::as_ptr(&run.glyphs).cast::<()>() as usize,
+        Arc::as_ptr(&run.font.data) as usize,
+        run.font.index,
+        run.size.to_bits(),
+        level,
+    );
+    let make = |_: &Key| Some((run.clone(), Mesh::of(&run.outlines()?, fine * run.size)));
+    kept(&KEPT, key, make, |made| made.1.bytes())
 }
 
 /// The screen rectangle of a shape that a quad draws exactly.
@@ -1147,10 +1173,27 @@ mod tests {
                 })],
                 vec![Text; 5],
             ),
+            (
+                "a line spanning more cells than an i64 counts, then a square and a line over it",
+                vec![drawn(|p| {
+                    line(p, (-1e15, -1e15), (1e15, 1e15), Token::Accent);
+                    square(p, 0.);
+                    line(p, (0., 5.), (20., 5.), Token::Accent);
+                })],
+                vec![P, Quad, P],
+            ),
         ];
         for (name, drawings, expected) in cases {
             assert_eq!(kinds(&batch_of(&drawings)), expected, "{name}");
         }
+    }
+
+    /// A drawing painted again each frame from the same run is not tessellated again.
+    #[test]
+    fn a_run_painted_again_keeps_its_mesh() {
+        let glyphs = run("Ag", Token::Text);
+        let [a, b] = [(); 2].map(|_| run_mesh(&Arc::new(glyphs.clone()), 16.).expect("a mesh"));
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[test]
@@ -1187,6 +1230,11 @@ mod tests {
             (
                 "text, a square over it, text over that",
                 vec![label(0.), square(0.), label(5.), square(300.)],
+                vec![0, 1],
+            ),
+            (
+                "text over text, which GPUI sorts by atlas texture",
+                vec![label(0.), label(5.)],
                 vec![0, 1],
             ),
         ];
