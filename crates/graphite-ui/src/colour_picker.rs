@@ -1,19 +1,20 @@
 //! A custom colour picker: a saturation and value square, a hue strip and a
 //! hex field. Edits preview as they happen and commit once per gesture.
-use crate::button::Button;
+use crate::button::{Button, focus_ring};
 use crate::field::text_field;
 use crate::strings::Text;
 use crate::swatch::hex;
 use crate::theme::{self, palette};
 use crate::{Swatch, motion, text};
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext, Bounds, Context, DispatchPhase, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Render, Rgba, Role, StatefulInteractiveElement, Styled, Window, black, canvas, div,
-    linear_color_stop, linear_gradient, px, relative, rgb, white,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, Rgba,
+    Role, StatefulInteractiveElement, Styled, Window, black, canvas, div, linear_color_stop,
+    linear_gradient, px, relative, rgb, white,
 };
 use std::f32::consts::TAU;
 use std::rc::Rc;
@@ -179,14 +180,26 @@ pub fn colour_picker_state(
             },
         )
         .detach();
+        let square_focus = cx.focus_handle().tab_stop(true);
+        let hue_focus = cx.focus_handle().tab_stop(true);
+        for focus in [&square_focus, &hue_focus] {
+            cx.on_focus_out(focus, window, |this, _, _, cx| this.commit(cx))
+                .detach();
+        }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.commit(cx);
+            }
+        })
+        .detach();
         ColourPickerState {
             hsv,
             pending: None,
             drag: None,
             square: Bounds::default(),
             strip: Bounds::default(),
-            square_focus: cx.focus_handle().tab_stop(true),
-            hue_focus: cx.focus_handle().tab_stop(true),
+            square_focus,
+            hue_focus,
             hex,
             shakes: 0,
         }
@@ -319,8 +332,9 @@ impl Render for ColourPickerState {
 
 /// A saturation and value square over a hue strip, a hex field and a preview.
 /// Arrows move the focused part by 1 % (1 degree of hue), Shift by 10 times
-/// that; Tab walks square, strip and hex; Esc during a gesture restores the
-/// colour. `on_add` is the Add to palette button.
+/// that; Tab walks square, strip and hex; Esc before a commit restores the
+/// colour. A drag commits on release and the keys on Enter; losing focus or
+/// the window's activation commits what is pending. `on_add` is the Add to palette button.
 #[derive(IntoElement)]
 pub struct ColourPicker {
     id: ElementId,
@@ -368,7 +382,11 @@ fn tracker(state: &Entity<ColourPickerState>, part: Part) -> impl IntoElement {
                 if phase == DispatchPhase::Bubble {
                     moving.update(cx, |s, cx| {
                         if let Some(part) = s.drag {
-                            s.drag_to(part, event.position, window, cx);
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                s.drag_to(part, event.position, window, cx);
+                            } else {
+                                s.commit(cx);
+                            }
                         }
                     });
                 }
@@ -424,19 +442,10 @@ impl gpui_kit::RenderOnce for ColourPicker {
                 state.update(cx, |s, cx| s.key(part, event, window, cx));
             }
         };
-        let released = |state: &Entity<ColourPickerState>| {
-            let state = state.clone();
-            move |_: &KeyUpEvent, _: &mut Window, cx: &mut App| {
-                state.update(cx, |s, cx| {
-                    if s.drag.is_none() {
-                        s.commit(cx);
-                    }
-                });
-            }
-        };
 
         let square = div()
             .id((self.id.clone(), "square"))
+            .test_support()
             .role(Role::Slider)
             .aria_label(Text::PickerSquare.get())
             .aria_value(Text::PickerSquareValue.fill(&[
@@ -444,8 +453,8 @@ impl gpui_kit::RenderOnce for ColourPicker {
                 ("value", &(hsv.v * 100.).round()),
             ]))
             .track_focus(&square_focus)
+            .focus_visible(focus_ring)
             .on_key_down(keys(Part::Square, &state))
-            .on_key_up(released(&state))
             .on_mouse_down(MouseButton::Left, grab(Part::Square, &state, &square_focus))
             .relative()
             .flex_none()
@@ -501,6 +510,7 @@ impl gpui_kit::RenderOnce for ColourPicker {
         });
         let strip = div()
             .id((self.id.clone(), "hue"))
+            .test_support()
             .role(Role::Slider)
             .aria_label(Text::PickerHue.get())
             .aria_value(format!("{}", hsv.h.round()))
@@ -508,8 +518,8 @@ impl gpui_kit::RenderOnce for ColourPicker {
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(360.)
             .track_focus(&hue_focus)
+            .focus_visible(focus_ring)
             .on_key_down(keys(Part::Hue, &state))
-            .on_key_up(released(&state))
             .on_mouse_down(MouseButton::Left, grab(Part::Hue, &state, &hue_focus))
             .relative()
             .flex_none()
@@ -573,6 +583,7 @@ impl gpui_kit::RenderOnce for ColourPicker {
 
         div()
             .id(self.id.clone())
+            .test_support()
             .role(Role::Group)
             .aria_label(Text::PickerName.get())
             .flex()
@@ -647,6 +658,35 @@ mod tests {
         assert_eq!((blue.h, blue.s, blue.v), (240., 1., 1.));
         let grey = Hsv::of(parse_hex("#808080").unwrap(), Hsv { h: 200., ..none });
         assert_eq!(grey.h, 200., "a grey keeps the hue it had");
+        let black = Hsv::of(parse_hex("#000000").unwrap(), Hsv { h: 200., ..none });
+        assert_eq!((black.h, black.s, black.v), (200., 0., 0.));
+    }
+
+    #[test]
+    fn dragging_to_an_extreme_and_back_keeps_hue_and_saturation() {
+        let from = Hsv {
+            h: 200.,
+            s: 0.5,
+            v: 0.5,
+        };
+        for (part, key, back, expected) in [
+            (Part::Square, "down", "up", (200., 0.5)),
+            (Part::Square, "left", "right", (200., 0.01)),
+            (Part::Hue, "right", "left", (359., 0.5)),
+        ] {
+            let mut at = from;
+            for _ in 0..200 {
+                at = at.step(part, key, false).unwrap();
+            }
+            let at = at.step(part, back, true).unwrap();
+            assert_eq!((at.h, at.s), expected, "{key}");
+        }
+        let (zero, full) = (Hsv { h: 0., ..from }, Hsv { h: 360., ..from });
+        assert_eq!(
+            hex_string(zero.colour()),
+            hex_string(full.colour()),
+            "360 wraps"
+        );
     }
 }
 
@@ -727,6 +767,80 @@ mod window_tests {
         );
         cx.simulate_mouse_up(c, MouseButton::Left, none);
         assert_eq!(kinds(&host, cx), "pppc");
+    }
+
+    #[gpui_kit::test]
+    fn leaving_the_square_or_the_window_ends_the_drag_with_one_commit(cx: &mut TestAppContext) {
+        let none = Modifiers::default();
+        for end in ["outside", "deactivated", "lost button"] {
+            let (host, cx) = open(cx);
+            let (a, b) = (
+                square_at(&host, cx, 20., 20.),
+                square_at(&host, cx, 60., 70.),
+            );
+            let far = square_at(&host, cx, -500., 900.);
+            cx.simulate_mouse_down(a, MouseButton::Left, none);
+            cx.simulate_mouse_move(b, Some(MouseButton::Left), none);
+            match end {
+                "outside" => {
+                    cx.simulate_mouse_move(far, Some(MouseButton::Left), none);
+                    cx.simulate_mouse_up(far, MouseButton::Left, none);
+                }
+                "deactivated" => cx.deactivate_window(),
+                _ => cx.simulate_mouse_move(far, None, none),
+            }
+            cx.simulate_mouse_move(b, Some(MouseButton::Left), none);
+            cx.simulate_mouse_up(b, MouseButton::Left, none);
+            let expected = if end == "outside" { "pppc" } else { "ppc" };
+            assert_eq!(
+                kinds(&host, cx).replace("pp", "p"),
+                expected.replace("pp", "p"),
+                "{end}"
+            );
+            assert_eq!(kinds(&host, cx).matches('c').count(), 1, "{end}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn escape_after_key_previews_restores_the_original(cx: &mut TestAppContext) {
+        let (host, cx) = open(cx);
+        let from = cx.read_entity(&host, |host, cx| host.state.read(cx).colour());
+        cx.update(|window, cx| {
+            let focus = host.read(cx).state.read(cx).square_focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("shift-up shift-right escape");
+        assert_eq!(kinds(&host, cx), "ppx");
+        let now = cx.read_entity(&host, |host, cx| host.state.read(cx).colour());
+        assert_eq!(hex_string(now), hex_string(from));
+    }
+
+    #[gpui_kit::test]
+    fn square_and_strip_have_names_and_values(cx: &mut TestAppContext) {
+        let mut win = crate::testing::open_element(cx, |window, cx| {
+            let state = colour_picker_state(parse_hex("#808080").unwrap(), window, cx);
+            ColourPicker::new("picker", &state)
+        });
+        win.draw();
+        for (name, value) in [
+            ("Saturation and value", "Saturation 0%, value 50%"),
+            ("Hue", "0"),
+        ] {
+            let found = win.find(crate::testing::By::role(Role::Slider, name));
+            if found.is_none() {
+                for e in win.snapshots() {
+                    eprintln!(
+                        "{:?} {:?} {:?} {}",
+                        e.role(),
+                        e.label(),
+                        e.value(),
+                        e.visible()
+                    );
+                }
+            }
+            let found = found.expect(name);
+            assert_eq!(found.value(), Some(value), "{name}");
+        }
     }
 
     #[gpui_kit::test]
