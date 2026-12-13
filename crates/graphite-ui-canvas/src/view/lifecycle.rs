@@ -158,6 +158,10 @@ impl CanvasView {
         for action in self.router.cancel() {
             self.run_action(action, cx);
         }
+        // A typed entry closes, keeping its shape, as Esc closes it.
+        if self.state.typing() {
+            self.tools.active_mut().cancel(&mut self.state);
+        }
         if pressed > usize::from(navigating) {
             self.tools.active_mut().cancel(&mut self.state);
         }

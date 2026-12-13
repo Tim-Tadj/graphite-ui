@@ -5,7 +5,9 @@
 //! Space tap arms the last one again, and Space held mid-drag moves the
 //! shape. Callouts and text boxes fit their text as it is typed, and a
 //! callout's leader follows its box. `GRAPHITE_DRAFTING_STAGE=draw` (or
-//! `measure`, `close`, `centre`, `callout`) stages that gesture mid-way, for captures. `GRAPHITE_UI_DARK=1` starts dark,
+//! `measure`, `close`, `centre`, `callout`, `typed`) stages that gesture mid-way, for captures.
+//! A number typed mid-shape fixes the next segment (`4.5`, `4.5<90`, `<90`),
+//! in metres while measuring; F8 locks ortho. `GRAPHITE_UI_DARK=1` starts dark,
 //! `GRAPHITE_UI_SIZE=1280x800` sizes the window and
 //! `GRAPHITE_UI_BACKGROUND=1` opens it without the focus.
 use graphite_ui::gpui_kit::{
@@ -21,8 +23,8 @@ use graphite_ui_canvas::{
     AutoFit, Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind, DrawTool,
     EditableText, Ellipse, GridLayer, GridStyle, Handle, HandleKind, Item, ItemId, ItemLayer,
     LayerId, LayerProps, Length, Marker, MeasureKind, MeasureTool, Measurement, Paint, PaintCx,
-    Painter, Part, Placement, Polyline, SegmentIndex, SelectTool, ShapeStyle, Stroke, TextItem,
-    TextStyle, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
+    Painter, Part, Placement, Polyline, Readout, SegmentIndex, SelectTool, ShapeStyle, Stroke,
+    TextItem, TextStyle, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
 };
 use graphite_ui_view::{Button, Modifiers, View2d, ViewInput};
 use std::sync::Arc;
@@ -49,6 +51,36 @@ fn plan() -> (Vec<Vec<DVec2>>, Vec<DVec2>) {
     ];
     let columns = vec![p(310., 100.), p(400., 100.), p(490., 100.)];
     (walls, columns)
+}
+
+/// A length typed in metres, centimetres or millimetres; metres when bare.
+fn metres(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (number, factor) = [("mm", 0.001), ("cm", 0.01), ("m", 1.)]
+        .iter()
+        .find_map(|(unit, factor)| Some((text.strip_suffix(unit)?, *factor)))
+        .unwrap_or((text, 1.));
+    let number: f64 = number.trim().replace(',', ".").parse().ok()?;
+    Some(number * factor)
+}
+
+/// The live segment, with its angle while one holds it, then the total.
+fn readout(kind: MeasureKind) -> impl Fn(&graphite_ui_canvas::Progress) -> Readout {
+    move |progress| {
+        let units = DecimalUnits::new("m", 2);
+        let mut segment = units.length(progress.length);
+        if progress.held {
+            segment = format!("{segment}  {:.0}°", progress.angle);
+        }
+        let readout = Readout::new().line(Glyph::Ruler, segment);
+        match kind {
+            MeasureKind::Length => readout,
+            _ => readout.line(
+                Glyph::Grid,
+                progress.measurement.readout(&progress.scale, &units),
+            ),
+        }
+    }
 }
 
 /// A measurement kept on the canvas, as the tool showed it.
@@ -221,7 +253,7 @@ impl Demo {
                     }
                     return;
                 }
-                CanvasEvent::Measured(measurement) => measurement,
+                CanvasEvent::Measured { measurement, .. } => measurement,
                 CanvasEvent::Edited(request) => {
                     if let graphite_ui_canvas::EditKind::Handle { part, to } = request.kind.clone()
                     {
@@ -338,13 +370,20 @@ impl Demo {
                         .style(fill)
                         .layer(MARKUP)
                         .reposition_key("space")
-                        .join_within(Duration::from_millis(600));
+                        .join_within(Duration::from_millis(600))
+                        .typed_input(true);
                     canvas.set_tool(Box::new(tool), cx);
                     canvas.set_tool_cursor(Some(ToolCursor::dot(Token::Danger)), cx);
                 }
                 Mode::Measure(kind) => {
                     let scale = Calibration::uniform(SCALE);
-                    let tool = MeasureTool::new(kind).scale(scale).format(format);
+                    let tool = MeasureTool::new(kind)
+                        .scale(scale)
+                        .format(format)
+                        .typed_input(true)
+                        .typed_parse(metres)
+                        .typed_unit("m")
+                        .readout(readout(kind));
                     canvas.set_tool(Box::new(tool), cx)
                 }
             }
@@ -376,6 +415,16 @@ impl Demo {
                         Mode::Measure(MeasureKind::Area),
                         vec![p(1., 241.), p(399., 241.), p(399., 399.), p(1., 399.)],
                     ),
+                    "typed" => {
+                        let points = [p(40., 300.), p(160., 300.), p(160., 340.)];
+                        this.play(Mode::Measure(MeasureKind::Polyline), &points, false, cx);
+                        this.canvas.update(cx, |canvas, cx| {
+                            for text in ["1", ".", "5"] {
+                                canvas.input(ViewInput::Text(text.into()), cx);
+                            }
+                        });
+                        return;
+                    }
                     "close" => (
                         Mode::Draw(DrawKind::Polygon),
                         vec![p(40., 280.), p(180., 270.), p(150., 370.), p(43., 283.)],

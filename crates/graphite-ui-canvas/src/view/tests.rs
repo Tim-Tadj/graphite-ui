@@ -736,7 +736,7 @@ fn shapes_and_measurements_land_on_snapped_points(cx: &mut TestAppContext) {
     let seen = events.clone();
     cx.update(|_, cx| {
         cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
-            if matches!(event, CanvasEvent::Drawn(_) | CanvasEvent::Measured(_)) {
+            if matches!(event, CanvasEvent::Drawn(_) | CanvasEvent::Measured { .. }) {
                 seen.borrow_mut().push(event.clone());
             }
         })
@@ -943,7 +943,8 @@ fn shapes_and_measurements_land_on_snapped_points(cx: &mut TestAppContext) {
         ),
     ];
     for (kind, steps, points, holes, value) in measured {
-        let Some(CanvasEvent::Measured(m)) = play(measure(kind), &steps, cx) else {
+        let Some(CanvasEvent::Measured { measurement: m, .. }) = play(measure(kind), &steps, cx)
+        else {
             panic!("{kind:?}: nothing measured");
         };
         assert_eq!(
@@ -2105,4 +2106,518 @@ fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestApp
     assert_eq!(editing, (fitted.wrap, "".into()), "refitted while typed");
     assert!(fitted.wrap.unwrap().width > 100., "grown from 3 em");
     canvas.update(cx, |c, cx| c.cancel_text_edit(cx));
+}
+
+/// Typed input mid-shape (UI-ME-301 to 304, 507, UI-MK-109): every move of
+/// the entry, through the canvas's own key routing, on both tools.
+#[gpui::test]
+fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
+    use crate::draw::{DrawKind, DrawTool};
+    use crate::measure::{Calibration, MeasureKind, MeasureTool, Readout};
+    let (canvas, cx) = scene(cx);
+    let p = DVec2::new;
+    // A wall whose end, S, snaps.
+    let s = p(240., 240.);
+    canvas.update(cx, |c, _| {
+        let index = Arc::new(SegmentIndex::new([[s, p(240., 180.)]]));
+        c.set_segments(7, index, DAffine2::IDENTITY);
+    });
+    settle(cx);
+    let made = Rc::new(std::cell::RefCell::new(Vec::<(Vec<DVec2>, DVec2)>::new()));
+    let into = made.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| match event {
+            CanvasEvent::Measured { measurement, last } => {
+                into.borrow_mut().push((measurement.points.clone(), *last))
+            }
+            CanvasEvent::Drawn(drawn) => {
+                let last = drawn.points.last().copied().unwrap_or_default();
+                into.borrow_mut().push((drawn.points.clone(), last));
+            }
+            _ => {}
+        })
+        .detach()
+    });
+    let (a, end) = (p(200., 300.), p(260., 320.));
+    // Half a canvas unit to a real one: a typed 5 is 10 canvas units.
+    let half = Calibration::uniform(0.5);
+    let up = |length: f64| a + p(0., -length);
+    let towards_s = a + (s - a).normalize() * 10.;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Measure,
+        Draw,
+        StartFrom,
+    }
+    // Steps: `c` click and `m` move at a world point, `t` typed text,
+    // then `enter`, `tab`, `esc`, `bs` (Backspace) and `blur` (focus loss).
+    // Each row but the last two starts with a click at `a` and a move to
+    // (260, 300); when its steps are done, any entry left open is closed,
+    // and a click at `end` and Enter finish the shape.
+    #[derive(Clone, Copy)]
+    enum S {
+        C(DVec2),
+        M(DVec2),
+        T(&'static str),
+        K(&'static str),
+    }
+    use S::{C, K, M, T};
+    // (name, tool, ortho, steps, the entry left open (`!` when in error),
+    // points made)
+    type Row = (
+        &'static str,
+        Kind,
+        bool,
+        Vec<S>,
+        Option<&'static str>,
+        Option<Vec<DVec2>>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "301 a digit opens the entry",
+            Kind::Measure,
+            false,
+            vec![T("5")],
+            Some("5"),
+            Some(vec![a, end]),
+        ),
+        (
+            "302 Enter places 5 along the preview",
+            Kind::Measure,
+            false,
+            vec![T("5"), K("enter")],
+            None,
+            Some(vec![a, a + p(10., 0.), end]),
+        ),
+        (
+            "302 5<90 fixes length and angle",
+            Kind::Measure,
+            false,
+            vec![T("5"), T("<"), T("90"), K("enter")],
+            None,
+            Some(vec![a, up(10.), end]),
+        ),
+        (
+            "303 Tab moves to the angle and back",
+            Kind::Measure,
+            false,
+            vec![T("5"), K("tab"), T("90"), K("tab"), T("0")],
+            Some("50<90"),
+            Some(vec![a, end]),
+        ),
+        (
+            "302 <90 holds the angle and follows the pointer",
+            Kind::Measure,
+            false,
+            vec![T("<90"), M(p(230., 250.)), K("enter")],
+            None,
+            Some(vec![a, up(50.), end]),
+        ),
+        (
+            "302 Esc closes the entry and keeps the shape",
+            Kind::Measure,
+            false,
+            vec![T("5"), K("esc")],
+            None,
+            Some(vec![a, end]),
+        ),
+        (
+            "a second Esc drops the shape",
+            Kind::Measure,
+            false,
+            vec![T("5"), K("esc"), K("esc")],
+            None,
+            None,
+        ),
+        (
+            "Backspace edits, then closes the empty entry",
+            Kind::Measure,
+            false,
+            vec![T("56"), K("bs"), K("bs"), K("bs")],
+            None,
+            Some(vec![a, end]),
+        ),
+        (
+            "Backspace on an empty angle steps back to the length",
+            Kind::Measure,
+            false,
+            vec![T("5<"), K("bs"), T("7")],
+            Some("57"),
+            Some(vec![a, end]),
+        ),
+        (
+            "Backspace with no entry takes the last point back",
+            Kind::Measure,
+            false,
+            vec![C(p(230., 330.)), K("bs")],
+            None,
+            Some(vec![a, end]),
+        ),
+        (
+            "what does not parse rings in error and places nothing",
+            Kind::Measure,
+            false,
+            vec![T("5x"), K("enter")],
+            Some("5x!"),
+            Some(vec![a, end]),
+        ),
+        (
+            "an edit clears the error and Enter then places",
+            Kind::Measure,
+            false,
+            vec![T("5x"), K("enter"), K("bs"), K("enter")],
+            None,
+            Some(vec![a, a + p(10., 0.), end]),
+        ),
+        (
+            "focus loss closes the entry and keeps the shape",
+            Kind::Measure,
+            false,
+            vec![T("5"), K("blur")],
+            None,
+            Some(vec![a, end]),
+        ),
+        (
+            "a click places the typed point",
+            Kind::Measure,
+            false,
+            vec![T("5"), C(p(260., 300.))],
+            None,
+            Some(vec![a, a + p(10., 0.), end]),
+        ),
+        (
+            "504 a typed length on the ortho direction",
+            Kind::Measure,
+            true,
+            vec![M(p(260., 310.)), T("5"), K("enter")],
+            None,
+            Some(vec![a, a + p(10., 0.), end]),
+        ),
+        (
+            "a snap beats ortho",
+            Kind::Measure,
+            true,
+            vec![C(s + p(3., 3.))],
+            None,
+            Some(vec![a, s, end]),
+        ),
+        (
+            "a typed length beats the snap it points at",
+            Kind::Measure,
+            true,
+            vec![M(s + p(3., 3.)), T("5"), K("enter")],
+            None,
+            Some(vec![a, towards_s, end]),
+        ),
+        (
+            "304 the draw tool types in canvas units",
+            Kind::Draw,
+            false,
+            vec![T("5<90"), K("enter")],
+            None,
+            Some(vec![a, up(5.), end]),
+        ),
+        (
+            "307 start_from begins at the point given",
+            Kind::StartFrom,
+            false,
+            vec![M(p(260., 300.)), T("5"), K("enter")],
+            None,
+            Some(vec![a, a + p(10., 0.), end]),
+        ),
+        (
+            "MK-109 digits with nothing in progress are not taken",
+            Kind::StartFrom,
+            false,
+            vec![K("esc"), T("5")],
+            None,
+            None,
+        ),
+    ];
+    let screen = |world: DVec2, cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| c.world_to_screen(world))
+    };
+    let none = graphite_ui_view::Modifiers::NONE;
+    let step = |s: S, cx: &mut VisualTestContext| {
+        let position = match s {
+            C(w) | M(w) => Some(screen(w, cx)),
+            _ => None,
+        };
+        canvas.update(cx, |c, cx| match s {
+            C(_) => {
+                let position = position.unwrap_or_default();
+                let button = graphite_ui_view::Button::Left;
+                c.input(
+                    ViewInput::Move {
+                        position,
+                        modifiers: none,
+                    },
+                    cx,
+                );
+                c.input(
+                    ViewInput::Down {
+                        button,
+                        position,
+                        modifiers: none,
+                        clicks: 1,
+                    },
+                    cx,
+                );
+                c.input(
+                    ViewInput::Up {
+                        button,
+                        position,
+                        modifiers: none,
+                    },
+                    cx,
+                );
+            }
+            M(_) => c.input(
+                ViewInput::Move {
+                    position: position.unwrap_or_default(),
+                    modifiers: none,
+                },
+                cx,
+            ),
+            T(text) => _ = c.type_text(text, cx),
+            K("blur") => c.lose_input(cx),
+            K(key) => {
+                let id = match key {
+                    "enter" => ids::ACTIVATE,
+                    "tab" => ids::NEXT,
+                    "esc" => actions::CANCEL,
+                    _ => ids::DELETE,
+                };
+                assert!(c.run_command(id, cx), "{key} runs");
+            }
+        });
+    };
+    let shown = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            let entry = c.state.pill.as_ref()?.entry.as_ref()?;
+            let angle = entry.angle.as_ref().map(|a| format!("<{a}"));
+            let error = if entry.error { "!" } else { "" };
+            Some(format!(
+                "{}{}{error}",
+                entry.length,
+                angle.unwrap_or_default()
+            ))
+        })
+    };
+    for (name, kind, ortho, steps, open, points) in rows {
+        made.borrow_mut().clear();
+        canvas.update(cx, |c, cx| {
+            c.set_ortho_lock(ortho, cx);
+            let tool: Box<dyn Tool<Space2d>> = match kind {
+                Kind::Measure => Box::new(
+                    MeasureTool::new(MeasureKind::Polyline)
+                        .scale(half)
+                        .typed_input(true),
+                ),
+                Kind::StartFrom => Box::new(
+                    MeasureTool::new(MeasureKind::Polyline)
+                        .scale(half)
+                        .typed_input(true)
+                        .start_from(a),
+                ),
+                Kind::Draw => Box::new(DrawTool::new(DrawKind::Polyline).typed_input(true)),
+            };
+            c.set_tool(tool, cx);
+        });
+        if kind != Kind::StartFrom {
+            step(C(a), cx);
+            step(M(p(260., 300.)), cx);
+        }
+        for s in steps {
+            step(s, cx);
+        }
+        assert_eq!(shown(cx).as_deref(), open, "{name}: the entry left open");
+        if open.is_some() {
+            step(K("esc"), cx);
+        }
+        canvas.update(cx, |c, cx| c.set_ortho_lock(false, cx));
+        if !name.starts_with("MK-109") {
+            step(C(end), cx);
+            step(K("enter"), cx);
+        }
+        let got = made.borrow().first().cloned();
+        match (got, &points) {
+            (Some((got, last)), Some(points)) => {
+                let near = got.len() == points.len()
+                    && got.iter().zip(points).all(|(g, w)| g.distance(*w) < 1e-6);
+                assert!(near, "{name}: {got:?}");
+                assert_eq!(Some(last), got.last().copied(), "{name}: the last point");
+            }
+            (got, _) => assert_eq!(got.map(|g| g.0), points.clone(), "{name}"),
+        }
+    }
+
+    // UI-ME-305: the readout follows the live segment, with the angle
+    // once a typed angle holds it.
+    canvas.update(cx, |c, cx| {
+        c.set_ortho_lock(false, cx);
+        let tool = MeasureTool::new(MeasureKind::Length)
+            .scale(half)
+            .typed_input(true)
+            .readout(|p| {
+                let mut readout = Readout::new().text(format!("{:.1}", p.length));
+                if p.held {
+                    readout = readout.text(format!("{:.0}°", p.angle));
+                }
+                readout
+            });
+        c.set_tool(Box::new(tool), cx);
+    });
+    step(C(a), cx);
+    step(M(p(260., 300.)), cx);
+    let lines = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            let pill = c.state.pill.as_ref();
+            pill.map(|p| {
+                p.lines
+                    .iter()
+                    .map(|l| l.text.to_string())
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    assert_eq!(lines(cx), Some(vec!["30.0".to_owned()]));
+    step(T("<90"), cx);
+    assert_eq!(lines(cx), Some(vec!["0.0".to_owned(), "90°".to_owned()]));
+    step(K("esc"), cx);
+    step(K("esc"), cx);
+    assert_eq!(lines(cx), None, "the pill goes with the shape");
+}
+
+/// An entry the application opens at a point: the value starts selected,
+/// what does not parse commits nothing, and Esc or a press cancels.
+#[gpui::test]
+fn prompts_commit_what_parses_and_cancel_otherwise(cx: &mut TestAppContext) {
+    use crate::view::{Anchor, InlineEntry};
+    let (canvas, cx) = scene(cx);
+    let seen = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let open = |cx: &mut VisualTestContext| {
+        let (commits, cancels) = (seen.clone(), seen.clone());
+        let entry = InlineEntry::new("2.4")
+            .ghost_suffix("m")
+            .parse(|t| t.trim_end_matches('m').trim().parse().ok())
+            .on_commit(move |v, _| commits.borrow_mut().push(format!("commit {v}")))
+            .on_cancel(move |_| cancels.borrow_mut().push("cancel".into()));
+        canvas.update(cx, |c, cx| {
+            c.prompt_at(Anchor::Centre(DVec2::new(60., 20.)), entry, cx)
+        });
+    };
+    // (name, typed text and keys, what is left in the entry, error, reported)
+    type Row = (
+        &'static str,
+        Vec<&'static str>,
+        Option<&'static str>,
+        bool,
+        &'static str,
+    );
+    let rows: [Row; 6] = [
+        ("typing replaces the value", vec!["3"], Some("3"), false, ""),
+        (
+            "Enter commits the value",
+            vec!["enter"],
+            None,
+            false,
+            "commit 2.4",
+        ),
+        (
+            "a unit typed parses",
+            vec!["3", ".", "5", "m", "enter"],
+            None,
+            false,
+            "commit 3.5",
+        ),
+        (
+            "what does not parse stays",
+            vec!["x", "enter"],
+            Some("x"),
+            true,
+            "",
+        ),
+        ("Esc cancels", vec!["9", "escape"], None, false, "cancel"),
+        (
+            "Backspace on empty cancels",
+            vec!["backspace", "backspace"],
+            None,
+            false,
+            "cancel",
+        ),
+    ];
+    for (name, keys, left, error, reported) in rows {
+        seen.borrow_mut().clear();
+        open(cx);
+        for key in keys {
+            canvas.update(cx, |c, cx| {
+                if !c.prompt_key(key, cx) {
+                    assert!(c.type_text(key, cx), "{name}: {key} is taken");
+                }
+            });
+        }
+        settle(cx);
+        let state = canvas.read_with(cx, |c, _| {
+            let prompt = c.prompt.as_ref();
+            (
+                prompt.map(|p| p.error).unwrap_or(false),
+                c.prompting().map(str::to_owned),
+            )
+        });
+        assert_eq!(state, (error, left.map(str::to_owned)), "{name}");
+        assert_eq!(seen.borrow().join(","), reported, "{name}");
+        canvas.update(cx, |c, cx| _ = c.cancel_prompt(cx));
+    }
+    // A press on the canvas cancels it.
+    seen.borrow_mut().clear();
+    open(cx);
+    let position = DVec2::new(5., 5.);
+    canvas.update(cx, |c, cx| {
+        let button = graphite_ui_view::Button::Left;
+        let modifiers = graphite_ui_view::Modifiers::NONE;
+        c.input(
+            ViewInput::Down {
+                button,
+                position,
+                modifiers,
+                clicks: 1,
+            },
+            cx,
+        );
+        c.input(
+            ViewInput::Up {
+                button,
+                position,
+                modifiers,
+            },
+            cx,
+        );
+    });
+    settle(cx);
+    assert_eq!(
+        (
+            canvas.read_with(cx, |c, _| c.prompting().is_none()),
+            seen.borrow().join(",")
+        ),
+        (true, "cancel".to_owned())
+    );
+    // UI-ME-306: the pill keeps off the last segment and inside the view.
+    let size = DVec2::new(400., 300.);
+    for (at, from, side) in [
+        (DVec2::new(100., 100.), DVec2::new(50., 50.), (true, true)),
+        (
+            DVec2::new(300., 200.),
+            DVec2::new(350., 250.),
+            (false, false),
+        ),
+        (DVec2::new(380., 100.), DVec2::new(300., 50.), (false, true)),
+        (DVec2::new(20., 290.), DVec2::new(60., 200.), (true, false)),
+    ] {
+        assert_eq!(
+            super::prompt::pill_side(at, Some(from), size),
+            side,
+            "{at} from {from}"
+        );
+    }
 }

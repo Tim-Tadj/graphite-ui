@@ -236,9 +236,22 @@ impl Render for CanvasView {
             .track_focus(&self.focus)
             // Keys typed into the text editor are not the canvas's.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if this.state.editing.is_none() {
-                    this.handle(event.into(), cx)
+                if this.state.editing.is_some() {
+                    return;
                 }
+                let key = event.keystroke.key.as_str();
+                if this.prompt_key(key, cx) {
+                    return;
+                }
+                let m = event.keystroke.modifiers;
+                let text = event.keystroke.key_char.as_deref();
+                if let Some(text) = text.filter(|t| !t.chars().any(char::is_control))
+                    && !(m.control || m.alt || m.platform)
+                    && this.type_text(text, cx)
+                {
+                    return;
+                }
+                this.handle(event.into(), cx)
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
                 if this.state.editing.is_none() {
@@ -275,6 +288,8 @@ impl Render for CanvasView {
             .bg(background)
             .child(surface)
             .children(editor)
+            .children(self.pill_element())
+            .children(self.prompt_element())
             .child(corners(badge, zoom, scale_bar, minimap, stats))
     }
 }

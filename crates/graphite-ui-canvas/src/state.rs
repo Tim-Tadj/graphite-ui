@@ -121,8 +121,12 @@ pub enum CanvasEvent {
         key: Cow<'static, str>,
         modifiers: Modifiers,
     },
-    /// The measure tool finished a measurement.
-    Measured(Measurement),
+    /// The measure tool finished a measurement; `last` is the point placed
+    /// last, which `MeasureTool::start_from` starts the next one at.
+    Measured {
+        measurement: Measurement,
+        last: DVec2,
+    },
     /// The point tool picked a world point, snapped.
     PointPicked(DVec2),
     /// The ink tool received a pointer sample of the stroke being drawn.
@@ -274,6 +278,14 @@ pub struct CanvasState {
     pub(crate) snap_choice: crate::snapping::SnapChoice,
     /// Pixels within which a snap holds.
     pub snap_radius: f64,
+    /// Drawing and measure tools hold segments horizontal or vertical
+    /// where no snap or typed angle holds them (F8).
+    pub ortho_lock: bool,
+    /// Polar tracking steps in degrees: a segment within three degrees of
+    /// a multiple of one is held to it, where no snap holds it.
+    pub polar_angles: Vec<f32>,
+    /// The readout and typed entry beside the pointer.
+    pub(crate) pill: Option<crate::typed::Pill>,
     pub(crate) hover: Option<Pick>,
     pub(crate) pointer: Option<DVec2>,
     pub(crate) cursor: Option<HandleCursor>,
@@ -322,6 +334,9 @@ impl Default for CanvasState {
             snap_anchor: None,
             snap_choice: Default::default(),
             snap_radius: 8.,
+            ortho_lock: false,
+            polar_angles: Vec::new(),
+            pill: None,
             hover: None,
             pointer: None,
             cursor: None,
@@ -446,6 +461,18 @@ impl CanvasState {
     pub fn set_overlay(&mut self, overlay: Option<Drawing>) {
         self.overlay = overlay;
         self.dirty = true;
+    }
+    /// What the active tool shows beside the pointer: a readout, and the
+    /// typed entry in place of its first line.
+    pub(crate) fn set_pill(&mut self, pill: Option<crate::typed::Pill>) {
+        if self.pill != pill {
+            self.pill = pill;
+            self.dirty = true;
+        }
+    }
+    /// A typed entry is open beside the pointer.
+    pub fn typing(&self) -> bool {
+        self.pill.as_ref().is_some_and(|p| p.entry.is_some())
     }
     pub fn emit(&mut self, event: CanvasEvent) {
         self.events.push(event);

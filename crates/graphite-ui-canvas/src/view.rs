@@ -39,11 +39,13 @@ mod element;
 mod lifecycle;
 mod paint;
 mod pipeline;
+mod prompt;
 #[cfg(test)]
 mod tests;
 pub use self::element::CanvasPane;
 #[cfg(test)]
 pub(crate) use self::lifecycle::KeyTap;
+pub use self::prompt::{Anchor, InlineEntry};
 
 /// World pixels drawn around each tile so strokes and text that overhang an
 /// item's bounds are not cut at tile edges.
@@ -429,6 +431,8 @@ pub struct CanvasView {
     editor_fresh: bool,
     /// The editor closed; focus returns to the canvas if it held it.
     refocus: bool,
+    /// An entry the application opened with [`Self::prompt_at`].
+    prompt: Option<prompt::Prompt>,
     hooks: Vec<Box<dyn FrameHook<Space2d>>>,
     clock: Clock,
     /// When hooks last ran while asking for frames.
@@ -559,6 +563,7 @@ impl CanvasView {
             pending: None,
             editor_fresh: false,
             refocus: false,
+            prompt: None,
             hooks: Vec::new(),
             clock: Clock::default(),
             hooked: None,

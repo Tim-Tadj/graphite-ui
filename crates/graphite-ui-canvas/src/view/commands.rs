@@ -24,12 +24,19 @@ impl CanvasView {
     pub fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         // A shortcut wins the key before the canvas sees it, so the tool is
         // offered what the command's usual key means to a gesture.
+        let none = graphite_ui_view::Modifiers::NONE;
         let key = match id {
-            ids::ACTIVATE | ids::EDIT_TEXT => Some("enter"),
-            ids::DELETE => Some("backspace"),
+            ids::ACTIVATE | ids::EDIT_TEXT => Some(("enter", none)),
+            ids::DELETE => Some(("backspace", none)),
+            ids::NEXT => Some(("tab", none)),
+            ids::PREVIOUS => Some(("tab", graphite_ui_view::Modifiers::SHIFT)),
+            actions::CANCEL => Some(("escape", none)),
             _ => None,
         };
-        if key.is_some_and(|key| self.tool_key(key, Default::default(), cx)) {
+        // An open prompt holds these keys; a typed entry the tool's.
+        if let Some((key, modifiers)) = key
+            && (self.prompt_key(key, cx) || key != "escape" && self.tool_key(key, modifiers, cx))
+        {
             return true;
         }
         let size = self.state.size;
@@ -238,8 +245,8 @@ impl CanvasView {
             self.flush(cx);
             return CancelStep::Gesture;
         }
-        // Closing the text editor counts as the gesture in progress.
-        if self.cancel_text_edit(cx) {
+        // Closing the text editor or a prompt counts as the gesture in progress.
+        if self.cancel_text_edit(cx) || self.cancel_prompt(cx) {
             return CancelStep::Gesture;
         }
         let step = if self.tools.active_mut().cancel(&mut self.state) {
