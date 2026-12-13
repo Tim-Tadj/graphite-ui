@@ -17,8 +17,7 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-/// The button's square, and the quick-access buttons beside it.
-pub(super) const SQUARE: f32 = 28.;
+use super::BAR_SQUARE as SQUARE;
 
 /// An icon button that opens a [`Menu`] under itself. Make it with
 /// [`AppMenuButton::new`], give it its menu with [`AppMenuButton::menu`] and

@@ -4,7 +4,7 @@ use super::{CATEGORIES, GalleryPage, command_items, said};
 use crate::theme;
 use crate::{
     AppMenuButton, Command, CommandPalette, Commands, Glyph, Menu, MenuBar, MenuItem,
-    PaletteCommand, Ribbon, RibbonGroup, RibbonTab,
+    PaletteCommand, QuickAccess, Ribbon, RibbonGroup, RibbonTab,
 };
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Subscription, WeakEntity, Window};
 
@@ -16,6 +16,7 @@ const EDIT: [&str; 3] = ["gallery.cut", "gallery.copy", "gallery.paste"];
 pub(super) struct Frame {
     pub(super) menu_bar: Entity<MenuBar>,
     pub(super) app_menu: Entity<AppMenuButton>,
+    pub(super) quick: Entity<QuickAccess>,
     pub(super) ribbon: Entity<Ribbon>,
     _commands: Subscription,
 }
@@ -155,7 +156,7 @@ fn open_palette(window: &mut Window, cx: &mut App) {
         .open(window, cx);
 }
 
-fn ribbon(window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
+fn ribbon(quick: &Entity<QuickAccess>, window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
     let home = RibbonTab::new("home", "Home")
         .group(
             RibbonGroup::new("Clipboard")
@@ -182,6 +183,7 @@ fn ribbon(window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
     );
     Ribbon::new(window, cx)
         .without_tab_row()
+        .quick_access(quick)
         .tab(home)
         .tab(pages)
 }
@@ -205,10 +207,12 @@ impl Frame {
                 })
         });
         let app_menu = cx.new(|cx| app_menu(window, cx));
-        let ribbon = cx.new(|cx| ribbon(window, cx));
+        let quick = cx.new(|_| QuickAccess::new([SIDEBAR, DARK, PALETTE]));
+        let ribbon = cx.new(|cx| ribbon(&quick, window, cx));
         Self {
             menu_bar,
             app_menu,
+            quick,
             ribbon,
             _commands: commands,
         }

@@ -65,6 +65,13 @@ texts! {
     CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
     TabShown, "ribbon.tab_shown", "{label} tab shown";
     AppMenu, "chrome.app_menu", "Application menu";
+    QuickAccess, "chrome.quick_access", "Quick access";
+    CustomiseQuickAccess, "chrome.quick_access_customise", "Customise quick access";
+    AddToQuickAccess, "chrome.quick_access_add", "Add to quick access";
+    RemoveFromQuickAccess, "chrome.quick_access_remove", "Remove from quick access";
+    MoveEarlier, "chrome.quick_access_earlier", "Move left";
+    MoveLater, "chrome.quick_access_later", "Move right";
+    ResetQuickAccess, "chrome.quick_access_reset", "Reset";
     Increase, "field.increase", "Increase";
     Decrease, "field.decrease", "Decrease";
     CodeEditor, "field.code_editor", "Code editor";

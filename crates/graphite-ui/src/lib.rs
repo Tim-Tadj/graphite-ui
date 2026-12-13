@@ -191,7 +191,7 @@ pub use tile_grid::{
     Corner, TileEvent, TileGrid, TileGridState, TileState, reorder, tile_placeholder,
 };
 pub use timeline::{Timeline, TimelineEvent};
-pub use title_bar::{AppMenuButton, Fold, MenuBar, TitleBar};
+pub use title_bar::{AppMenuButton, Fold, MenuBar, QuickAccess, TitleBar};
 pub use toolbar::Toolbar;
 pub use tree::{DropPosition, Tree, TreeEvent, TreeItem, TreeRow, TreeState};
 pub use undo::{Edit, UndoEvent, UndoStack};
