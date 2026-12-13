@@ -21,7 +21,7 @@ function Run($label, [scriptblock]$cmd) {
 }
 
 # Affected crates: owners of changed files, then reverse path-dependents (dev-deps included).
-$changed = @(git diff --name-only "$Base...HEAD"; git diff --name-only HEAD; git ls-files -o --exclude-standard) |
+$changed = @(Invoke-Git $root diff --name-only "$Base...HEAD"; Invoke-Git $root diff --name-only HEAD; Invoke-Git $root ls-files -o --exclude-standard) |
     Where-Object { $_ } | Sort-Object -Unique
 $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
 $pkgs = $meta.packages | ForEach-Object {
