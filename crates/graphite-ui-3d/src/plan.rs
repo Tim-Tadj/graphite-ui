@@ -2144,7 +2144,7 @@ pub(crate) mod tests {
             runs += 1;
         }
         let ms = (cpu_time() - started).as_secs_f64() * 1e3 / f64::from(runs);
-        let limit = if cfg!(debug_assertions) { 50. } else { 1. };
+        let limit = if cfg!(debug_assertions) { 30. } else { 1. };
         assert!(ms < limit, "{ms:.2} ms");
     }
 
