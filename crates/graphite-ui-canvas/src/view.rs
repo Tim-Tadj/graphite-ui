@@ -678,6 +678,8 @@ impl CanvasView {
         let result = edit(layer);
         self.collect_changes();
         self.plan = None;
+        // Emits a selection that lost hidden items.
+        self.flush(cx);
         cx.notify();
         Some(result)
     }
