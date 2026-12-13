@@ -94,9 +94,13 @@ impl CanvasView {
                 .drain()
                 .filter_map(|(_, preview)| preview.image),
         );
+        self.retire_sprites();
+        self.plan = None;
+    }
+    /// Drops every sprite: they were rasterised in an old palette or pixel density.
+    pub(super) fn retire_sprites(&mut self) {
         self.retired
             .extend(self.sprites.drain().map(|(_, sprite)| sprite.image));
-        self.plan = None;
     }
     /// Turns what layers changed into tile revisions.
     pub(super) fn collect_changes(&mut self) {
@@ -126,9 +130,12 @@ impl CanvasView {
                 }
             }
             if dirty != crate::layer::Dirty::None {
-                // Items may have moved under a large selection's outlines.
-                *self.state.selection_tint.get_mut() = Default::default();
                 let (layer, items) = (entry.id, &entry.layer);
+                // Outlined items may have moved under a large selection's outlines.
+                let tint = self.state.selection_tint.get_mut();
+                if tint.outlines(layer) {
+                    *tint = Default::default();
+                }
                 self.bridges
                     .retain(|b| b.key.0 != layer || items.item_bounds(b.key.1).is_some());
             }
@@ -545,6 +552,9 @@ impl CanvasView {
                 cx.emit(CanvasEvent::Resized(size.max(DVec2::ONE)));
             }
             self.state.size = size.max(DVec2::ONE);
+            if pixel != self.pixel {
+                self.retire_sprites();
+            }
             self.pixel = pixel;
             self.plan = None;
             if std::mem::take(&mut self.fit_pending) {

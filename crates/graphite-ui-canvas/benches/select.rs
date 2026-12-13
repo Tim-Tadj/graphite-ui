@@ -1,7 +1,8 @@
 //! Box and lasso selection over 10,000 mixed items (UI-SH-001, 002, 010):
 //! `cargo bench -p graphite-ui-canvas --bench select`. Each drag prints its
 //! per-move p50, p99 and max (the live highlight); the frame that first shows
-//! a selection of every item prints beside a quiet frame. Judged against T.
+//! a selection of every item, and the one after, print beside a quiet frame.
+//! Judged against T.
 use criterion::{Criterion, criterion_group, criterion_main};
 use graphite_ui::gpui_kit::{
     Modifiers as Keys, MouseButton, TestAppContext, VisualTestContext, point, px,
@@ -259,14 +260,16 @@ fn selection_frame() {
     let keys: Vec<ItemKey> = (0..(SIDE * SIDE) as u64)
         .map(|i| (LayerId(0), ItemId(i)))
         .collect();
-    let (mut quiet, mut first, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut quiet, mut first, mut second, mut held) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for _ in 0..30 {
         quiet.push(draw(cx));
         let start = Instant::now();
         canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &keys, cx));
         let selected = start.elapsed();
         first.push(selected + draw(cx));
-        for _ in 0..40 {
+        second.push(draw(cx));
+        for _ in 0..39 {
             draw(cx);
         }
         held.push(draw(cx));
@@ -304,6 +307,7 @@ fn selection_frame() {
     }
     report("frame, nothing selected", quiet);
     report("select 10,000 and its first frame", first);
+    report("select 10,000, its second frame", second);
     report("box release of 10,000 and its first frame", released);
     report("frame, 10,000 selected, settled", held);
 }

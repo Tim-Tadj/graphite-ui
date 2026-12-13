@@ -3,6 +3,8 @@
 use crate::drawing::{Drawing, Painter};
 use crate::edit::DecorationCx;
 use crate::geom::WorldRect;
+use crate::item::ItemId;
+use crate::layer::LayerId;
 use crate::region::{Cover, SelectRegion};
 use crate::state::{CanvasEvent, CanvasState, ItemKey};
 use glam::DVec2;
@@ -104,11 +106,24 @@ pub(crate) struct SelectionTint {
     deferred: bool,
 }
 
+impl SelectionTint {
+    /// Whether the outlines show an item of `layer`.
+    pub(crate) fn outlines(&self, layer: LayerId) -> bool {
+        let first = (layer, ItemId(0));
+        self.rows
+            .range(first..)
+            .next()
+            .is_some_and(|k| k.0 == layer)
+    }
+}
+
 impl Tint {
     /// Brings the cells up to `shown`: those of the items whose tint
     /// changed, or all; each drawing with whether it was recorded at the last change.
     fn update(&mut self, cx: &CanvasState, shown: &BTreeSet<ItemKey>) -> Vec<(Arc<Drawing>, bool)> {
-        let size = CELL * cx.units_per_pixel();
+        // Cells keep their size within a zoom octave, so that a zoom
+        // records them again only on crossing one, not each frame.
+        let size = CELL * cx.units_per_pixel().log2().ceil().exp2();
         let cell_of = |key: ItemKey| {
             let at = (cx.item_bounds(key)?.center() / size).floor();
             Some([at.x as i64, at.y as i64])
@@ -126,7 +141,8 @@ impl Tint {
             Arc::new(painter.finish())
         };
         match self.pending.as_mut() {
-            Some(keys) if self.size == size => {
+            // An item gone from its layer leaves no trace of its cell: all again.
+            Some(keys) if self.size == size && keys.iter().all(|k| cell_of(*k).is_some()) => {
                 if !keys.is_empty() {
                     // Only the cells of items whose tint changed are recorded again.
                     self.cells.values_mut().for_each(|c| c.fresh = false);
@@ -942,6 +958,19 @@ mod tests {
                 assert_eq!(outlined(&cx), expected, "{count} selected, frame {frame}");
             }
         }
+        // A layer removed under the outlines takes its items' outlines along.
+        let other = LayerId(1);
+        let more = ItemLayer::from_items(squares.clone().map(|(id, i, p)| (ItemId(id), i, p)));
+        let mut cx =
+            state(squares.clone().collect()).with_layer(other, LayerProps::new("more"), more);
+        let both: Vec<ItemKey> = all[..300].iter().map(|k| (other, k.1)).collect();
+        cx.select(SelectOp::Replace, &[&all[..300], &both[..]].concat());
+        for expected in [(600, 0, 0), (0, 600, 12)] {
+            assert_eq!(outlined(&cx), expected, "two layers selected");
+        }
+        cx.layers.retain(|l| l.id != other);
+        cx.selection.retain(|(layer, _)| *layer != other);
+        assert_eq!(outlined(&cx), (0, 300, 12), "a layer removed");
         let mut cx = state(squares.collect());
         cx.pick_policy = Box::new(graphite_ui_view::NearestPick { radius: 0.1 });
         let mut tool = SelectTool::new().preview(true);
