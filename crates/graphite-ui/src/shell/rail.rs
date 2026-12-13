@@ -6,6 +6,7 @@ use super::Shell;
 use super::panel::ShellPanel;
 use crate::button::{Join, Variant, control, tooltip};
 use crate::display::key_label;
+use crate::kept::KeptSlot;
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use crate::{Commands, Glyph, Menu, MenuItem, context_menu, icon};
@@ -14,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative,
+    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, px, relative,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -108,6 +109,26 @@ impl Entry {
     }
 }
 
+/// What a strip draws: its entries (place, id, key, title, glyph, count,
+/// shortcut), the one on show, whether the dock is open and the theme.
+#[derive(PartialEq)]
+pub(super) struct StripKey {
+    placement: DockPlacement,
+    #[allow(clippy::type_complexity)]
+    entries: Vec<(
+        usize,
+        PanelId,
+        SharedString,
+        SharedString,
+        Glyph,
+        Option<usize>,
+        Option<SharedString>,
+    )>,
+    active: Option<PanelId>,
+    open: bool,
+    theme: (theme::Palette, theme::Metrics, theme::Typography),
+}
+
 /// One rail or strip, ready to draw.
 pub(super) struct Strip {
     pub shell: WeakEntity<Shell>,
@@ -166,7 +187,49 @@ impl Strip {
             })
     }
 
-    pub fn render(self, window: &mut Window, cx: &mut App) -> AnyElement {
+    /// Everything the strip's drawing depends on.
+    pub fn key(&self, window: &Window, cx: &App) -> StripKey {
+        let entries = self.entries.iter().map(|entry| {
+            let panel = entry.panel.read(cx);
+            let keys = (panel.command())
+                .and_then(|id| Commands::get(id, window, cx))
+                .and_then(|command| command.shortcut_keys().map(SharedString::from));
+            (
+                entry.at,
+                entry.id,
+                panel.key().clone(),
+                panel.title().clone(),
+                panel.glyph(),
+                panel.count(cx),
+                keys,
+            )
+        });
+        StripKey {
+            placement: self.placement,
+            entries: entries.collect(),
+            active: self.active,
+            open: self.open,
+            theme: (palette(), theme::metrics(), theme::typography()),
+        }
+    }
+
+    /// The size the strip takes, for drawing it as a cached view.
+    pub fn style(&self) -> StyleRefinement {
+        let m = theme::metrics();
+        let style = StyleRefinement::default().flex_none();
+        match self.vertical() {
+            true => style.w(px(m.control + 2. * m.s4)).h_full(),
+            false => style.w_full().h(px(m.control)),
+        }
+    }
+
+    /// The strip as a cached view in `slot`, built again when its key changes.
+    pub fn kept(self, slot: &mut KeptSlot<StripKey>, window: &Window, cx: &mut App) -> AnyElement {
+        let (key, style) = (self.key(window, cx), self.style());
+        slot.element(key, style, move |window, cx| self.render(window, cx), cx)
+    }
+
+    pub fn render(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         let (p, m) = (palette(), theme::metrics());
         let place = name(self.placement);
         let handles: Rc<Vec<FocusHandle>> = Rc::new(

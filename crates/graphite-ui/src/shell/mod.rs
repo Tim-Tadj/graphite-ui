@@ -9,6 +9,7 @@ mod state;
 mod tabs;
 
 use crate::Command;
+use crate::kept::KeptSlot;
 use crate::strings::Text;
 use gpui_kit::InteractiveElement;
 use gpui_kit::base::dock::{
@@ -19,6 +20,7 @@ use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, IntoElement, ParentElement,
     Pixels, Render, Result, SharedString, Styled, Subscription, WeakEntity, Window, div,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -54,6 +56,8 @@ pub struct Shell {
     active: Option<EntityId>,
     shared: Rc<rail::Shared>,
     presets: Vec<arrange::Preset>,
+    /// The side rails, each a cached view.
+    rails: HashMap<DockPlacement, KeptSlot<rail::StripKey>>,
     _changed: [Subscription; 3],
 }
 
@@ -91,6 +95,7 @@ impl Shell {
             active: None,
             shared,
             presets: Vec::new(),
+            rails: HashMap::new(),
             _changed: changed,
         };
         for (placement, order, id, label) in [
@@ -515,6 +520,41 @@ mod tests {
     impl Render for Blank {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full()
+        }
+    }
+
+    /// The tab bars are cached views: built again only when what they show changes.
+    #[gpui_kit::test]
+    fn tab_bars_build_only_when_their_tabs_change(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, host);
+        let docs = window.update_view(|host, _, _| host.docs.clone());
+        type Act = fn(&Entity<ShellPanel>, &mut App);
+        // (act on document A, tab bars built)
+        let acts: [(&str, Act, usize); 3] = [
+            (
+                "it redraws",
+                |doc, cx| doc.update(cx, |_, cx| cx.notify()),
+                0,
+            ),
+            ("nothing", |_, _| {}, 0),
+            // Once as it changes, uncached, and once more as it is cached again.
+            (
+                "it is marked unsaved",
+                |doc, cx| doc.update(cx, |doc, cx| doc.set_dirty(true, cx)),
+                2,
+            ),
+        ];
+        // Frames as the platform asks for them, not refreshes.
+        let draw = |window: &mut TestWindow<Host>| window.update(|w, cx| w.draw(cx).clear(cx));
+        for _ in 0..2 {
+            draw(&mut window);
+        }
+        for (name, act, built) in acts {
+            let before = crate::kept::builds();
+            window.update(|_, cx| act(&docs[0], cx));
+            draw(&mut window);
+            draw(&mut window);
+            assert_eq!(crate::kept::builds() - before, built, "{name}");
         }
     }
 

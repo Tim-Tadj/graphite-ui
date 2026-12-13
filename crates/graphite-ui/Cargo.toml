@@ -61,6 +61,11 @@ name = "settings"
 harness = false
 required-features = ["test-support"]
 
+[[bench]]
+name = "shell"
+harness = false
+required-features = ["test-support"]
+
 [[test]]
 name = "starter"
 required-features = ["test-support"]

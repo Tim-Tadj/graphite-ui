@@ -315,7 +315,7 @@ impl Shell {
 
     /// The rail of a side dock, drawn beside the dock area.
     pub(super) fn rail(
-        &self,
+        &mut self,
         placement: DockPlacement,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -335,7 +335,8 @@ impl Shell {
             active: group.and_then(|group| group.panels.get(group.active).copied()),
             open: area.is_dock_open(placement),
         };
-        Some(strip.render(window, cx))
+        let slot = self.rails.entry(placement).or_default();
+        Some(strip.kept(slot, window, cx))
     }
 }
 

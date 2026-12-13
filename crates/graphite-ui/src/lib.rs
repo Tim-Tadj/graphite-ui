@@ -29,6 +29,7 @@ mod hover_card;
 mod icons;
 mod ids;
 mod json_view;
+mod kept;
 mod keymap;
 mod list;
 mod load;
