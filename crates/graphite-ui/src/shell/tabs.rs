@@ -2,8 +2,9 @@
 //! persistence) with hairlines, a flat tab strip, a dirty marker, a close
 //! button and an overflow menu.
 use super::panel::ShellPanel;
-use super::rail::{DockTabs, Shared, Strip};
+use super::rail::{DockTabs, Shared, Strip, StripKey};
 use super::{Shell, ShellEvent};
+use crate::kept::KeptSlot;
 use crate::strings::Text;
 use crate::theme::{self, palette};
 use crate::{Glyph, Menu, MenuButton, MenuItem, icon, text};
@@ -11,7 +12,7 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::base::dock::{
     AnyDrag, DockArea, DockAreaRenderer, DockContext, DockPlacement, DragPanel, DropIndicator,
-    NodeId, PaneNode, PaneRef, PanelState, PanelView, TabGroupContext, TabGroupRenderer,
+    NodeId, PaneNode, PaneRef, PanelId, PanelState, PanelView, TabGroupContext, TabGroupRenderer,
 };
 use gpui_kit::component::dock::DockSkin;
 use gpui_kit::prelude::FluentBuilder;
@@ -20,7 +21,7 @@ use gpui_kit::{
     IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, px,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -110,6 +111,7 @@ impl DockAreaRenderer for Skin {
             scroll: ScrollHandle::default(),
             overflowing: Cell::new(false),
             shown: Cell::new(None),
+            bar: RefCell::default(),
         })
     }
 }
@@ -122,6 +124,39 @@ struct Tabs {
     overflowing: Cell<bool>,
     /// The displayed tab last frame, so a newly selected one is scrolled in.
     shown: Cell<Option<usize>>,
+    /// The tab bar or the bottom rail, as a cached view.
+    bar: RefCell<KeptSlot<BarKey>>,
+}
+
+/// Everything a tab bar's drawing depends on.
+#[derive(PartialEq)]
+enum BarKey {
+    Rail(StripKey),
+    Tabs {
+        node: NodeId,
+        /// Index, id, title, dirty, closable and draggable of each visible tab.
+        tabs: Vec<(usize, PanelId, SharedString, bool, bool, bool)>,
+        /// Every panel, hidden ones too: a drop on the spare space counts them.
+        count: usize,
+        /// The close and overflow labels, which follow the locale.
+        texts: (SharedString, SharedString),
+        displayed: Option<PanelId>,
+        active: usize,
+        collapsed: bool,
+        droppable: bool,
+        overflow: bool,
+        theme: (theme::Palette, theme::Metrics, theme::Typography),
+    },
+}
+
+/// A tab bar ready to draw, with what its tabs act on.
+struct Bar {
+    area: WeakEntity<DockArea>,
+    shell: WeakEntity<Shell>,
+    scroll: ScrollHandle,
+    group: TabGroupContext,
+    visible: Vec<usize>,
+    overflow: bool,
 }
 
 /// What a tab shows, read from the panel.
@@ -216,7 +251,9 @@ impl Tabs {
                 .is_some_and(|tree| holds(tree.root(), node))
         })
     }
+}
 
+impl Bar {
     fn tab(
         &self,
         group: &TabGroupContext,
@@ -359,55 +396,12 @@ impl Tabs {
             })
             .into_any_element()
     }
-}
 
-impl TabGroupRenderer for Tabs {
-    fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div()
-            .id("graphite-tab-group")
-            .role(Role::Group)
-            .bg(palette().surface)
-    }
-
-    fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div().id("graphite-tab-content")
-    }
-
-    fn render_tab_bar(
-        &self,
-        group: &TabGroupContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
-        if let Some(placement) = self.rail_of(group.node(), cx) {
-            if placement != DockPlacement::Bottom {
-                return Empty.into_any_element();
-            }
-            let strip = Strip::of_group(
-                group,
-                self.shell.clone(),
-                self.shared.clone(),
-                placement,
-                cx,
-            );
-            return strip.render(window, cx);
-        }
+    fn render(&self, _: &mut Window, cx: &mut App) -> AnyElement {
         let p = palette();
+        let (group, visible, overflow) = (&self.group, &self.visible, self.overflow);
         let tabs_count = group.panels().len();
         let displayed = group.active_panel().map(|panel| panel.panel_id(cx));
-        let visible: Vec<usize> = (0..tabs_count)
-            .filter(|ix| group.panels()[*ix].visible(cx))
-            .collect();
-        let active_ix = group.active_ix();
-        if self.shown.replace(Some(active_ix)) != Some(active_ix)
-            && let Some(at) = visible.iter().position(|ix| *ix == active_ix)
-        {
-            self.scroll.scroll_to_item(at);
-        }
-        let overflow = self.scroll.max_offset().x > px(1.);
-        if self.overflowing.replace(overflow) != overflow {
-            window.on_next_frame(|window, _| window.refresh());
-        }
         let strip: Vec<AnyElement> = visible
             .iter()
             .map(|&ix| {
@@ -481,6 +475,98 @@ impl TabGroupRenderer for Tabs {
                 )
             })
             .into_any_element()
+    }
+}
+
+impl TabGroupRenderer for Tabs {
+    fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id("graphite-tab-group")
+            .role(Role::Group)
+            .bg(palette().surface)
+    }
+
+    fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div().id("graphite-tab-content")
+    }
+
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if let Some(placement) = self.rail_of(group.node(), cx) {
+            if placement != DockPlacement::Bottom {
+                return Empty.into_any_element();
+            }
+            let strip = Strip::of_group(
+                group,
+                self.shell.clone(),
+                self.shared.clone(),
+                placement,
+                cx,
+            );
+            let (key, style) = (BarKey::Rail(strip.key(window, cx)), strip.style());
+            let build = move |window: &mut Window, cx: &mut App| strip.render(window, cx);
+            return self.bar.borrow_mut().element(key, style, build, cx);
+        }
+        let tabs_count = group.panels().len();
+        let displayed = group.active_panel().map(|panel| panel.panel_id(cx));
+        let visible: Vec<usize> = (0..tabs_count)
+            .filter(|ix| group.panels()[*ix].visible(cx))
+            .collect();
+        let active_ix = group.active_ix();
+        if self.shown.replace(Some(active_ix)) != Some(active_ix)
+            && let Some(at) = visible.iter().position(|ix| *ix == active_ix)
+        {
+            self.scroll.scroll_to_item(at);
+        }
+        let overflow = self.scroll.max_offset().x > px(1.);
+        if self.overflowing.replace(overflow) != overflow {
+            window.on_next_frame(|window, _| window.refresh());
+        }
+        let collapsed = group.is_collapsed();
+        let tabs = visible.iter().map(|&ix| {
+            let panel = &group.panels()[ix];
+            let Label { title, dirty } = label(panel, cx);
+            let id = panel.panel_id(cx);
+            let closable = !collapsed && group.is_panel_closable(id, cx);
+            (
+                ix,
+                id,
+                title,
+                dirty,
+                closable,
+                !collapsed && group.is_draggable(),
+            )
+        });
+        let key = BarKey::Tabs {
+            node: group.node(),
+            tabs: tabs.collect(),
+            count: tabs_count,
+            texts: (Text::CloseTab.get(), Text::AllTabs.get()),
+            displayed,
+            active: active_ix,
+            collapsed,
+            droppable: group.is_droppable(),
+            overflow,
+            theme: (palette(), theme::metrics(), theme::typography()),
+        };
+        let bar = Bar {
+            area: self.area.clone(),
+            shell: self.shell.clone(),
+            scroll: self.scroll.clone(),
+            group: group.clone(),
+            visible,
+            overflow,
+        };
+        let style = StyleRefinement::default()
+            .flex_none()
+            .w_full()
+            .h(px(theme::metrics().row));
+        let build = move |window: &mut Window, cx: &mut App| bar.render(window, cx);
+        self.bar.borrow_mut().element(key, style, build, cx)
     }
 
     fn render_active_panel(
