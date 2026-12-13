@@ -687,7 +687,7 @@ impl Render for GalleryPage {
                     .leading(self.frame.quick.clone())
                     .leading(ui::Ribbon::tab_strip(&self.frame.ribbon))
                     .title(title)
-                    .trailing(ui::CommandBox::new(frame::palette)),
+                    .trailing(ui::CommandBox::new(frame::palette).shortcut("ctrl-shift-p")),
             )
             .child(self.frame.ribbon.clone())
             .child(PageBar::new("Component gallery").leading(page_path(self.tab)))

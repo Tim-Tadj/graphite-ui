@@ -967,7 +967,9 @@ fn title_bars(
     let p = palette();
     let narrow = crate::Fold::of(window).command_icon;
     let bar = |at: usize, active: bool, folded: bool| {
-        let command = CommandBox::new(palette_of).folded(narrow || at == 2);
+        let command = CommandBox::new(palette_of)
+            .shortcut("ctrl-shift-p")
+            .folded(narrow || at == 2);
         let strip = Ribbon::tab_strip(tabs).folded(folded).inactive(!active);
         let bar = TitleBar::new()
             .embedded()
