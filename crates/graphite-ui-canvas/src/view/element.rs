@@ -4,6 +4,7 @@ use crate::geom::WorldRect;
 use crate::plan::RasterPose;
 use crate::state::CanvasEvent;
 use glam::DVec2;
+use graphite_ui::gpui_kit::prelude::FluentBuilder;
 use graphite_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, DispatchPhase, Entity, Hitbox, HitboxBehavior,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
@@ -12,7 +13,7 @@ use graphite_ui::gpui_kit::{
 };
 use graphite_ui::strings::Text;
 use graphite_ui::theme::{self, palette};
-use graphite_ui::{RunCommand, UndoStack};
+use graphite_ui::{RunCommand, TEXT_INPUT, UndoStack};
 use graphite_ui_view::{
     QualityBadge, RenderBackend, ScaleBar, StatsOverlay, ViewInfo, ViewInput, ZoomControl,
     run_hooks,
@@ -232,7 +233,11 @@ impl Render for CanvasView {
                 .bg(self.palette.surface)
                 .child(bar)
         });
+        // While an entry takes typed text, a shortcut that types a
+        // character (`-` to zoom out) is off, as in a text field.
+        let typing = self.prompt.is_some() || self.state.typing();
         div()
+            .when(typing, |d| d.key_context(TEXT_INPUT))
             .track_focus(&self.focus)
             // Keys typed into the text editor are not the canvas's.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

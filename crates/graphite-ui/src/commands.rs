@@ -28,8 +28,9 @@ pub(crate) use keys::DismissChrome;
 pub const COMMAND_SCOPE: &str = "GraphiteCommands";
 
 /// Kit's text field context. A shortcut that types a character is off while
-/// focus is in one, as the field has no binding of its own to win with.
-const TEXT_INPUT: &str = "Input";
+/// focus is in one, as the field has no binding of its own to win with; a
+/// view that takes typed text itself sets it while it does.
+pub const TEXT_INPUT: &str = "Input";
 
 /// Runs the command `id`; bound to every command shortcut.
 #[derive(Clone, PartialEq, Debug, Action)]

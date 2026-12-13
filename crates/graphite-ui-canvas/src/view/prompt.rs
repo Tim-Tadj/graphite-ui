@@ -87,10 +87,13 @@ pub(super) struct Prompt {
     pub(super) error: bool,
 }
 
-/// Which way the pill goes from the pointer: right and down, as a pair.
-/// It stays off the last segment's side, then flips to keep in the view.
-pub(super) fn pill_side(at: DVec2, from: Option<DVec2>, size: DVec2) -> (bool, bool) {
+/// Where the pill hangs from and which way it goes: right and down. It
+/// stays off the last segment's side, then flips to keep in the view; a
+/// free end outside the view (a typed length past its edge) holds it at
+/// the edge.
+pub(super) fn pill_side(at: DVec2, from: Option<DVec2>, size: DVec2) -> (DVec2, bool, bool) {
     let away = from.map_or(DVec2::ONE, |from| at - from);
+    let at = at.clamp(DVec2::ZERO, size.max(DVec2::ZERO));
     let mut right = away.x >= 0.;
     let mut down = away.y >= 0.;
     if right && at.x + PILL_GAP + PILL_ROOM.x > size.x {
@@ -103,7 +106,7 @@ pub(super) fn pill_side(at: DVec2, from: Option<DVec2>, size: DVec2) -> (bool, b
     } else if !down && at.y - PILL_GAP - PILL_ROOM.y < 0. {
         down = true;
     }
-    (right, down)
+    (at, right, down)
 }
 
 /// Text with a caret after it while it is the part being typed, then its
@@ -177,7 +180,8 @@ fn typed_row(entry: &TypedShown, palette: &Palette) -> Div {
 impl CanvasView {
     /// Opens `entry` at `anchor`, replacing (and cancelling) any prompt
     /// already open; it takes typed text and Enter, Backspace and Esc
-    /// before the tools until it commits or cancels.
+    /// before the tools and shortcuts until it commits or cancels. Keys
+    /// reach it while the canvas holds focus, and losing focus cancels it.
     pub fn prompt_at(&mut self, anchor: Anchor, entry: InlineEntry, cx: &mut Context<Self>) {
         self.cancel_prompt(cx);
         let text = entry.value.to_string();
@@ -313,7 +317,7 @@ impl CanvasView {
             }
             pill = pill.child(row.child(line.text.clone()));
         }
-        let (right, down) = pill_side(at, from, size);
+        let (at, right, down) = pill_side(at, from, size);
         let gap = PILL_GAP as f32;
         let mut placed = div().absolute();
         placed = if right {
@@ -346,9 +350,13 @@ impl CanvasView {
         }
         let entry = shell(true, prompt.error, palette).child(row);
         let screen = |p: DVec2| self.state.to_screen(p);
+        // An anchor near or past an edge keeps the entry in the view.
+        let size = self.state.size;
+        let inside =
+            |corner: DVec2, room: DVec2| corner.clamp(DVec2::ZERO, (size - room).max(DVec2::ZERO));
         let (corner, align) = match prompt.anchor {
             Anchor::Point(p) => {
-                let at = screen(p) + DVec2::splat(m.s8 as f64);
+                let at = inside(screen(p) + DVec2::splat(m.s8 as f64), PILL_ROOM);
                 return Some(
                     div()
                         .absolute()
@@ -364,6 +372,7 @@ impl CanvasView {
             }
             Anchor::Centre(p) => (screen(p) - PROMPT_BOX / 2., false),
         };
+        let corner = inside(corner, PROMPT_BOX);
         let frame = div()
             .absolute()
             .left(px(corner.x as f32))

@@ -2154,14 +2154,17 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
     // Each row but the last two starts with a click at `a` and a move to
     // (260, 300); when its steps are done, any entry left open is closed,
     // and a click at `end` and Enter finish the shape.
+    // `sc` and `sm` click and move with Shift held.
     #[derive(Clone, Copy)]
     enum S {
         C(DVec2),
         M(DVec2),
+        Sc(DVec2),
+        Sm(DVec2),
         T(&'static str),
         K(&'static str),
     }
-    use S::{C, K, M, T};
+    use S::{C, K, M, Sc, Sm, T};
     // (name, tool, ortho, steps, the entry left open (`!` when in error),
     // points made)
     type Row = (
@@ -2310,6 +2313,30 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
             Some(vec![a, towards_s, end]),
         ),
         (
+            "Shift beats the snap: 45 degrees through S's projection",
+            Kind::Measure,
+            false,
+            vec![Sc(s + p(3., 3.))],
+            None,
+            Some(vec![a, a + p(50., -50.), end]),
+        ),
+        (
+            "Shift beats ortho",
+            Kind::Measure,
+            true,
+            vec![Sc(p(260., 330.))],
+            None,
+            Some(vec![a, a + p(45., 45.), end]),
+        ),
+        (
+            "a typed length beats Shift and keeps its direction",
+            Kind::Measure,
+            false,
+            vec![Sm(p(260., 330.)), T("5"), K("enter")],
+            None,
+            Some(vec![a, a + p(1., 1.) * (50f64).sqrt(), end]),
+        ),
+        (
             "304 the draw tool types in canvas units",
             Kind::Draw,
             false,
@@ -2337,14 +2364,17 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
     let screen = |world: DVec2, cx: &mut VisualTestContext| {
         canvas.read_with(cx, |c, _| c.world_to_screen(world))
     };
-    let none = graphite_ui_view::Modifiers::NONE;
     let step = |s: S, cx: &mut VisualTestContext| {
         let position = match s {
-            C(w) | M(w) => Some(screen(w, cx)),
+            C(w) | M(w) | Sc(w) | Sm(w) => Some(screen(w, cx)),
             _ => None,
         };
+        let none = match s {
+            Sc(_) | Sm(_) => graphite_ui_view::Modifiers::SHIFT,
+            _ => graphite_ui_view::Modifiers::NONE,
+        };
         canvas.update(cx, |c, cx| match s {
-            C(_) => {
+            C(_) | Sc(_) => {
                 let position = position.unwrap_or_default();
                 let button = graphite_ui_view::Button::Left;
                 c.input(
@@ -2372,7 +2402,7 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
                     cx,
                 );
             }
-            M(_) => c.input(
+            M(_) | Sm(_) => c.input(
                 ViewInput::Move {
                     position: position.unwrap_or_default(),
                     modifiers: none,
@@ -2602,22 +2632,215 @@ fn prompts_commit_what_parses_and_cancel_otherwise(cx: &mut TestAppContext) {
         ),
         (true, "cancel".to_owned())
     );
-    // UI-ME-306: the pill keeps off the last segment and inside the view.
-    let size = DVec2::new(400., 300.);
-    for (at, from, side) in [
-        (DVec2::new(100., 100.), DVec2::new(50., 50.), (true, true)),
+    // UI-ME-306: the pill keeps off the last segment and inside the view;
+    // a free end past an edge holds it at the edge.
+    let p = DVec2::new;
+    let (small, drafting) = (p(400., 300.), p(960., 600.));
+    // (view size, free end, last point, where the pill hangs, right, down)
+    let rows = [
+        (small, p(100., 100.), p(50., 50.), p(100., 100.), true, true),
         (
-            DVec2::new(300., 200.),
-            DVec2::new(350., 250.),
-            (false, false),
+            small,
+            p(300., 200.),
+            p(350., 250.),
+            p(300., 200.),
+            false,
+            false,
         ),
-        (DVec2::new(380., 100.), DVec2::new(300., 50.), (false, true)),
-        (DVec2::new(20., 290.), DVec2::new(60., 200.), (true, false)),
-    ] {
+        (
+            small,
+            p(380., 100.),
+            p(300., 50.),
+            p(380., 100.),
+            false,
+            true,
+        ),
+        (small, p(20., 290.), p(60., 200.), p(20., 290.), true, false),
+        (
+            drafting,
+            p(950., 590.),
+            p(900., 560.),
+            p(950., 590.),
+            false,
+            false,
+        ),
+        (
+            drafting,
+            p(1200., 700.),
+            p(900., 500.),
+            p(960., 600.),
+            false,
+            false,
+        ),
+        (
+            drafting,
+            p(-40., 20.),
+            p(100., 100.),
+            p(0., 20.),
+            true,
+            true,
+        ),
+    ];
+    for (size, at, from, hang, right, down) in rows {
         assert_eq!(
             super::prompt::pill_side(at, Some(from), size),
-            side,
-            "{at} from {from}"
+            (hang, right, down),
+            "{at} from {from} in {size}"
         );
     }
+}
+
+/// Real key presses through the window's key dispatch (UI-ME-301 to 303):
+/// while an entry is open, a shortcut that types a character (`-` and `+`
+/// zoom in the CAD preset) types it instead, and Enter, Backspace, Tab and
+/// Esc edit the entry rather than run their commands; a typed measurement
+/// the application inserts is one undo step; focus loss cancels a prompt.
+#[gpui::test]
+fn ui_me_301_keys_typed_into_an_entry_beat_shortcuts(cx: &mut TestAppContext) {
+    use crate::item::Polyline;
+    use crate::layer::Placement;
+    use crate::measure::{Calibration, MeasureKind, MeasureTool};
+    use crate::view::{Anchor, InlineEntry};
+    use graphite_ui::gpui_kit::{IntoElement, ParentElement, Render, Styled, Window, div};
+    struct Host(Entity<CanvasView>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            graphite_ui::command_scope(div().size_full()).child(self.0.clone())
+        }
+    }
+    cx.update(graphite_ui::init);
+    let history = cx.update(|cx| cx.new(|_| UndoStack::new()));
+    let mut layer = ItemLayer::new();
+    let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(40.));
+    layer.insert(
+        ItemId(1),
+        Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+    );
+    let (host, cx) = cx.add_window_view(move |_, cx| {
+        Host(cx.new(|cx| {
+            CanvasView::new(cx)
+                .with_preset(presets::cad())
+                .with_history(history)
+                .with_layer(LayerProps::new("items"), layer)
+        }))
+    });
+    let canvas = host.read_with(cx, |h, _| h.0.clone());
+    let focus = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let focus = canvas.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        })
+    };
+    cx.update(|_, cx| Commands::register(crate::commands(&presets::cad()), cx).detach());
+    focus(cx);
+    settle(cx);
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let seen = log.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |canvas, event: &CanvasEvent, cx| {
+            if let CanvasEvent::Measured { measurement, .. } = event {
+                seen.borrow_mut().push(format!("{:?}", measurement.points));
+                let stroke = Stroke::new(Token::Text, crate::paint::Length::World(1.));
+                let item = Arc::new(Polyline::new(measurement.points.clone(), stroke));
+                canvas.update(cx, |c, cx| {
+                    c.insert_item(LayerId(0), item, Placement::default(), "Measure", cx);
+                });
+            }
+        })
+        .detach()
+    });
+    let keys = |keys: &str, cx: &mut VisualTestContext| {
+        for key in keys.split(' ') {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+        }
+    };
+    let one = (LayerId(0), ItemId(1));
+    let read = |cx: &mut VisualTestContext| {
+        canvas.read_with(cx, |c, _| {
+            let items = [1, 2]
+                .into_iter()
+                .filter(|id| c.state.item((LayerId(0), ItemId(*id))).is_some())
+                .count();
+            (c.state.view.scale, items, c.prompting().map(str::to_owned))
+        })
+    };
+    canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &[one], cx));
+    let (zoom, _, _) = read(cx);
+
+    // (keys, reported, the prompt left open)
+    let rows = [
+        ("- 1 . 5 backspace 2 enter", "commit -1.2", None),
+        ("+ 3 = escape", "cancel", None),
+        ("tab 7", "", Some("7")),
+    ];
+    for (typed, reported, left) in rows {
+        log.borrow_mut().clear();
+        let (commits, cancels) = (log.clone(), log.clone());
+        let entry = InlineEntry::new("2.4")
+            .on_commit(move |v, _| commits.borrow_mut().push(format!("commit {v}")))
+            .on_cancel(move |_| cancels.borrow_mut().push("cancel".into()));
+        canvas.update(cx, |c, cx| {
+            c.prompt_at(Anchor::Centre(DVec2::splat(20.)), entry, cx)
+        });
+        settle(cx);
+        keys(typed, cx);
+        let left = left.map(str::to_owned);
+        assert_eq!(read(cx), (zoom, 1, left), "{typed}: view, items, prompt");
+        assert_eq!(log.borrow().join(","), reported, "{typed}");
+    }
+    // Focus moving away cancels the prompt left open.
+    log.borrow_mut().clear();
+    cx.update(|window, cx| window.blur(cx));
+    settle(cx);
+    assert_eq!(read(cx), (zoom, 1, None), "a blur cancels the prompt");
+    assert_eq!(log.borrow().join(","), "cancel");
+    focus(cx);
+    // With nothing open, `-` is the shortcut again.
+    keys("-", cx);
+    let (zoomed, _, _) = read(cx);
+    assert!(zoomed < zoom, "- zooms out: {zoomed} from {zoom}");
+
+    // A measure tool's entry takes the same keys: 5 real units (10 canvas
+    // units) at -90 degrees, straight down the page.
+    log.borrow_mut().clear();
+    let p = DVec2::new;
+    let (a, end) = (p(100., 100.), p(160., 120.));
+    canvas.update(cx, |c, cx| {
+        let tool = MeasureTool::new(MeasureKind::Polyline)
+            .scale(Calibration::uniform(0.5))
+            .typed_input(true);
+        c.set_tool(Box::new(tool), cx);
+    });
+    let click = |at: DVec2, cx: &mut VisualTestContext| {
+        canvas.update(cx, |c, cx| {
+            let (position, modifiers) = (c.world_to_screen(at), graphite_ui_view::Modifiers::NONE);
+            let button = graphite_ui_view::Button::Left;
+            let down = ViewInput::Down {
+                button,
+                position,
+                modifiers,
+                clicks: 1,
+            };
+            c.input(down, cx);
+            c.input(
+                ViewInput::Up {
+                    button,
+                    position,
+                    modifiers,
+                },
+                cx,
+            );
+        });
+        settle(cx);
+    };
+    click(a, cx);
+    keys("5 tab - 9 0 enter", cx);
+    click(end, cx);
+    keys("enter", cx);
+    let made = format!("{:?}", vec![a, a + p(0., 10.), end]);
+    assert_eq!(log.borrow().join(","), made);
+    assert_eq!(read(cx), (zoomed, 2, None), "measured and inserted");
+    keys("secondary-z", cx);
+    assert_eq!(read(cx), (zoomed, 1, None), "one undo takes it out");
 }
