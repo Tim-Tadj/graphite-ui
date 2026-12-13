@@ -2124,6 +2124,168 @@ mod tests {
         }
     }
 
+    /// After each change, the ribbon whose groups are cached shows what a
+    /// ribbon built fresh with the same inputs shows.
+    #[gpui_kit::test]
+    fn cached_groups_show_what_a_fresh_ribbon_shows(cx: &mut TestAppContext) {
+        use crate::title_bar::KeyTip;
+        use gpui_kit::{VisualTestContext, size};
+        testing::init(cx);
+        // Key tips fade in; held still, a frame shows them at once.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Disable,
+            Check,
+            Relabel,
+            Recolour,
+            Tips,
+            Narrow,
+            Dark,
+        }
+        #[derive(Clone)]
+        struct Inputs {
+            enabled: Rc<Cell<bool>>,
+            checked: Rc<Cell<bool>>,
+            label: Rc<Cell<&'static str>>,
+            red: Rc<Cell<bool>>,
+            tips: Rc<Cell<bool>>,
+        }
+        let inputs = Inputs {
+            enabled: Rc::new(Cell::new(true)),
+            checked: Rc::new(Cell::new(false)),
+            label: Rc::new(Cell::new("One")),
+            red: Rc::new(Cell::new(false)),
+            tips: Rc::new(Cell::new(false)),
+        };
+        cx.update(|cx| {
+            let (enabled, checked, label) = (
+                inputs.enabled.clone(),
+                inputs.checked.clone(),
+                inputs.label.clone(),
+            );
+            let commands = [
+                crate::Command::new("one", "One")
+                    .enabled_when(move |_, _| enabled.get())
+                    .label_when(move |_, _| label.get().into()),
+                crate::Command::new("two", "Two").checked_when(move |_, _| checked.get()),
+                crate::Command::new("paint", "Paint"),
+            ];
+            crate::Commands::register(commands, cx).detach();
+        });
+        fn tips(ribbon: &mut Ribbon) {
+            let tip = |keys: &str| KeyTip {
+                keys: SharedString::from(keys.to_string()),
+                generation: 1,
+            };
+            ribbon.tips.1 = vec![("one".into(), tip("O")), ("paint".into(), tip("P"))];
+            ribbon.tips.2 = vec![("paint".into(), tip("A"))];
+        }
+        fn build(inputs: &Inputs, window: &mut Window, cx: &mut Context<Ribbon>) -> Ribbon {
+            let red = inputs.red.clone();
+            let mut ribbon = Ribbon::new(window, cx).tab(
+                RibbonTab::new("home", "Home")
+                    .group(RibbonGroup::new("One").large("one").small("two"))
+                    .group(
+                        RibbonGroup::new("Paint")
+                            .collapse_order(1)
+                            .split_swatch(
+                                "paint",
+                                move |_| {
+                                    let hue = if red.get() { 0. } else { 0.6 };
+                                    Swatch::new(gpui_kit::hsla(hue, 0.8, 0.5, 1.))
+                                },
+                                |_, _| Menu::new(),
+                            )
+                            .large("two"),
+                    ),
+            );
+            if inputs.tips.get() {
+                tips(&mut ribbon);
+            }
+            ribbon
+        }
+        fn open<'a>(
+            inputs: &Inputs,
+            width: gpui_kit::Pixels,
+            cx: &'a mut TestAppContext,
+        ) -> (Entity<Ribbon>, &'a mut VisualTestContext) {
+            let inputs = inputs.clone();
+            let (ribbon, window) = cx.add_window_view(move |window, cx| build(&inputs, window, cx));
+            window.simulate_resize(size(width, px(300.)));
+            (ribbon, window)
+        }
+        // Draws as the platform does, without the refresh that bypasses caches.
+        let draw = |window: &mut VisualTestContext| {
+            window.run_until_parked();
+            window.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let shown = |window: &mut VisualTestContext| {
+            window.update(|window, _| {
+                // Entity ids differ between windows; the rest must match.
+                let mut shown: Vec<_> = gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .map(|s| {
+                        let text = format!("{s:?}");
+                        text.split("View(EntityId(")
+                            .enumerate()
+                            .map(|(i, part)| {
+                                if i == 0 {
+                                    part
+                                } else {
+                                    part.split_once(")), ").map_or(part, |p| p.1)
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .collect();
+                // What a snapshot leaves out, such as a key tip or a colour.
+                shown.extend(window.painted_quads().iter().map(|q| format!("{q:?}")));
+                shown.sort();
+                shown
+            })
+        };
+        use Act::*;
+        for act in [Disable, Check, Relabel, Recolour, Tips, Narrow, Dark] {
+            inputs.enabled.set(true);
+            inputs.checked.set(false);
+            inputs.label.set("One");
+            inputs.red.set(false);
+            inputs.tips.set(false);
+            cx.update(|cx| theme::set_appearance(theme::Appearance::Light, cx));
+            let (ribbon, window) = open(&inputs, px(900.), cx);
+            for _ in 0..3 {
+                draw(window);
+            }
+            let mut width = px(900.);
+            match act {
+                Disable => inputs.enabled.set(false),
+                Check => inputs.checked.set(true),
+                Relabel => inputs.label.set("A much longer label"),
+                Recolour => inputs.red.set(true),
+                Tips => {
+                    inputs.tips.set(true);
+                    ribbon.update(window, |ribbon, _| tips(ribbon));
+                }
+                Narrow => {
+                    width = px(160.);
+                    window.simulate_resize(size(width, px(300.)));
+                }
+                Dark => window.update(|_, cx| theme::set_appearance(theme::Appearance::Dark, cx)),
+            }
+            ribbon.update(window, |_, cx| cx.notify());
+            for _ in 0..3 {
+                draw(window);
+            }
+            let cached = shown(window);
+            let (_, fresh) = open(&inputs, width, cx);
+            for _ in 0..3 {
+                draw(fresh);
+            }
+            assert_eq!(cached, shown(fresh), "{act:?}");
+        }
+    }
+
     struct Host {
         ribbon: Entity<Ribbon>,
         folded: bool,
