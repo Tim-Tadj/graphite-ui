@@ -175,7 +175,14 @@ pub fn exit_step(cx: &App) -> Step {
     theme::motion().exit(reduced(cx))
 }
 
-fn animation(step: Step) -> Animation {
+/// A cue changing in place, such as a tab's tint or glyph; instant under
+/// reduced motion.
+pub fn cross_fade(cx: &App) -> Step {
+    let motion = theme::motion();
+    motion.step(motion.fast, motion.shift, reduced(cx))
+}
+
+pub(crate) fn animation(step: Step) -> Animation {
     Animation::new(step.duration).with_easing(move |t| step.curve.sample(t))
 }
 

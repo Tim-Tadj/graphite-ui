@@ -72,8 +72,8 @@ each platform. `leading`, `center` and `trailing` add slots (`.occlude()` anythi
 ## 3. Ribbon
 
 A `Ribbon` entity holds `RibbonTab`s of `RibbonGroup`s; buttons name command
-ids. A contextual tab shows only after `show_contextual(id, true, cx)`. Ctrl+F1
-or a double-click collapses it. `without_tab_row()` with `Ribbon::tab_strip(&ribbon)`
+ids. A contextual tab shows after `show_contextual(id, true, Focus::Keep, cx)`
+(`Focus::Select` brings it to the front). Ctrl+F1 or a double-click collapses it. `without_tab_row()` with `Ribbon::tab_strip(&ribbon)`
 in a `TitleBar` slot puts the tabs in the title bar (a dropdown when narrow).
 
 ```rust
@@ -86,8 +86,8 @@ let ribbon = cx.new(|cx| {
 });
 ```
 
-Group buttons: `large`, `small`, `small_split` (`split_swatch` adds a colour bar),
-`small_menu`, `large_menu`, `icons`, `control`, `rows`, `launcher` and `visible_when`.
+Groups: `large`, `small`, `small_split`, `split_swatch`, `small_menu`, `large_menu`, `icons`,
+`control`, `rows`, `launcher`, `visible_when`; `collapse_order` steps to icons, then a dropdown.
 
 ## 4. Toolbar and palette
 

@@ -76,6 +76,7 @@ pub struct Command {
     enabled: Option<Test>,
     checked: Option<Test>,
     run: Option<Run>,
+    key_tip: Option<SharedString>,
 }
 
 impl Command {
@@ -90,6 +91,7 @@ impl Command {
             enabled: None,
             checked: None,
             run: None,
+            key_tip: None,
         }
     }
     /// Replaces the label with `f`'s at every lookup, for a command whose name
@@ -133,8 +135,17 @@ impl Command {
         self
     }
 
+    /// The letters that pick the command once its ribbon tab's key tips show.
+    pub fn key_tip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.key_tip = Some(tip.into());
+        self
+    }
+
     pub fn id(&self) -> &SharedString {
         &self.id
+    }
+    pub fn key_tip_keys(&self) -> Option<&SharedString> {
+        self.key_tip.as_ref()
     }
     pub fn label(&self) -> &SharedString {
         &self.label

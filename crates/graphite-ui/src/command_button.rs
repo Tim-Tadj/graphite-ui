@@ -201,9 +201,10 @@ impl RenderOnce for CommandButton {
                 .when(self.caret, |this| {
                     this.child(icon(Glyph::ChevronDown, theme::metrics().icon_sm).muted())
                 }),
-            ButtonSize::Icon => this
-                .size(px(theme::metrics().control_sm))
-                .child(icon_at(self.glyph, theme::metrics().icon_sm)),
+            ButtonSize::Icon => this.size(px(theme::metrics().control_sm)).child(match bar {
+                Some(bar) => bar_icon(glyph, bar).into_any_element(),
+                None => icon_at(glyph, theme::metrics().icon_sm).into_any_element(),
+            }),
             ButtonSize::Chevron => this
                 .h(px(theme::metrics().control_sm))
                 .w(px(theme::metrics().s16))

@@ -3,9 +3,9 @@
 use super::{FIELD_WIDTH, GalleryPage, command_items, said, sample, sample_group};
 use crate::theme::{self, palette};
 use crate::{
-    self as ui, Chip, ChipPart, Command, CommandPalette, Commands, Dash, Glyph, Menu, MenuBar,
-    MenuItem, PaletteCommand, Ribbon, RibbonGroup, RibbonTab, StatusBar, Swatch, TextExt, TitleBar,
-    Tone, Toolbar, text,
+    self as ui, Chip, ChipPart, Command, CommandPalette, Commands, Dash, Focus, Glyph, Menu,
+    MenuBar, MenuItem, PaletteCommand, Ribbon, RibbonGroup, RibbonTab, StatusBar, Swatch, TextExt,
+    TitleBar, Tone, Toolbar, text,
 };
 use crate::{Edit, HistoryList, UndoStack};
 use gpui_kit::{
@@ -15,6 +15,9 @@ use gpui_kit::{
 
 const WINDOW_HEIGHT: f32 = 440.;
 const HISTORY_HEIGHT: f32 = 160.;
+/// The widths the collapsing ribbon is drawn at: every group full, some as
+/// icons, and some as dropdowns.
+const RIBBON_WIDTHS: [f32; 3] = [900., 560., 320.];
 const UNITS: [&str; 3] = ["Millimetres", "Metres", "Inches"];
 const TOGGLES: [&str; 3] = ["view.grid", "view.snap", "view.ortho"];
 const DASHES: [(&str, Dash); 3] = [
@@ -228,7 +231,63 @@ pub struct Chrome {
     ribbon: Entity<Ribbon>,
     /// Tabs only, for the title bar samples.
     tabs: Entity<Ribbon>,
+    /// One ribbon per width in [`RIBBON_WIDTHS`].
+    narrow: [Entity<Ribbon>; 3],
     _commands: Subscription,
+}
+
+/// A ribbon whose groups collapse, with a tinted contextual tab shown beside
+/// the tab on show.
+fn collapsing_ribbon(window: &mut Window, cx: &mut App) -> Entity<Ribbon> {
+    cx.new(|cx| {
+        let mut ribbon = Ribbon::new(window, cx)
+            .tab(
+                RibbonTab::new("home", "Home")
+                    .key_tip("H")
+                    .group(
+                        RibbonGroup::new("Drawing")
+                            .large("file.new")
+                            .small("file.open")
+                            .small_split("file.save", save_menu),
+                    )
+                    .group(
+                        RibbonGroup::new("Clipboard")
+                            .collapse_order(2)
+                            .collapsed_icon(Glyph::Paste)
+                            .large("edit.paste")
+                            .small("edit.undo")
+                            .small("edit.redo")
+                            .small("edit.copy")
+                            .small("edit.delete"),
+                    )
+                    .group(
+                        RibbonGroup::new("Show")
+                            .collapse_order(1)
+                            .small("view.grid")
+                            .small("view.snap")
+                            .small("view.ortho")
+                            .small("view.lineweights")
+                            .small("view.table-tools")
+                            .small("view.zoom")
+                            .small("view.palette"),
+                    )
+                    .group(
+                        RibbonGroup::new("Batch")
+                            .collapse_order(3)
+                            .large("run.batch")
+                            .small("run.stop"),
+                    ),
+            )
+            .tab(RibbonTab::new("view", "View").key_tip("W"))
+            .tab(
+                RibbonTab::new("format", "Format")
+                    .contextual()
+                    .glyph(|_| Some(Glyph::Edit))
+                    .tinted(|_| true),
+            );
+        ribbon.show_contextual("format", true, Focus::Keep, cx);
+        ribbon
+    })
 }
 
 fn toggle(
@@ -322,7 +381,9 @@ fn register(
                         cx.notify();
                         drafting.table_tools
                     });
-                    ribbon.update(cx, |ribbon, cx| ribbon.show_contextual("table", shown, cx));
+                    ribbon.update(cx, |ribbon, cx| {
+                        ribbon.show_contextual("table", shown, Focus::Select, cx)
+                    });
                 }),
             Command::new("view.zoom", "Zoom").icon(Glyph::ZoomFit),
             Command::new("view.palette", "Command palette…")
@@ -619,11 +680,14 @@ impl Chrome {
                         ),
                 )
                 .tab(
-                    RibbonTab::new("table", "Table tools").contextual().group(
-                        RibbonGroup::new("Rows")
-                            .large("table.insert-row")
-                            .small("table.delete-row"),
-                    ),
+                    RibbonTab::new("table", "Table tools")
+                        .contextual()
+                        .glyph(|_| Some(Glyph::Table))
+                        .group(
+                            RibbonGroup::new("Rows")
+                                .large("table.insert-row")
+                                .small("table.delete-row"),
+                        ),
                 )
         });
         let history = cx.new(|_| UndoStack::new());
@@ -646,7 +710,7 @@ impl Chrome {
             Commands::register_in(window, commands, cx)
         };
         ribbon.update(cx, |ribbon, cx| {
-            ribbon.show_contextual("table", true, cx);
+            ribbon.show_contextual("table", true, Focus::Select, cx);
             ribbon.select("format", cx);
         });
         Self {
@@ -662,6 +726,7 @@ impl Chrome {
                         ribbon.tab(RibbonTab::new(name.to_lowercase(), name))
                     })
             }),
+            narrow: [(); 3].map(|_| collapsing_ribbon(window, cx)),
             _commands: commands,
         }
     }
@@ -802,9 +867,23 @@ impl GalleryPage {
                         .child(HistoryList::new("chrome-history", &chrome.history)),
                 ),
         );
+        let narrow = sample(
+            "Contextual tab and collapse",
+            sample_group("Format is a tinted contextual tab shown beside Home; as the ribbon narrows its groups step down in their collapse order, to icons and then to dropdowns")
+                .children(chrome.narrow.iter().zip(RIBBON_WIDTHS).map(|(ribbon, width)| {
+                    div()
+                        .w(px(width))
+                        .border_1()
+                        .border_color(p.border)
+                        .rounded(px(theme::metrics().radius))
+                        .overflow_hidden()
+                        .child(ribbon.clone())
+                })),
+        );
         text::column()
             .gap(px(theme::metrics().s8))
             .child(app)
+            .child(narrow)
             .child(title_bars(&chrome.tabs))
             .child(undo)
             .child(
@@ -907,8 +986,8 @@ mod tests {
         window.press("escape escape");
         let steps: [fn(&mut Ribbon, &mut Context<Ribbon>); 5] = [
             |ribbon, cx| ribbon.select("view", cx),
-            |ribbon, cx| ribbon.show_contextual("table", false, cx),
-            |ribbon, cx| ribbon.show_contextual("table", true, cx),
+            |ribbon, cx| ribbon.show_contextual("table", false, Focus::Keep, cx),
+            |ribbon, cx| ribbon.show_contextual("table", true, Focus::Select, cx),
             |ribbon, cx| ribbon.set_collapsed(true, cx),
             |ribbon, cx| ribbon.select("home", cx),
         ];

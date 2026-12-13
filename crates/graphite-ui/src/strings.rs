@@ -63,6 +63,7 @@ texts! {
     Filters, "filter.bar", "Filters";
     PinRibbon, "ribbon.pin", "Pin the ribbon";
     CollapseRibbon, "ribbon.collapse", "Collapse the ribbon";
+    TabShown, "ribbon.tab_shown", "{label} tab shown";
     Increase, "field.increase", "Increase";
     Decrease, "field.decrease", "Decrease";
     CodeEditor, "field.code_editor", "Code editor";
