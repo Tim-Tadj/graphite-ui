@@ -4,16 +4,14 @@ use crate::drawing::Drawing;
 use crate::edit::EditKind;
 use crate::geom::WorldRect;
 use crate::layer::{DrawQuery, DrawSink, LayerCache, LoadCx};
-use crate::native::Painting;
+use crate::native::{Batch, Painting};
 use crate::plan::{Band, Frame, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
 use crate::state::{CanvasEvent, Pick};
 use crate::tiles::TileKey;
 use crate::tools::box_overlay;
 use glam::{DAffine2, DVec2};
-use graphite_ui::gpui_kit::{
-    AppContext, Bounds, Context, Corners, Pixels, Window, point, px, size,
-};
+use graphite_ui::gpui_kit::{AppContext, Bounds, Context, Pixels, point, px, size};
 use graphite_ui::strings::Text;
 use graphite_ui::theme::{self};
 use graphite_ui_view::{
@@ -973,16 +971,16 @@ impl CanvasView {
         }
     }
 
-    /// Rasterises a native drawing GPUI cannot draw and paints it; the
+    /// Rasterises a native drawing GPUI cannot draw and adds it to `batch`; the
     /// sprite is kept while the drawing and its placement stay the same.
-    /// Without `raster` only a kept sprite is painted; `false` when none was.
+    /// Without `raster` only a kept sprite is added; `false` when none was.
     pub(super) fn paint_sprite(
         &mut self,
         drawing: &Arc<Drawing>,
         painting: &Painting,
         bounds: Bounds<Pixels>,
         raster: bool,
-        window: &mut Window,
+        batch: &mut Batch,
     ) -> bool {
         let to_screen = painting.to_screen;
         let mut margin: f64 = 16.;
@@ -1057,16 +1055,7 @@ impl CanvasView {
             ),
             size(px(extent.x as f32), px(extent.y as f32)),
         );
-        window
-            .paint_image(
-                place,
-                place,
-                Corners::default(),
-                sprite.image.clone(),
-                0,
-                false,
-            )
-            .ok();
+        batch.image(place, sprite.image.clone(), None);
         true
     }
 

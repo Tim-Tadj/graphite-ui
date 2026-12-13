@@ -145,6 +145,8 @@ pub(crate) struct LabelCandidate {
     pub family: Option<SharedString>,
     /// The band it is painted above.
     pub band: usize,
+    /// The drawing it comes from: lines of one drawing never cull each other.
+    pub owner: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,7 +238,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     let mut stats = CanvasStats::default();
     let mut quality = Quality::default();
     let mut bands = Vec::new();
-    let mut candidates = Vec::new();
+    let (mut candidates, mut owners) = (Vec::new(), 0);
 
     let turn = frame.view.screen_turn();
     let (wanted, visible_tiles) = if preview {
@@ -292,12 +294,13 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
             input.layers[layer].layer.draw(&query, &mut sink);
             stats.labels_culled += sink.over_limit;
             for drawing in &sink.drawings {
+                owners += 1;
                 level_texts(
                     drawing,
                     &to_screen,
                     turn,
                     input.lod.legibility_pixels,
-                    (bands.len(), true),
+                    (bands.len(), owners, true),
                     &mut candidates,
                 );
             }
@@ -384,7 +387,7 @@ pub(crate) fn level_texts(
     to_screen: &DAffine2,
     turn: f64,
     legibility: f64,
-    (band, pixels_only): (usize, bool),
+    (band, owner, pixels_only): (usize, usize, bool),
     out: &mut Vec<LabelCandidate>,
 ) {
     for (text, at, style, index) in drawing.texts() {
@@ -398,6 +401,7 @@ pub(crate) fn level_texts(
         }
         out.push(LabelCandidate {
             band,
+            owner,
             text: text.clone(),
             anchor: full.transform_point2(at),
             size,
@@ -446,9 +450,9 @@ pub(crate) fn line_origin(
     DVec2::new(x, y)
 }
 
-/// Keeps the labels on screen that collide with no label of higher
-/// priority (then earlier), up to `max`; returns them and how many collided
-/// or were over the cap.
+/// Keeps the labels on screen that collide with no label of another
+/// drawing of higher priority (then earlier), up to `max`; returns them and
+/// how many collided or were over the cap.
 pub(crate) fn place_labels(
     mut candidates: Vec<LabelCandidate>,
     max: usize,
@@ -457,7 +461,7 @@ pub(crate) fn place_labels(
     const CELL: f64 = 32.;
     candidates.sort_by_key(|c| std::cmp::Reverse(c.priority));
     let screen = WorldRect::new(DVec2::ZERO, frame);
-    let mut grid: HashMap<(i32, i32), Vec<(DVec2, DVec2)>> = HashMap::new();
+    let mut grid: HashMap<(i32, i32), Vec<(WorldRect, usize)>> = HashMap::new();
     let mut placed = Vec::new();
     let mut culled = 0;
     for c in candidates {
@@ -481,12 +485,8 @@ pub(crate) fn place_labels(
         let overlaps = (y0..=y1).any(|y| {
             (x0..=x1).any(|x| {
                 grid.get(&(x, y)).is_some_and(|boxes| {
-                    boxes.iter().any(|(o, s)| {
-                        WorldRect::new(*o, *o + *s)
-                            .intersect(rect)
-                            .size()
-                            .min_element()
-                            > 0.
+                    boxes.iter().any(|(other, owner)| {
+                        *owner != c.owner && other.intersect(rect).size().min_element() > 0.
                     })
                 })
             })
@@ -497,7 +497,7 @@ pub(crate) fn place_labels(
         }
         for y in y0..=y1 {
             for x in x0..=x1 {
-                grid.entry((x, y)).or_default().push((origin, size));
+                grid.entry((x, y)).or_default().push((rect, c.owner));
             }
         }
         placed.push(PlacedLabel {
@@ -531,6 +531,8 @@ mod tests {
             paint: Paint::Token(Token::Text),
             family: None,
             band: 0,
+            // Labels of one first letter come from one drawing.
+            owner: usize::from(text.as_bytes()[0]),
         }
     }
 
@@ -565,6 +567,13 @@ mod tests {
                 vec![label("aa", 0., 0., 0), label("bb", 0., 12.5, 0)],
                 10,
                 vec!["aa", "bb"],
+                0,
+            ),
+            (
+                "lines of one drawing 1.2 em apart are all kept",
+                vec![label("l1", 0., 0., 0), label("l2", 0., 12., 0)],
+                10,
+                vec!["l1", "l2"],
                 0,
             ),
             (

@@ -188,9 +188,8 @@ impl CanvasView {
                     }
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
-                        window.paint_layer(bounds, |window| {
-                            self.paint_native(drawings, &painting, Some(bounds), window, cx)
-                        });
+                        let canvas = Some(bounds);
+                        self.paint_native(drawings, &painting, canvas, canvas, window, cx);
                     }
                 }
             }
@@ -358,7 +357,7 @@ impl CanvasView {
                     Band::Native { layer, drawings } => {
                         let painting = painting(self.state.layers[*layer].props.opacity);
                         // Too small here to need what only a sprite draws.
-                        self.paint_native(drawings, &painting, None, window, cx);
+                        self.paint_native(drawings, &painting, None, None, window, cx);
                     }
                 }
             }
@@ -368,8 +367,8 @@ impl CanvasView {
                 .stroke(Stroke::new(Token::Accent, Length::Pixels(1.5)));
             painter.polygon(&corners, &outline);
             let mut batch = Batch::new();
-            native::paint_drawing(&painter.finish(), &painting(1.), &mut batch, window, cx);
-            batch.finish(window);
+            native::paint_drawing(&painter.finish(), &painting(1.), &mut batch);
+            batch.finish(None, window, cx);
         });
         if let Some(overview) = self.overview.as_mut() {
             overview.plan = Some(plan);
@@ -447,36 +446,60 @@ impl CanvasView {
         cx: &mut App,
     ) {
         let began = Instant::now();
-        let mut native = Vec::new();
+        let mut batch = Batch::new();
         for (drawing, fresh) in cells {
             let raster = steady && began.elapsed().as_secs_f64() * 1e3 < PREVIEW_RASTER_MS;
-            if large && !fresh && self.paint_sprite(drawing, painting, bounds, raster, window) {
+            if large && !fresh && self.paint_sprite(drawing, painting, bounds, raster, &mut batch) {
                 continue;
             }
-            native.push(drawing.clone());
+            self.batch_drawing(drawing, painting, None, &mut batch);
         }
-        self.paint_native(&native, painting, None, window, cx);
+        self.finish_batch(batch, None, began, window, cx);
     }
 
-    /// Paints drawings at once; with `sprites`, the canvas's bounds, those
-    /// that need one are drawn through a sprite, and otherwise left out.
+    /// Paints drawings in order; with `sprites`, the canvas's bounds, those
+    /// that need one are drawn through a sprite, and otherwise left out;
+    /// with `layer`, in GPUI layers over it.
     pub(super) fn paint_native(
         &mut self,
         drawings: &[Arc<Drawing>],
         painting: &Painting,
         sprites: Option<Bounds<Pixels>>,
+        layer: Option<Bounds<Pixels>>,
         window: &mut Window,
         cx: &mut App,
     ) {
         let began = Instant::now();
         let mut batch = Batch::new();
         for drawing in drawings {
-            match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
-                Some(bounds) => _ = self.paint_sprite(drawing, painting, bounds, true, window),
-                None if native::needs_sprite(drawing, painting) => {}
-                None => native::paint_drawing(drawing, painting, &mut batch, window, cx),
-            }
+            self.batch_drawing(drawing, painting, sprites, &mut batch);
         }
+        self.finish_batch(batch, layer, began, window, cx);
+    }
+
+    fn batch_drawing(
+        &mut self,
+        drawing: &Arc<Drawing>,
+        painting: &Painting,
+        sprites: Option<Bounds<Pixels>>,
+        batch: &mut Batch,
+    ) {
+        match sprites.filter(|_| native::needs_sprite(drawing, painting)) {
+            Some(bounds) => _ = self.paint_sprite(drawing, painting, bounds, true, batch),
+            None if native::needs_sprite(drawing, painting) => {}
+            None => native::paint_drawing(drawing, painting, batch),
+        }
+    }
+
+    /// Paints a batch begun at `began`, keeping its images for GPUI's atlas.
+    fn finish_batch(
+        &mut self,
+        mut batch: Batch,
+        layer: Option<Bounds<Pixels>>,
+        began: Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         // New images time GPUI's uploads too, the rest of the drawing with them.
         let mut fresh = 0.;
         for (id, image) in std::mem::take(&mut batch.images) {
@@ -485,11 +508,11 @@ impl CanvasView {
                 fresh += f64::from(size.width.0) * f64::from(size.height.0);
             }
         }
+        batch.finish(layer, window, cx);
         if fresh > 0. {
             self.upload_ms.1 += began.elapsed().as_secs_f64() * 1e3;
             self.upload_ms.2 += fresh / f64::from(self.options.tile_size).powi(2);
         }
-        batch.finish(window);
     }
 
     /// Draws again, from the layers, the patches of tile band `index` that
@@ -541,13 +564,13 @@ impl CanvasView {
                         }
                         Band::Native { layer, drawings } => {
                             let painting = painting(self.state.layers[*layer].props.opacity);
-                            self.paint_native(drawings, &painting, Some(bounds), window, cx);
+                            self.paint_native(drawings, &painting, Some(bounds), None, window, cx);
                         }
                     }
                 }
                 for layer in &drawn {
                     let painting = painting(layer.opacity);
-                    self.paint_native(&layer.drawings, &painting, Some(bounds), window, cx);
+                    self.paint_native(&layer.drawings, &painting, Some(bounds), None, window, cx);
                 }
             });
         }
@@ -564,7 +587,7 @@ impl CanvasView {
         for bridge in &self.bridges {
             let lifted = self.state.hidden.get(&bridge.key.0);
             if lifted.is_none_or(|ids| ids.binary_search(&bridge.key.1).is_err()) {
-                native::paint_drawing(&bridge.drawing, painting, &mut batch, window, cx);
+                native::paint_drawing(&bridge.drawing, painting, &mut batch);
             }
         }
         let edited = self.state.editing.as_ref().map(|e| &e.lifted);
@@ -580,15 +603,15 @@ impl CanvasView {
                 to_screen: painting.to_screen * lifted.transform,
                 ..*painting
             };
-            native::paint_drawing(&lifted.drawing, &moved, &mut batch, window, cx);
+            native::paint_drawing(&lifted.drawing, &moved, &mut batch);
         }
         let mut painter = Painter::new();
         self.state
             .decorations
             .paint(&self.state.decoration_cx(), &mut painter);
-        native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+        native::paint_drawing(&painter.finish(), painting, &mut batch);
         if let Some(overlay) = &self.state.overlay {
-            native::paint_drawing(overlay, painting, &mut batch, window, cx);
+            native::paint_drawing(overlay, painting, &mut batch);
         }
         if let Some((axis, at)) = self.guide {
             let seen = self.state.visible();
@@ -598,7 +621,7 @@ impl CanvasView {
             };
             let mut painter = Painter::new();
             painter.line(a, b, &Stroke::new(Token::Accent, Length::Pixels(1.)));
-            native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+            native::paint_drawing(&painter.finish(), painting, &mut batch);
         }
         if let (Some(cursor), Some(at), true) = (&self.armed.cursor, self.pointer, self.hovered) {
             let world = self.state.to_world(at);
@@ -607,7 +630,7 @@ impl CanvasView {
                     to_screen: painting.to_screen * DAffine2::from_translation(world),
                     ..*painting
                 };
-                native::paint_drawing(ghost, &moved, &mut batch, window, cx);
+                native::paint_drawing(ghost, &moved, &mut batch);
             }
             if let Some(dot) = cursor.dot {
                 // Below and right of the pointer's hot spot, ringed to show on any colour.
@@ -621,11 +644,11 @@ impl CanvasView {
                     &style,
                 );
                 painter.pop_transform();
-                native::paint_drawing(&painter.finish(), painting, &mut batch, window, cx);
+                native::paint_drawing(&painter.finish(), painting, &mut batch);
             }
         }
         let images = std::mem::take(&mut batch.images);
-        batch.finish(window);
+        batch.finish(None, window, cx);
         images
     }
 
