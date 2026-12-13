@@ -49,6 +49,7 @@ enum Face {
     Swatch { line: Paint, fill: Paint },
     Stroke { width: f32, dash: Dash },
     Opacity { colour: Hsla, alpha: f32 },
+    Text(SharedString),
 }
 
 /// One preview in a [`Chip`].
@@ -88,6 +89,10 @@ impl ChipPart {
             alpha: alpha.clamp(0., 1.),
         })
     }
+    /// Short text, such as a unit or a precision sample.
+    pub fn text(text: impl Into<SharedString>) -> Self {
+        Self::of(Face::Text(text.into()))
+    }
     /// Names the part for the pointer and for a screen reader.
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
@@ -100,6 +105,7 @@ impl ChipPart {
             Face::Glyph(glyph) => icon(*glyph, m.icon).text_color(p.text).into_any_element(),
             Face::Swatch { line, fill } => swatch_face(*line, *fill),
             Face::Stroke { width, dash } => stroke_face(*width, *dash),
+            Face::Text(text) => text::small(text.clone()).tabular().into_any_element(),
             Face::Opacity { colour, alpha } => text::row()
                 .gap(px(m.s4))
                 .child(
@@ -345,6 +351,7 @@ mod tests {
                 .part(ChipPart::swatch(Swatch::new(p.accent), Swatch::none()).tooltip("Colour"))
                 .part(ChipPart::stroke(2., Dash::Dashed).tooltip("Stroke"))
                 .part(ChipPart::opacity(p.accent, 0.6).tooltip("Opacity"))
+                .part(ChipPart::text("0.000").tooltip("Precision"))
                 .badge(3)
                 .handles(true)
                 .on_click(move |at, _, _| log.borrow_mut().push(*at))
@@ -359,6 +366,7 @@ mod tests {
             (&["next", "next", "next", "space"], &[2]),
             (&["next", "next", "next", "next", "enter"], &[3]),
             (&["next", "next", "prev", "enter"], &[0]),
+            (&["next", "next", "next", "next", "next", "enter"], &[4]),
         ] {
             let log = Log::default();
             let (_, cx) = cx.add_window_view(|_, _| Host(log.clone()));
