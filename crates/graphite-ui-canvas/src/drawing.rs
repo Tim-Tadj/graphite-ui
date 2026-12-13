@@ -1,6 +1,6 @@
 use crate::bitmap::{CanvasImage, ImageSampling};
 use crate::geom::{WorldRect, linear_scale};
-use crate::paint::{Blend, Fill, Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
+use crate::paint::{Blend, Fill, Halo, Length, Paint, Path, ShapeStyle, Stroke, TextStyle};
 use crate::text::GlyphRun;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
@@ -94,6 +94,7 @@ pub(crate) enum Op {
         run: Arc<GlyphRun>,
         at: DVec2,
         transform: u32,
+        halo: Option<Halo>,
     },
     Symbol {
         symbol: Symbol,
@@ -472,6 +473,13 @@ impl Painter {
     /// transform in force like any shape: they scale and turn with it, are
     /// always drawn by the rasteriser, and take no part in label thinning.
     pub fn glyphs(&mut self, run: &GlyphRun, at: DVec2) {
+        self.push_glyphs(run, at, None);
+    }
+    /// Glyphs as [`Self::glyphs`] places them, over an outline of theirs.
+    pub fn glyphs_with_halo(&mut self, run: &GlyphRun, at: DVec2, halo: Halo) {
+        self.push_glyphs(run, at, Some(halo));
+    }
+    fn push_glyphs(&mut self, run: &GlyphRun, at: DVec2, halo: Option<Halo>) {
         if run.glyphs.is_empty() || run.size <= 0. {
             return;
         }
@@ -482,6 +490,7 @@ impl Painter {
             run: Arc::new(run.clone()),
             at,
             transform,
+            halo,
         });
     }
 

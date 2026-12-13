@@ -5,11 +5,11 @@ use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::{WorldRect, linear_scale};
 use crate::layer::IdHasher;
-use crate::paint::{Cap, Fill, Join, Paint, Stroke, TextStyle};
+use crate::paint::{Cap, Fill, HALO_MIN_PIXELS, Halo, Join, Paint, Stroke, TextStyle};
 use crate::plan::{PlacedLabel, line_height, line_origin};
 use crate::raster::text_origin;
 use crate::render::{output_outline, stroke_width};
-use crate::style::{Scale, stroke_parts};
+use crate::style::{Outline, Scale, stroke_parts};
 use crate::text::{GlyphRun, SystemText};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
@@ -338,6 +338,25 @@ impl Batch {
         }
     }
 
+    /// A mesh's outlines stroked as a halo, placed by `place`.
+    fn halo(
+        &mut self,
+        mesh: &Mesh,
+        place: &DAffine2,
+        (stroke, width, color): (Stroke, f64, Hsla),
+        mask: Option<Bounds<Pixels>>,
+    ) {
+        let outline: Outline = (mesh.outline.iter())
+            .map(|(points, closed)| {
+                (
+                    points.iter().map(|p| place.transform_point2(*p)).collect(),
+                    *closed,
+                )
+            })
+            .collect();
+        self.stroke(&outline, &stroke, width, color, mask);
+    }
+
     /// Triangles kept in their own coordinates, placed by `place`.
     fn mesh(&mut self, mesh: &Mesh, place: &DAffine2, color: Hsla, mask: Option<Bounds<Pixels>>) {
         self.buffers.vertices.clear();
@@ -663,7 +682,8 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
                 }
                 let anchor = full.transform_point2(*at);
                 let color = painting.color(&style.paint);
-                if is_level(angle) {
+                let halo = style.halo.filter(|_| size >= HALO_MIN_PIXELS);
+                if is_level(angle) && halo.is_none() {
                     let label = level_label(text, anchor, size, style);
                     batch.text(label, color, painting.origin, mask);
                     continue;
@@ -672,14 +692,26 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
                     let turned = DAffine2::from_translation(anchor + offset)
                         * DAffine2::from_angle(angle)
                         * local;
+                    if let Some(halo) = halo {
+                        batch.halo(&shaped.mesh, &turned, halo_of(&halo, &full, painting), mask);
+                    }
                     batch.mesh(&shaped.mesh, &turned, color, mask);
                 }
             }
-            Op::Glyphs { run, at, transform } => {
+            Op::Glyphs {
+                run,
+                at,
+                transform,
+                halo,
+            } => {
                 let full = drawing.to_output(*transform, &painting.to_screen, 1.);
                 let place =
                     DAffine2::from_translation(offset) * full * DAffine2::from_translation(*at);
-                if let Some(made) = run_mesh(run, run.size * linear_scale(&full)) {
+                let em = run.size * linear_scale(&full);
+                if let Some(made) = run_mesh(run, em) {
+                    if let Some(halo) = halo.filter(|_| em >= HALO_MIN_PIXELS) {
+                        batch.halo(&made.1, &place, halo_of(&halo, &full, painting), mask);
+                    }
                     batch.mesh(&made.1, &place, painting.color(&run.paint), mask);
                 }
             }
@@ -719,6 +751,14 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
             }
         }
     }
+}
+
+/// A halo's stroke, its width on screen through `full`, the text's
+/// transform, and its colour.
+fn halo_of(halo: &Halo, full: &DAffine2, painting: &Painting) -> (Stroke, f64, Hsla) {
+    let stroke = halo.stroke();
+    let width = stroke_width(&stroke, full, 1.);
+    (stroke, width, painting.color(&halo.paint))
 }
 
 /// A level line of text at `anchor` on the canvas, `size` pixels high; its
@@ -781,6 +821,8 @@ fn fill_triangles(
 struct Mesh {
     vertices: Vec<DVec2>,
     indices: Vec<u32>,
+    /// The outlines flattened, for a halo.
+    outline: Outline,
 }
 
 impl Mesh {
@@ -797,6 +839,7 @@ impl Mesh {
         Self {
             vertices: buffers.vertices,
             indices: buffers.indices,
+            outline,
         }
     }
 }
@@ -1111,6 +1154,9 @@ mod tests {
         };
         let level = TextStyle::default().size(Length::Pixels(12.));
         let angled = level.clone().angle(0.6);
+        let halo = Halo::new(Token::Background, Length::Pixels(3.));
+        let haloed = level.clone().halo(halo);
+        let tiny = haloed.clone().size(Length::Pixels(HALO_MIN_PIXELS - 1.));
         let pixel = CanvasImage::from_rgba(1, 1, vec![255u8; 4]).expect("an image");
         // (name, drawings, kinds in order)
         let cases: Vec<(&str, Vec<Drawing>, Vec<Kind>)> = vec![
@@ -1163,6 +1209,23 @@ mod tests {
                 "angled text is drawn",
                 vec![drawn(|p| text(p, (10., 20.), &angled))],
                 vec![P],
+            ),
+            (
+                "a halo is a path under its letters",
+                vec![drawn(|p| text(p, (10., 20.), &haloed))],
+                vec![P, P],
+            ),
+            (
+                "a glyph run's halo too",
+                vec![drawn(|p| {
+                    p.glyphs_with_halo(&run("Ag", Token::Text), DVec2::new(10., 20.), halo)
+                })],
+                vec![P, P],
+            ),
+            (
+                "text under the cutoff drops its halo",
+                vec![drawn(|p| text(p, (10., 20.), &tiny))],
+                vec![Text],
             ),
             (
                 "every line of text 1.2 em apart is kept",
@@ -1277,7 +1340,7 @@ mod tests {
     /// Native painting draws what a tile draws in the same order.
     #[test]
     fn native_order_matches_the_tiles() {
-        let [red, green, blue] = [0., 0.33, 0.66].map(|h| hsla(h, 0.8, 0.5, 1.));
+        let [red, yellow, green, blue] = [0., 0.16, 0.33, 0.66].map(|h| hsla(h, 0.8, 0.5, 1.));
         let drawing = drawn(|p| {
             let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(30.));
             p.rect(rect, &ShapeStyle::filled(red));
@@ -1295,6 +1358,10 @@ mod tests {
                 DVec2::new(0., 30.),
                 &Stroke::new(red, Length::Pixels(2.)),
             );
+            let halo = Halo::new(yellow, Length::Pixels(3.));
+            p.text("Halo", DVec2::new(2., 5.), &style.clone().halo(halo));
+            // Over the text, so that its halo cannot merge into the text's.
+            p.glyphs_with_halo(&run("Ag", Token::Accent), DVec2::new(4., 12.), halo);
         });
         let palette = graphite_ui::theme::palette();
         let job = RasterJob {

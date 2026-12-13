@@ -69,8 +69,8 @@ pub use measure::{
 };
 pub use minimap::Minimap;
 pub use paint::{
-    Align, Baseline, Blend, Cap, Dash, Fill, Join, Length, Marker, Paint, Path, Shadow, ShapeStyle,
-    Stops, Stroke, TextStyle, Token,
+    Align, Baseline, Blend, Cap, Dash, Fill, HALO_MIN_PIXELS, Halo, Join, Length, Marker, Paint,
+    Path, Shadow, ShapeStyle, Stops, Stroke, TextStyle, Token,
 };
 pub use plan::{CanvasStats, LayerEntry};
 pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};

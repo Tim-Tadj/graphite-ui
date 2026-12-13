@@ -72,7 +72,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `Paint`, `Token`, `Length`, `Stroke`, `Join`, `Cap`, `ShapeStyle`, `Path` | Theme or application colours, pixel or world sizes, strokes, fills and paths with arcs. |
 | `Dash`, `Marker` | Dashes of up to four lengths in pixels or world units; arrows, diamonds, circles, bars or a path at stroke ends. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `Fill`, `Stops`, `Shadow`, `Blend` | Solid, linear and radial gradient and hatch fills; drop shadows under rectangles; the sixteen group blend modes, separable and not. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
-| `TextStyle`, `Align`, `Baseline` | Text size, paint, anchor, angle, upright, turning with the view and label priority. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
+| `TextStyle`, `Align`, `Baseline`, `Halo`, `HALO_MIN_PIXELS` | Text size, paint, anchor, angle, upright, turning with the view, label priority and an outline under the letters, dropped below an em of 6 pixels. | [`paint.rs`](../../crates/graphite-ui-canvas/src/paint.rs) |
 | `WorldRect` | An axis-aligned world rectangle in `f64`. | [`geom.rs`](../../crates/graphite-ui-canvas/src/geom.rs) |
 
 ## Rasterising

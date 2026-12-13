@@ -4,8 +4,9 @@
 //! Shape tools return to Select after each shape unless Sticky is on; a
 //! Space tap arms the last one again, and Space held mid-drag moves the
 //! shape. Callouts and text boxes fit their text as it is typed, and a
-//! callout's leader follows its box. `GRAPHITE_DRAFTING_STAGE=draw` (or
-//! `measure`, `close`, `centre`, `callout`, `typed`) stages that gesture mid-way, for captures.
+//! callout's leader follows its box; room names read over walls through a
+//! halo. `GRAPHITE_DRAFTING_STAGE=draw` (or `measure`, `close`, `centre`,
+//! `callout`, `typed`) stages that gesture mid-way, for captures.
 //! A number typed mid-shape fixes the next segment (`4.5`, `4.5<90`, `<90`),
 //! in metres while measuring; F8 locks ortho. `GRAPHITE_UI_DARK=1` starts dark,
 //! `GRAPHITE_UI_SIZE=1280x800` sizes the window and
@@ -20,11 +21,12 @@ use graphite_ui::{Assets, Button as PushButton, Commands, UndoStack};
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::leader::{Knee, Leader, Side, route};
 use graphite_ui_canvas::{
-    AutoFit, Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind, DrawTool,
-    EditableText, Ellipse, GridLayer, GridStyle, Handle, HandleKind, Item, ItemId, ItemLayer,
-    LayerId, LayerProps, Length, Marker, MeasureKind, MeasureTool, Measurement, Paint, PaintCx,
-    Painter, Part, Placement, Polyline, Readout, SegmentIndex, SelectTool, ShapeStyle, Stroke,
-    TextItem, TextStyle, Token, ToolCursor, ToolMode, UnitFormat, WorldRect, commands,
+    Align, AutoFit, Calibration, CanvasEvent, CanvasPane, CanvasView, DecimalUnits, DrawKind,
+    DrawTool, EditableText, Ellipse, GridLayer, GridStyle, Halo, Handle, HandleKind, Item, ItemId,
+    ItemLayer, Label, LayerId, LayerProps, Length, Marker, MeasureKind, MeasureTool, Measurement,
+    Paint, PaintCx, Painter, Part, Placement, Polyline, Readout, SegmentIndex, SelectTool,
+    ShapeStyle, Stroke, TextItem, TextStyle, Token, ToolCursor, ToolMode, UnitFormat, WorldRect,
+    commands,
 };
 use graphite_ui_view::{Button, Modifiers, View2d, ViewInput};
 use std::sync::Arc;
@@ -216,6 +218,21 @@ impl Demo {
                 ItemId(i as u64 + 100),
                 Ellipse::new(*at, DVec2::splat(8.), style),
             );
+        }
+        // Room names over the walls they cross, haloed so that they read.
+        let halo = Halo::new(Token::Background, Length::World(5.));
+        let name = TextStyle::default()
+            .size(Length::World(18.))
+            .align(Align::Center)
+            .halo(halo);
+        let rooms = [
+            ("Store", DVec2::new(220., 120.), 0.),
+            ("Hall", DVec2::new(310., 240.), 0.),
+            ("Office", DVec2::new(500., 160.), -0.3),
+        ];
+        for (i, (text, at, angle)) in rooms.into_iter().enumerate() {
+            let style = name.clone().angle(angle);
+            drawn.insert(ItemId(i as u64 + 200), Label::new(text, at, style));
         }
         let lines = walls.iter().map(|points| (&points[..], false));
         let index = SegmentIndex::from_polylines(lines).centers(columns);
