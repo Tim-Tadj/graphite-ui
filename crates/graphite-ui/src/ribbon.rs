@@ -727,7 +727,8 @@ impl Ribbon {
         self
     }
     /// The ribbon's tabs as an element of their own, for a title bar. They
-    /// fold into one dropdown when the window is narrow.
+    /// fold into one dropdown when the window is narrow. A cached view that
+    /// holds them must observe the ribbon, or a tab picked shows late.
     pub fn tab_strip(ribbon: &Entity<Ribbon>) -> RibbonTabStrip {
         RibbonTabStrip {
             ribbon: ribbon.clone(),
