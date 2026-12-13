@@ -116,6 +116,13 @@ fn chips(cx: &mut Context<GalleryPage>) -> impl IntoElement {
                 .badge(12),
         )
         .child(
+            Chip::new("chip-measure")
+                .name("Measure tool")
+                .part(ChipPart::glyph(Glyph::Ruler).tooltip("Measure tool"))
+                .part(ChipPart::text("m").tooltip("Unit: metres"))
+                .part(ChipPart::text("0.000").tooltip("Precision: 3 places")),
+        )
+        .child(
             wrap()
                 .child(full("chip-live").name("Live chip"))
                 .child(flash),
