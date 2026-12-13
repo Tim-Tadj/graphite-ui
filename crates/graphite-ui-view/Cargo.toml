@@ -15,6 +15,8 @@ default = []
 serde = ["dep:serde", "glam/serde"]
 # The shared wgpu device: `GpuContext`.
 wgpu = ["dep:wgpu", "dep:pollster", "dep:log"]
+# Helpers for tests that open the GPU: `vulkan_first`.
+test-support = ["wgpu"]
 
 [dependencies]
 glam = { workspace = true, features = ["f64"] }

@@ -313,7 +313,7 @@ impl GpuContext {
 /// # Safety
 ///
 /// It sets the environment: no other thread may read or write it meanwhile.
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 pub unsafe fn vulkan_first<T>(open: impl Fn() -> T, opened: impl Fn(&T) -> bool) -> T {
     if !cfg!(windows) || std::env::var_os("WGPU_BACKEND").is_some() {
         return open();
