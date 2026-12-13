@@ -1187,6 +1187,31 @@ mod tests {
     }
 
     #[test]
+    fn replacements_keep_the_index_exactly_in_step_with_the_items() {
+        let restyled = |at: f64| -> Arc<dyn Item> {
+            let rect = WorldRect::new(DVec2::splat(at), DVec2::splat(at + 10.));
+            Arc::new(Rect::new(rect, ShapeStyle::filled(Token::Danger)))
+        };
+        let mut layer = ItemLayer::from_items([(ItemId(1), square(0.), Placement::default())]);
+        // (item, placement) put under id 1 in turn
+        let steps: [(Arc<dyn Item>, Placement); 6] = [
+            (restyled(0.), Placement::default()),
+            (square(1e-12), Placement::default()),
+            (square(0.), Placement::at(DVec2::new(f64::EPSILON, 0.))),
+            (square(0.), Placement::at(DVec2::new(50., 0.))),
+            (square(0.), Placement::at(DVec2::new(50., 0.)).z(2.)),
+            (square(0.), Placement::default()),
+        ];
+        for (i, (item, placement)) in steps.into_iter().enumerate() {
+            layer.insert_placed(ItemId(1), item, placement);
+            let indexed: Vec<_> = layer.tree.iter().map(|n| (n.id, n.min, n.max)).collect();
+            let bounds = layer.item_bounds(ItemId(1)).unwrap();
+            let expected = vec![(ItemId(1), bounds.min.to_array(), bounds.max.to_array())];
+            assert_eq!(indexed, expected, "step {i}");
+        }
+    }
+
+    #[test]
     fn picks_take_the_topmost_and_transactions_report_the_dirty_area() {
         let mut layer = ItemLayer::from_items([
             (ItemId(1), square(0.), Placement::default()),
