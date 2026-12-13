@@ -256,7 +256,7 @@ pub struct GalleryPage {
     forms: Lazy<forms::Forms>,
     steps: steps::Steps,
     picks: Lazy<picks::Picks>,
-    swatches: swatches::Swatches,
+    swatches: Lazy<swatches::Swatches>,
     chrome: Lazy<chrome::Chrome>,
     media: Lazy<media::Media>,
     tiles: Lazy<tiles::Tiles>,
@@ -353,7 +353,7 @@ impl GalleryPage {
             forms: Lazy::default(),
             steps: steps::Steps::default(),
             picks: Lazy::default(),
-            swatches: swatches::Swatches::default(),
+            swatches: Lazy::default(),
             chrome: Lazy::default(),
             media: Lazy::default(),
             tiles: Lazy::default(),
@@ -416,6 +416,10 @@ impl GalleryPage {
             PICKS | FINDERS => {
                 self.picks
                     .get_or_insert_with(|| picks::Picks::new(window, cx));
+            }
+            SWATCHES => {
+                self.swatches
+                    .get_or_insert_with(|| swatches::Swatches::new(window, cx));
             }
             CHROME => {
                 self.chrome

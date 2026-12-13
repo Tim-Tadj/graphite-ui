@@ -293,6 +293,27 @@ impl<V: Render> TestWindow<V> {
         self.draw();
     }
 
+    /// Presses the left button at a window point and keeps it down.
+    pub fn pointer_down(&mut self, at: Point<Pixels>) {
+        self.draw();
+        self.cx.simulate_mouse_move(at, None, Modifiers::default());
+        self.cx
+            .simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    }
+
+    /// Moves the pointer with the left button held, as a drag does.
+    pub fn pointer_move_held(&mut self, at: Point<Pixels>) {
+        self.cx
+            .simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::default());
+    }
+
+    /// Lets go of the left button at a window point.
+    pub fn pointer_up(&mut self, at: Point<Pixels>) {
+        self.cx
+            .simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        self.settle();
+    }
+
     /// Whether something is being dragged.
     pub fn dragging(&mut self) -> bool {
         self.cx.update(|_, cx| cx.has_active_drag())

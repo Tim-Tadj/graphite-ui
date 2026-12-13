@@ -179,6 +179,12 @@ texts! {
     RampBar, "ramp.bar", "Colour ramp";
     SwatchNone, "swatch.none", "No colour";
     SwatchMixed, "swatch.mixed", "Mixed";
+    PickerName, "picker.name", "Custom colour";
+    PickerSquare, "picker.square", "Saturation and value";
+    PickerSquareValue, "picker.square_value", "Saturation {saturation}%, value {value}%";
+    PickerHue, "picker.hue", "Hue";
+    PickerHex, "picker.hex", "Hex colour";
+    PickerAdd, "picker.add", "Add to palette";
     ColourBlue, "colour.blue", "Blue";
     ColourOrange, "colour.orange", "Orange";
     ColourGreen, "colour.green", "Green";

@@ -2,10 +2,12 @@
 use super::{GalleryPage, sample, sample_group, wrap};
 use crate::theme::{self, palette};
 use crate::{
-    Button, Chip, ChipPart, Dash, GalleryItem, Glyph, Menu, MenuButton, Swatch, SwatchGrid,
-    TextExt, text,
+    Button, Chip, ChipPart, ColourPicker, ColourPickerEvent, ColourPickerState, Dash, GalleryItem,
+    Glyph, Menu, MenuButton, Swatch, SwatchGrid, TextExt, colour_picker_state, hex_string, text,
 };
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, div, hsla, px};
+use gpui_kit::{
+    AnyElement, Context, Entity, Hsla, IntoElement, ParentElement, Styled, Window, div, hsla, px,
+};
 
 /// Line weights, as pixels of a drawn rule.
 const STYLES: [(&str, f32); 4] = [
@@ -15,10 +17,38 @@ const STYLES: [(&str, f32); 4] = [
     ("Heavy", 8.),
 ];
 
-#[derive(Default)]
+/// The nine colours an active palette holds.
+const PALETTE: usize = 9;
+
 pub struct Swatches {
     colour: usize,
     style: usize,
+    picker: Entity<ColourPickerState>,
+    shown: String,
+    added: Vec<Hsla>,
+}
+
+impl Swatches {
+    pub fn new(window: &mut Window, cx: &mut Context<GalleryPage>) -> Self {
+        let start = palette().categorical[2];
+        let picker = colour_picker_state(start, window, cx);
+        cx.subscribe(&picker, |page, _, event: &ColourPickerEvent, cx| {
+            page.swatches.shown = match event {
+                ColourPickerEvent::Preview(c) => format!("Previewing {}", hex_string(*c)),
+                ColourPickerEvent::Commit(c) => format!("Committed {}", hex_string(*c)),
+                ColourPickerEvent::Cancel(c) => format!("Cancelled, back to {}", hex_string(*c)),
+            };
+            cx.notify();
+        })
+        .detach();
+        Self {
+            colour: 0,
+            style: 0,
+            picker,
+            shown: format!("Starts at {}", hex_string(start)),
+            added: vec![],
+        }
+    }
 }
 
 fn faces() -> impl IntoElement {
@@ -158,7 +188,32 @@ impl GalleryPage {
                     .child(text::small("Arrows move, Enter picks, 0 to 8 pick directly.").muted()),
             ),
         ];
+        let added = self.swatches.added.clone();
+        let page = cx.entity();
+        let picker = ColourPicker::new("colour-picker", &self.swatches.picker)
+            .can_add(added.len() < PALETTE)
+            .on_add(move |colour, _, cx| {
+                let colour = *colour;
+                page.update(cx, |page, cx| {
+                    page.swatches.added.push(colour);
+                    cx.notify();
+                })
+            });
+        let picker = text::column()
+            .gap(px(m.s8))
+            .items_start()
+            .child(picker)
+            .child(
+                wrap().children(
+                    added
+                        .into_iter()
+                        .map(Swatch::new),
+                ),
+            )
+            .child(text::small(self.swatches.shown.clone()).muted())
+            .child(text::small("Drag the square or strip, or use arrows (Shift for 10 times); release or Enter commits, Esc restores.").muted());
         let second = vec![
+            sample("Custom colour", picker),
             sample("Style chip", chips(cx)),
             sample(
                 "In menus",
