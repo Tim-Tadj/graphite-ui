@@ -627,6 +627,7 @@ impl CanvasView {
     pub fn remove_layer(&mut self, id: LayerId, cx: &mut Context<Self>) -> bool {
         let before = self.state.layers.len();
         self.state.layers.retain(|l| l.id != id);
+        self.state.snap_epoch += 1;
         self.state.selection.retain(|(layer, _)| *layer != id);
         self.invalidate(cx);
         before != self.state.layers.len()
@@ -673,9 +674,12 @@ impl CanvasView {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut T) -> R,
     ) -> Option<R> {
-        let entry = self.state.layers.iter_mut().find(|l| l.id == id)?;
+        let index = self.state.layers.iter().position(|l| l.id == id)?;
+        let entry = &mut self.state.layers[index];
         let layer = (entry.layer.as_mut() as &mut dyn std::any::Any).downcast_mut::<T>()?;
         let result = edit(layer);
+        // A layer may change its items without reporting a dirty area.
+        self.state.snap_layer_changed(index);
         self.collect_changes();
         self.plan = None;
         // Emits a selection that lost hidden items.
@@ -881,10 +885,16 @@ impl CanvasView {
     }
     /// Snapping: its providers, resolver and switch.
     pub fn snapping_mut(&mut self) -> &mut graphite_ui_view::Snapping<Space2d> {
-        &mut self.state.snapping
+        self.state.snap_stale.set(true);
+        self.state.snapping.get_mut()
     }
     pub fn add_snap_provider(&mut self, provider: impl SnapProvider<Space2d> + 'static) {
-        self.state.snapping.providers.push(Box::new(provider));
+        self.state.snap_stale.set(true);
+        self.state
+            .snapping
+            .get_mut()
+            .providers
+            .push(Box::new(provider));
     }
     /// Sets which items selection may take and which go together.
     pub fn set_item_filter(&mut self, filter: Box<dyn crate::ItemFilter>) {

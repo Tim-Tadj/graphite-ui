@@ -5,13 +5,82 @@ use crate::drawing::Painter;
 use crate::geom::WorldRect;
 use crate::paint::{Length, Marker, ShapeStyle, Stroke, Token};
 use crate::segments::{SEGMENT_KINDS, SegmentSnap, snap_candidates_placed};
-use crate::state::{CanvasState, Space2d};
+use crate::state::{CanvasState, ItemKey, Space2d};
 use glam::DVec2;
-use graphite_ui_view::{Axes, Snap, SnapKind, SnapProvider, SnapQuery, Snapped};
+use graphite_ui_view::{Axes, Containment, Snap, SnapKind, SnapProvider, SnapQuery, Snapped};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// Items considered by the item providers, nearest the view first.
-const MAX_TARGETS: usize = 2000;
+pub(crate) const MAX_TARGETS: usize = 2000;
+
+/// What the item providers snap to, kept until the items or the view change.
+#[derive(Clone)]
+pub(crate) struct SnapCache {
+    key: (WorldRect, DVec2, u64),
+    pub targets: Arc<[(ItemKey, WorldRect)]>,
+    pub rects: Arc<[WorldRect]>,
+    points: Option<Arc<[DVec2]>>,
+}
+
+impl CanvasState {
+    pub(crate) fn snap_cache(&self) -> SnapCache {
+        let key = (self.visible(), self.view.center, self.snap_epoch);
+        let mut cache = self.snap_cache.borrow_mut();
+        if let Some(cache) = cache.as_ref().filter(|c| c.key == key) {
+            return cache.clone();
+        }
+        let targets: Arc<[_]> = self.nearest_targets(MAX_TARGETS).into();
+        let fresh = SnapCache {
+            key,
+            rects: targets.iter().map(|t| t.1).collect(),
+            targets,
+            points: None,
+        };
+        cache.insert(fresh).clone()
+    }
+    /// `Item::snap_points` of the snap targets, in world coordinates.
+    pub(crate) fn snap_target_points(&self) -> Arc<[DVec2]> {
+        let cached = self.snap_cache();
+        if let Some(points) = cached.points {
+            return points;
+        }
+        let points = self.snap_points_of(&cached.targets);
+        if let Some(cache) = self.snap_cache.borrow_mut().as_mut() {
+            cache.points = Some(points.clone());
+        }
+        points
+    }
+    pub(crate) fn snap_points_of(&self, targets: &[(ItemKey, WorldRect)]) -> Arc<[DVec2]> {
+        (targets.iter())
+            .filter_map(|(key, _)| {
+                let (item, placement) = self.item(*key)?;
+                let to_world = placement.transform;
+                Some(
+                    item.snap_points()
+                        .into_iter()
+                        .map(move |p| to_world.transform_point2(p)),
+                )
+            })
+            .flatten()
+            .collect()
+    }
+    /// After layer `index` changed: the kept targets go when it may hold one
+    /// of them. A layer with no item in the kept area, such as an overlay
+    /// that reports a change every frame, leaves them.
+    pub(crate) fn snap_layer_changed(&mut self, index: usize) {
+        let (Some(kept), Some(entry)) = (self.snap_cache.get_mut(), self.layers.get(index)) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        entry
+            .layer
+            .region(kept.key.0, Containment::Touching, &mut ids);
+        if !ids.is_empty() || kept.targets.iter().any(|(key, _)| key.0 == entry.id) {
+            self.snap_epoch += 1;
+        }
+    }
+}
 
 fn snap(
     position: DVec2,
@@ -65,7 +134,7 @@ impl SnapProvider<Space2d> for GridSnap2d {
 /// Edges and centres of other items, per axis, with a guide between them.
 #[derive(Clone, Debug, Default)]
 pub struct EdgeSnap {
-    targets: Vec<WorldRect>,
+    targets: Arc<[WorldRect]>,
 }
 
 pub const EDGE: SnapKind = SnapKind(Cow::Borrowed("edge"));
@@ -74,11 +143,7 @@ pub const ANGLE: SnapKind = SnapKind(Cow::Borrowed("angle"));
 
 impl SnapProvider<Space2d> for EdgeSnap {
     fn prepare(&mut self, cx: &CanvasState) {
-        self.targets = cx
-            .snap_targets(MAX_TARGETS)
-            .into_iter()
-            .map(|t| t.1)
-            .collect();
+        self.targets = cx.snap_cache().rects;
     }
     fn snaps(&self, query: &SnapQuery<DVec2>, out: &mut Vec<Snap<DVec2>>) {
         if !query.wants(&EDGE) {
@@ -118,16 +183,12 @@ impl SnapProvider<Space2d> for EdgeSnap {
 /// Equal gaps between a moving box and its nearest neighbours on each side.
 #[derive(Clone, Debug, Default)]
 pub struct SpacingSnap {
-    targets: Vec<WorldRect>,
+    targets: Arc<[WorldRect]>,
 }
 
 impl SnapProvider<Space2d> for SpacingSnap {
     fn prepare(&mut self, cx: &CanvasState) {
-        self.targets = cx
-            .snap_targets(MAX_TARGETS)
-            .into_iter()
-            .map(|t| t.1)
-            .collect();
+        self.targets = cx.snap_cache().rects;
     }
     fn snaps(&self, query: &SnapQuery<DVec2>, out: &mut Vec<Snap<DVec2>>) {
         let [min, center, max] = query.points[..] else {
@@ -221,25 +282,12 @@ impl SnapProvider<Space2d> for AngleSnap {
 /// `Item::snap_points` of other items: vertices, ports, anchors.
 #[derive(Clone, Debug, Default)]
 pub struct PointSnap {
-    points: Vec<DVec2>,
+    points: Arc<[DVec2]>,
 }
 
 impl SnapProvider<Space2d> for PointSnap {
     fn prepare(&mut self, cx: &CanvasState) {
-        self.points = cx
-            .snap_targets(MAX_TARGETS)
-            .into_iter()
-            .filter_map(|(key, _)| {
-                let (item, placement) = cx.item(key)?;
-                let to_world = placement.transform;
-                Some(
-                    item.snap_points()
-                        .into_iter()
-                        .map(move |p| to_world.transform_point2(p)),
-                )
-            })
-            .flatten()
-            .collect();
+        self.points = cx.snap_target_points();
     }
     fn snaps(&self, query: &SnapQuery<DVec2>, out: &mut Vec<Snap<DVec2>>) {
         if !query.wants(&SnapKind::VERTEX) {
@@ -349,7 +397,7 @@ impl CanvasState {
                 kinds: Vec::new(),
             };
             let mut offered = Vec::new();
-            for provider in &self.snapping.providers {
+            for provider in &self.snapping().providers {
                 provider.snaps(&probe, &mut offered);
             }
             for snap in offered {
@@ -395,7 +443,7 @@ impl CanvasState {
             kinds: Vec::new(),
         };
         let mut others = Vec::new();
-        for provider in &self.snapping.providers {
+        for provider in &self.snapping().providers {
             provider.snaps(&query, &mut others);
         }
         found.extend(
@@ -629,6 +677,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kept_targets_follow_edits_and_the_view() {
+        fn square(x: f64) -> Rect {
+            let rect = WorldRect::new(DVec2::new(x, 0.), DVec2::new(x + 20., 20.));
+            Rect::new(rect, ShapeStyle::filled(Token::Accent))
+        }
+        let mut layer = ItemLayer::new();
+        layer.insert(ItemId(1), square(0.));
+        let mut state = CanvasState::default()
+            .with_layer(LayerId(0), LayerProps::new("items"), layer)
+            .with_view(graphite_ui_view::View2d::default(), DVec2::new(100., 100.));
+        let near = |state: &mut CanvasState, x: f64| {
+            state.prepare_snapping(None);
+            let at = DVec2::new(x + 1., 19.);
+            state.snap(vec![at], vec![SnapKind::VERTEX]).apply(at)
+        };
+        type Change = fn(&mut CanvasState);
+        // (change, query beside the corner at x + 20, where it lands)
+        let cases: [(Change, f64, DVec2); 3] = [
+            (|_| {}, 19., DVec2::new(20., 20.)),
+            (
+                |s| {
+                    s.layer_mut::<ItemLayer>(LayerId(0))
+                        .unwrap()
+                        .insert(ItemId(1), square(30.))
+                },
+                49.,
+                DVec2::new(50., 20.),
+            ),
+            (
+                |s| s.view.center = DVec2::new(500., 0.),
+                49.,
+                DVec2::new(50., 19.),
+            ),
+        ];
+        for (i, (change, x, expected)) in cases.into_iter().enumerate() {
+            change(&mut state);
+            let landed = near(&mut state, x);
+            assert!((landed - expected).length() < 1e-9, "case {i}: {landed}");
+        }
+    }
+
     fn square_state() -> CanvasState {
         let square = [
             DVec2::ZERO,
@@ -745,7 +835,7 @@ mod tests {
         // (kind switched off, kind that wins; the segment pick prefers a crossing to the nearest)
         for (off, wins) in [(SnapKind::NEAREST, APP), (APP, SnapKind::INTERSECTION)] {
             let mut state = square_state();
-            state.snapping.providers.push(Box::new(Custom));
+            state.snapping.get_mut().providers.push(Box::new(Custom));
             state.prepare_snapping(None);
             state.set_snap_kind(off, false);
             let got = state.snap(vec![at], vec![]);

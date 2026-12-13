@@ -2890,3 +2890,99 @@ fn ui_me_301_keys_typed_into_an_entry_beat_shortcuts(cx: &mut TestAppContext) {
     keys("secondary-z", cx);
     assert_eq!(read(cx), (zoomed, 1, None), "one undo takes it out");
 }
+
+#[gpui::test]
+fn kept_snap_targets_match_a_fresh_gather_after_any_change(cx: &mut TestAppContext) {
+    use crate::layer::{ImmediateLayer, Placement};
+    use crate::snapping::MAX_TARGETS;
+    let (canvas, cx) = scene(cx);
+    let overlay = canvas.update(cx, |c, cx| {
+        c.add_layer(
+            LayerProps::new("overlay"),
+            ImmediateLayer::new(|_, _| {}),
+            cx,
+        )
+    });
+    let more = canvas.update(cx, |c, cx| {
+        c.add_layer(LayerProps::new("more"), ItemLayer::new(), cx)
+    });
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let coord = |v: u64| v as f64 - 600.;
+    for step in 0..400 {
+        let layer = [LayerId(0), more][next(2) as usize];
+        let id = ItemId(1 + next(24));
+        let op = next(8);
+        let (x, y) = (coord(next(1200)), coord(next(1200)));
+        let (w, turn) = (1. + next(80) as f64, next(4) as f64);
+        let pick = next(3);
+        canvas.update(cx, |c, cx| match op {
+            0 => {
+                let rect = WorldRect::new(DVec2::ZERO, DVec2::new(w, w / 2.));
+                let item = Rect::new(rect, ShapeStyle::filled(Token::Accent));
+                let placement = Placement {
+                    transform: DAffine2::from_translation(DVec2::new(x, y)),
+                    ..Placement::default()
+                };
+                c.update_layer::<ItemLayer, _>(layer, cx, |l| {
+                    l.insert_placed(id, Arc::new(item), placement)
+                });
+            }
+            1 => {
+                c.apply_transaction(layer, &[ItemOp::remove(id)], cx);
+            }
+            2 => {
+                c.update_layer::<ItemLayer, _>(layer, cx, |l| l.set_hidden([id], pick == 0));
+            }
+            3 => {
+                let props = c.layer_props(layer).unwrap().clone();
+                let visible = !props.visible;
+                c.set_layer_props(layer, props.visible(visible), cx);
+            }
+            4 => {
+                let view = View2d {
+                    center: DVec2::new(x, y),
+                    scale: 0.25 * (1 + pick) as f64,
+                    rotation: turn * 0.4,
+                    ..View2d::default()
+                };
+                c.set_view(view, cx);
+            }
+            5 if pick == 0 => c.tools_mut().1.drop_lift(),
+            5 => c.tools_mut().1.lift(&[(layer, id)]),
+            6 => {
+                c.update_layer::<ImmediateLayer, _>(overlay, cx, |_| ());
+            }
+            _ => {}
+        });
+        if next(3) == 0 {
+            settle(cx);
+        }
+        canvas.read_with(cx, |c, _| {
+            let s = &c.state;
+            let fresh = s.nearest_targets(MAX_TARGETS);
+            assert_eq!(s.snap_targets(MAX_TARGETS), fresh, "step {step}, op {op}");
+            assert_eq!(
+                s.snap_target_points(),
+                s.snap_points_of(&fresh),
+                "step {step}, op {op}"
+            );
+        });
+    }
+    // An overlay that reports a change every frame keeps the targets.
+    let kept = canvas.read_with(cx, |c, _| c.state.snap_cache().targets);
+    canvas.update(cx, |c, cx| {
+        c.update_layer::<ImmediateLayer, _>(overlay, cx, |_| ());
+    });
+    settle(cx);
+    let after = canvas.read_with(cx, |c, _| c.state.snap_cache().targets);
+    assert!(
+        Arc::ptr_eq(&kept, &after),
+        "an overlay frame dropped the kept targets"
+    );
+}

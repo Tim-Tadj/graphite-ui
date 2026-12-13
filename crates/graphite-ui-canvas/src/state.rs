@@ -22,7 +22,7 @@ use graphite_ui_view::{
     Snapped, Snapping, TriggerKind, View2d, ViewInput, ViewQueries, ViewSpace, nice_step,
 };
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -272,7 +272,12 @@ pub struct CanvasState {
     pub(crate) hidden: HashMap<LayerId, Vec<ItemId>>,
     /// World areas whose tiles must be drawn again.
     pub(crate) stale: Vec<WorldRect>,
-    pub(crate) snapping: Snapping<Space2d>,
+    /// Prepared on the first query after `prepare_snapping` marks it stale.
+    pub(crate) snapping: RefCell<Snapping<Space2d>>,
+    pub(crate) snap_stale: Cell<bool>,
+    /// Counts changes to items, layers and what is hidden; keys `snap_cache`.
+    pub(crate) snap_epoch: u64,
+    pub(crate) snap_cache: RefCell<Option<crate::snapping::SnapCache>>,
     /// Snapping is on (`view.toggle_snap`).
     pub snap_enabled: bool,
     /// A key bound to `view.snap_off` is held.
@@ -332,7 +337,10 @@ impl Default for CanvasState {
             selection_tint: RefCell::default(),
             hidden: HashMap::new(),
             stale: Vec::new(),
-            snapping,
+            snapping: RefCell::new(snapping),
+            snap_stale: Cell::new(true),
+            snap_epoch: 0,
+            snap_cache: RefCell::default(),
             snap_enabled: true,
             snap_held: false,
             snap_anchor: None,
@@ -374,6 +382,7 @@ impl CanvasState {
     /// redraws what its changes touch.
     pub fn layer_mut<T: CanvasLayer>(&mut self, id: LayerId) -> Option<&mut T> {
         let entry = self.layers.iter_mut().find(|l| l.id == id)?;
+        self.snap_epoch += 1;
         (entry.layer.as_mut() as &mut dyn std::any::Any).downcast_mut()
     }
     /// With `layer` added under `id`: for driving tools without a view,
@@ -384,6 +393,7 @@ impl CanvasState {
             props,
             layer: Box::new(layer),
         });
+        self.snap_epoch += 1;
         self
     }
     /// With the view and the size in logical pixels, as [`Self::with_layer`].
@@ -777,6 +787,7 @@ impl CanvasState {
             .fold(WorldRect::EMPTY, WorldRect::union);
         if !changed.is_empty() {
             self.stale.push(changed);
+            self.snap_epoch += 1;
         }
         self.hidden = hidden;
         self.dirty = true;
@@ -893,20 +904,32 @@ impl CanvasState {
         self.snap_enabled && !self.snap_held
     }
     /// Lets the snap providers gather targets for a gesture, with an anchor
-    /// for angle snapping; call after lifting what moves.
+    /// for angle snapping; call after lifting what moves. They gather on the
+    /// next snap query, from targets kept until the items or the view change.
     pub fn prepare_snapping(&mut self, anchor: Option<DVec2>) {
         self.snap_anchor = anchor;
-        let mut snapping = std::mem::take(&mut self.snapping);
-        snapping.prepare(self);
-        self.snapping = snapping;
+        self.snap_stale.set(true);
+    }
+    /// The providers, prepared if `prepare_snapping` was called since they last were.
+    pub(crate) fn snapping(&self) -> Ref<'_, Snapping<Space2d>> {
+        if self.snap_stale.replace(false) {
+            self.snapping.borrow_mut().prepare(self);
+        }
+        self.snapping.borrow()
     }
     pub fn snap_anchor(&self) -> Option<DVec2> {
         self.snap_anchor
     }
     /// Snaps world points that move together; nothing moves while snapping is off.
     pub fn snap(&self, points: Vec<DVec2>, kinds: Vec<SnapKind>) -> Snapped<DVec2> {
+        if !self.snapping_active() || points.is_empty() {
+            return Snapped {
+                offset: DVec2::ZERO,
+                used: vec![None; 2],
+            };
+        }
         let kinds = self.enabled_kinds(kinds, &points);
-        if let ([point], true) = (&points[..], self.snapping_active())
+        if let [point] = &points[..]
             && let Some(pinned) = self.pinned_snap(*point, &kinds)
         {
             return Snapped {
@@ -921,16 +944,23 @@ impl CanvasState {
             kinds,
         };
         let all_off = query.kinds.is_empty() && self.snap_choice.any_disabled();
-        if !self.snapping_active() || query.points.is_empty() || all_off {
+        if all_off {
             return Snapped {
                 offset: DVec2::ZERO,
                 used: vec![None; 2],
             };
         }
-        self.snapping.snap(&query)
+        self.snapping().snap(&query)
     }
     /// Editable items near the view and not lifted, with world bounds, nearest the centre first.
     pub fn snap_targets(&self, max: usize) -> Vec<(ItemKey, WorldRect)> {
+        if max <= crate::snapping::MAX_TARGETS {
+            let targets = self.snap_cache().targets;
+            return targets[..max.min(targets.len())].to_vec();
+        }
+        self.nearest_targets(max)
+    }
+    pub(crate) fn nearest_targets(&self, max: usize) -> Vec<(ItemKey, WorldRect)> {
         let visible = self.visible();
         let mut found = Vec::new();
         for entry in self.layers.iter().filter(|e| e.props.visible) {
@@ -947,8 +977,14 @@ impl CanvasState {
             }
         }
         let centre = self.view.center;
-        found.sort_by(|a, b| a.1.distance(centre).total_cmp(&b.1.distance(centre)));
+        let nearer = |a: &(ItemKey, WorldRect), b: &(ItemKey, WorldRect)| {
+            (a.1.distance(centre).total_cmp(&b.1.distance(centre))).then(a.0.cmp(&b.0))
+        };
+        if found.len() > max && max > 0 {
+            found.select_nth_unstable_by(max - 1, nearer);
+        }
         found.truncate(max);
+        found.sort_unstable_by(nearer);
         found
     }
     /// The step of the first visible `GridLayer`, in world units at this zoom.
