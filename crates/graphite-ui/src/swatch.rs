@@ -8,9 +8,10 @@ use crate::theme::{self, palette};
 use gpui_kit::accesskit::Toggled;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, ClickEvent, ElementId, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Refineable, RenderOnce, Rgba, Role, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, black, div, px, transparent_black, white,
+    App, Bounds, ClickEvent, ElementId, Entity, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Pixels, Refineable, RenderOnce, Rgba, Role, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, black, canvas, div, point, px,
+    transparent_black, white,
 };
 use std::rc::Rc;
 
@@ -66,7 +67,7 @@ impl Swatch {
     pub fn none() -> Self {
         Self::of(Look::None).name(Text::SwatchNone.get())
     }
-    /// "Mixed": a box with a dash, for a selection whose members differ.
+    /// "Mixed": a box with a diagonal hatch, for a selection whose members differ.
     pub fn mixed() -> Self {
         Self::of(Look::Mixed).name(Text::SwatchMixed.get())
     }
@@ -166,7 +167,23 @@ impl Swatch {
     }
 }
 
-fn hex(colour: Hsla) -> String {
+/// Parallel rules at 45 degrees, `gap` apart, clipped to `bounds`.
+fn hatch(bounds: Bounds<Pixels>, gap: f32, colour: Hsla, window: &mut Window) {
+    let side = f32::from(bounds.size.width.min(bounds.size.height));
+    let at = |x: f32, y: f32| point(bounds.left() + px(x), bounds.top() + px(y));
+    let mut path = PathBuilder::stroke(px(1.));
+    let mut t = gap;
+    while t < 2. * side {
+        path.move_to(at((t - side).max(0.), t.min(side)));
+        path.line_to(at(t.min(side), (t - side).max(0.)));
+        t += gap;
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, colour);
+    }
+}
+
+pub(crate) fn hex(colour: Hsla) -> String {
     let c = Rgba::from(colour);
     let byte = |v: f32| (v * 255.).round() as u8;
     format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
@@ -210,8 +227,14 @@ impl RenderOnce for Swatch {
                 p.sunken,
             ),
             Look::Mixed => (
-                face.bg(p.sunken)
-                    .child(icon(Glyph::Minus, m.icon_sm).text_color(p.muted)),
+                face.relative().bg(p.sunken).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| hatch(bounds, m.s4, p.muted, window),
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
                 p.sunken,
             ),
         };

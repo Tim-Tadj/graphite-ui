@@ -7,6 +7,7 @@ mod carousel;
 mod chip;
 mod choice;
 mod clipboard;
+mod colour_picker;
 mod command;
 mod command_button;
 mod commands;
@@ -91,6 +92,9 @@ pub use carousel::{Carousel, CarouselIndex, carousel_state};
 pub use chip::{Chip, ChipPart, Dash};
 pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
 pub use clipboard::{COPY, tsv};
+pub use colour_picker::{
+    ColourPicker, ColourPickerEvent, ColourPickerState, colour_picker_state, hex_string, parse_hex,
+};
 pub use command::{CommandPalette, PaletteCommand};
 pub use commands::{
     COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, OpenAppMenu, RunCommand,

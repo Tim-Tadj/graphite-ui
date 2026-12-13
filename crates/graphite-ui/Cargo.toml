@@ -52,6 +52,11 @@ harness = false
 required-features = ["test-support"]
 
 [[bench]]
+name = "colour_picker"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
 name = "settings"
 harness = false
 required-features = ["test-support"]
