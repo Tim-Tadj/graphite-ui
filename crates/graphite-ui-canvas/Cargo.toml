@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "measure"
 harness = false
+
+[[bench]]
+name = "edit"
+harness = false

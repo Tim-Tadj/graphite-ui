@@ -519,7 +519,8 @@ impl CanvasView {
             if !patch.layer.is_none_or(own) || !stale.iter().any(|tile| tile.intersects(&area)) {
                 continue;
             }
-            let (drawn, _) = self.raster_layers(layers, area, plan.grid.scale);
+            let most = Some(MOST_PATCHED);
+            let (drawn, _) = self.raster_layers(layers, area, plan.grid.scale, most);
             if drawn.iter().map(|l| l.drawings.len()).sum::<usize>() > MOST_PATCHED {
                 at -= 1;
                 self.patches.remove(at);
