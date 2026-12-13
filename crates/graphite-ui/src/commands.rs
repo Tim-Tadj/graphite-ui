@@ -151,7 +151,8 @@ impl Command {
     pub fn label(&self) -> &SharedString {
         &self.label
     }
-    pub(crate) fn glyph(&self) -> Option<SharedString> {
+    /// The icon path shown on buttons and menu rows, if the command has one.
+    pub fn glyph(&self) -> Option<SharedString> {
         self.glyph.clone()
     }
     /// The primary shortcut in effect: the keymap's, else the default.

@@ -4,7 +4,7 @@
 use super::command_button::{After, ButtonSize, CommandButton};
 use super::commands::{DismissChrome, ToggleRibbon, on_window_action};
 use super::display::key_label;
-use super::menu::{Build, Menu, MenuButton, context_menu, dropdown};
+use super::menu::{Build, Menu, MenuButton, context_menu, dropdown, dropdown_at};
 use super::text::{self, TextExt};
 use crate::IconButton;
 use crate::QuickAccess;
@@ -60,6 +60,7 @@ enum Item {
     Small(SharedString),
     SmallMenu(SharedString, Build),
     Split(SharedString, Build, Option<Face>),
+    LargeSplit(SharedString, Build),
     Icons(Vec<SharedString>),
     Control(Element),
     Rows(Vec<Vec<Item>>),
@@ -69,7 +70,8 @@ impl Item {
     /// Large buttons and stacks of rows take a column of their own; the rest,
     /// and large buttons drawn as icons, stack three to a column.
     fn own_column(&self, compact: bool) -> bool {
-        matches!(self, Item::Rows(..)) || (!compact && matches!(self, Item::Large(..)))
+        matches!(self, Item::Rows(..))
+            || (!compact && matches!(self, Item::Large(..) | Item::LargeSplit(..)))
     }
 
     /// The first command, whose glyph a collapsed group shows by default.
@@ -78,7 +80,8 @@ impl Item {
             Item::Large(command, _)
             | Item::Small(command)
             | Item::SmallMenu(command, _)
-            | Item::Split(command, ..) => Some(command),
+            | Item::Split(command, ..)
+            | Item::LargeSplit(command, _) => Some(command),
             Item::Icons(commands) => commands.first(),
             Item::Rows(rows) => rows.iter().flatten().find_map(Item::command),
             Item::Control(_) => None,
@@ -222,6 +225,18 @@ impl RibbonGroup {
         self.items.push(Item::Large(command.into(), Some(build)));
         self
     }
+    /// A large button that runs its command, with a menu arrow under it that
+    /// opens the alternatives; the halves are separate tab stops. A group that
+    /// steps down to icons shows it as [`small_split`](Self::small_split).
+    pub fn large_split(
+        mut self,
+        command: impl Into<SharedString>,
+        build: impl Fn(&mut Window, &mut App) -> Menu + 'static,
+    ) -> Self {
+        self.items
+            .push(Item::LargeSplit(command.into(), Rc::new(build)));
+        self
+    }
     /// Rows of small items side by side, in a column of their own, as Office's
     /// Font group stacks a combo, toggles and split buttons.
     pub fn rows(mut self, build: impl FnOnce(RibbonRows) -> RibbonRows) -> Self {
@@ -346,8 +361,11 @@ pub struct Ribbon {
     body: Entity<RibbonBody>,
     slot: Slot,
     trailing: Entity<Trailing>,
-    /// The key tips on show: of the tabs, and of the chosen tab's commands.
-    pub(crate) tips: (TipMap, TipMap),
+    /// The key tips on show: of the tabs, of the chosen tab's commands, and of
+    /// the menu arrows of its split buttons.
+    pub(crate) tips: (TipMap, TipMap, TipMap),
+    /// The split button whose menu a key tip has just asked to open.
+    menu_request: Option<SharedString>,
     _keys: [Subscription; 2],
 }
 
@@ -358,6 +376,9 @@ type Slot = Rc<RefCell<Option<Element>>>;
 struct Extras {
     quick: Option<Entity<QuickAccess>>,
     tips: TipMap,
+    arrows: TipMap,
+    /// The split button to open as it draws.
+    open: Option<SharedString>,
 }
 
 /// The element at the right of the tab row, a view of its own so that it
@@ -554,6 +575,7 @@ impl Ribbon {
             slot,
             trailing,
             tips: Default::default(),
+            menu_request: None,
             _keys: keys,
         }
     }
@@ -662,6 +684,36 @@ impl Ribbon {
             .collect()
     }
 
+    /// Asks the split button of `command` to open its menu as it next draws.
+    pub(crate) fn open_menu(&mut self, command: SharedString, cx: &mut Context<Self>) {
+        self.menu_request = Some(command);
+        cx.notify();
+    }
+
+    /// The commands of tab `id` whose split buttons have a menu arrow.
+    pub(crate) fn tip_arrows(&self, id: &str, window: &Window, cx: &App) -> Vec<SharedString> {
+        fn walk(items: &[Item], out: &mut Vec<SharedString>) {
+            for item in items {
+                match item {
+                    Item::Split(command, ..) | Item::LargeSplit(command, _) => {
+                        out.push(command.clone())
+                    }
+                    Item::Rows(rows) => rows.iter().for_each(|row| walk(row, out)),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let groups = self
+            .visible()
+            .filter(|tab| tab.id == id)
+            .flat_map(|tab| &tab.groups);
+        for group in groups.filter(|g| g.visible.as_ref().is_none_or(|f| f(window, cx))) {
+            walk(&group.items, &mut out);
+        }
+        out
+    }
+
     /// The commands of tab `id` that a key runs, each once: buttons that run
     /// their command, not menus or controls.
     pub(crate) fn tip_commands(&self, id: &str, window: &Window, cx: &App) -> Vec<SharedString> {
@@ -670,7 +722,8 @@ impl Ribbon {
                 match item {
                     Item::Large(command, None)
                     | Item::Small(command)
-                    | Item::Split(command, ..) => out.push(command.clone()),
+                    | Item::Split(command, ..)
+                    | Item::LargeSplit(command, _) => out.push(command.clone()),
                     Item::Icons(commands) => out.extend(commands.iter().cloned()),
                     Item::Rows(rows) => rows.iter().for_each(|row| walk(row, out)),
                     _ => {}
@@ -1019,10 +1072,13 @@ impl Render for RibbonBody {
         let extras = ribbon
             .as_ref()
             .map(|ribbon| {
+                let open = ribbon.update(cx, |ribbon, _| ribbon.menu_request.take());
                 let ribbon = ribbon.read(cx);
                 Extras {
                     quick: ribbon.quick.clone(),
                     tips: ribbon.tips.1.clone(),
+                    arrows: ribbon.tips.2.clone(),
+                    open,
                 }
             })
             .unwrap_or_default();
@@ -1529,37 +1585,58 @@ fn render_item(
         let size = if compact { ButtonSize::Icon } else { size };
         CommandButton::command(id(command), command, size, Some(after.clone()), window, cx)
     };
+    let offer_at = |element: AnyElement,
+                    key: ElementId,
+                    command: &SharedString,
+                    large: bool,
+                    place: Place,
+                    cx: &App| {
+        let tip = tip_for(&extras.tips, command).map(|tip| badge(tip, place, cx));
+        let Some(quick) = extras.quick.clone() else {
+            return match tip {
+                Some(tip) => div()
+                    .relative()
+                    .when(large, Styled::h_full)
+                    .child(element)
+                    .child(tip)
+                    .into_any_element(),
+                None => element,
+            };
+        };
+        let command = command.clone();
+        let slot = div()
+            .id(key)
+            .relative()
+            .when(large, Styled::h_full)
+            .child(element)
+            .children(tip);
+        context_menu(slot, move |_, cx| QuickAccess::offer(&quick, &command, cx)).into_any_element()
+    };
     let offer =
         |element: AnyElement, key: ElementId, command: &SharedString, large: bool, cx: &App| {
-            let tip = tip_for(&extras.tips, command).map(|tip| {
-                let place = if large && !compact {
-                    Place::Bottom
-                } else {
-                    Place::Start
-                };
-                badge(tip, place, cx)
-            });
-            let Some(quick) = extras.quick.clone() else {
-                return match tip {
-                    Some(tip) => div()
-                        .relative()
-                        .when(large, Styled::h_full)
-                        .child(element)
-                        .child(tip)
-                        .into_any_element(),
-                    None => element,
-                };
+            let place = if large && !compact {
+                Place::Bottom
+            } else {
+                Place::Start
             };
-            let command = command.clone();
-            let slot = div()
-                .id(key)
-                .relative()
-                .when(large, Styled::h_full)
-                .child(element)
-                .children(tip);
-            context_menu(slot, move |_, cx| QuickAccess::offer(&quick, &command, cx))
-                .into_any_element()
+            offer_at(element, key, command, large, place, cx)
         };
+    // A menu arrow with its own key tip and, for a key tip, its menu opened as it draws.
+    let arrow_with = |command: &SharedString,
+                      key: ElementId,
+                      arrow: CommandButton,
+                      place: Place,
+                      build: &Build,
+                      cx: &App| {
+        let open = extras.open.as_ref() == Some(command);
+        let tip = tip_for(&extras.arrows, command).map(|tip| badge(tip, place, cx));
+        div()
+            .relative()
+            .flex()
+            .child(dropdown_at(key, arrow, false, Some(build.clone()), open))
+            .children(tip)
+            .into_any_element()
+    };
     match item {
         Item::Large(command, None) => {
             let face = button(command, ButtonSize::Large, window, cx).into_any_element();
@@ -1579,6 +1656,37 @@ fn render_item(
             let face = dropdown(id("menu"), face, false, Some(build.clone())).into_any_element();
             offer(face, id("quick"), command, false, cx)
         }
+        Item::LargeSplit(command, build) if !compact => {
+            let m = theme::metrics();
+            let action = button(command, ButtonSize::Large, window, cx);
+            let label = Text::MoreOptions.fill(&[("label", &action.label)]);
+            let arrow = CommandButton::new(
+                id("more"),
+                ButtonSize::LargeChevron,
+                Glyph::ChevronDown.path(),
+                label,
+            )
+            .disabled(action.disabled);
+            let face = text::column()
+                .items_stretch()
+                .gap_0()
+                .h_full()
+                .child(div().h(px(body() - m.s16)).child(action))
+                .child(arrow_with(
+                    command,
+                    id("more"),
+                    arrow,
+                    Place::Bottom,
+                    build,
+                    cx,
+                ))
+                .into_any_element();
+            offer_at(face, id("quick"), command, true, Place::Start, cx)
+        }
+        Item::LargeSplit(command, build) => {
+            let small = Item::Split(command.clone(), build.clone(), None);
+            render_item(&small, id, after, compact, extras, window, cx)
+        }
         Item::Split(command, build, swatch) => {
             let action = button(command, ButtonSize::Small, window, cx);
             let action = match swatch {
@@ -1596,7 +1704,14 @@ fn render_item(
             let face = text::row()
                 .gap_0()
                 .child(action)
-                .child(dropdown(id("more"), chevron, false, Some(build.clone())))
+                .child(arrow_with(
+                    command,
+                    id("more"),
+                    chevron,
+                    Place::Fit,
+                    build,
+                    cx,
+                ))
                 .into_any_element();
             offer(face, id("quick"), command, false, cx)
         }

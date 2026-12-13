@@ -12,6 +12,7 @@ pub struct Group {
     pub(crate) id: SharedString,
     pub(crate) label: SharedString,
     pub(crate) len: usize,
+    pub(crate) count: Option<usize>,
     pub(crate) summary: Option<SharedString>,
     pub(crate) lead: Option<Rc<dyn Fn() -> AnyElement>>,
 }
@@ -24,9 +25,19 @@ impl Group {
             id: id.into(),
             label: label.into(),
             len,
+            count: None,
             summary: None,
             lead: None,
         }
+    }
+    /// The number the header shows, when it is not the number of rows: a group
+    /// of markups and their replies shows the markups only.
+    pub fn count(mut self, count: usize) -> Self {
+        self.count = Some(count);
+        self
+    }
+    pub(crate) fn shown(&self) -> usize {
+        self.count.unwrap_or(self.len)
     }
     /// The header's summary cell, at its end: sums, a total.
     pub fn summary(mut self, summary: impl Into<SharedString>) -> Self {
@@ -229,6 +240,18 @@ mod tests {
             .enumerate()
             .map(|(at, len)| Group::new(format!("g{at}"), format!("Group {at}"), *len))
             .collect()
+    }
+
+    #[test]
+    fn the_header_count_is_the_rows_unless_the_app_gives_one() {
+        let group = Group::new("g", "Group", 5);
+        for (group, shown) in [
+            (group.clone(), 5),
+            (group.clone().count(2), 2),
+            (group.count(0), 0),
+        ] {
+            assert_eq!(group.shown(), shown);
+        }
     }
 
     fn lines(layout: &Layout) -> Vec<String> {

@@ -32,6 +32,8 @@ pub(crate) enum ButtonSize {
     Bar,
     /// The narrow chevron of a split button.
     Chevron,
+    /// The arrow bar under a large split button, as wide as the button.
+    LargeChevron,
 }
 
 #[derive(IntoElement)]
@@ -210,6 +212,10 @@ impl RenderOnce for CommandButton {
             ButtonSize::Bar => this
                 .size(px(crate::title_bar::BAR_SQUARE))
                 .child(icon_at(self.glyph, theme::metrics().icon)),
+            ButtonSize::LargeChevron => this
+                .h(px(theme::metrics().s16))
+                .w_full()
+                .child(icon_at(self.glyph, theme::metrics().icon_sm)),
             ButtonSize::Chevron => this
                 .h(px(theme::metrics().control_sm))
                 .w(px(theme::metrics().s16))

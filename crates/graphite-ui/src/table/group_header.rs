@@ -26,8 +26,10 @@ impl<K: Ord + Clone + 'static> GroupHeader<'_, K> {
         let m = theme::metrics();
         let (index, group) = (self.index, self.group);
         let (toggled, checked) = (self.table.clone(), self.table.clone());
-        let label =
-            Text::GroupSummary.fill(&[("group", &group.label), ("count", &group.len.to_string())]);
+        let label = Text::GroupSummary.fill(&[
+            ("group", &group.label),
+            ("count", &group.shown().to_string()),
+        ]);
         RowFrame::new(("group", index), theme::components().table.row, Role::Row)
             .state(RowState {
                 cursor: self.cursor,
@@ -56,7 +58,7 @@ impl<K: Ord + Clone + 'static> GroupHeader<'_, K> {
             )
             .children(group.lead.as_ref().map(|lead| lead()))
             .child(text::label(group.label.clone()).truncate())
-            .child(text::small(group.len.to_string()))
+            .child(text::small(group.shown().to_string()))
             .child(div().flex_1())
             .when_some(group.summary.clone(), |this, summary| {
                 this.child(text::small(summary))

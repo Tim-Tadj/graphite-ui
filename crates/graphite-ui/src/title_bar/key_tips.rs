@@ -45,13 +45,15 @@ pub(crate) enum Place {
     Below,
     /// Centred on the bottom edge, between the label and the group's.
     Bottom,
-    /// Left of the glyph and level with it: small and icon buttons. The
-    /// ribbon spaces them by [`tip_room`], so it covers no neighbour.
+    /// Over the left of the button's own glyph, inside its bounds: small and
+    /// icon buttons. It hides the glyph while tips show, never a neighbour.
     Start,
+    /// Centred over a button too narrow for a badge's usual padding: a split
+    /// button's arrow.
+    Fit,
 }
 
-/// The gap a [`Place::Start`] badge of one letter needs before its button,
-/// past the padding of the one before.
+/// The gap between ribbon columns and icon buttons.
 pub(crate) fn tip_room() -> f32 {
     let (m, t) = (theme::metrics(), theme::typography());
     t.label_line - m.s4 - m.s2 - m.s4
@@ -68,9 +70,12 @@ pub(crate) fn badge(tip: &KeyTip, place: Place, cx: &App) -> AnyElement {
         .shadow_sm()
         .flex()
         .justify_center()
-        .px(px(m.s4))
-        .min_w(px(t.label_line))
         .h(px(t.label_line));
+    let face = if matches!(place, Place::Fit) {
+        face
+    } else {
+        face.px(px(m.s4)).min_w(px(t.label_line))
+    };
     let id = ElementId::NamedInteger("key-tip".into(), tip.generation as u64);
     let face = motion::present(face, id, 0., cx).test_text(tip.keys.clone());
     let at = div().absolute().size_0();
@@ -85,10 +90,11 @@ pub(crate) fn badge(tip: &KeyTip, place: Place, cx: &App) -> AnyElement {
             Anchor::BottomCenter,
             at.left(relative(0.5)).bottom(px(-m.s4)),
         ),
-        // Small and icon buttons pad their glyph by s4 or more.
-        Place::Start => (
-            Anchor::RightCenter,
-            at.left(px(m.s4 + m.s2)).top(relative(0.5)),
+        Place::Start => (Anchor::LeftCenter, at.left(px(0.)).top(relative(0.5))),
+        Place::Fit => (
+            Anchor::TopCenter,
+            at.left(relative(0.5))
+                .top(px((m.control_sm - t.label_line) / 2.)),
         ),
     };
     at.child(deferred(anchored().anchor(anchor).snap_to_window().child(face)).with_priority(1))
@@ -102,6 +108,8 @@ enum Target {
     Tab(SharedString),
     CommandBox,
     Command(SharedString),
+    /// The menu arrow of a split button, by its command.
+    Menu(SharedString),
 }
 
 #[derive(Clone, PartialEq)]
@@ -353,6 +361,12 @@ impl KeyTips {
                     open(window, cx);
                 }
             }
+            Target::Menu(id) => {
+                self.hide(window, cx);
+                if let Some(ribbon) = &self.ribbon {
+                    ribbon.update(cx, |ribbon, cx| ribbon.open_menu(id, cx));
+                }
+            }
             Target::Quick(id) | Target::Command(id) => {
                 self.hide(window, cx);
                 Commands::dispatch(id, window, cx);
@@ -411,15 +425,26 @@ impl KeyTips {
                     .into_iter()
                     .filter_map(|id| Commands::get(&id, window, cx))
                     .collect();
+                let arrows: Vec<_> = ribbon
+                    .read(cx)
+                    .tip_arrows(tab, window, cx)
+                    .into_iter()
+                    .filter_map(|id| Commands::get(&id, window, cx))
+                    .map(|c| (c.id().clone(), c.label().clone()))
+                    .collect();
                 let items: Vec<_> = commands
                     .iter()
                     .map(|c| (c.key_tip_keys().map(|k| &**k), &**c.label()))
+                    .chain(arrows.iter().map(|(_, label)| (None, &**label)))
                     .collect();
-                let keys = assign(&items, &[]);
+                let mut keys = assign(&items, &[]).into_iter();
                 out.extend(
-                    keys.into_iter()
-                        .zip(&commands)
-                        .map(|(keys, c)| (keys, Target::Command(c.id().clone()))),
+                    commands
+                        .iter()
+                        .map(|c| Target::Command(c.id().clone()))
+                        .chain(arrows.iter().map(|(id, _)| Target::Menu(id.clone())))
+                        .zip(&mut keys)
+                        .map(|(target, keys)| (keys, target)),
                 );
             }
         }
@@ -479,8 +504,12 @@ impl KeyTips {
                 Target::Command(id) => Some(id.clone()),
                 _ => None,
             });
+            let arrows = of(&|t| match t {
+                Target::Menu(id) => Some(id.clone()),
+                _ => None,
+            });
             ribbon.update(cx, |ribbon, cx| {
-                ribbon.tips = (tabs, commands);
+                ribbon.tips = (tabs, commands, arrows);
                 cx.notify();
             });
         }
@@ -667,8 +696,13 @@ mod tests {
                             .group(group("Clipboard", &["edit.cut", "edit.copy", "edit.paste"])),
                     )
                     .tab(
-                        RibbonTab::new("insert", "Insert")
-                            .group(group("Insert", &["insert.table", "insert.image"])),
+                        RibbonTab::new("insert", "Insert").group(
+                            RibbonGroup::new("Insert")
+                                .small("insert.table")
+                                .large_split("insert.image", |window, cx| {
+                                    crate::Menu::new().command("view.grid", window, cx)
+                                }),
+                        ),
                     )
                     .tab(
                         RibbonTab::new("view", "View")
@@ -759,7 +793,7 @@ mod tests {
             bool,
             &'static str,
         );
-        let table: [Row; 21] = [
+        let table: [Row; 22] = [
             ("tap", BAR, None, false, false, "home"),
             ("escape", &[], None, false, false, "home"),
             ("f10", BAR, None, false, false, "home"),
@@ -768,8 +802,9 @@ mod tests {
             ("f10 1", &[], Some("file.save"), false, false, "home"),
             ("tap q", &[], None, false, true, "home"),
             ("escape", &[], None, false, false, "home"),
-            ("tap i", &["T", "I"], None, false, false, "insert"),
+            ("tap i", &["T", "I", "M"], None, false, false, "insert"),
             ("t", &[], Some("insert.table"), false, false, "insert"),
+            ("tap i i", &[], Some("insert.image"), false, false, "insert"),
             ("tap h", &["C", "O", "P"], None, false, false, "home"),
             ("escape", BAR, None, false, false, "home"),
             ("escape", &[], None, false, false, "home"),
@@ -811,6 +846,15 @@ mod tests {
                 assert_eq!(roles(&mut window), heard, "{keys}: heard the same");
             }
         }
+        // The arrow of a split button has a tip of its own and opens its menu.
+        send(&mut window, "escape tap i m");
+        window.settle();
+        window.draw();
+        assert!(
+            roles(&mut window).iter().any(|r| r.contains("\"Grid\"")),
+            "arrow menu open"
+        );
+        send(&mut window, "escape");
         // Focus the root again for Alt+F; the palette Alt closed may not.
         let focus = window.update_view(|host, _, _| host.focus.clone());
         window.update(|window, cx| focus.focus(window, cx));
