@@ -2791,9 +2791,16 @@ fn ui_me_301_keys_typed_into_an_entry_beat_shortcuts(cx: &mut TestAppContext) {
     }
     // Focus moving away cancels the prompt left open.
     log.borrow_mut().clear();
-    cx.update(|window, cx| window.blur(cx));
+    cx.update(|window, cx| {
+        let elsewhere = cx.focus_handle();
+        window.focus(&elsewhere, cx);
+    });
     settle(cx);
-    assert_eq!(read(cx), (zoom, 1, None), "a blur cancels the prompt");
+    assert_eq!(
+        read(cx),
+        (zoom, 1, None),
+        "focus moving away cancels the prompt"
+    );
     assert_eq!(log.borrow().join(","), "cancel");
     focus(cx);
     // With nothing open, `-` is the shortcut again.
