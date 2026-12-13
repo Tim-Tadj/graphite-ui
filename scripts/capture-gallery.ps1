@@ -41,6 +41,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'gallery-index.ps1')
+. (Join-Path $PSScriptRoot 'build-env.ps1')
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -ReferencedAssemblies System.Drawing @'
 using System;
@@ -89,24 +90,6 @@ public static class WindowShot {
 [WindowShot]::UsePhysicalPixels()
 
 $root = Split-Path -Parent $PSScriptRoot
-Push-Location $root
-try {
-    cargo build --locked -p graphite-ui --example gallery --features gallery
-    if ($LASTEXITCODE -ne 0) { throw 'The gallery did not build.' }
-    cargo build --locked -p graphite-ui-3d --example viewport
-    if ($LASTEXITCODE -ne 0) { throw 'The 3D example did not build.' }
-    cargo build --locked -p graphite-ui-media --example player
-    if ($LASTEXITCODE -ne 0) { throw 'The video example did not build.' }
-    cargo build --locked -p graphite-ui-canvas --example canvas
-    if ($LASTEXITCODE -ne 0) { throw 'The canvas example did not build.' }
-    cargo build --locked -p graphite-ui-canvas --example sheets
-    if ($LASTEXITCODE -ne 0) { throw 'The sheets example did not build.' }
-    cargo build --locked -p graphite-ui-canvas --example drafting
-    if ($LASTEXITCODE -ne 0) { throw 'The drafting example did not build.' }
-    $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
-}
-finally { Pop-Location }
-$examples = Join-Path $target 'debug/examples'
 $images = Join-Path $root 'docs/images'
 New-Item -ItemType Directory -Force (Join-Path $images 'gallery') | Out-Null
 $desktop = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -182,9 +165,36 @@ $shots += @{ Name = 'sheets'; File = 'sheets'; Exe = 'sheets.exe'; Page = 'sheet
 $shots += @{ Name = 'player'; File = 'player'; Exe = 'player.exe'; Page = 'player'
     Environment = @{ GRAPHITE_VIDEO_AT = '12.3' }; Settle = $SettleSeconds }
 
+$shots = @($shots | Where-Object { -not $Only -or $Only -contains $_.Name })
+$builds = @{
+    'gallery.exe'  = '-p', 'graphite-ui', '--example', 'gallery', '--features', 'gallery'
+    'viewport.exe' = '-p', 'graphite-ui-3d', '--example', 'viewport'
+    'player.exe'   = '-p', 'graphite-ui-media', '--example', 'player'
+    'canvas.exe'   = '-p', 'graphite-ui-canvas', '--example', 'canvas'
+    'sheets.exe'   = '-p', 'graphite-ui-canvas', '--example', 'sheets'
+    'drafting.exe' = '-p', 'graphite-ui-canvas', '--example', 'drafting'
+}
+# Only the examples the chosen images need, through a warm shared build dir; the
+# executables still land in this worktree's target dir.
+$target = (cargo metadata --format-version 1 --no-deps --manifest-path "$root/Cargo.toml" | ConvertFrom-Json).target_directory
+$null = Set-BuildEnv
+$slot = Enter-BuildSlot
+$build = Enter-TargetDir $root
+$env:CARGO_BUILD_BUILD_DIR = $build.Dir; $env:CARGO_TARGET_DIR = $target
+Push-Location $build.Src
+try {
+    foreach ($exe in @($shots | ForEach-Object { $_.Exe } | Sort-Object -Unique)) {
+        $buildArgs = $builds[$exe]
+        cargo build --locked @buildArgs
+        if ($LASTEXITCODE -ne 0) { throw "$exe did not build." }
+    }
+    Complete-TargetDir $build
+}
+finally { Pop-Location; $slot.Dispose(); $build.Lock.Dispose() }
+$examples = Join-Path $target 'debug/examples'
+
 $failed = @()
 foreach ($shot in $shots) {
-    if ($Only -and $Only -notcontains $shot.Name) { continue }
     foreach ($theme in 'light', 'dark') {
         $environment = $shot.Environment.Clone()
         $environment['GRAPHITE_UI_SIZE'] = if ($PageSizes[$shot.Page]) { $PageSizes[$shot.Page] } else { $Size }
