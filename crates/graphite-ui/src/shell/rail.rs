@@ -32,10 +32,14 @@ pub enum DockTabs {
     Rail,
 }
 
-/// Rail state shared by the shell and the tab strips it draws.
+/// State shared by the shell and the dock it draws.
 #[derive(Default)]
 pub(super) struct Shared {
     modes: RefCell<HashMap<DockPlacement, DockTabs>>,
+    /// What the document area shows while no document is open.
+    pub vacant: RefCell<Option<gpui_kit::AnyView>>,
+    /// The root of the document area while no document is open in it.
+    pub empty: Cell<Option<gpui_kit::base::dock::NodeId>>,
     /// A rail icon is being dragged, so Escape may cancel it.
     dragging: Cell<bool>,
 }

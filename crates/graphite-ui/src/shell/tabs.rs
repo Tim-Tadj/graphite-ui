@@ -1,9 +1,9 @@
 //! The Graphite look of the dock: Kit's behaviour (drag, drop, resize,
 //! persistence) with hairlines, a flat tab strip, a dirty marker, a close
 //! button and an overflow menu.
+use super::Shell;
 use super::panel::ShellPanel;
 use super::rail::{DockTabs, Shared, Strip, StripKey};
-use super::{Shell, ShellEvent};
 use crate::kept::KeptSlot;
 use crate::strings::Text;
 use crate::theme::{self, palette};
@@ -56,9 +56,19 @@ impl DockAreaRenderer for Skin {
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
-        self.inner
+        let frame = self
+            .inner
             .split_frame(node, axis, window, cx)
-            .bg(palette().surface)
+            .bg(palette().surface);
+        // The document area's root stays when its last tab closes, so the
+        // empty view goes in it, above the bottom dock.
+        let vacant = self.shared.vacant.borrow().clone();
+        match vacant.filter(|_| self.shared.empty.get() == Some(node)) {
+            Some(view) => frame
+                .relative()
+                .child(div().absolute().inset_0().child(view)),
+            None => frame,
+        }
     }
 
     fn render_split_handle(
@@ -157,6 +167,16 @@ struct Bar {
     group: TabGroupContext,
     visible: Vec<usize>,
     overflow: bool,
+    /// A group of the document area, which may be emptied.
+    loose: bool,
+}
+
+/// Whether `panel`'s tab has a close button. The document area may be
+/// emptied, so its last tab closes like any other; a dock's last panel stays.
+fn closable(group: &TabGroupContext, panel: &Arc<dyn PanelView>, loose: bool, cx: &App) -> bool {
+    let document = panel.view().downcast::<ShellPanel>().ok();
+    group.is_panel_closable(panel.panel_id(cx), cx)
+        || loose && document.is_some_and(|d| d.read(cx).is_closable())
 }
 
 /// What a tab shows, read from the panel.
@@ -235,6 +255,21 @@ fn reopen(area: &WeakEntity<DockArea>, node: NodeId, window: &mut Window, cx: &m
 }
 
 impl Tabs {
+    /// The empty view, when `group` is the document area emptied of its tabs.
+    fn vacant(&self, group: &TabGroupContext) -> Option<AnyView> {
+        let empty = group.panels().is_empty() && self.shared.empty.get() == Some(group.node());
+        empty.then(|| self.shared.vacant.borrow().clone()).flatten()
+    }
+
+    /// Whether group `node` is in the document area.
+    fn holds_documents(&self, node: NodeId, cx: &App) -> bool {
+        let Some(area) = self.area.upgrade() else {
+            return false;
+        };
+        let tree = area.read(cx).layout(DockPlacement::Center);
+        tree.is_some_and(|tree| holds(tree.root(), node))
+    }
+
     /// The dock of `node` when that dock is drawn as a rail.
     fn rail_of(&self, node: NodeId, cx: &App) -> Option<DockPlacement> {
         let area = self.area.upgrade()?;
@@ -267,11 +302,12 @@ impl Bar {
         let Label { title, dirty } = label(panel, cx);
         let id = panel.panel_id(cx);
         let collapsed = group.is_collapsed();
-        let closable = !collapsed && group.is_panel_closable(id, cx);
-        let drag = (!collapsed && group.is_draggable())
+        let node = group.node();
+        let document = panel.view().downcast::<ShellPanel>().ok();
+        let closable = !collapsed && closable(group, panel, self.loose, cx);
+        let drag = (!collapsed && (group.is_draggable() || self.loose))
             .then(|| group.drag_panel(ix, cx))
             .flatten();
-        let node = group.node();
         let marker = text::row()
             .flex_none()
             .relative()
@@ -294,7 +330,6 @@ impl Bar {
             .when(closable, |this| {
                 let group = group.clone();
                 let shell = self.shell.clone();
-                let document = panel.view().downcast::<ShellPanel>().ok();
                 let hidden = !selected && !dirty;
                 this.child(
                     BaseButton::new(("close-tab", ix))
@@ -312,10 +347,12 @@ impl Bar {
                         .hover(|style| style.bg(p.hover).text_color(p.text))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            match document.clone().filter(|d| d.read(cx).is_dirty()) {
+                            match document.clone() {
                                 Some(document) => {
-                                    let ask = ShellEvent::CloseRequested(document);
-                                    shell.update(cx, |_, cx| cx.emit(ask)).ok();
+                                    let close = |shell: &mut Shell, cx: &mut Context<Shell>| {
+                                        shell.request_close(document, window, cx)
+                                    };
+                                    shell.update(cx, close).ok();
                                 }
                                 None => group.close(id, window, cx),
                             }
@@ -511,6 +548,9 @@ impl TabGroupRenderer for Tabs {
             let build = move |window: &mut Window, cx: &mut App| strip.render(window, cx);
             return self.bar.borrow_mut().element(key, style, build, cx);
         }
+        if self.vacant(group).is_some() {
+            return Empty.into_any_element();
+        }
         let tabs_count = group.panels().len();
         let displayed = group.active_panel().map(|panel| panel.panel_id(cx));
         let visible: Vec<usize> = (0..tabs_count)
@@ -527,18 +567,17 @@ impl TabGroupRenderer for Tabs {
             window.on_next_frame(|window, _| window.refresh());
         }
         let collapsed = group.is_collapsed();
+        let loose = !collapsed && !group.is_locked() && self.holds_documents(group.node(), cx);
         let tabs = visible.iter().map(|&ix| {
             let panel = &group.panels()[ix];
             let Label { title, dirty } = label(panel, cx);
-            let id = panel.panel_id(cx);
-            let closable = !collapsed && group.is_panel_closable(id, cx);
             (
                 ix,
-                id,
+                panel.panel_id(cx),
                 title,
                 dirty,
-                closable,
-                !collapsed && group.is_draggable(),
+                !collapsed && closable(group, panel, loose, cx),
+                !collapsed && (group.is_draggable() || loose),
             )
         });
         let key = BarKey::Tabs {
@@ -560,6 +599,7 @@ impl TabGroupRenderer for Tabs {
             group: group.clone(),
             visible,
             overflow,
+            loose,
         };
         let style = StyleRefinement::default()
             .flex_none()
@@ -585,6 +625,16 @@ impl TabGroupRenderer for Tabs {
             .overflow_hidden()
             .child(panel.cached(StyleRefinement::default().absolute().size_full()))
             .into_any_element()
+    }
+
+    fn render_empty(
+        &self,
+        group: &TabGroupContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        let view = self.vacant(group)?;
+        Some(div().flex_1().size_full().child(view).into_any_element())
     }
 
     fn render_drop_indicator(
