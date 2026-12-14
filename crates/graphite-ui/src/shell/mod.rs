@@ -463,7 +463,7 @@ fn first_group(tree: &PaneTree) -> Option<Group> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{self, TestWindow};
+    use crate::testing::{self, By, TestWindow};
     use gpui_kit::{Focusable, TestAppContext};
     use std::cell::RefCell;
 
@@ -514,6 +514,44 @@ mod tests {
             active,
             _asks: asks,
         }
+    }
+
+    /// One document in the document area, and a pinned panel alone in a dock.
+    fn lone(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let mut host = host(window, cx);
+        let doc = ShellPanel::new("d", "D", cx.new(|_| Blank), cx);
+        let side = ShellPanel::new("s", "S", cx.new(|_| Blank), cx);
+        host.shell.update(cx, |shell, cx| {
+            shell.set_documents([doc.clone()], window, cx);
+            shell.set_dock(
+                DockPlacement::Left,
+                [side.clone()],
+                gpui_kit::px(200.),
+                window,
+                cx,
+            );
+        });
+        host.docs = vec![doc, side];
+        host
+    }
+
+    #[gpui_kit::test]
+    fn the_last_document_closes_and_drags_but_a_docks_last_panel_stays(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, lone);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        // (tab, has a close button, can be dragged)
+        for (tab, close, drags) in [("D", true, true), ("S", false, false)] {
+            let button = window.find(By::name(format!("Close {tab}")));
+            assert_eq!(button.is_some(), close, "close button of {tab}");
+            window.drag_start(By::name(tab), 40., 0.);
+            assert_eq!(window.dragging(), drags, "dragging {tab}");
+            window.update(|window, cx| cx.stop_active_drag(window));
+            window.settle();
+        }
+        window.click(By::name("Close D"));
+        let active = window.update(|w, cx| shell.read(cx).active_document(w, cx));
+        assert!(active.is_none(), "the document area is empty");
     }
 
     struct Blank;
