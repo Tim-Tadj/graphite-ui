@@ -3,9 +3,8 @@
 The frame of a document-based application below its title bar and ribbon:
 panels on the left, right and bottom around a tabbed document area, one
 saveable state for the window and the layout, and F6 to move between the parts.
-It wraps Kit's dock, so tabs drag, panels resize and layouts persist; Graphite
-adds hairlines instead of boxes, a dirty marker, close buttons and an overflow
-menu. The gallery's "Dock and documents" page is built this way, in
+It wraps Kit's dock, so tabs drag (between windows too), panels resize and
+layouts persist. The gallery's "Dock and documents" page is built this way, in
 [`gallery/docks.rs`](../../crates/graphite-ui/src/gallery/docks.rs).
 
 | Need | Use |
@@ -44,14 +43,16 @@ shell.update(cx, |shell, cx| {
 ```
 
 Fill the other docks the same way with `DockPlacement::Right` or `Bottom`,
-and the document area with `set_documents`. Put the entity below the ribbon in
-the page, in a `flex_1` box. An unsaved document shows a dot in place of its
-close button: `panel.update(cx, |panel, cx| panel.set_dirty(true, cx))`. The
-tab bar scrolls on overflow, and closing the last tab shows `set_empty_view`.
+and the document area with `set_documents`. Put the entity below the ribbon,
+in a `flex_1` box. An unsaved document shows a dot for its close button:
+`panel.update(cx, |panel, cx| panel.set_dirty(true, cx))`. Tabs scroll on
+overflow; closing the last shows `set_empty_view`.
 
 Closing an unsaved document (its tab's close button or Ctrl+W) only sends
 `ShellEvent::CloseRequested`. Save or discard, then close it; to keep it open,
-do nothing:
+do nothing. A document tab let go outside its window sends
+`ShellEvent::DocumentDropped` with another shell and slot or a screen point:
+move it there with `insert_document`, or open a window at the point.
 
 ```rust
 cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
@@ -65,9 +66,8 @@ cx.subscribe_in(&shell, window, |_, shell, event, window, cx| {
 ## 2. Register the commands
 
 `Shell::commands` returns `view.next_region` (F6), `view.previous_region`
-(Shift+F6), `window.close_document` (Ctrl+W) and
-`view.reset_layout` and `view.toggle_left_panel`, `…right_panel`,
-`…bottom_panel`, which are checked while open. List them in menus by id like any other command.
+(Shift+F6), `window.close_document` (Ctrl+W), `view.reset_layout` and
+`view.toggle_left_panel`, `…right_panel`, `…bottom_panel` (checked while open).
 
 ```rust
 let _commands = Commands::register_in(window, Shell::commands(&shell), cx);

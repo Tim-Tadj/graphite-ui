@@ -7,18 +7,21 @@ mod rail;
 mod regions;
 mod state;
 mod tabs;
+mod tear;
 
 use crate::Command;
 use crate::kept::KeptSlot;
 use crate::strings::Text;
 use gpui_kit::InteractiveElement;
 use gpui_kit::base::dock::{
-    DockArea, DockEvent, DockLayout, NodeId, PaneNode, PaneRef, PaneTree, PanelId, PanelView,
+    DockArea, DockEvent, DockLayout, DragPanel, InsertTarget, NodeId, PaneNode, PaneRef, PaneTree,
+    PanelId, PanelView,
 };
 use gpui_kit::component::dock::{DockSkin, DockToggleEvent};
 use gpui_kit::{
-    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, IntoElement, ParentElement,
-    Pixels, Render, Result, SharedString, Styled, Subscription, WeakEntity, Window, div,
+    AnyView, App, AppContext, Bounds, Context, CursorStyle, DragMoveEvent, Entity, EntityId,
+    EventEmitter, IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Result,
+    SharedString, Styled, Subscription, WeakEntity, Window, anchored, deferred, div,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,6 +32,10 @@ pub use panel::{RailPanel, ShellPanel};
 pub use rail::DockTabs;
 pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
+pub use tear::{DocumentTarget, Slot};
+
+type KeyDown = gpui_kit::KeyDownEvent;
+type MouseUp = gpui_kit::MouseUpEvent;
 
 #[non_exhaustive]
 pub enum ShellEvent {
@@ -47,6 +54,14 @@ pub enum ShellEvent {
         panel: Entity<ShellPanel>,
         to: DockPlacement,
     },
+    /// A document tab was dragged out of this window and let go over another
+    /// window's shell or over no window of the app. It is still here: move
+    /// the document there ([`Shell::insert_document`], or a new window at the
+    /// point), or do nothing to keep it.
+    DocumentDropped {
+        panel: Entity<ShellPanel>,
+        target: DocumentTarget,
+    },
 }
 
 pub struct Shell {
@@ -58,7 +73,9 @@ pub struct Shell {
     presets: Vec<arrange::Preset>,
     /// The side rails, each a cached view.
     rails: HashMap<DockPlacement, KeptSlot<rail::StripKey>>,
-    _changed: [Subscription; 3],
+    /// A document tab of this shell dragged outside its window.
+    tearing: Option<tear::Tearing>,
+    _changed: [Subscription; 4],
 }
 
 impl EventEmitter<ShellEvent> for Shell {}
@@ -88,7 +105,14 @@ impl Shell {
             // A tab chosen in a group draws the shell again, which is where
             // the active document is compared.
             cx.observe(&area, |_, _, cx| cx.notify()),
+            // A tab dragged out of a window lands in the frontmost window.
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    tear::raise(&cx.weak_entity(), cx);
+                }
+            }),
         ];
+        tear::register(cx.weak_entity(), window.window_handle(), cx);
         let mut shell = Self {
             area,
             regions: Vec::new(),
@@ -96,6 +120,7 @@ impl Shell {
             shared,
             presets: Vec::new(),
             rails: HashMap::new(),
+            tearing: None,
             _changed: changed,
         };
         for (placement, order, id, label) in [
@@ -165,6 +190,138 @@ impl Shell {
     pub fn set_empty_view(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
         *self.shared.vacant.borrow_mut() = Some(view.into());
         cx.notify();
+    }
+
+    /// Adds a document tab at `slot`, as a [`ShellEvent::DocumentDropped`]
+    /// from another window found it, and shows it.
+    pub fn insert_document(
+        &mut self,
+        panel: Entity<ShellPanel>,
+        slot: Slot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = PanelId::from(panel.entity_id());
+        let center = self.area.read(cx).layout(DockPlacement::Center);
+        let first = center.and_then(first_group).map(|group| group.node);
+        let group = slot.group.or(first);
+        self.area.update(cx, |area, cx| {
+            area.add_panel(panel, DockPlacement::Center, None, window, cx);
+            if let Some(node) = group {
+                let ix = Some(slot.index());
+                let at = InsertTarget::Tabs {
+                    node,
+                    ix,
+                    activate: true,
+                };
+                area.move_panel(id, at, window, cx);
+            }
+            area.select_panel(id, window, cx);
+        });
+    }
+
+    /// The document of this shell that `panel` is, if it is one.
+    fn document_of(&self, panel: PanelId, cx: &App) -> Option<Entity<ShellPanel>> {
+        let area = self.area.read(cx);
+        let tree = area.layout(DockPlacement::Center)?;
+        tree.find_panel_node(panel)?;
+        area.panel(panel)?.view().downcast::<ShellPanel>().ok()
+    }
+
+    /// Follows a document tab of this shell dragged outside its window: the
+    /// shell of the window under the pointer shows where it would land.
+    fn follow(
+        &mut self,
+        event: &DragMoveEvent<DragPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.document_of(event.drag(cx).panel(), cx) else {
+            return;
+        };
+        let at = event.event.position;
+        let inside = Bounds::new(Point::default(), window.viewport_size()).contains(&at);
+        let over = match inside {
+            true => None,
+            false => tear::under(window.bounds().origin + at, &cx.weak_entity(), cx),
+        };
+        let was = self.tearing.take().and_then(|tearing| tearing.over);
+        if let Some(was) = was.filter(|was| over.as_ref().is_none_or(|(now, _)| now != was)) {
+            was.update(cx, |shell, cx| shell.hovered(None, cx));
+        }
+        if let Some((shell, at)) = &over {
+            let title = panel.read(cx).title().clone();
+            let hover = tear::Hover { at: *at, title };
+            shell.update(cx, |shell, cx| shell.hovered(Some(hover), cx));
+        }
+        // Let go over no window, the tab opens in a window of its own.
+        let cursor = match inside || over.is_some() {
+            true => CursorStyle::Arrow,
+            false => CursorStyle::DragCopy,
+        };
+        if cx.active_drag_cursor_style() != Some(cursor) {
+            cx.set_active_drag_cursor_style(cursor, window);
+        }
+        if !inside {
+            let over = over.map(|(shell, _)| shell);
+            self.tearing = Some(tear::Tearing { panel, over });
+        }
+    }
+
+    /// The pointer was let go at `at`: over another window or no window, a
+    /// tab dragged out of this one is reported to the application.
+    fn let_go(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tear::Tearing { panel, over }) = self.tearing.take() else {
+            return;
+        };
+        let landing = over.as_ref().map(|shell| {
+            let slot = shell.read(cx).shared.landing.get();
+            shell.update(cx, |shell, cx| shell.hovered(None, cx));
+            slot.unwrap_or(Slot::new(0))
+        });
+        if Bounds::new(Point::default(), window.viewport_size()).contains(&at) {
+            return;
+        }
+        let target = match (over, landing) {
+            (Some(shell), Some(slot)) => DocumentTarget::Shell { shell, slot },
+            _ => DocumentTarget::Screen(window.bounds().origin + at),
+        };
+        cx.emit(ShellEvent::DocumentDropped { panel, target });
+    }
+
+    /// Escape ends a tab drag out of the window as if it never left.
+    fn cancel_tearing(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(tearing) = self.tearing.take() else {
+            return false;
+        };
+        if let Some(over) = tearing.over {
+            over.update(cx, |shell, cx| shell.hovered(None, cx));
+        }
+        true
+    }
+
+    fn hovered(&mut self, hover: Option<tear::Hover>, cx: &mut Context<Self>) {
+        *self.shared.hover.borrow_mut() = hover;
+        cx.notify();
+    }
+
+    /// Where a tab let go at `at`, in window coordinates, lands: before the
+    /// tab whose middle is past it on the strip under it, else at the end of
+    /// the first group; nowhere in particular in an empty document area.
+    fn landing(&self, at: Point<Pixels>, cx: &App) -> Option<Slot> {
+        let groups = groups(self.area.read(cx).layout(DockPlacement::Center)?);
+        let strips = self.shared.strips.borrow();
+        let on = groups.iter().find_map(|group| {
+            let strip = strips.get(&group.node).filter(|s| s.row.contains(&at))?;
+            let bounds: Vec<_> = strip.tabs.iter().map(|(_, bounds)| *bounds).collect();
+            let index = strip.tabs.get(tear::slot(&bounds, at.x));
+            Some(Slot::of(
+                group.node,
+                index.map_or(group.panels.len(), |tab| tab.0),
+            ))
+        });
+        let first = groups.first().map(|g| Slot::of(g.node, g.panels.len()));
+        on.or(first)
     }
 
     /// Adds a document tab and shows it.
@@ -394,23 +551,42 @@ impl Render for Shell {
             self.active = id;
             cx.emit(ShellEvent::ActiveDocumentChanged(active));
         }
+        let hover = self.shared.hover.borrow().clone();
+        let landing = hover.as_ref().and_then(|hover| self.landing(hover.at, cx));
+        self.shared.landing.set(landing);
         let shared = self.shared.clone();
         let left = self.rail(DockPlacement::Left, window, cx);
         let right = self.rail(DockPlacement::Right, window, cx);
+        let ghost = hover.map(|hover| {
+            let at = hover.at - tabs::drag_offset();
+            deferred(anchored().position(at).child(tabs::ghost(hover.title)))
+        });
         div()
             .size_full()
             .flex()
             .flex_row()
-            // Escape drops an icon that is being dragged.
-            .capture_key_down(move |event, window, cx| {
-                let cancel = event.keystroke.key == "escape" && shared.take_drag();
-                if cancel && cx.stop_active_drag(window) {
+            // Escape drops an icon or a tab that is being dragged.
+            .capture_key_down(cx.listener(move |shell, event: &KeyDown, window, cx| {
+                let escape = event.keystroke.key == "escape";
+                let dragged = escape && (shared.take_drag() | shell.cancel_tearing(cx));
+                if dragged && cx.stop_active_drag(window) {
                     cx.stop_propagation();
                 }
-            })
+            }))
+            .on_drag_move(cx.listener(Self::follow))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|shell, event: &MouseUp, window, cx| {
+                    shell.let_go(event.position, window, cx)
+                }),
+            )
+            .capture_any_mouse_up(cx.listener(|shell, event: &MouseUp, window, cx| {
+                shell.let_go(event.position, window, cx)
+            }))
             .children(left)
             .child(div().flex_1().min_w_0().h_full().child(self.area.clone()))
             .children(right)
+            .children(ghost)
     }
 }
 
@@ -516,7 +692,9 @@ mod tests {
                 let title = doc.as_ref().map(|doc| doc.read(cx).title().clone());
                 shown.borrow_mut().push(title);
             }
-            ShellEvent::Changed | ShellEvent::PanelMoved { .. } => {}
+            ShellEvent::Changed
+            | ShellEvent::PanelMoved { .. }
+            | ShellEvent::DocumentDropped { .. } => {}
         });
         Host {
             shell,
@@ -571,6 +749,75 @@ mod tests {
             window.find(By::name("Nothing open")).is_some(),
             "the empty view"
         );
+    }
+
+    /// Where a tab dragged out of window A was reported let go.
+    #[derive(Debug, PartialEq)]
+    enum Landed {
+        Slot(usize),
+        Screen(f32, f32),
+    }
+
+    #[gpui_kit::test]
+    fn a_document_dragged_out_of_its_window_lands_on_another_or_on_the_screen(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{point, px, size};
+        let at = |x: f32| Bounds::new(point(px(x), px(0.)), size(px(800.), px(600.)));
+        let mut a = testing::open_view_at(cx, at(0.), host);
+        let mut b = testing::open_view_at(cx, at(1000.), lone);
+        a.settle();
+        b.settle();
+        let source = a.update_view(|host, _, _| host.shell.clone());
+        let target = b.update_view(|host, _, _| host.shell.clone());
+        let landed = Rc::new(RefCell::new(Vec::new()));
+        let log = landed.clone();
+        a.update(|_, cx| {
+            cx.subscribe(&source, move |_, event: &ShellEvent, cx| {
+                if let ShellEvent::DocumentDropped { panel, target } = event {
+                    let title = panel.read(cx).title().to_string();
+                    let to = match target {
+                        DocumentTarget::Shell { slot, .. } => Landed::Slot(slot.index()),
+                        DocumentTarget::Screen(p) => Landed::Screen(p.x.into(), p.y.into()),
+                    };
+                    log.borrow_mut().push((title, to));
+                }
+            })
+            .detach()
+        });
+        let d = b.find(By::name("D")).expect("B's tab").bounds();
+        let over_b = |x: Pixels, y: Pixels| point(x + px(1000.), y);
+        // (where in A's window the tab is let go, where it is reported to land)
+        for (to, landed_at) in [
+            (
+                over_b(d.left() + px(4.), d.center().y),
+                Some(Landed::Slot(0)),
+            ),
+            (
+                over_b(d.right() - px(4.), d.center().y),
+                Some(Landed::Slot(1)),
+            ),
+            (point(px(1400.), px(500.)), Some(Landed::Slot(1))),
+            (point(px(900.), px(700.)), Some(Landed::Screen(900., 700.))),
+            (point(px(300.), px(300.)), None),
+        ] {
+            a.drag_start(By::name("A"), 30., 0.);
+            a.pointer_move_held(to);
+            b.settle();
+            let shown = b.update(|_, cx| target.read(cx).shared.landing.get().map(|s| s.index()));
+            let expected = match &landed_at {
+                Some(Landed::Slot(index)) => Some(*index),
+                _ => None,
+            };
+            assert_eq!(shown, expected, "the marker in B for {to:?}");
+            a.pointer_up(to);
+            b.settle();
+            let hover = b.update(|_, cx| target.read(cx).shared.hover.borrow().is_some());
+            assert!(!hover && !a.dragging(), "the drag to {to:?} ended");
+            let got = landed.borrow_mut().pop();
+            let want = landed_at.map(|landed| ("A".to_string(), landed));
+            assert_eq!(got, want, "let go at {to:?}");
+        }
     }
 
     static OPENED: AtomicBool = AtomicBool::new(false);
