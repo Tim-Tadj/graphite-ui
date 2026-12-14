@@ -160,6 +160,13 @@ impl Shell {
         });
     }
 
+    /// What the document area shows while no document is open, such as a
+    /// start page; without one it is blank.
+    pub fn set_empty_view(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
+        *self.shared.vacant.borrow_mut() = Some(view.into());
+        cx.notify();
+    }
+
     /// Adds a document tab and shows it.
     pub fn open_document(
         &mut self,
@@ -380,6 +387,9 @@ impl Render for Shell {
         // telling the dock, so the change is found here.
         let active = self.active_document(window, cx);
         let id = active.as_ref().map(Entity::entity_id);
+        let center = self.area.read(cx).layout(DockPlacement::Center);
+        let root = center.map(|tree| tree.root().id());
+        self.shared.empty.set(root.filter(|_| id.is_none()));
         if self.active != id {
             self.active = id;
             cx.emit(ShellEvent::ActiveDocumentChanged(active));
@@ -466,6 +476,7 @@ mod tests {
     use crate::testing::{self, By, TestWindow};
     use gpui_kit::{Focusable, TestAppContext};
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Host {
         shell: Entity<Shell>,
@@ -532,6 +543,9 @@ mod tests {
             );
         });
         host.docs = vec![doc, side];
+        let vacant = cx.new(|_| Vacant);
+        host.shell
+            .update(cx, |shell, cx| shell.set_empty_view(vacant, cx));
         host
     }
 
@@ -549,9 +563,24 @@ mod tests {
             window.update(|window, cx| cx.stop_active_drag(window));
             window.settle();
         }
+        assert!(window.find(By::name("Nothing open")).is_none());
         window.click(By::name("Close D"));
         let active = window.update(|w, cx| shell.read(cx).active_document(w, cx));
         assert!(active.is_none(), "the document area is empty");
+        assert!(
+            window.find(By::name("Nothing open")).is_some(),
+            "the empty view"
+        );
+    }
+
+    static OPENED: AtomicBool = AtomicBool::new(false);
+
+    struct Vacant;
+    impl Render for Vacant {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::Button::new("vacant", "Nothing open")
+                .on_click(|_, _, _| OPENED.store(true, Ordering::Relaxed))
+        }
     }
 
     struct Blank;

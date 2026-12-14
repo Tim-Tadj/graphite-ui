@@ -56,9 +56,19 @@ impl DockAreaRenderer for Skin {
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
-        self.inner
+        let frame = self
+            .inner
             .split_frame(node, axis, window, cx)
-            .bg(palette().surface)
+            .bg(palette().surface);
+        // The document area's root stays when its last tab closes, so the
+        // empty view goes in it, above the bottom dock.
+        let vacant = self.shared.vacant.borrow().clone();
+        match vacant.filter(|_| self.shared.empty.get() == Some(node)) {
+            Some(view) => frame
+                .relative()
+                .child(div().absolute().inset_0().child(view)),
+            None => frame,
+        }
     }
 
     fn render_split_handle(
@@ -245,6 +255,12 @@ fn reopen(area: &WeakEntity<DockArea>, node: NodeId, window: &mut Window, cx: &m
 }
 
 impl Tabs {
+    /// The empty view, when `group` is the document area emptied of its tabs.
+    fn vacant(&self, group: &TabGroupContext) -> Option<AnyView> {
+        let empty = group.panels().is_empty() && self.shared.empty.get() == Some(group.node());
+        empty.then(|| self.shared.vacant.borrow().clone()).flatten()
+    }
+
     /// Whether group `node` is in the document area.
     fn holds_documents(&self, node: NodeId, cx: &App) -> bool {
         let Some(area) = self.area.upgrade() else {
@@ -532,6 +548,9 @@ impl TabGroupRenderer for Tabs {
             let build = move |window: &mut Window, cx: &mut App| strip.render(window, cx);
             return self.bar.borrow_mut().element(key, style, build, cx);
         }
+        if self.vacant(group).is_some() {
+            return Empty.into_any_element();
+        }
         let tabs_count = group.panels().len();
         let displayed = group.active_panel().map(|panel| panel.panel_id(cx));
         let visible: Vec<usize> = (0..tabs_count)
@@ -606,6 +625,16 @@ impl TabGroupRenderer for Tabs {
             .overflow_hidden()
             .child(panel.cached(StyleRefinement::default().absolute().size_full()))
             .into_any_element()
+    }
+
+    fn render_empty(
+        &self,
+        group: &TabGroupContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        let view = self.vacant(group)?;
+        Some(div().flex_1().size_full().child(view).into_any_element())
     }
 
     fn render_drop_indicator(

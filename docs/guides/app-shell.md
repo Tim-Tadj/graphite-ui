@@ -47,7 +47,7 @@ Fill the other docks the same way with `DockPlacement::Right` or `Bottom`,
 and the document area with `set_documents`. Put the entity below the ribbon in
 the page, in a `flex_1` box. An unsaved document shows a dot in place of its
 close button: `panel.update(cx, |panel, cx| panel.set_dirty(true, cx))`. The
-tab bar scrolls when it overflows and lists every tab in a menu at its end.
+tab bar scrolls on overflow, and closing the last tab shows `set_empty_view`.
 
 Closing an unsaved document (its tab's close button or Ctrl+W) only sends
 `ShellEvent::CloseRequested`. Save or discard, then close it; to keep it open,
