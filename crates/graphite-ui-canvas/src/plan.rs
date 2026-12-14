@@ -396,7 +396,7 @@ pub(crate) fn level_texts(
         }
         let full = drawing.to_output(index, to_screen, 1.);
         let (angle, size) = drawing.text_on_screen(style, index, &full, turn, 1.);
-        if !is_level(angle) || size < legibility {
+        if !is_level(angle) || size < legibility || style.halo.is_some() {
             continue;
         }
         out.push(LabelCandidate {

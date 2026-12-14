@@ -5,11 +5,11 @@ use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape, is_level};
 use crate::geom::{WorldRect, linear_scale};
 use crate::layer::IdHasher;
-use crate::paint::{Cap, Fill, Join, Paint, Stroke, TextStyle};
+use crate::paint::{Cap, Fill, HALO_MIN_PIXELS, Halo, Join, Paint, Stroke, TextStyle};
 use crate::plan::{PlacedLabel, line_height, line_origin};
 use crate::raster::text_origin;
 use crate::render::{output_outline, stroke_width};
-use crate::style::{Scale, stroke_parts};
+use crate::style::{Outline, Scale, stroke_parts};
 use crate::text::{GlyphRun, SystemText};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
@@ -313,7 +313,7 @@ impl Batch {
         );
     }
 
-    fn polyline(points: &[DVec2], closed: bool) -> LyonPath {
+    pub(crate) fn polyline(points: &[DVec2], closed: bool) -> LyonPath {
         let mut builder = LyonPath::builder();
         let mut points = points.iter().map(|p| lpoint(p.x as f32, p.y as f32));
         if let Some(first) = points.next() {
@@ -338,6 +338,35 @@ impl Batch {
         }
     }
 
+    /// A mesh's outlines stroked as a halo, placed by `place`.
+    fn halo(
+        &mut self,
+        mesh: &Mesh,
+        place: &DAffine2,
+        (stroke, width, color): (Stroke, f64, Hsla),
+        mask: Option<Bounds<Pixels>>,
+    ) {
+        // Under a similarity the stroke keeps its width all round, so it is
+        // stroked once in the mesh's units and only placed after.
+        let (x, y) = (place.matrix2.x_axis, place.matrix2.y_axis);
+        let scale = x.length();
+        let similar =
+            (scale - y.length()).abs() <= 1e-9 * scale && x.dot(y).abs() <= 1e-9 * scale * scale;
+        if similar && let Some(halo) = mesh.halo(&stroke, width / scale) {
+            self.mesh(&halo, place, color, mask);
+            return;
+        }
+        let outline: Outline = (mesh.outline.iter())
+            .map(|(points, closed)| {
+                (
+                    points.iter().map(|p| place.transform_point2(*p)).collect(),
+                    *closed,
+                )
+            })
+            .collect();
+        self.stroke(&outline, &stroke, width, color, mask);
+    }
+
     /// Triangles kept in their own coordinates, placed by `place`.
     fn mesh(&mut self, mesh: &Mesh, place: &DAffine2, color: Hsla, mask: Option<Bounds<Pixels>>) {
         self.buffers.vertices.clear();
@@ -356,32 +385,13 @@ impl Batch {
         color: Hsla,
         mask: Option<Bounds<Pixels>>,
     ) {
-        let join = match stroke.join {
-            Join::Miter => LineJoin::Miter,
-            Join::Round => LineJoin::Round,
-            Join::Bevel => LineJoin::Bevel,
-        };
-        let cap = match stroke.cap {
-            Cap::Butt => LineCap::Butt,
-            Cap::Round => LineCap::Round,
-            Cap::Square => LineCap::Square,
-        };
-        let options = StrokeOptions::tolerance(0.1)
-            .with_line_width(width as f32)
-            .with_line_join(join)
-            .with_line_cap(cap);
-        self.buffers.vertices.clear();
-        self.buffers.indices.clear();
-        for (points, closed) in outline {
-            let path = Self::polyline(points, *closed);
-            let _ = self.stroke.tessellate_path(
-                &path,
-                &options,
-                &mut BuffersBuilder::new(&mut self.buffers, |v: StrokeVertex| {
-                    DVec2::new(f64::from(v.position().x), f64::from(v.position().y))
-                }),
-            );
-        }
+        stroke_triangles(
+            &mut self.stroke,
+            outline,
+            stroke,
+            (width, 0.1),
+            &mut self.buffers,
+        );
         self.flush_buffers(color, mask);
     }
 
@@ -663,7 +673,8 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
                 }
                 let anchor = full.transform_point2(*at);
                 let color = painting.color(&style.paint);
-                if is_level(angle) {
+                let halo = style.halo.filter(|_| size >= HALO_MIN_PIXELS);
+                if is_level(angle) && halo.is_none() {
                     let label = level_label(text, anchor, size, style);
                     batch.text(label, color, painting.origin, mask);
                     continue;
@@ -672,14 +683,26 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
                     let turned = DAffine2::from_translation(anchor + offset)
                         * DAffine2::from_angle(angle)
                         * local;
+                    if let Some(halo) = halo {
+                        batch.halo(&shaped.mesh, &turned, halo_of(&halo, &full, painting), mask);
+                    }
                     batch.mesh(&shaped.mesh, &turned, color, mask);
                 }
             }
-            Op::Glyphs { run, at, transform } => {
+            Op::Glyphs {
+                run,
+                at,
+                transform,
+                halo,
+            } => {
                 let full = drawing.to_output(*transform, &painting.to_screen, 1.);
                 let place =
                     DAffine2::from_translation(offset) * full * DAffine2::from_translation(*at);
-                if let Some(made) = run_mesh(run, run.size * linear_scale(&full)) {
+                let em = run.size * linear_scale(&full);
+                if let Some(made) = run_mesh(run, em) {
+                    if let Some(halo) = halo.filter(|_| em >= HALO_MIN_PIXELS) {
+                        batch.halo(&made.1, &place, halo_of(&halo, &full, painting), mask);
+                    }
                     batch.mesh(&made.1, &place, painting.color(&run.paint), mask);
                 }
             }
@@ -719,6 +742,14 @@ pub(crate) fn paint_drawing(drawing: &Drawing, painting: &Painting, batch: &mut 
             }
         }
     }
+}
+
+/// A halo's stroke, its width on screen through `full`, the text's
+/// transform, and its colour.
+fn halo_of(halo: &Halo, full: &DAffine2, painting: &Painting) -> (Stroke, f64, Hsla) {
+    let stroke = halo.stroke();
+    let width = stroke_width(&stroke, full, 1.);
+    (stroke, width, painting.color(&halo.paint))
 }
 
 /// A level line of text at `anchor` on the canvas, `size` pixels high; its
@@ -776,28 +807,118 @@ fn fill_triangles(
         .is_ok()
 }
 
+/// Strokes outlines `width` wide, flattening joins and caps finer than
+/// `tolerance`, into `buffers`.
+fn stroke_triangles(
+    tessellator: &mut StrokeTessellator,
+    outline: &[(Vec<DVec2>, bool)],
+    stroke: &Stroke,
+    (width, tolerance): (f64, f64),
+    buffers: &mut VertexBuffers<DVec2, u32>,
+) {
+    let join = match stroke.join {
+        Join::Miter => LineJoin::Miter,
+        Join::Round => LineJoin::Round,
+        Join::Bevel => LineJoin::Bevel,
+    };
+    let cap = match stroke.cap {
+        Cap::Butt => LineCap::Butt,
+        Cap::Round => LineCap::Round,
+        Cap::Square => LineCap::Square,
+    };
+    let options = StrokeOptions::tolerance(tolerance as f32)
+        .with_line_width(width as f32)
+        .with_line_join(join)
+        .with_line_cap(cap);
+    buffers.vertices.clear();
+    buffers.indices.clear();
+    for (points, closed) in outline {
+        let path = Batch::polyline(points, *closed);
+        let _ = tessellator.tessellate_path(
+            &path,
+            &options,
+            &mut BuffersBuilder::new(buffers, |v: StrokeVertex| {
+                DVec2::new(f64::from(v.position().x), f64::from(v.position().y))
+            }),
+        );
+    }
+}
+
+/// Halo widths kept for each mesh.
+const HALOS: usize = 2;
+
 /// Glyph outlines as triangles, kept as they are placed by any transform.
 #[derive(Default)]
 struct Mesh {
     vertices: Vec<DVec2>,
     indices: Vec<u32>,
+    /// The outlines flattened, for a halo.
+    outline: Outline,
+    /// How finely the outlines are flattened, in their own units.
+    tolerance: f64,
+    /// Halos stroked round the outlines, by width step, the latest last.
+    halos: Mutex<Vec<(i32, Arc<Mesh>)>>,
 }
 
 impl Mesh {
     fn bytes(&self) -> usize {
-        size_of_val(self.vertices.as_slice()) + size_of_val(self.indices.as_slice())
+        let outline = self
+            .outline
+            .iter()
+            .map(|(points, _)| size_of_val(points.as_slice()));
+        size_of_val(self.vertices.as_slice())
+            + size_of_val(self.indices.as_slice())
+            + outline.sum::<usize>()
     }
     /// A path filled by the non-zero rule, flattened finer than `tolerance`.
     fn of(path: &crate::paint::Path, tolerance: f64) -> Self {
-        let outline = path.flatten(tolerance);
         let (mut buffers, mut tessellator) = (VertexBuffers::new(), FillTessellator::new());
-        if !fill_triangles(&mut tessellator, &outline, false, &mut buffers) {
+        if !fill_triangles(
+            &mut tessellator,
+            &path.flatten(tolerance),
+            false,
+            &mut buffers,
+        ) {
             return Self::default();
         }
+        // A halo's soft outer edge hides twice the error, and its triangles
+        // are most of the cost of haloed text.
+        let tolerance = tolerance * 2.;
         Self {
             vertices: buffers.vertices,
             indices: buffers.indices,
+            outline: path.flatten(tolerance),
+            tolerance,
+            halos: Mutex::default(),
         }
+    }
+    /// The outlines stroked about `width` wide in their own units, kept by
+    /// width in eighths of an octave: within 5 %, which no eye sees in a
+    /// halo, so a zoom or a drag strokes them again only now and then.
+    fn halo(&self, stroke: &Stroke, width: f64) -> Option<Arc<Mesh>> {
+        if !(width.is_finite() && width > 0.) {
+            return None;
+        }
+        let step = (width.log2() * 8.).round() as i32;
+        let mut halos = self.halos.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, made)) = halos.iter().find(|(kept, _)| *kept == step) {
+            return Some(made.clone());
+        }
+        let width = (f64::from(step) / 8.).exp2();
+        let mut buffers = VertexBuffers::new();
+        let mut tessellator = StrokeTessellator::new();
+        let fine = (width, self.tolerance);
+        stroke_triangles(&mut tessellator, &self.outline, stroke, fine, &mut buffers);
+        let made = Arc::new(Mesh {
+            vertices: buffers.vertices,
+            indices: buffers.indices,
+            ..Mesh::default()
+        });
+        if halos.len() >= HALOS {
+            halos.remove(0);
+        }
+        halos.push((step, made.clone()));
+        Some(made)
     }
 }
 
@@ -1111,6 +1232,9 @@ mod tests {
         };
         let level = TextStyle::default().size(Length::Pixels(12.));
         let angled = level.clone().angle(0.6);
+        let halo = Halo::new(Token::Background, Length::Pixels(3.));
+        let haloed = level.clone().halo(halo);
+        let tiny = haloed.clone().size(Length::Pixels(HALO_MIN_PIXELS - 1.));
         let pixel = CanvasImage::from_rgba(1, 1, vec![255u8; 4]).expect("an image");
         // (name, drawings, kinds in order)
         let cases: Vec<(&str, Vec<Drawing>, Vec<Kind>)> = vec![
@@ -1163,6 +1287,23 @@ mod tests {
                 "angled text is drawn",
                 vec![drawn(|p| text(p, (10., 20.), &angled))],
                 vec![P],
+            ),
+            (
+                "a halo is a path under its letters",
+                vec![drawn(|p| text(p, (10., 20.), &haloed))],
+                vec![P, P],
+            ),
+            (
+                "a glyph run's halo too",
+                vec![drawn(|p| {
+                    p.glyphs_with_halo(&run("Ag", Token::Text), DVec2::new(10., 20.), halo)
+                })],
+                vec![P, P],
+            ),
+            (
+                "text under the cutoff drops its halo",
+                vec![drawn(|p| text(p, (10., 20.), &tiny))],
+                vec![Text],
             ),
             (
                 "every line of text 1.2 em apart is kept",
@@ -1243,6 +1384,15 @@ mod tests {
         }
     }
 
+    /// A drag or zoom does not stroke a halo again for every small change of width.
+    #[test]
+    fn a_halo_is_stroked_once_for_nearby_widths() {
+        let mesh = run_mesh(&run("Ag", Token::Text), 16.).expect("a mesh");
+        let stroke = Halo::new(Token::Background, Length::Pixels(3.)).stroke();
+        let [a, b, c] = [1., 1.02, 2.].map(|w| mesh.1.halo(&stroke, w).expect("a halo"));
+        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &c));
+    }
+
     /// What a tile draws, as the colours it draws in turn.
     #[derive(Default)]
     struct Colours(Vec<[u8; 4]>);
@@ -1277,7 +1427,7 @@ mod tests {
     /// Native painting draws what a tile draws in the same order.
     #[test]
     fn native_order_matches_the_tiles() {
-        let [red, green, blue] = [0., 0.33, 0.66].map(|h| hsla(h, 0.8, 0.5, 1.));
+        let [red, yellow, green, blue] = [0., 0.16, 0.33, 0.66].map(|h| hsla(h, 0.8, 0.5, 1.));
         let drawing = drawn(|p| {
             let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(30.));
             p.rect(rect, &ShapeStyle::filled(red));
@@ -1295,6 +1445,10 @@ mod tests {
                 DVec2::new(0., 30.),
                 &Stroke::new(red, Length::Pixels(2.)),
             );
+            let halo = Halo::new(yellow, Length::Pixels(3.));
+            p.text("Halo", DVec2::new(2., 5.), &style.clone().halo(halo));
+            // Over the text, so that its halo cannot merge into the text's.
+            p.glyphs_with_halo(&run("Ag", Token::Accent), DVec2::new(4., 12.), halo);
         });
         let palette = graphite_ui::theme::palette();
         let job = RasterJob {

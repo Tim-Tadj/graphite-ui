@@ -4,7 +4,7 @@ use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape};
 use crate::geom::{WorldRect, linear_scale};
 use crate::layer::{DrawQuery, DrawSink};
-use crate::paint::{Align, Baseline, Fill, Paint, Path, Seg, Stops, Stroke};
+use crate::paint::{Align, Baseline, Fill, Halo, Paint, Path, Seg, Stops, Stroke};
 use crate::plan::LayerEntry;
 use crate::render::{output_outline, stroke_width};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
@@ -157,6 +157,17 @@ impl Svg {
         let hex = format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b));
         (hex, c.a)
     }
+    /// The attributes that stroke a halo under the fill, its width through `full`.
+    fn halo(&self, halo: Option<&Halo>, full: &DAffine2, recolor: Option<&Paint>) -> String {
+        let Some(halo) = halo else {
+            return String::new();
+        };
+        let (c, a) = self.color(&halo.paint, recolor);
+        let width = stroke_width(&halo.stroke(), full, 1.);
+        format!(
+            r#" stroke="{c}" stroke-opacity="{a}" stroke-width="{width}" stroke-linejoin="round" paint-order="stroke""#
+        )
+    }
     fn stops(&mut self, stops: &Stops, recolor: Option<&Paint>) -> String {
         stops
             .iter()
@@ -221,9 +232,10 @@ impl Svg {
                         Baseline::Bottom => "text-after-edge",
                     };
                     let family = style.family.clone().unwrap_or_else(theme::ui_family);
+                    let halo = self.halo(style.halo.as_ref(), &full, recolor);
                     let _ = write!(
                         self.body,
-                        r#"<text x="{}" y="{}" font-size="{size}" font-family="{}" fill="{c}" fill-opacity="{a}" text-anchor="{align}" dominant-baseline="{baseline}" transform="rotate({} {} {})">{}</text>"#,
+                        r#"<text x="{}" y="{}" font-size="{size}" font-family="{}" fill="{c}" fill-opacity="{a}"{halo} text-anchor="{align}" dominant-baseline="{baseline}" transform="rotate({} {} {})">{}</text>"#,
                         anchor.x,
                         anchor.y,
                         escape(&family),
@@ -233,15 +245,20 @@ impl Svg {
                         escape(text),
                     );
                 }
-                Op::Glyphs { run, at, transform } => {
-                    let full =
-                        drawing.to_output(*transform, to_svg, 1.) * DAffine2::from_translation(*at);
+                Op::Glyphs {
+                    run,
+                    at,
+                    transform,
+                    halo,
+                } => {
+                    let full = drawing.to_output(*transform, to_svg, 1.);
                     if let Some(outlines) = run.outlines() {
                         let (c, a) = self.color(&run.paint, recolor);
-                        let d = path_data(&outlines, &full);
+                        let d = path_data(&outlines, &(full * DAffine2::from_translation(*at)));
+                        let halo = self.halo(halo.as_ref(), &full, recolor);
                         let _ = write!(
                             self.body,
-                            r#"<path d="{d}" fill="{c}" fill-opacity="{a}"/>"#
+                            r#"<path d="{d}" fill="{c}" fill-opacity="{a}"{halo}/>"#
                         );
                     }
                 }
@@ -442,6 +459,9 @@ mod tests {
         );
         let label = Label::new("A & B", DVec2::new(5., 30.), TextStyle::default());
         layer.insert(ItemId(2), label);
+        let halo = Halo::new(Token::Background, Length::Pixels(3.));
+        let haloed = Label::new("C", DVec2::new(5., 36.), TextStyle::default().halo(halo));
+        layer.insert(ItemId(3), haloed);
         let image = CanvasImage::from_rgba(1, 1, vec![255; 4]).expect("a pixel");
         let pictured =
             ImmediateLayer::new(move |p, _| p.image(rect, &image, 1., ImageSampling::Nearest));
@@ -467,6 +487,10 @@ mod tests {
             ("A &amp; B</text>", "text as escaped text"),
             ("stroke-width=\"1\"", "a pixel stroke stays a pixel"),
             ("data:image/png;base64,", "images embedded"),
+            (
+                r#"stroke-width="3" stroke-linejoin="round" paint-order="stroke""#,
+                "a halo stroked under its text",
+            ),
         ] {
             assert!(svg.contains(part), "{why}: {svg}");
         }

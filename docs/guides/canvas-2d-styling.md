@@ -16,6 +16,7 @@ a native drawing into a cached sprite. Catalogue: [2D canvas](../components/canv
 | Clipping to a shape | `Painter::push_clip_path` and `pop_clip` |
 | Faded or multiplied groups | `Painter::push_group` with a `Blend`, then `pop_group` |
 | Text in a font a document embeds | `Painter::glyphs` with a `GlyphRun` |
+| Text that reads over lines | `TextStyle::halo` or `Painter::glyphs_with_halo` with a `Halo` |
 | The same mark many times | a `Symbol` placed with `Painter::symbol` |
 | Less detail when small | `PaintCx::lod`, `LodPolicy::proxy_pixels` |
 
@@ -75,6 +76,22 @@ painter.glyphs(&GlyphRun::new(font, 12., Token::Text, glyphs), baseline_start);
 ```
 
 Keep one `Arc` of the bytes per font: rasterisers cache a font by it.
+
+## Halos
+
+A `Halo` strokes the letters' outline in its paint under their fill, round
+joined, half its width outside them, so that a caption reads over walls and
+hatches. Tiles, native layers and SVG (`paint-order="stroke"`) draw it alike.
+An em under `HALO_MIN_PIXELS` (6 logical pixels) on screen drops it, as it
+would bury the letters; export always keeps it. Haloed text is never a
+thinned label. A native layer draws it as triangles each frame (tens of
+microseconds a label), so put hundreds of haloed labels in a raster layer.
+
+```rust
+let halo = Halo::new(Token::Background, Length::World(0.3 * size));
+painter.text("Office", at, &TextStyle::default().halo(halo));
+painter.glyphs_with_halo(&run, baseline_start, halo);
+```
 
 ## Symbols
 
