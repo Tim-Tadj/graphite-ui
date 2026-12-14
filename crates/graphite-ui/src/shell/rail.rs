@@ -40,6 +40,12 @@ pub(super) struct Shared {
     pub vacant: RefCell<Option<gpui_kit::AnyView>>,
     /// The root of the document area while no document is open in it.
     pub empty: Cell<Option<gpui_kit::base::dock::NodeId>>,
+    /// Another window's document tab dragged over this shell.
+    pub hover: RefCell<Option<super::tear::Hover>>,
+    /// Where it would land, as the shell last found.
+    pub landing: Cell<Option<super::tear::Slot>>,
+    /// Where each document group's strip was last drawn.
+    pub strips: RefCell<HashMap<gpui_kit::base::dock::NodeId, super::tear::Strip>>,
     /// A rail icon is being dragged, so Escape may cancel it.
     dragging: Cell<bool>,
 }

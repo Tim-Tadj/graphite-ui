@@ -17,7 +17,7 @@ use gpui_kit::base::dock::{
 use gpui_kit::component::dock::DockSkin;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Axis, Context, Div, Empty, InteractiveElement,
+    AnyElement, AnyView, App, AppContext, Axis, Bounds, Context, Div, Empty, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, px,
 };
@@ -155,6 +155,7 @@ enum BarKey {
         collapsed: bool,
         droppable: bool,
         overflow: bool,
+        landing: Option<usize>,
         theme: (theme::Palette, theme::Metrics, theme::Typography),
     },
 }
@@ -169,6 +170,9 @@ struct Bar {
     overflow: bool,
     /// A group of the document area, which may be emptied.
     loose: bool,
+    /// Where a tab dragged in from another window would land, as a panel index.
+    landing: Option<usize>,
+    shared: Rc<Shared>,
 }
 
 /// Whether `panel`'s tab has a close button. The document area may be
@@ -217,18 +221,29 @@ struct DragLabel(SharedString);
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
-        text::row()
-            .h(px(theme::metrics().row))
-            .px(px(theme::metrics().s12))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border_strong)
-            .rounded(px(theme::metrics().radius))
-            .opacity(0.9)
-            .text_size(px(theme::typography().body))
-            .child(self.0.clone())
+        ghost(self.0.clone())
     }
+}
+
+/// Where the pointer holds a tab dragged in from another window.
+pub(super) fn drag_offset() -> gpui_kit::Point<Pixels> {
+    let m = theme::metrics();
+    gpui_kit::point(px(m.s12), px(m.row / 2.))
+}
+
+/// What follows the pointer while a tab is dragged, here or in another window.
+pub(super) fn ghost(title: SharedString) -> Div {
+    let p = palette();
+    text::row()
+        .h(px(theme::metrics().row))
+        .px(px(theme::metrics().s12))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border_strong)
+        .rounded(px(theme::metrics().radius))
+        .opacity(0.9)
+        .text_size(px(theme::typography().body))
+        .child(title)
 }
 
 /// Opens the dock holding group `node` when its strip was clicked while the
@@ -289,6 +304,31 @@ impl Tabs {
 }
 
 impl Bar {
+    /// Keeps where a document strip's tabs and its spare space were drawn, for
+    /// a tab dragged in from another window to find its slot.
+    fn record(&self) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+        let (shared, node, visible) =
+            (self.shared.clone(), self.group.node(), self.visible.clone());
+        let (documents, scroll) = (self.loose, self.scroll.clone());
+        move |_, _, _| {
+            if !documents {
+                return;
+            }
+            let shift = scroll.offset();
+            let drawn: Vec<_> = (0..=visible.len())
+                .map_while(|ix| scroll.bounds_for_item(ix))
+                .map(|b| Bounds::new(b.origin + shift, b.size))
+                .collect();
+            let (Some(first), Some(spare)) = (drawn.first(), drawn.last()) else {
+                return;
+            };
+            let row = Bounds::from_corners(first.origin, spare.bottom_right());
+            let tabs = visible.iter().copied().zip(drawn.iter().copied()).collect();
+            let strip = super::tear::Strip { tabs, row };
+            shared.strips.borrow_mut().insert(node, strip);
+        }
+    }
+
     fn tab(
         &self,
         group: &TabGroupContext,
@@ -419,6 +459,9 @@ impl Bar {
                     cx.new(|_| DragLabel(title.clone()))
                 })
             })
+            .when(self.landing == Some(ix), |this| {
+                this.border_l_2().border_color(p.accent)
+            })
             .when(!collapsed && group.is_droppable(), |this| {
                 let (onto, other) = (group.clone(), group.clone());
                 this.drag_over::<DragPanel>(|style, _, _, _| {
@@ -457,6 +500,9 @@ impl Bar {
             .flex_1()
             .h_full()
             .min_w(px(theme::metrics().s16))
+            .when(self.landing == Some(tabs_count), |this| {
+                this.bg(palette().selected)
+            })
             .when(group.is_droppable(), |this| {
                 let (onto, other) = (group.clone(), group.clone());
                 this.drag_over::<DragPanel>(|style, _, _, _| style.bg(palette().selected))
@@ -478,6 +524,7 @@ impl Bar {
             .bg(p.sunken)
             .child(
                 div()
+                    .on_children_prepainted(self.record())
                     .id("graphite-tab-scroll")
                     .flex()
                     .flex_1()
@@ -568,6 +615,9 @@ impl TabGroupRenderer for Tabs {
         }
         let collapsed = group.is_collapsed();
         let loose = !collapsed && !group.is_locked() && self.holds_documents(group.node(), cx);
+        let landing = self.shared.landing.get();
+        let landing = landing.filter(|slot| slot.group == Some(group.node()));
+        let landing = landing.map(|slot| slot.index());
         let tabs = visible.iter().map(|&ix| {
             let panel = &group.panels()[ix];
             let Label { title, dirty } = label(panel, cx);
@@ -589,6 +639,7 @@ impl TabGroupRenderer for Tabs {
             active: active_ix,
             collapsed,
             droppable: group.is_droppable(),
+            landing,
             overflow,
             theme: (palette(), theme::metrics(), theme::typography()),
         };
@@ -600,6 +651,8 @@ impl TabGroupRenderer for Tabs {
             visible,
             overflow,
             loose,
+            landing,
+            shared: self.shared.clone(),
         };
         let style = StyleRefinement::default()
             .flex_none()

@@ -7,10 +7,10 @@ use gpui_base::test_support;
 pub use gpui_base::test_support::ElementSnapshot;
 use gpui_kit::base::Root;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, ElementId, Entity, Global, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, Role, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Styled, TestAppContext,
-    TouchPhase, VisualTestContext, Window, div,
+    AnyElement, App, AppContext, Bounds, Context, Div, ElementId, Entity, Global, IntoElement,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, Role, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Styled,
+    TestAppContext, TouchPhase, VisualTestContext, Window, WindowBounds, WindowOptions, div,
 };
 use std::time::Duration;
 
@@ -100,6 +100,34 @@ pub fn open_view<V: Render>(
         *shown.borrow_mut() = Some(view.clone());
         Root::new(view, window, cx)
     });
+    let cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = slot.take().expect("the view is built with its window");
+    TestWindow { cx, view }
+}
+
+/// [`open_view`] in a window at `bounds` on the screen, for a test of several
+/// windows.
+pub fn open_view_at<V: Render>(
+    cx: &mut TestAppContext,
+    bounds: Bounds<Pixels>,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+) -> TestWindow<V> {
+    init(cx);
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let shown = slot.clone();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let window = cx.update(|cx| {
+        cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| build(window, cx));
+            *shown.borrow_mut() = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+    });
+    let window = window.expect("the test platform opens windows");
     let cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
     let view = slot.take().expect("the view is built with its window");

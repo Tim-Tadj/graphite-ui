@@ -423,7 +423,7 @@ pub struct CanvasView {
     /// The pointer is over the canvas, where a tool cursor shows.
     hovered: bool,
     /// Focus and window activation, whose loss abandons input.
-    _focus_watch: Option<[Subscription; 2]>,
+    _focus_watch: Option<(graphite_ui::gpui_kit::WindowId, [Subscription; 2])>,
     /// The application's pointer, shown where no tool sets one.
     cursor: Option<HandleCursor>,
     /// The in-place text editor, made at its first use.

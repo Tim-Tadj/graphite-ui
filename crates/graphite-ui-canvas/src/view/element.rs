@@ -162,14 +162,17 @@ impl Render for CanvasView {
                 }
             }
         }
-        if self._focus_watch.is_none() {
+        // A canvas may move to another window, whose focus and activation it
+        // follows from then on.
+        let id = window.window_handle().window_id();
+        if self._focus_watch.as_ref().is_none_or(|(of, _)| *of != id) {
             let blur = cx.on_blur(&self.focus, window, |this, _, cx| this.lose_input(cx));
             let active = cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.lose_input(cx);
                 }
             });
-            self._focus_watch = Some([blur, active]);
+            self._focus_watch = Some((id, [blur, active]));
         }
         let (sized, painted) = (cx.entity(), cx.entity());
         let surface = canvas(
