@@ -84,7 +84,8 @@ joined, half its width outside them, so that a caption reads over walls and
 hatches. Tiles, native layers and SVG (`paint-order="stroke"`) draw it alike.
 An em under `HALO_MIN_PIXELS` (6 logical pixels) on screen drops it, as it
 would bury the letters; export always keeps it. Haloed text is never a
-thinned label.
+thinned label. A native layer draws it as triangles each frame (tens of
+microseconds a label), so put hundreds of haloed labels in a raster layer.
 
 ```rust
 let halo = Halo::new(Token::Background, Length::World(0.3 * size));

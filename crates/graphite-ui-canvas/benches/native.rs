@@ -1,13 +1,13 @@
 //! The native batch (#138): `cargo bench -p graphite-ui-canvas --bench
-//! native`. Prints a frame of a native layer of 1,000 mixed items and one
-//! after 32 items of a raster layer change, drawn as bridges until their
-//! tiles come (the most a layer bridges), as p50, p99 and max in a full-HD
-//! test window (CPU time; no GPU).
+//! native`. Prints a frame of a native layer of 1,000 mixed items, with and
+//! without a halo round their labels, and one after 32 items of a raster
+//! layer change, drawn as bridges until their tiles come (the most a layer
+//! bridges), as p50, p99 and max in a full-HD test window (CPU time; no GPU).
 use graphite_ui::gpui_kit::{TestAppContext, VisualTestContext, px, size};
 use graphite_ui_canvas::glam::DVec2;
 use graphite_ui_canvas::{
-    CanvasView, Item, ItemId, ItemLayer, Label, LayerCache, LayerId, LayerProps, Length, Placement,
-    Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, VelloCpu, WorldRect,
+    CanvasView, Halo, Item, ItemId, ItemLayer, Label, LayerCache, LayerId, LayerProps, Length,
+    Placement, Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, VelloCpu, WorldRect,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ const ITEMS: usize = 1000;
 const BRIDGED: usize = 32;
 const ROUNDS: usize = 60;
 
-fn item(i: usize, shift: f64) -> (ItemId, Arc<dyn Item>, Placement) {
+fn item(i: usize, shift: f64, halo_on: bool) -> (ItemId, Arc<dyn Item>, Placement) {
     let at = DVec2::new((i % 40) as f64, (i / 40) as f64) * 10. + 1. + shift;
     let stroke = Stroke::new(Token::Accent, Length::World(0.5));
     let item: Arc<dyn Item> = match i % 3 {
@@ -30,11 +30,12 @@ fn item(i: usize, shift: f64) -> (ItemId, Arc<dyn Item>, Placement) {
                 .to_vec(),
             stroke,
         )),
-        _ => Arc::new(Label::new(
-            format!("T{i}"),
-            at,
-            TextStyle::default().size(Length::World(3.)),
-        )),
+        _ => {
+            let style = TextStyle::default().size(Length::World(3.));
+            let halo = Halo::new(Token::Background, Length::Pixels(3.));
+            let style = if halo_on { style.halo(halo) } else { style };
+            Arc::new(Label::new(format!("T{i}"), at, style))
+        }
     };
     (ItemId(i as u64), item, Placement::default())
 }
@@ -58,7 +59,11 @@ fn draw(cx: &mut VisualTestContext) -> Duration {
 }
 
 fn main() {
-    for cache in [LayerCache::Native, LayerCache::Raster] {
+    for (cache, halo) in [
+        (LayerCache::Native, false),
+        (LayerCache::Native, true),
+        (LayerCache::Raster, false),
+    ] {
         let mut app = TestAppContext::single();
         app.update(graphite_ui::init);
         let (canvas, cx) = app.add_window_view(|_, cx| {
@@ -66,7 +71,7 @@ fn main() {
                 .with_rasterizer(Arc::new(VelloCpu::default()))
                 .with_layer(
                     LayerProps::new("items").cache(cache),
-                    ItemLayer::from_items((0..ITEMS).map(|i| item(i, 0.))),
+                    ItemLayer::from_items((0..ITEMS).map(|i| item(i, 0., halo))),
                 )
         });
         cx.simulate_resize(size(px(1920.), px(1080.)));
@@ -84,7 +89,7 @@ fn main() {
                 canvas.update(cx, |c, cx| {
                     c.update_layer::<ItemLayer, _>(LayerId(0), cx, |layer| {
                         for i in (0..ITEMS).step_by(ITEMS / BRIDGED + 1) {
-                            let (id, item, placement) = item(i, shift);
+                            let (id, item, placement) = item(i, shift, false);
                             layer.insert_placed(id, item, placement);
                         }
                     })
@@ -98,10 +103,10 @@ fn main() {
                 spent
             })
             .collect();
-        let name = if cache == LayerCache::Native {
-            "native layer of 1,000 items: frame"
-        } else {
-            "32 items bridged: frame after the edit"
+        let name = match (cache, halo) {
+            (LayerCache::Native, false) => "native layer of 1,000 items: frame",
+            (LayerCache::Native, true) => "native layer of 1,000 items, labels haloed: frame",
+            _ => "32 items bridged: frame after the edit",
         };
         report(name, times);
     }

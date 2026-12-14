@@ -313,7 +313,7 @@ impl Batch {
         );
     }
 
-    fn polyline(points: &[DVec2], closed: bool) -> LyonPath {
+    pub(crate) fn polyline(points: &[DVec2], closed: bool) -> LyonPath {
         let mut builder = LyonPath::builder();
         let mut points = points.iter().map(|p| lpoint(p.x as f32, p.y as f32));
         if let Some(first) = points.next() {
@@ -346,6 +346,16 @@ impl Batch {
         (stroke, width, color): (Stroke, f64, Hsla),
         mask: Option<Bounds<Pixels>>,
     ) {
+        // Under a similarity the stroke keeps its width all round, so it is
+        // stroked once in the mesh's units and only placed after.
+        let (x, y) = (place.matrix2.x_axis, place.matrix2.y_axis);
+        let scale = x.length();
+        let similar =
+            (scale - y.length()).abs() <= 1e-9 * scale && x.dot(y).abs() <= 1e-9 * scale * scale;
+        if similar && let Some(halo) = mesh.halo(&stroke, width / scale) {
+            self.mesh(&halo, place, color, mask);
+            return;
+        }
         let outline: Outline = (mesh.outline.iter())
             .map(|(points, closed)| {
                 (
@@ -375,32 +385,13 @@ impl Batch {
         color: Hsla,
         mask: Option<Bounds<Pixels>>,
     ) {
-        let join = match stroke.join {
-            Join::Miter => LineJoin::Miter,
-            Join::Round => LineJoin::Round,
-            Join::Bevel => LineJoin::Bevel,
-        };
-        let cap = match stroke.cap {
-            Cap::Butt => LineCap::Butt,
-            Cap::Round => LineCap::Round,
-            Cap::Square => LineCap::Square,
-        };
-        let options = StrokeOptions::tolerance(0.1)
-            .with_line_width(width as f32)
-            .with_line_join(join)
-            .with_line_cap(cap);
-        self.buffers.vertices.clear();
-        self.buffers.indices.clear();
-        for (points, closed) in outline {
-            let path = Self::polyline(points, *closed);
-            let _ = self.stroke.tessellate_path(
-                &path,
-                &options,
-                &mut BuffersBuilder::new(&mut self.buffers, |v: StrokeVertex| {
-                    DVec2::new(f64::from(v.position().x), f64::from(v.position().y))
-                }),
-            );
-        }
+        stroke_triangles(
+            &mut self.stroke,
+            outline,
+            stroke,
+            (width, 0.1),
+            &mut self.buffers,
+        );
         self.flush_buffers(color, mask);
     }
 
@@ -816,6 +807,46 @@ fn fill_triangles(
         .is_ok()
 }
 
+/// Strokes outlines `width` wide, flattening joins and caps finer than
+/// `tolerance`, into `buffers`.
+fn stroke_triangles(
+    tessellator: &mut StrokeTessellator,
+    outline: &[(Vec<DVec2>, bool)],
+    stroke: &Stroke,
+    (width, tolerance): (f64, f64),
+    buffers: &mut VertexBuffers<DVec2, u32>,
+) {
+    let join = match stroke.join {
+        Join::Miter => LineJoin::Miter,
+        Join::Round => LineJoin::Round,
+        Join::Bevel => LineJoin::Bevel,
+    };
+    let cap = match stroke.cap {
+        Cap::Butt => LineCap::Butt,
+        Cap::Round => LineCap::Round,
+        Cap::Square => LineCap::Square,
+    };
+    let options = StrokeOptions::tolerance(tolerance as f32)
+        .with_line_width(width as f32)
+        .with_line_join(join)
+        .with_line_cap(cap);
+    buffers.vertices.clear();
+    buffers.indices.clear();
+    for (points, closed) in outline {
+        let path = Batch::polyline(points, *closed);
+        let _ = tessellator.tessellate_path(
+            &path,
+            &options,
+            &mut BuffersBuilder::new(buffers, |v: StrokeVertex| {
+                DVec2::new(f64::from(v.position().x), f64::from(v.position().y))
+            }),
+        );
+    }
+}
+
+/// Halo widths kept for each mesh.
+const HALOS: usize = 2;
+
 /// Glyph outlines as triangles, kept as they are placed by any transform.
 #[derive(Default)]
 struct Mesh {
@@ -823,24 +854,71 @@ struct Mesh {
     indices: Vec<u32>,
     /// The outlines flattened, for a halo.
     outline: Outline,
+    /// How finely the outlines are flattened, in their own units.
+    tolerance: f64,
+    /// Halos stroked round the outlines, by width step, the latest last.
+    halos: Mutex<Vec<(i32, Arc<Mesh>)>>,
 }
 
 impl Mesh {
     fn bytes(&self) -> usize {
-        size_of_val(self.vertices.as_slice()) + size_of_val(self.indices.as_slice())
+        let outline = self
+            .outline
+            .iter()
+            .map(|(points, _)| size_of_val(points.as_slice()));
+        size_of_val(self.vertices.as_slice())
+            + size_of_val(self.indices.as_slice())
+            + outline.sum::<usize>()
     }
     /// A path filled by the non-zero rule, flattened finer than `tolerance`.
     fn of(path: &crate::paint::Path, tolerance: f64) -> Self {
-        let outline = path.flatten(tolerance);
         let (mut buffers, mut tessellator) = (VertexBuffers::new(), FillTessellator::new());
-        if !fill_triangles(&mut tessellator, &outline, false, &mut buffers) {
+        if !fill_triangles(
+            &mut tessellator,
+            &path.flatten(tolerance),
+            false,
+            &mut buffers,
+        ) {
             return Self::default();
         }
+        // A halo's soft outer edge hides twice the error, and its triangles
+        // are most of the cost of haloed text.
+        let tolerance = tolerance * 2.;
         Self {
             vertices: buffers.vertices,
             indices: buffers.indices,
-            outline,
+            outline: path.flatten(tolerance),
+            tolerance,
+            halos: Mutex::default(),
         }
+    }
+    /// The outlines stroked about `width` wide in their own units, kept by
+    /// width in eighths of an octave: within 5 %, which no eye sees in a
+    /// halo, so a zoom or a drag strokes them again only now and then.
+    fn halo(&self, stroke: &Stroke, width: f64) -> Option<Arc<Mesh>> {
+        if !(width.is_finite() && width > 0.) {
+            return None;
+        }
+        let step = (width.log2() * 8.).round() as i32;
+        let mut halos = self.halos.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, made)) = halos.iter().find(|(kept, _)| *kept == step) {
+            return Some(made.clone());
+        }
+        let width = (f64::from(step) / 8.).exp2();
+        let mut buffers = VertexBuffers::new();
+        let mut tessellator = StrokeTessellator::new();
+        let fine = (width, self.tolerance);
+        stroke_triangles(&mut tessellator, &self.outline, stroke, fine, &mut buffers);
+        let made = Arc::new(Mesh {
+            vertices: buffers.vertices,
+            indices: buffers.indices,
+            ..Mesh::default()
+        });
+        if halos.len() >= HALOS {
+            halos.remove(0);
+        }
+        halos.push((step, made.clone()));
+        Some(made)
     }
 }
 
@@ -1304,6 +1382,15 @@ mod tests {
         for (name, drawings, starts) in cases {
             assert_eq!(batch_of(&drawings).layer_starts(), starts, "{name}");
         }
+    }
+
+    /// A drag or zoom does not stroke a halo again for every small change of width.
+    #[test]
+    fn a_halo_is_stroked_once_for_nearby_widths() {
+        let mesh = run_mesh(&run("Ag", Token::Text), 16.).expect("a mesh");
+        let stroke = Halo::new(Token::Background, Length::Pixels(3.)).stroke();
+        let [a, b, c] = [1., 1.02, 2.].map(|w| mesh.1.halo(&stroke, w).expect("a halo"));
+        assert!(Arc::ptr_eq(&a, &b) && !Arc::ptr_eq(&a, &c));
     }
 
     /// What a tile draws, as the colours it draws in turn.
