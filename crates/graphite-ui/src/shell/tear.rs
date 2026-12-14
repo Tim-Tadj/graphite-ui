@@ -68,10 +68,13 @@ pub(super) fn raise(shell: &WeakEntity<Shell>, cx: &mut App) {
     }
 }
 
-/// The frontmost shell but `except` whose window holds the screen point
-/// `screen`, and that point in its window.
+/// The frontmost shown shell but `except` whose window holds the screen point
+/// `screen`, and that point in its window. A window's position is in its own
+/// display's logical pixels, so windows are compared in device pixels: `scale`
+/// is that of the window `screen` is measured in.
 pub(super) fn under(
     screen: Point<Pixels>,
+    scale: f32,
     except: &WeakEntity<Shell>,
     cx: &mut App,
 ) -> Option<(Entity<Shell>, Point<Pixels>)> {
@@ -80,13 +83,23 @@ pub(super) fn under(
         .into_iter()
         .filter(|(shell, _)| shell != except)
         .filter_map(|(shell, window)| {
-            let bounds = window.update(cx, |_, window, _| window.bounds()).ok()?;
-            Some((shell.upgrade()?, bounds))
+            let shown = |_, window: &mut gpui_kit::Window, _: &mut App| {
+                let bounds = window.bounds();
+                let scale = window.scale_factor();
+                let extent = gpui_kit::size(bounds.size.width * scale, bounds.size.height * scale);
+                let device = Bounds::new(bounds.origin * scale, extent);
+                window
+                    .is_visible()
+                    .then_some((device, bounds.origin, scale))
+            };
+            let found = window.update(cx, shown).ok()??;
+            Some((shell.upgrade()?, found))
         })
         .collect();
-    let at = pick(windows.iter().map(|(_, bounds)| *bounds), screen)?;
-    let (shell, bounds) = windows.into_iter().nth(at)?;
-    Some((shell, screen - bounds.origin))
+    let device = screen * scale;
+    let at = pick(windows.iter().map(|(_, (bounds, ..))| *bounds), device)?;
+    let (shell, (_, origin, theirs)) = windows.into_iter().nth(at)?;
+    Some((shell, device / theirs - origin))
 }
 
 /// The first of `windows`, front to back, that holds `screen`.

@@ -34,7 +34,6 @@ pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
 pub use tear::{DocumentTarget, Slot};
 
-type KeyDown = gpui_kit::KeyDownEvent;
 type MouseUp = gpui_kit::MouseUpEvent;
 
 #[non_exhaustive]
@@ -75,7 +74,7 @@ pub struct Shell {
     rails: HashMap<DockPlacement, KeptSlot<rail::StripKey>>,
     /// A document tab of this shell dragged outside its window.
     tearing: Option<tear::Tearing>,
-    _changed: [Subscription; 4],
+    _changed: [Subscription; 5],
 }
 
 impl EventEmitter<ShellEvent> for Shell {}
@@ -111,6 +110,20 @@ impl Shell {
                     tear::raise(&cx.weak_entity(), cx);
                 }
             }),
+            // Escape ends a tab drag out of the window wherever focus is, which
+            // need not be inside the shell.
+            {
+                let (shell, own) = (cx.weak_entity(), window.window_handle());
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    let ours = event.keystroke.key == "escape" && window.window_handle() == own;
+                    let cancel =
+                        |shell: &mut Self, cx: &mut Context<Self>| shell.cancel_tearing(cx);
+                    let cancelled = ours && shell.update(cx, cancel).unwrap_or(false);
+                    if cancelled && cx.stop_active_drag(window) {
+                        cx.stop_propagation();
+                    }
+                })
+            },
         ];
         tear::register(cx.weak_entity(), window.window_handle(), cx);
         let mut shell = Self {
@@ -243,7 +256,10 @@ impl Shell {
         let inside = Bounds::new(Point::default(), window.viewport_size()).contains(&at);
         let over = match inside {
             true => None,
-            false => tear::under(window.bounds().origin + at, &cx.weak_entity(), cx),
+            false => {
+                let screen = window.bounds().origin + at;
+                tear::under(screen, window.scale_factor(), &cx.weak_entity(), cx)
+            }
         };
         let was = self.tearing.take().and_then(|tearing| tearing.over);
         if let Some(was) = was.filter(|was| over.as_ref().is_none_or(|(now, _)| now != was)) {
@@ -565,14 +581,13 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_row()
-            // Escape drops an icon or a tab that is being dragged.
-            .capture_key_down(cx.listener(move |shell, event: &KeyDown, window, cx| {
-                let escape = event.keystroke.key == "escape";
-                let dragged = escape && (shared.take_drag() | shell.cancel_tearing(cx));
-                if dragged && cx.stop_active_drag(window) {
+            // Escape drops an icon that is being dragged.
+            .capture_key_down(move |event, window, cx| {
+                let cancel = event.keystroke.key == "escape" && shared.take_drag();
+                if cancel && cx.stop_active_drag(window) {
                     cx.stop_propagation();
                 }
-            }))
+            })
             .on_drag_move(cx.listener(Self::follow))
             .on_mouse_up_out(
                 MouseButton::Left,
@@ -745,9 +760,10 @@ mod tests {
         window.click(By::name("Close D"));
         let active = window.update(|w, cx| shell.read(cx).active_document(w, cx));
         assert!(active.is_none(), "the document area is empty");
+        window.click(By::name("Nothing open"));
         assert!(
-            window.find(By::name("Nothing open")).is_some(),
-            "the empty view"
+            OPENED.load(Ordering::Relaxed),
+            "the empty view takes clicks"
         );
     }
 
@@ -787,29 +803,39 @@ mod tests {
         });
         let d = b.find(By::name("D")).expect("B's tab").bounds();
         let over_b = |x: Pixels, y: Pixels| point(x + px(1000.), y);
-        // (where in A's window the tab is let go, where it is reported to land)
-        for (to, landed_at) in [
-            (
-                over_b(d.left() + px(4.), d.center().y),
-                Some(Landed::Slot(0)),
-            ),
+        let before_d = over_b(d.left() + px(4.), d.center().y);
+        // (where in A's window the tab is let go, Escape first, where it is
+        // reported to land)
+        for (to, escape, landed_at) in [
+            (before_d, false, Some(Landed::Slot(0))),
             (
                 over_b(d.right() - px(4.), d.center().y),
+                false,
                 Some(Landed::Slot(1)),
             ),
-            (point(px(1400.), px(500.)), Some(Landed::Slot(1))),
-            (point(px(900.), px(700.)), Some(Landed::Screen(900., 700.))),
-            (point(px(300.), px(300.)), None),
+            (point(px(1400.), px(500.)), false, Some(Landed::Slot(1))),
+            (
+                point(px(900.), px(700.)),
+                false,
+                Some(Landed::Screen(900., 700.)),
+            ),
+            (point(px(300.), px(300.)), false, None),
+            (before_d, true, None),
         ] {
             a.drag_start(By::name("A"), 30., 0.);
             a.pointer_move_held(to);
             b.settle();
             let shown = b.update(|_, cx| target.read(cx).shared.landing.get().map(|s| s.index()));
-            let expected = match &landed_at {
-                Some(Landed::Slot(index)) => Some(*index),
+            let expected = match (&landed_at, escape) {
+                (Some(Landed::Slot(index)), _) => Some(*index),
+                (None, true) => Some(0),
                 _ => None,
             };
             assert_eq!(shown, expected, "the marker in B for {to:?}");
+            if escape {
+                a.press("escape");
+                b.settle();
+            }
             a.pointer_up(to);
             b.settle();
             let hover = b.update(|_, cx| target.read(cx).shared.hover.borrow().is_some());
