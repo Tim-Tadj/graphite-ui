@@ -731,8 +731,9 @@ mod tests {
     }
 
     /// `tap` is a tap of Alt alone and `hold-f` Alt held for Alt+F, sent as
-    /// the modifier changes a keyboard makes; `alt-click` and `away` (Alt+Tab
-    /// away and back) end in a bare Alt release; anything else is pressed.
+    /// the modifier changes a keyboard makes; `alt-click`, `away` (Alt+Tab
+    /// away and back) and `activate` end in a bare Alt release; anything else
+    /// is pressed.
     fn send(window: &mut TestWindow<Host>, keys: &str) {
         for key in keys.split(' ') {
             match key {
@@ -756,6 +757,11 @@ mod tests {
                     window.away_and_back();
                     window.modifiers(Modifiers::none());
                 }
+                // The tap Windows needs to bring a window to the front.
+                "activate" => {
+                    window.update(crate::activate_window);
+                    send(window, "tap");
+                }
                 key => window.press(key),
             }
         }
@@ -777,9 +783,9 @@ mod tests {
 
     /// UI-SH-065, UI-SH-212: Alt or F10 letters the bar, a key picks, a tab
     /// letters its commands, two-letter tips narrow, Esc steps back, and a
-    /// stray key, a click, a held Alt, Alt+Tab back or Alt over an open menu
-    /// or palette leave no tips. The badges draw and
-    /// leave what a screen reader hears unchanged.
+    /// stray key, a click, a held Alt, Alt+Tab back, the Alt that activating a
+    /// window fakes or Alt over an open menu or palette leave no tips. The
+    /// badges draw and leave what a screen reader hears unchanged.
     #[gpui_kit::test]
     fn key_tips_show_pick_step_back_and_close(cx: &mut TestAppContext) {
         let mut window = open(cx);
@@ -793,7 +799,10 @@ mod tests {
             bool,
             &'static str,
         );
-        let table: [Row; 22] = [
+        let table: [Row; 25] = [
+            ("tap", BAR, None, false, false, "home"),
+            ("escape", &[], None, false, false, "home"),
+            ("activate", &[], None, false, false, "home"),
             ("tap", BAR, None, false, false, "home"),
             ("escape", &[], None, false, false, "home"),
             ("f10", BAR, None, false, false, "home"),

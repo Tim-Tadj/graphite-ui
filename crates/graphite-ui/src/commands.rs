@@ -14,6 +14,7 @@ use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 actions!(graphite_ui, [FocusMenuBar, ToggleRibbon, OpenAppMenu]);
 
@@ -196,6 +197,8 @@ struct Registry {
     chrome: Vec<(usize, WindowId, TypeId, ChromeHandler, Rank)>,
     alt_used: Vec<WindowId>,
     alt_down: Vec<WindowId>,
+    /// Until when a bare Alt release is the one [`activate_window`] fakes.
+    faked_alt: Option<Instant>,
     keymap: Keymap,
     issues: Vec<KeymapIssue>,
 }
@@ -606,6 +609,19 @@ pub(crate) fn alt_away(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Brings `window` to the front with focus. On Windows GPUI fakes a tap of
+/// Alt to take the foreground, and the tap lands in whichever window has
+/// focus, so the first bare Alt release in any window soon after opens nothing.
+pub fn activate_window(window: &mut Window, cx: &mut App) {
+    shared(cx).borrow_mut().faked_alt = Some(Instant::now() + Duration::from_secs(1));
+    window.activate_window();
+}
+
+fn faked_alt(cx: &mut App) -> bool {
+    let until = shared(cx).borrow_mut().faked_alt.take();
+    until.is_some_and(|until| Instant::now() <= until)
+}
+
 fn run_window_action<A: Action>(window: &mut Window, cx: &mut App) -> bool {
     let here = window.window_handle().window_id();
     let handlers: Vec<ChromeHandler> = cx
@@ -683,7 +699,8 @@ pub fn command_scope<E: InteractiveElement>(element: E) -> E {
             }
         })
         .on_action(|_: &AltReleased, window, cx| {
-            if alt_used(window, cx, Some(false)) {
+            let faked = faked_alt(cx);
+            if alt_used(window, cx, Some(false)) || faked {
                 cx.propagate();
             } else {
                 answer::<FocusMenuBar>(window, cx);
