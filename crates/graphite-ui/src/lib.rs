@@ -99,7 +99,7 @@ pub use colour_picker::{
 pub use command::{CommandPalette, PaletteCommand};
 pub use commands::{
     COMMAND_SCOPE, Command, CommandState, Commands, FocusMenuBar, OpenAppMenu, RunCommand,
-    TEXT_INPUT, ToggleRibbon, command_scope,
+    TEXT_INPUT, ToggleRibbon, activate_window, command_scope,
 };
 pub use description::{DescriptionList, LabelSide};
 pub use desktop::{add_recent_document, has_native_menus, set_native_menus};
