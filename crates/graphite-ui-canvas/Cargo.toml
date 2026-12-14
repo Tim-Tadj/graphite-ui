@@ -54,3 +54,7 @@ harness = false
 [[bench]]
 name = "tools"
 harness = false
+
+[[bench]]
+name = "native"
+harness = false

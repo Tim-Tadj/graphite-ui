@@ -180,7 +180,7 @@ mod tests {
             painter.text(edit.text.clone(), edit.at, &edit.style);
             let drawing = painter.finish();
             let mut labels = Vec::new();
-            level_texts(&drawing, &to_screen, turn, 1., (0, false), &mut labels);
+            level_texts(&drawing, &to_screen, turn, 1., (0, 0, false), &mut labels);
             let (placed, _) = place_labels(labels, usize::MAX, DVec2::splat(f64::INFINITY));
             match placed.first() {
                 Some(label) => {

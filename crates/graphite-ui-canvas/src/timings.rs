@@ -330,11 +330,10 @@ fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
                     let start = Instant::now();
                     let mut batch = Batch::new();
                     for drawing in &drawings {
-                        paint_drawing(drawing, &painting, &mut batch, window, cx);
+                        paint_drawing(drawing, &painting, &mut batch);
                     }
-                    let paths = batch.finish(window);
+                    batch.finish(None, window, cx);
                     ms.set(self::ms(start));
-                    std::hint::black_box(paths);
                 },
             )
             .size_full()

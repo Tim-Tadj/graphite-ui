@@ -419,7 +419,7 @@ pub struct Change {
 /// Hashes an item id with one multiplication: ids are hashed for every
 /// item of every draw, and need no defence against chosen keys.
 #[derive(Clone, Copy, Default)]
-struct IdHasher(u64);
+pub(crate) struct IdHasher(u64);
 
 impl Hasher for IdHasher {
     fn finish(&self) -> u64 {
