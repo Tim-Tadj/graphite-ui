@@ -130,14 +130,10 @@ impl ShellPanel {
         &self.title
     }
 
-    /// The line under the title where a list of tabs shows it, such as the
-    /// folder a document came from.
     pub fn subtitle(&self) -> Option<&SharedString> {
         self.subtitle.as_ref()
     }
 
-    /// Sets the line shown under the title in a list of tabs; an empty one
-    /// clears it.
     pub fn set_subtitle(&mut self, subtitle: impl Into<SharedString>, cx: &mut Context<Self>) {
         let subtitle = subtitle.into();
         self.subtitle = (!subtitle.is_empty()).then_some(subtitle);

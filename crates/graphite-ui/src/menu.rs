@@ -81,14 +81,11 @@ impl MenuItem {
         self.checked = checked;
         self
     }
-    /// A quiet line under the label, such as the folder an entry came from;
-    /// an empty one shows nothing.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         let detail = detail.into();
         self.detail = (!detail.is_empty()).then_some(detail);
         self
     }
-    /// An accent dot beside the label, for entries with unsaved changes.
     pub fn marked(mut self, marked: bool) -> Self {
         self.marked = marked;
         self
@@ -224,8 +221,6 @@ impl Menu {
         self.max_height = Some(height);
         self
     }
-    /// A search field over the entries: typing shows only the items whose
-    /// label or detail contains it, ignoring case.
     pub fn filterable(mut self) -> Self {
         self.filter = true;
         self

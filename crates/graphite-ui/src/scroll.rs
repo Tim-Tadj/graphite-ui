@@ -538,9 +538,7 @@ impl RenderOnce for Gutters {
             .flex()
             .flex_col()
             .child(
-                // Grow and shrink on an auto basis, not `flex_1`'s zero one:
-                // where the height is measured from the content (a popover),
-                // a zero basis contributes nothing and the frame collapses.
+                // Hazard: a zero flex basis collapses where height is measured from content (a popover).
                 div()
                     .flex()
                     .flex_grow(1.)

@@ -26,7 +26,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const GROUP: &str = "graphite-tab";
-/// Scrolls the strip by one frameful, clamped to what it holds.
 fn page(scroll: &ScrollHandle, right: bool) {
     let width = scroll.bounds().size.width;
     let mut x = scroll.offset().x + if right { -width } else { width };
@@ -151,7 +150,6 @@ struct Tabs {
     bar: RefCell<KeptSlot<BarKey>>,
 }
 
-/// Index, id, title, subtitle, dirty, closable and draggable of one visible tab.
 type TabKey = (
     usize,
     PanelId,
@@ -168,7 +166,6 @@ enum BarKey {
     Rail(StripKey),
     Tabs {
         node: NodeId,
-        /// Each visible tab, in order.
         tabs: Vec<TabKey>,
         /// Every panel, hidden ones too: a drop on the spare space counts them.
         count: usize,

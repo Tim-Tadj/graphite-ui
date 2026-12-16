@@ -955,8 +955,6 @@ mod tests {
         }
     }
 
-    /// Thirty documents in one group: the folder is the tab's subtitle, and
-    /// the eighth is unsaved.
     fn many(window: &mut Window, cx: &mut Context<Host>) -> Host {
         let shell = cx.new(|cx| Shell::new("many", window, cx));
         let docs: Vec<_> = (0..30usize)
@@ -998,9 +996,6 @@ mod tests {
         })
     }
 
-    /// Thirty tabs at 1280px shrink to the minimum width and then stay put:
-    /// every frame after the first lays out the same bar, with its overflow
-    /// controls shown, and builds nothing.
     #[gpui_kit::test]
     fn thirty_tabs_at_1280_shrink_to_the_minimum_and_stay_stable(cx: &mut TestAppContext) {
         use gpui_kit::{point, px, size};
@@ -1054,9 +1049,6 @@ mod tests {
         }
     }
 
-    /// The wheel and the arrows page the strip, a newly opened or chosen tab
-    /// is scrolled into view, and the all-tabs dropdown filters by what is
-    /// typed and switches on a click.
     #[gpui_kit::test]
     fn the_tab_strip_scrolls_and_its_dropdown_filters(cx: &mut TestAppContext) {
         use gpui_kit::{point, px, size};
@@ -1105,7 +1097,6 @@ mod tests {
             (left(&mut window) - before).abs() < 1.,
             "the left arrow pages back"
         );
-        // A newly opened tab becomes the active one, in view.
         let extra =
             window.update(|_, cx| ShellPanel::new("k30", "document-30.pdf", cx.new(|_| Blank), cx));
         window.update(|window, cx| {
@@ -1119,11 +1110,6 @@ mod tests {
             shown.origin.x >= px(0.) && shown.right() <= px(1280.),
             "a newly opened tab is scrolled into view: {shown:?}"
         );
-        // The dropdown lists every tab with its folder, filters as typed,
-        // and switches on a click. The popover opens on the press, so press
-        // alone (its release would run the button's action) opens it here.
-        // A press can land on a rendering of the kept bar that drops the
-        // popover's state, so press until the dropdown shows.
         let open = |window: &mut TestWindow<Host>| {
             let at = window
                 .update(|w, _| {
@@ -1136,8 +1122,6 @@ mod tests {
                 .expect("the chevron");
             for _ in 0..6 {
                 window.pointer_down(at);
-                // The popover anchors once its trigger is measured and
-                // settles on the clock, so drive it like real frames.
                 for _ in 0..4 {
                     window.advance(std::time::Duration::from_millis(50));
                     window.draw();
@@ -1160,9 +1144,6 @@ mod tests {
                     .map(|doc| doc.read(cx).title().to_string())
             })
         };
-        // The dropdown opens on the chevron. Its entries sit in the deferred
-        // layer, which this harness does not register, so the test drives it
-        // by its public behaviour: typing filters, Enter switches.
         open(&mut window);
         assert!(
             window
@@ -1171,8 +1152,6 @@ mod tests {
                 .any(|s| s.label().is_some_and(|label| label == "Search")),
             "the dropdown opens with its search field"
         );
-        // Typing a folder leaves only that folder's tabs; Enter switches to
-        // the first of them, scrolled into view.
         window.type_text("folder-2");
         window.draw();
         window.press("enter");
@@ -1190,7 +1169,6 @@ mod tests {
             shown.origin.x >= px(0.) && shown.right() <= px(1280.),
             "the chosen tab is scrolled into view: {shown:?}"
         );
-        // A later tab by name, likewise.
         open(&mut window);
         window.type_text("document-29");
         window.draw();
@@ -1209,8 +1187,6 @@ mod tests {
             shown.origin.x >= px(0.) && shown.right() <= px(1280.),
             "the chosen tab is scrolled into view: {shown:?}"
         );
-        // Escape closes it again, with the search field focused: typing
-        // afterwards switches nothing.
         open(&mut window);
         window.press("escape");
         window.draw();

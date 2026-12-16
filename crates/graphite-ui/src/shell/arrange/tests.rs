@@ -235,9 +235,9 @@ fn rail_icons_are_reached_by_arrows_and_a_drag_ends_with_escape(cx: &mut TestApp
     let _ = Left;
 }
 
-/// The test font is wider than the shipped one, so this dock is wider than
-/// 240 px; with a reserved close slot the three tabs overrun it by 60 px.
-const DOCK: f32 = 260.;
+/// Three minimum-width tabs (120 px) plus 40 px: with a reserved close
+/// slot each tab would be at least 142 px and the three would overrun it.
+const DOCK: f32 = 400.;
 
 #[gpui_kit::test]
 fn pinned_tabs_reserve_no_close_slot(cx: &mut TestAppContext) {

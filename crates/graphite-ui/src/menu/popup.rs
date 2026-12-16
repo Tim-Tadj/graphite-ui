@@ -86,7 +86,6 @@ pub(crate) struct MenuPopup {
     /// Drawn once laid out, so a gutter that only an overflow needs is
     /// measured before the menu is seen.
     shown: bool,
-    /// The search field of a filterable menu, and what it last held.
     search: Option<Entity<InputState>>,
     query: String,
     _search: Option<Subscription>,
@@ -184,13 +183,10 @@ impl MenuPopup {
         self.rows.is_empty()
     }
 
-    /// Whether a search field holds the focus, so an opener leaves it there.
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
 
-    /// Whether row `at` passes the search field's text: only items, by
-    /// label or detail. Other rows hide while the field holds text.
     fn kept(&self, at: usize) -> bool {
         if self.query.is_empty() {
             return true;
@@ -217,7 +213,6 @@ impl MenuPopup {
         {
             self.highlighted = at;
             self.cell = matches!(self.rows[row], Row::Grid(_)).then_some(0);
-            // The scroll frame holds only the rows the search lets through.
             let kept = (0..row).filter(|at| self.kept(*at)).count();
             self.scroll.scroll_to_item(kept);
             cx.notify();
@@ -964,9 +959,6 @@ mod tests {
         }
     }
 
-    /// Typing in a filterable menu keeps only the entries whose detail
-    /// matches and lights the first of them; a query with no match lights
-    /// nothing, and Enter runs the match.
     #[gpui_kit::test]
     fn typing_in_a_filterable_menu_shows_only_matches(cx: &mut TestAppContext) {
         let picked = Rc::new(Cell::new(None::<String>));
@@ -998,8 +990,6 @@ mod tests {
             Some(3),
             "the match is lit"
         );
-        // No match: nothing is lit, and the rows drawn are the no-matches
-        // cue alone, so Enter can run nothing.
         cx.simulate_keystrokes("backspace");
         cx.simulate_input("9");
         cx.update(|window, cx| window.draw(cx).clear(cx));
