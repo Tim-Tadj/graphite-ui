@@ -463,6 +463,12 @@ impl CanvasView {
                 .drain(..)
                 .chain(this.painted.drain().map(|(_, image)| image))
                 .chain(this.images.drain().map(|(_, (image, _))| image))
+                .chain(
+                    this.previews
+                        .drain()
+                        .filter_map(|(_, preview)| preview.image),
+                )
+                .chain(this.sprites.drain().map(|(_, sprite)| sprite.image))
             {
                 cx.drop_image(image, None);
             }
