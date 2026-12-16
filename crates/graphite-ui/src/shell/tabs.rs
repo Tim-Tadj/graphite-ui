@@ -457,7 +457,12 @@ impl Bar {
                 }
             }
         };
-        let (clicked, onto, tab_shell) = (document.clone(), group.clone(), self.shell.clone());
+        let (clicked, onto, tab_shell, reopen_area) = (
+            document.clone(),
+            group.clone(),
+            self.shell.clone(),
+            self.area.clone(),
+        );
         let tab = BaseButton::new(("tab", ix))
             .group(GROUP)
             .relative()
@@ -495,6 +500,10 @@ impl Bar {
                         .collect();
                     let (secondary, shift) =
                         (event.modifiers().secondary(cx), event.modifiers().shift);
+                    let plain = !secondary && !shift;
+                    if plain && onto.is_collapsed() {
+                        reopen(&reopen_area, node, window, cx);
+                    }
                     let pick = move |shell: &mut Shell, cx: &mut Context<Shell>| {
                         shell.tab_clicked(panel, panels, secondary, shift, window, cx)
                     };

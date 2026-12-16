@@ -36,7 +36,6 @@ struct Saved {
 
 type Badge = Rc<dyn Fn(&App) -> Option<usize>>;
 
-/// The menu a right-click on this panel's tab opens.
 pub type TabMenu = Rc<dyn Fn(Entity<ShellPanel>, &mut Window, &mut App) -> Menu>;
 
 /// A view in the dock. `key` names it in saved layouts, so keep it stable; the
@@ -191,7 +190,7 @@ impl ShellPanel {
         }
     }
 
-    pub fn is_selected(&self) -> bool {
+    pub(super) fn is_selected(&self) -> bool {
         self.selected
     }
 
@@ -202,7 +201,6 @@ impl ShellPanel {
         }
     }
 
-    /// The menu a right-click on this panel's tab opens.
     pub fn set_tab_menu(&mut self, menu: TabMenu) {
         self.tab_menu = Some(menu);
     }
