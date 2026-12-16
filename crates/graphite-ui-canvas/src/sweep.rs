@@ -775,7 +775,7 @@ mod tests {
 
     struct Constrained {
         rect: Rect,
-        seen: Arc<std::sync::Mutex<Modifiers>>,
+        seen: Arc<std::sync::Mutex<(Modifiers, Option<f64>)>>,
         reshaped: Arc<std::sync::Mutex<Option<WorldRect>>>,
     }
 
@@ -797,38 +797,44 @@ mod tests {
             part: Part,
             to: DVec2,
             modifiers: Modifiers,
+            speed: Option<f64>,
         ) -> Option<Arc<dyn Item>> {
             let made: Option<Arc<dyn Item>> = if part != Part(3) {
-                self.rect.with_handle(part, to, modifiers)
+                self.rect.with_handle(part, to, modifiers, speed)
             } else if modifiers.alt {
                 let centre = self.rect.rect.center();
                 let rect = WorldRect::new(centre * 2. - to, to);
                 Some(Arc::new(Rect::new(rect, self.rect.style.clone())))
             } else {
-                self.rect.with_handle(part, to, modifiers)
+                self.rect.with_handle(part, to, modifiers, speed)
             };
             *self.reshaped.lock().unwrap() = made.as_ref().map(|item| item.bounds());
             made
         }
         fn constrain(&self, proposal: Proposal) -> Proposal {
-            *self.seen.lock().unwrap() = proposal.modifiers();
+            *self.seen.lock().unwrap() = (proposal.modifiers(), proposal.speed());
             match proposal {
-                Proposal::Move { by, modifiers } if modifiers.shift => {
+                Proposal::Move {
+                    by,
+                    modifiers,
+                    speed,
+                } if modifiers.shift => {
                     let locked = if by.x.abs() >= by.y.abs() {
                         DVec2::new(by.x, 0.)
                     } else {
                         DVec2::new(0., by.y)
                     };
-                    Proposal::move_by(locked, modifiers)
+                    Proposal::move_by(locked, modifiers, speed)
                 }
                 Proposal::Handle {
                     part,
                     to,
                     modifiers,
+                    speed,
                 } if modifiers.shift && !modifiers.alt => {
                     let (min, size) = (self.rect.rect.min, self.rect.rect.size());
                     let ratio = ((to.x - min.x) / size.x).max((to.y - min.y) / size.y);
-                    Proposal::handle(part, min + size * ratio, modifiers)
+                    Proposal::handle(part, min + size * ratio, modifiers, speed)
                 }
                 other => other,
             }
@@ -838,7 +844,7 @@ mod tests {
     #[test]
     fn modifiers_held_during_a_drag_reach_constrain() {
         let setup = || {
-            let seen = Arc::new(std::sync::Mutex::new(Modifiers::NONE));
+            let seen = Arc::new(std::sync::Mutex::new((Modifiers::NONE, None)));
             let reshaped = Arc::new(std::sync::Mutex::new(None));
             let item: Arc<dyn Item> = Arc::new(Constrained {
                 rect: Rect::new(rect(10., 10., 20., 30.), ShapeStyle::filled(Token::Accent)),
@@ -900,6 +906,7 @@ mod tests {
                     part: Part(3),
                     to: DVec2::new(30., 50.),
                     modifiers: Modifiers::SHIFT,
+                    speed: None,
                 },
                 Some(rect(10., 10., 30., 50.)),
             ),
@@ -912,6 +919,7 @@ mod tests {
                     part: Part(3),
                     to: DVec2::new(25., 35.),
                     modifiers: Modifiers::NONE,
+                    speed: None,
                 },
                 Some(rect(10., 10., 25., 35.)),
             ),
@@ -924,6 +932,7 @@ mod tests {
                     part: Part(3),
                     to: DVec2::new(25., 35.),
                     modifiers: Modifiers::ALT,
+                    speed: None,
                 },
                 Some(rect(5., 5., 25., 35.)),
             ),
@@ -936,14 +945,32 @@ mod tests {
             }
             press(&mut tool, &mut cx, start, Modifiers::NONE);
             drag(&mut tool, &mut cx, to, modifiers);
-            assert_eq!(
-                *seen.lock().unwrap(),
-                modifiers,
-                "{name}: constrain saw them"
-            );
+            let (seen_modifiers, seen_speed) = *seen.lock().unwrap();
+            assert_eq!(seen_modifiers, modifiers, "{name}: constrain saw them");
+            assert!(seen_speed.is_some(), "{name}: constrain saw a speed");
             assert_eq!(*reshaped.lock().unwrap(), bounds, "{name}: preview");
             assert_eq!(cx.requests.len(), 1, "{name}");
-            assert_eq!(cx.requests[0].kind, expected, "{name}");
+            let actual = match cx.requests[0].kind.clone() {
+                EditKind::Handle {
+                    part,
+                    to,
+                    modifiers,
+                    speed,
+                } => {
+                    assert_eq!(
+                        speed, seen_speed,
+                        "{name}: release reuses the preview speed"
+                    );
+                    EditKind::Handle {
+                        part,
+                        to,
+                        modifiers,
+                        speed: None,
+                    }
+                }
+                other => other,
+            };
+            assert_eq!(actual, expected, "{name}");
         }
     }
 

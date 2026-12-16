@@ -155,8 +155,14 @@ impl Item for Callout {
         handles.push(Handle::new(KNEE, self.leader.knee()).kind(HandleKind::Round));
         handles
     }
-    fn with_handle(&self, part: Part, to: DVec2, modifiers: Modifiers) -> Option<Arc<dyn Item>> {
-        Some(Arc::new(self.reshaped(part, to, modifiers)?))
+    fn with_handle(
+        &self,
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+        speed: Option<f64>,
+    ) -> Option<Arc<dyn Item>> {
+        Some(Arc::new(self.reshaped(part, to, modifiers, speed)?))
     }
     fn editable_text(&self, part: Part) -> Option<EditableText> {
         self.text.editable_text(part)
@@ -167,7 +173,13 @@ impl Item for Callout {
 }
 
 impl Callout {
-    fn reshaped(&self, part: Part, to: DVec2, modifiers: Modifiers) -> Option<Self> {
+    fn reshaped(
+        &self,
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+        speed: Option<f64>,
+    ) -> Option<Self> {
         let side = Some(self.leader.side);
         let rect = self.text.rect();
         Some(match part {
@@ -177,7 +189,7 @@ impl Callout {
                 Self::routed(self.text.clone(), self.tip, knee, side)
             }
             _ => {
-                let text = self.text.with_handle(part, to, modifiers)?;
+                let text = self.text.with_handle(part, to, modifiers, speed)?;
                 let text = self.text.clone().in_rect(text.bounds());
                 Self::routed(text, self.tip, self.knee, side)
             }
@@ -276,13 +288,16 @@ impl Demo {
                         part,
                         to,
                         modifiers,
+                        speed,
                     } = request.kind.clone()
                     {
                         for key in &request.items {
                             let at = canvas.read(cx).state().item(*key).map(|(_, at)| at);
                             if let (Some(callout), Some(at)) = (this.callouts.get_mut(&key.1), at) {
                                 let local = at.transform.inverse().transform_point2(to);
-                                if let Some(reshaped) = callout.reshaped(part, local, modifiers) {
+                                if let Some(reshaped) =
+                                    callout.reshaped(part, local, modifiers, speed)
+                                {
                                     *callout = reshaped;
                                 }
                             }
