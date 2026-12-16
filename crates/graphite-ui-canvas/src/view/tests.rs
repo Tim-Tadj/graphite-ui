@@ -14,8 +14,9 @@ use crate::state::{CanvasEvent, CanvasState, ItemKey, Link, Space2d};
 use crate::tiles::TileKey;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
-    AppContext, Bounds, Context, Entity, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    point, px, size,
+    AppContext, Bounds, Context, Corners, Entity, HitboxBehavior, IntoElement, MouseDownEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Styled, Window,
+    canvas, div, point, px, size,
 };
 use graphite_ui::gpui_kit::{
     Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
@@ -2984,5 +2985,119 @@ fn kept_snap_targets_match_a_fresh_gather_after_any_change(cx: &mut TestAppConte
     assert!(
         Arc::ptr_eq(&kept, &after),
         "an overlay frame dropped the kept targets"
+    );
+}
+
+/// Holds the canvas under test so the window outlives it, and paints the
+/// test's images into the atlas while `paint_seeds` stands.
+struct ReleaseProbe {
+    canvas: Option<Entity<CanvasView>>,
+    seeds: Vec<Arc<RenderImage>>,
+    paint_seeds: bool,
+}
+
+impl Render for ReleaseProbe {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let seeds = self.paint_seeds.then(|| self.seeds.clone());
+        let surface = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, _, window, _| {
+                if let Some(seeds) = &seeds {
+                    for image in seeds {
+                        window
+                            .paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            )
+                            .ok();
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let mut root = div().size_full().child(surface);
+        if let Some(canvas) = &self.canvas {
+            root = root.child(canvas.clone());
+        }
+        root
+    }
+}
+
+#[gpui::test]
+fn release_drops_preview_and_sprite_images(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let blank = || {
+        image_of(TilePixels {
+            width: 2,
+            height: 2,
+            bgra: vec![255; 16],
+        })
+        .expect("a blank image")
+    };
+    let (preview_image, sprite_image) = (blank(), blank());
+    let (root, cx) = cx.add_window_view(|_, cx| ReleaseProbe {
+        canvas: Some(cx.new(CanvasView::new)),
+        seeds: vec![preview_image.clone(), sprite_image.clone()],
+        paint_seeds: true,
+    });
+    settle(cx);
+    let canvas = root.read_with(cx, |probe, _| probe.canvas.clone().expect("the canvas"));
+    let weak = canvas.downgrade();
+    canvas.update(cx, |c, _| {
+        c.previews.insert(
+            0,
+            Preview {
+                view: c.state.view,
+                size: c.state.size,
+                revision: 0,
+                fresh: None,
+                image: Some(preview_image.clone()),
+                counts: Counts::default(),
+            },
+        );
+        let mut painter = Painter::new();
+        painter.rect(
+            WorldRect::new(DVec2::ZERO, DVec2::splat(10.)),
+            &ShapeStyle::filled(Token::Accent),
+        );
+        c.sprites.insert(
+            (0, [0; 6], 0),
+            Sprite {
+                _drawing: Arc::new(painter.finish()),
+                rect: WorldRect::EMPTY,
+                image: sprite_image.clone(),
+                used: true,
+            },
+        );
+    });
+    let in_atlas = |image: &Arc<RenderImage>, cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.has_image_atlas_entry(image))
+    };
+    assert!(
+        in_atlas(&preview_image, cx) && in_atlas(&sprite_image, cx),
+        "both images are in the atlas before release"
+    );
+    root.update(cx, |probe, cx| {
+        probe.paint_seeds = false;
+        probe.canvas = None;
+        cx.notify();
+    });
+    drop(canvas);
+    settle(cx);
+    cx.run_until_parked();
+    let released = weak.upgrade().is_none();
+    assert!(released, "the canvas was released");
+    assert!(
+        !in_atlas(&preview_image, cx),
+        "the preview image left the atlas on release"
+    );
+    assert!(
+        !in_atlas(&sprite_image, cx),
+        "the sprite image left the atlas on release"
     );
 }
