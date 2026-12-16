@@ -15,7 +15,7 @@ use crate::text_edit::{AREA_INSET, box_editor, editor_box};
 /// screen measure a little apart from those that fit the box.
 const BOX_SLACK: f64 = 2.;
 use crate::tiles::{TileGrid, TileKey};
-use glam::{DAffine2, DVec2, IVec2};
+use glam::{DAffine2, DMat2, DVec2, IVec2};
 
 /// The tool cursor's dot: pixels right and down of the pointer, and its radius.
 const CURSOR_DOT: (f64, f64) = (14., 4.);
@@ -211,7 +211,7 @@ impl CanvasView {
             } else if let Some(cells) = self.state.selection_drawings() {
                 self.paint_tint(&cells, true, steady, &painting(1.), bounds, window, cx);
             }
-            for (id, image) in self.paint_interactive(&painting(1.), window, cx) {
+            for (id, image) in self.paint_interactive(&painting(1.), bounds, window, cx) {
                 self.images.insert(id, (image, true));
             }
         });
@@ -230,6 +230,13 @@ impl CanvasView {
         for key in unused {
             self.retired
                 .extend(self.sprites.remove(&key).map(|s| s.image));
+        }
+        if self.lift_sprite.as_ref().is_some_and(|s| !s.used) {
+            self.retired
+                .extend(self.lift_sprite.take().map(|s| s.image));
+        }
+        if let Some(sprite) = &mut self.lift_sprite {
+            sprite.used = false;
         }
         self.plan = Some(plan);
         self.stats.tiles_drawn = drawn;
@@ -578,8 +585,9 @@ impl CanvasView {
 
     /// Lifted items, the selection overlay and handles, then the active tool's overlay.
     pub(super) fn paint_interactive(
-        &self,
+        &mut self,
         painting: &Painting,
+        bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<(u64, Arc<RenderImage>)> {
@@ -590,20 +598,57 @@ impl CanvasView {
                 native::paint_drawing(&bridge.drawing, painting, &mut batch);
             }
         }
-        let edited = self.state.editing.as_ref().map(|e| &e.lifted);
+        let edited: Option<(Arc<Drawing>, DAffine2)> = self
+            .state
+            .editing
+            .as_ref()
+            .map(|e| (e.lifted.drawing.clone(), e.lifted.transform));
         let mut gesture: Vec<ItemKey> = self.state.lifted();
-        gesture.extend(edited.map(|l| l.key));
-        let stateful = self.state.stateful.iter().map(|(l, _)| l);
-        for lifted in stateful
+        gesture.extend(self.state.editing.as_ref().map(|e| e.lifted.key));
+        let stateful: Vec<(Arc<Drawing>, DAffine2)> = self
+            .state
+            .stateful
+            .iter()
+            .map(|(l, _)| l)
             .filter(|l| !gesture.contains(&l.key))
-            .chain(&self.state.lifted)
-            .chain(edited)
-        {
+            .map(|l| (l.drawing.clone(), l.transform))
+            .collect();
+        let lifted: Vec<(Arc<Drawing>, DAffine2)> = self
+            .state
+            .lifted
+            .iter()
+            .map(|l| (l.drawing.clone(), l.transform))
+            .collect();
+        let native_one = |batch: &mut Batch, drawing: &Arc<Drawing>, transform: DAffine2| {
             let moved = Painting {
-                to_screen: painting.to_screen * lifted.transform,
+                to_screen: painting.to_screen * transform,
                 ..*painting
             };
-            native::paint_drawing(&lifted.drawing, &moved, &mut batch);
+            native::paint_drawing(drawing, &moved, batch);
+        };
+        for (drawing, transform) in &stateful {
+            native_one(&mut batch, drawing, *transform);
+        }
+        let shared = lifted
+            .first()
+            .map(|(_, t)| *t)
+            .filter(|t| t.matrix2 == DMat2::IDENTITY && lifted.iter().all(|(_, u)| *u == *t));
+        let blitted = shared.is_some_and(|t| {
+            let drawings: Vec<Arc<Drawing>> = lifted.iter().map(|(d, _)| d.clone()).collect();
+            // Avoids rasterising replaced handle-drag drawings every frame.
+            if t.translation == DVec2::ZERO && !self.lift_kept(&drawings, painting) {
+                return false;
+            }
+            let shift = painting.to_screen.matrix2.mul_vec2(t.translation);
+            self.paint_lifted(&drawings, painting, bounds, shift, &mut batch)
+        });
+        if !blitted {
+            for (drawing, transform) in &lifted {
+                native_one(&mut batch, drawing, *transform);
+            }
+        }
+        if let Some((drawing, transform)) = &edited {
+            native_one(&mut batch, drawing, *transform);
         }
         let mut painter = Painter::new();
         self.state

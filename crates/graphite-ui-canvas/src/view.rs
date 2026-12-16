@@ -315,6 +315,19 @@ struct Sprite {
 
 type SpriteKey = (usize, [u64; 6], u32);
 
+struct LiftSprite {
+    /// The drawings, in paint order, held so their addresses, the cache
+    /// key, are not reused.
+    drawings: Vec<Arc<Drawing>>,
+    linear: [u64; 6],
+    opacity: u32,
+    pixel: u64,
+    /// Logical pixels within the canvas, before the drag's shift.
+    rect: WorldRect,
+    image: Arc<RenderImage>,
+    used: bool,
+}
+
 /// A drag that navigates above the tools: its button, the key its binding
 /// holds, and whether that key came up, which ends the pan but not the press.
 struct Navigation {
@@ -365,6 +378,7 @@ pub struct CanvasView {
     bridges: Vec<Bridge>,
     patches: Vec<Patch>,
     sprites: HashMap<SpriteKey, Sprite>,
+    lift_sprite: Option<LiftSprite>,
     /// Images of native layers given to GPUI, and whether this frame showed them.
     images: HashMap<u64, (Arc<RenderImage>, bool)>,
     inertia: Inertia,
@@ -534,6 +548,7 @@ impl CanvasView {
             upload_rate: 0.,
             last_to_screen: DAffine2::IDENTITY,
             sprites: HashMap::new(),
+            lift_sprite: None,
             images: HashMap::new(),
             inertia: Inertia::default(),
             glide: None,
