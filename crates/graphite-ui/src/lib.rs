@@ -165,7 +165,7 @@ pub use ribbon::{Focus, Ribbon, RibbonGroup, RibbonRow, RibbonRows, RibbonTab, R
 pub use row::{Check, CheckState};
 pub use ruler::{Ruler, RulerTick};
 pub use scroll::{
-    Markers, RenderScrollbar, ScrollArea, ScrollFrame, ScrollbarExt, ScrollbarGutter,
+    ExtentHandle, Markers, RenderScrollbar, ScrollArea, ScrollFrame, ScrollbarExt, ScrollbarGutter,
     ScrollbarHook, ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility,
     scroll_area,
 };
@@ -234,10 +234,10 @@ pub fn init(cx: &mut gpui_kit::App) {
 pub mod prelude {
     pub use crate::theme::{self, Tone, palette};
     pub use crate::{
-        ActionBar, Badge, Banner, Button, Dialog, DialogSize, DialogView, EmptyState, FormRow,
-        FormSection, Glyph, IconButton, IconNamed, List, ListRow, LogView, PageBar, PanelHeader,
-        PathField, RowSelection, ScrollbarExt, Section, Segmented, Selection, SplitSizes,
-        StatusBar, Tabs, TextExt, Toast, Tree, TreeEvent, TreeItem, TreeRow, TreeState, Variant,
-        icon, text,
+        ActionBar, Badge, Banner, Button, Dialog, DialogSize, DialogView, EmptyState, ExtentHandle,
+        FormRow, FormSection, Glyph, IconButton, IconNamed, List, ListRow, LogView, PageBar,
+        PanelHeader, PathField, RowSelection, ScrollbarExt, Section, Segmented, Selection,
+        SplitSizes, StatusBar, Tabs, TextExt, Toast, Tree, TreeEvent, TreeItem, TreeRow, TreeState,
+        Variant, icon, text,
     };
 }
