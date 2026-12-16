@@ -477,9 +477,10 @@ impl CanvasView {
                     part,
                     to,
                     modifiers,
+                    speed,
                 } => {
                     let local = placement.transform.inverse().transform_point2(*to);
-                    let Some(reshaped) = item.with_handle(*part, local, *modifiers) else {
+                    let Some(reshaped) = item.with_handle(*part, local, *modifiers, *speed) else {
                         continue;
                     };
                     ItemOp::set(key.1, reshaped, placement)
