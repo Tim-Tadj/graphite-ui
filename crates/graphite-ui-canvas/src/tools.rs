@@ -135,6 +135,7 @@ enum Grab {
     },
     Handle {
         to: DVec2,
+        modifiers: Modifiers,
     },
     Scale {
         about: DVec2,
@@ -310,7 +311,10 @@ impl SelectTool {
                 (Some(spot), _) if lifted => {
                     cx.prepare_snapping(spot.handle.anchor);
                     match spot.item {
-                        Some(_) => Grab::Handle { to: spot.handle.at },
+                        Some(_) => Grab::Handle {
+                            to: spot.handle.at,
+                            modifiers,
+                        },
                         None => Grab::Scale {
                             about: DVec2::ZERO,
                             factor: DVec2::ONE,
@@ -363,7 +367,10 @@ impl SelectTool {
                 cx.set_lift_transform(DAffine2::from_translation(moved));
                 snap_marks(&snapped, &mut painter);
             }
-            Grab::Handle { to } => {
+            Grab::Handle {
+                to,
+                modifiers: held,
+            } => {
                 let Some(spot) = press.handle else {
                     return;
                 };
@@ -380,14 +387,18 @@ impl SelectTool {
                 };
                 let proposal =
                     Proposal::handle(spot.handle.part, grabbed + snapped.offset, modifiers);
-                let Proposal::Handle { to: target, .. } =
-                    constrain_world(item.as_ref(), &placement.transform, proposal)
+                let Proposal::Handle {
+                    to: target,
+                    modifiers: live,
+                    ..
+                } = constrain_world(item.as_ref(), &placement.transform, proposal)
                 else {
                     return;
                 };
                 let local = placement.transform.inverse().transform_point2(target);
-                if let Some(reshaped) = item.with_handle(spot.handle.part, local) {
+                if let Some(reshaped) = item.with_handle(spot.handle.part, local, live) {
                     *to = target;
+                    *held = live;
                     cx.set_lifted_item(key, reshaped.as_ref(), placement);
                     snap_marks(&snapped, &mut painter);
                 }
@@ -441,11 +452,15 @@ impl SelectTool {
                 };
                 cx.request_edit(EditRequest::new(items, kind, label.get()));
             }
-            Grab::Handle { to } => {
+            Grab::Handle { to, modifiers } => {
                 if let Some(part) = press.handle.map(|s| s.handle.part) {
                     let request = EditRequest::new(
                         items,
-                        EditKind::Handle { part, to },
+                        EditKind::Handle {
+                            part,
+                            to,
+                            modifiers,
+                        },
                         Text::CanvasReshape.get(),
                     );
                     cx.request_edit(request);

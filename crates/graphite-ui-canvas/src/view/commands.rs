@@ -473,9 +473,13 @@ impl CanvasView {
                 continue;
             };
             let op = match &request.kind {
-                EditKind::Handle { part, to } => {
+                EditKind::Handle {
+                    part,
+                    to,
+                    modifiers,
+                } => {
                     let local = placement.transform.inverse().transform_point2(*to);
-                    let Some(reshaped) = item.with_handle(*part, local) else {
+                    let Some(reshaped) = item.with_handle(*part, local, *modifiers) else {
                         continue;
                     };
                     ItemOp::set(key.1, reshaped, placement)

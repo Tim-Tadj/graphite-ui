@@ -776,6 +776,7 @@ mod tests {
     struct Constrained {
         rect: Rect,
         seen: Arc<std::sync::Mutex<Modifiers>>,
+        reshaped: Arc<std::sync::Mutex<Option<WorldRect>>>,
     }
 
     impl Item for Constrained {
@@ -791,13 +792,23 @@ mod tests {
         fn handles(&self) -> Vec<crate::item::Handle> {
             self.rect.handles()
         }
-        fn with_handle(&self, part: Part, to: DVec2) -> Option<Arc<dyn Item>> {
-            if part != Part(3) {
-                return self.rect.with_handle(part, to);
-            }
-            let centre = self.rect.rect.center();
-            let rect = WorldRect::new(centre * 2. - to, to);
-            Some(Arc::new(Rect::new(rect, self.rect.style.clone())))
+        fn with_handle(
+            &self,
+            part: Part,
+            to: DVec2,
+            modifiers: Modifiers,
+        ) -> Option<Arc<dyn Item>> {
+            let made: Option<Arc<dyn Item>> = if part != Part(3) {
+                self.rect.with_handle(part, to, modifiers)
+            } else if modifiers.alt {
+                let centre = self.rect.rect.center();
+                let rect = WorldRect::new(centre * 2. - to, to);
+                Some(Arc::new(Rect::new(rect, self.rect.style.clone())))
+            } else {
+                self.rect.with_handle(part, to, modifiers)
+            };
+            *self.reshaped.lock().unwrap() = made.as_ref().map(|item| item.bounds());
+            made
         }
         fn constrain(&self, proposal: Proposal) -> Proposal {
             *self.seen.lock().unwrap() = proposal.modifiers();
@@ -828,13 +839,15 @@ mod tests {
     fn modifiers_held_during_a_drag_reach_constrain() {
         let setup = || {
             let seen = Arc::new(std::sync::Mutex::new(Modifiers::NONE));
+            let reshaped = Arc::new(std::sync::Mutex::new(None));
             let item: Arc<dyn Item> = Arc::new(Constrained {
                 rect: Rect::new(rect(10., 10., 20., 30.), ShapeStyle::filled(Token::Accent)),
                 seen: seen.clone(),
+                reshaped: reshaped.clone(),
             });
             let mut cx = state(vec![(1, item, Placement::default())]);
             cx.snap_enabled = false;
-            (cx, seen)
+            (cx, seen, reshaped)
         };
         let press = |tool: &mut SelectTool, cx: &mut CanvasState, at: DVec2, modifiers| {
             input(
@@ -867,14 +880,16 @@ mod tests {
                 },
             );
         };
-        // (name, start on the body or its corner, drag to, modifiers held, edit asked for)
-        for (name, start, to, modifiers, expected) in [
+        // (name, start on the body or its corner, drag to, modifiers held,
+        // edit asked for, bounds the preview reshaped to)
+        for (name, start, to, modifiers, expected, bounds) in [
             (
                 "shift locks a body move to its dominant axis",
                 DVec2::new(15., 15.),
                 DVec2::new(23., 18.),
                 Modifiers::SHIFT,
                 EditKind::Move(DVec2::new(8., 0.)),
+                None,
             ),
             (
                 "shift keeps a corner drag's aspect",
@@ -884,7 +899,21 @@ mod tests {
                 EditKind::Handle {
                     part: Part(3),
                     to: DVec2::new(30., 50.),
+                    modifiers: Modifiers::SHIFT,
                 },
+                Some(rect(10., 10., 30., 50.)),
+            ),
+            (
+                "a corner drag keeps its anchor without alt",
+                DVec2::new(20., 30.),
+                DVec2::new(25., 35.),
+                Modifiers::NONE,
+                EditKind::Handle {
+                    part: Part(3),
+                    to: DVec2::new(25., 35.),
+                    modifiers: Modifiers::NONE,
+                },
+                Some(rect(10., 10., 25., 35.)),
             ),
             (
                 "alt reaches a corner drag about its centre",
@@ -894,10 +923,12 @@ mod tests {
                 EditKind::Handle {
                     part: Part(3),
                     to: DVec2::new(25., 35.),
+                    modifiers: Modifiers::ALT,
                 },
+                Some(rect(5., 5., 25., 35.)),
             ),
         ] {
-            let (mut cx, seen) = setup();
+            let (mut cx, seen, reshaped) = setup();
             let mut tool = SelectTool::new();
             if start.y > 20. {
                 press(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
@@ -910,6 +941,7 @@ mod tests {
                 modifiers,
                 "{name}: constrain saw them"
             );
+            assert_eq!(*reshaped.lock().unwrap(), bounds, "{name}: preview");
             assert_eq!(cx.requests.len(), 1, "{name}");
             assert_eq!(cx.requests[0].kind, expected, "{name}");
         }

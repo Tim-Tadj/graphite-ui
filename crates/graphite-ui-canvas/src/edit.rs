@@ -6,6 +6,7 @@ use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::state::ItemKey;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::Modifiers;
 
 /// What a gesture or command does to items.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +18,7 @@ pub enum EditKind {
     Handle {
         part: Part,
         to: DVec2,
+        modifiers: Modifiers,
     },
     /// The items scaled about a world point, as a selection box resizes.
     Scale {
@@ -71,7 +73,7 @@ impl EditRequest {
 
 /// The scale about the fixed side of `rect` that drags box handle `part` to `to`.
 pub(crate) fn box_scale(rect: &WorldRect, part: Part, to: DVec2) -> Option<(DVec2, DVec2)> {
-    drag_box(rect, part, to)?;
+    drag_box(rect, part, to, Modifiers::NONE)?;
     let (min, max) = (rect.min, rect.max);
     let size = rect.size();
     let mut about = rect.center();
