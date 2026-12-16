@@ -133,7 +133,6 @@ enum Grab {
     Lasso,
     Move {
         by: DVec2,
-        speed: Option<f64>,
     },
     Handle {
         to: DVec2,
@@ -335,10 +334,7 @@ impl SelectTool {
                 }
                 (None, Some(_)) if lifted => {
                     cx.prepare_snapping(None);
-                    Grab::Move {
-                        by: DVec2::ZERO,
-                        speed,
-                    }
+                    Grab::Move { by: DVec2::ZERO }
                 }
                 (None, Some(_)) => {
                     cx.drop_lift();
@@ -362,11 +358,7 @@ impl SelectTool {
         let mut painter = Painter::new();
         match &mut press.grab {
             Grab::Waiting | Grab::Box | Grab::Lasso => {}
-            Grab::Move {
-                by,
-                speed: held_speed,
-            } => {
-                *held_speed = speed;
+            Grab::Move { by } => {
                 let proposed = world - start;
                 let b = lifted_bounds;
                 let points = [b.min, b.center(), b.max].map(|p| p + proposed).to_vec();
@@ -374,18 +366,13 @@ impl SelectTool {
                 let mut moved = proposed + snapped.offset;
                 if let [key] = cx.lifted()[..]
                     && let Some((item, placement)) = cx.item(key)
-                    && let Proposal::Move {
-                        by: m,
-                        speed: live_speed,
-                        ..
-                    } = constrain_world(
+                    && let Proposal::Move { by: m, .. } = constrain_world(
                         item.as_ref(),
                         &placement.transform,
                         Proposal::move_by(moved, modifiers, speed),
                     )
                 {
                     moved = m;
-                    *held_speed = live_speed;
                 }
                 *by = moved;
                 cx.set_lift_transform(DAffine2::from_translation(moved));
@@ -396,7 +383,6 @@ impl SelectTool {
                 modifiers: held,
                 speed: held_speed,
             } => {
-                *held_speed = speed;
                 let Some(spot) = press.handle else {
                     return;
                 };
