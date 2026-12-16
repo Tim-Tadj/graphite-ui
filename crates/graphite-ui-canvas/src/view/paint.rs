@@ -635,6 +635,7 @@ impl CanvasView {
             .filter(|t| t.matrix2 == DMat2::IDENTITY && lifted.iter().all(|(_, u)| *u == *t));
         let blitted = shared.is_some_and(|t| {
             let drawings: Vec<Arc<Drawing>> = lifted.iter().map(|(d, _)| d.clone()).collect();
+            // Avoids rasterising replaced handle-drag drawings every frame.
             if t.translation == DVec2::ZERO && !self.lift_kept(&drawings, painting) {
                 return false;
             }

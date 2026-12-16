@@ -129,11 +129,11 @@ impl Prim {
     }
 }
 
-struct Entry {
+pub(crate) struct Entry {
     prim: Prim,
     mask: Option<Bounds<Pixels>>,
     /// In window pixels, within the mask; an estimate for text.
-    bounds: WorldRect,
+    pub(crate) bounds: WorldRect,
 }
 
 impl Entry {
@@ -252,7 +252,7 @@ pub(crate) struct Batch {
     fill: FillTessellator,
     stroke: StrokeTessellator,
     buffers: VertexBuffers<DVec2, u32>,
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     /// The latest path entry of each colour and clip, and how many nodes
     /// `cells` had when it came.
     slots: HashMap<([u32; 4], MaskKey), (usize, u32)>,

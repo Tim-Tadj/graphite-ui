@@ -1064,7 +1064,6 @@ impl CanvasView {
         true
     }
 
-    /// Whether the kept lift sprite already holds `drawings` at `painting`.
     pub(super) fn lift_kept(&self, drawings: &[Arc<Drawing>], painting: &Painting) -> bool {
         let mut linear = [0; 6];
         for (slot, value) in linear.iter_mut().zip(painting.to_screen.to_cols_array()) {
@@ -1130,7 +1129,7 @@ impl CanvasView {
             return false;
         }
         let Some(sprite) = self.lift_sprite.as_mut() else {
-            return true;
+            return false;
         };
         sprite.used = true;
         let (at, extent) = (sprite.rect.min, sprite.rect.size());
@@ -1162,7 +1161,7 @@ impl CanvasView {
         let rect = rect.inflate(margin);
         let frame = WorldRect::new(DVec2::ZERO, self.state.size);
         if rect.is_empty() {
-            return true;
+            return false;
         }
         if rect.size().x > frame.size().x * 2. || rect.size().y > frame.size().y * 2. {
             return false;

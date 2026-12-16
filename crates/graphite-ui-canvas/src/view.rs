@@ -315,7 +315,6 @@ struct Sprite {
 
 type SpriteKey = (usize, [u64; 6], u32);
 
-/// Every lifted item rasterised together, blitted whole while they move.
 struct LiftSprite {
     /// The drawings, in paint order, held so their addresses, the cache
     /// key, are not reused.
