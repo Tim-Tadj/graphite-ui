@@ -5,10 +5,13 @@ use crate::{
     self as ui, Backstage, BackstageItem, BackstageState, Button, Glyph, TextExt, backstage_state,
     text,
 };
-use gpui_kit::{Context, Div, Entity, ParentElement, Styled, Window, div, px};
+use gpui_kit::{
+    Context, Div, Entity, FocusHandle, InteractiveElement, ParentElement, Styled, Window, div, px,
+};
 
 pub struct BackstageSample {
     state: Entity<BackstageState>,
+    page_focus: FocusHandle,
     open: bool,
 }
 
@@ -16,11 +19,15 @@ impl BackstageSample {
     pub fn new(window: &mut Window, cx: &mut Context<GalleryPage>) -> Self {
         let state = backstage_state(window, cx);
         state.update(cx, |state, cx| state.open(window, cx));
-        Self { state, open: true }
+        Self {
+            state,
+            page_focus: cx.focus_handle(),
+            open: true,
+        }
     }
 }
 
-const PAGES: [(&str, &str, &str); 3] = [
+const PAGES: [(&str, &str, &str); 5] = [
     (
         "start",
         "Start",
@@ -32,15 +39,26 @@ const PAGES: [(&str, &str, &str); 3] = [
         "Export",
         "Write the current drawing out in another form.",
     ),
+    (
+        "settings",
+        "Settings",
+        "Preferences for how the application behaves.",
+    ),
+    (
+        "help",
+        "Help",
+        "Guides and shortcuts for using the application.",
+    ),
 ];
 
-fn page_body(id: &str) -> Div {
+fn page_body(id: &str, page_focus: &FocusHandle) -> Div {
     let (_, title, body) = PAGES
         .iter()
         .find(|(page, _, _)| *page == id)
         .copied()
         .unwrap_or(PAGES[0]);
     text::column()
+        .track_focus(page_focus)
         .p(px(theme::metrics().s16))
         .gap(px(theme::metrics().s8))
         .child(text::heading(title))
@@ -105,7 +123,10 @@ impl GalleryPage {
                         })
                         .ok();
                     })
-                    .child(page_body(selected.as_deref().unwrap_or("start"))),
+                    .child(page_body(
+                        selected.as_deref().unwrap_or("start"),
+                        &sample.page_focus,
+                    )),
             )
             .child(
                 text::small("Back or Escape closes it and returns focus to where it was.")
