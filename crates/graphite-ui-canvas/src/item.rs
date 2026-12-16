@@ -135,33 +135,50 @@ impl Handle {
 
 /// What a gesture proposes to an item, in item coordinates, with the
 /// modifiers held while it does: Shift locking a move to an axis, Alt
-/// resizing about the centre.
+/// resizing about the centre. `speed` is the drag's speed in world units
+/// per second, `None` when unknown, so a slow drag can resolve finer
+/// than a fast one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Proposal {
     /// Move the whole item by an offset.
-    Move { by: DVec2, modifiers: Modifiers },
+    Move {
+        by: DVec2,
+        modifiers: Modifiers,
+        speed: Option<f64>,
+    },
     /// Drag a handle to a point.
     Handle {
         part: Part,
         to: DVec2,
         modifiers: Modifiers,
+        speed: Option<f64>,
     },
 }
 
 impl Proposal {
-    pub fn move_by(by: DVec2, modifiers: Modifiers) -> Self {
-        Self::Move { by, modifiers }
+    pub fn move_by(by: DVec2, modifiers: Modifiers, speed: Option<f64>) -> Self {
+        Self::Move {
+            by,
+            modifiers,
+            speed,
+        }
     }
-    pub fn handle(part: Part, to: DVec2, modifiers: Modifiers) -> Self {
+    pub fn handle(part: Part, to: DVec2, modifiers: Modifiers, speed: Option<f64>) -> Self {
         Self::Handle {
             part,
             to,
             modifiers,
+            speed,
         }
     }
     pub fn modifiers(&self) -> Modifiers {
         match self {
             Self::Move { modifiers, .. } | Self::Handle { modifiers, .. } => *modifiers,
+        }
+    }
+    pub fn speed(&self) -> Option<f64> {
+        match self {
+            Self::Move { speed, .. } | Self::Handle { speed, .. } => *speed,
         }
     }
 }
@@ -233,6 +250,7 @@ pub trait Item: 'static {
         _part: Part,
         _to: DVec2,
         _modifiers: Modifiers,
+        _speed: Option<f64>,
     ) -> Option<std::sync::Arc<dyn Item>> {
         None
     }
@@ -436,6 +454,7 @@ impl Item for Rect {
         part: Part,
         to: DVec2,
         modifiers: Modifiers,
+        _speed: Option<f64>,
     ) -> Option<std::sync::Arc<dyn Item>> {
         let rect = drag_box(&self.rect, part, to, modifiers)?;
         Some(std::sync::Arc::new(Self {
@@ -506,6 +525,7 @@ impl Item for Ellipse {
         part: Part,
         to: DVec2,
         modifiers: Modifiers,
+        _speed: Option<f64>,
     ) -> Option<std::sync::Arc<dyn Item>> {
         let rect = drag_box(&self.bounds(), part, to, modifiers)?;
         Some(std::sync::Arc::new(Self {
@@ -590,6 +610,7 @@ impl Item for Polyline {
         part: Part,
         to: DVec2,
         _modifiers: Modifiers,
+        _speed: Option<f64>,
     ) -> Option<std::sync::Arc<dyn Item>> {
         let index = part.0.checked_sub(VERTEX_PART)? as usize;
         let mut points = self.points.clone();
@@ -735,21 +756,32 @@ mod tests {
         let shift_alt = Modifiers::SHIFT.and(Modifiers::ALT);
         for (proposal, expected) in [
             (
-                Proposal::move_by(DVec2::new(8., 3.), Modifiers::SHIFT),
+                Proposal::move_by(DVec2::new(8., 3.), Modifiers::SHIFT, Some(12.)),
                 Modifiers::SHIFT,
             ),
             (
-                Proposal::move_by(DVec2::ZERO, Modifiers::NONE),
+                Proposal::move_by(DVec2::ZERO, Modifiers::NONE, None),
                 Modifiers::NONE,
             ),
             (
-                Proposal::handle(Part(3), DVec2::new(20., 20.), Modifiers::ALT),
+                Proposal::handle(Part(3), DVec2::new(20., 20.), Modifiers::ALT, Some(3.)),
                 Modifiers::ALT,
             ),
-            (Proposal::handle(Part(3), DVec2::ZERO, shift_alt), shift_alt),
+            (
+                Proposal::handle(Part(3), DVec2::ZERO, shift_alt, None),
+                shift_alt,
+            ),
         ] {
             assert_eq!(proposal.modifiers(), expected, "{proposal:?}");
         }
+        assert_eq!(
+            Proposal::handle(Part(3), DVec2::ZERO, Modifiers::NONE, Some(3.)).speed(),
+            Some(3.)
+        );
+        assert_eq!(
+            Proposal::move_by(DVec2::ZERO, Modifiers::NONE, None).speed(),
+            None
+        );
         let placement =
             DAffine2::from_scale_angle_translation(DVec2::splat(2.), 0., DVec2::new(10., 10.));
         let item = Rect::new(
@@ -759,13 +791,19 @@ mod tests {
         let world = crate::edit::constrain_world(
             &item,
             &placement,
-            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT, Some(7.)),
         );
         assert_eq!(
             world,
-            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
-            "a placed proposal keeps its modifiers"
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT, Some(7.)),
+            "a placed proposal keeps its modifiers and speed"
         );
+        let world = crate::edit::constrain_world(
+            &item,
+            &placement,
+            Proposal::handle(Part(3), DVec2::new(20., 20.), Modifiers::NONE, Some(7.)),
+        );
+        assert_eq!(world.speed(), Some(7.), "a placed handle keeps its speed");
     }
 
     #[test]
@@ -812,7 +850,9 @@ mod tests {
         for (name, item, count, part, bounds) in cases {
             let handles = item.handles();
             assert_eq!(handles.len(), count, "{name}");
-            let moved = item.with_handle(part, to, Modifiers::NONE).expect(name);
+            let moved = item
+                .with_handle(part, to, Modifiers::NONE, None)
+                .expect(name);
             assert_eq!(moved.bounds(), bounds, "{name}");
         }
         assert_eq!(
@@ -821,11 +861,12 @@ mod tests {
             "the previous vertex"
         );
         assert!(
-            line.with_handle(Part(1), to, Modifiers::NONE).is_none(),
+            line.with_handle(Part(1), to, Modifiers::NONE, None)
+                .is_none(),
             "a segment is no handle"
         );
         let centred = Rect::new(unit, style.clone())
-            .with_handle(Part(3), DVec2::new(15., 15.), Modifiers::ALT)
+            .with_handle(Part(3), DVec2::new(15., 15.), Modifiers::ALT, None)
             .expect("alt corner");
         assert_eq!(
             centred.bounds(),

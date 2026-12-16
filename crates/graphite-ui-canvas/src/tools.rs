@@ -13,6 +13,7 @@ use graphite_ui_view::{
     Button, Containment, Flow, Modifiers, Phase, SelectGesture, SelectOp, SnapKind, Snapped, Tool,
     ToolEvent, TriggerKind, View2d, ViewInput, actions,
 };
+use std::time::Instant;
 
 /// The id of the binding that duplicates what an Alt-drag moves.
 pub const DUPLICATE: &str = "canvas.duplicate";
@@ -136,6 +137,7 @@ enum Grab {
     Handle {
         to: DVec2,
         modifiers: Modifiers,
+        speed: Option<f64>,
     },
     Scale {
         about: DVec2,
@@ -164,6 +166,8 @@ struct Press {
     /// Where a box or lasso was last swept to, the view then and the
     /// world area it covered.
     swept: Option<(DVec2, View2d, WorldRect)>,
+    /// The last drag sample in world units, timed for its speed.
+    last: Option<(DVec2, Instant)>,
 }
 
 /// Click to select, drag items, handles or the selection box, Alt-drag to
@@ -260,6 +264,7 @@ impl SelectTool {
             outline: vec![cx.to_world(position)],
             crossings: 0,
             swept: None,
+            last: Some((cx.to_world(position), Instant::now())),
         };
         if handle.is_none()
             && let Some(pick) = press.pick
@@ -302,6 +307,11 @@ impl SelectTool {
         let Some(press) = &mut self.press else {
             return;
         };
+        let (sample, now) = (cx.to_world(position), Instant::now());
+        let speed = press
+            .last
+            .and_then(|(at, t)| drag_speed(at, t, sample, now));
+        press.last = Some((sample, now));
         if press.grab == Grab::Waiting {
             if press.start.distance(position) < self.threshold.max(1.) {
                 return;
@@ -314,6 +324,7 @@ impl SelectTool {
                         Some(_) => Grab::Handle {
                             to: spot.handle.at,
                             modifiers,
+                            speed,
                         },
                         None => Grab::Scale {
                             about: DVec2::ZERO,
@@ -358,7 +369,7 @@ impl SelectTool {
                     && let Proposal::Move { by: m, .. } = constrain_world(
                         item.as_ref(),
                         &placement.transform,
-                        Proposal::move_by(moved, modifiers),
+                        Proposal::move_by(moved, modifiers, speed),
                     )
                 {
                     moved = m;
@@ -370,6 +381,7 @@ impl SelectTool {
             Grab::Handle {
                 to,
                 modifiers: held,
+                speed: held_speed,
             } => {
                 let Some(spot) = press.handle else {
                     return;
@@ -386,19 +398,22 @@ impl SelectTool {
                     return;
                 };
                 let proposal =
-                    Proposal::handle(spot.handle.part, grabbed + snapped.offset, modifiers);
+                    Proposal::handle(spot.handle.part, grabbed + snapped.offset, modifiers, speed);
                 let Proposal::Handle {
                     to: target,
                     modifiers: live,
+                    speed: live_speed,
                     ..
                 } = constrain_world(item.as_ref(), &placement.transform, proposal)
                 else {
                     return;
                 };
                 let local = placement.transform.inverse().transform_point2(target);
-                if let Some(reshaped) = item.with_handle(spot.handle.part, local, live) {
+                if let Some(reshaped) = item.with_handle(spot.handle.part, local, live, live_speed)
+                {
                     *to = target;
                     *held = live;
+                    *held_speed = live_speed;
                     cx.set_lifted_item(key, reshaped.as_ref(), placement);
                     snap_marks(&snapped, &mut painter);
                 }
@@ -444,7 +459,7 @@ impl SelectTool {
                 let hits = cx.end_sweep().unwrap_or_default();
                 cx.select(op, &hits);
             }
-            Grab::Move { by } if by != DVec2::ZERO => {
+            Grab::Move { by, .. } if by != DVec2::ZERO => {
                 let (kind, label) = if press.duplicate {
                     (EditKind::Duplicate(by), Text::CanvasDuplicate)
                 } else {
@@ -452,7 +467,11 @@ impl SelectTool {
                 };
                 cx.request_edit(EditRequest::new(items, kind, label.get()));
             }
-            Grab::Handle { to, modifiers } => {
+            Grab::Handle {
+                to,
+                modifiers,
+                speed,
+            } => {
                 if let Some(part) = press.handle.map(|s| s.handle.part) {
                     let request = EditRequest::new(
                         items,
@@ -460,6 +479,7 @@ impl SelectTool {
                             part,
                             to,
                             modifiers,
+                            speed,
                         },
                         Text::CanvasReshape.get(),
                     );
@@ -908,5 +928,38 @@ impl Tool<Space2d> for PointTool {
     fn deactivate(&mut self, cx: &mut CanvasState) {
         cx.set_overlay(None);
         cx.set_cursor(None);
+    }
+}
+
+// ViewInput carries no timestamp, so the tool times its own moves.
+fn drag_speed(from: DVec2, at: Instant, to: DVec2, now: Instant) -> Option<f64> {
+    let secs = now.duration_since(at).as_secs_f64();
+    (secs > 0.).then(|| from.distance(to) / secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn drag_speed_is_distance_over_elapsed() {
+        let at = Instant::now();
+        for (name, to, elapsed, expected) in [
+            (
+                "ten units in half a second",
+                DVec2::new(10., 0.),
+                Duration::from_millis(500),
+                Some(20.),
+            ),
+            ("still", DVec2::ZERO, Duration::from_millis(500), Some(0.)),
+            ("no elapsed", DVec2::new(10., 0.), Duration::ZERO, None),
+        ] {
+            assert_eq!(
+                drag_speed(DVec2::ZERO, at, to, at + elapsed),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

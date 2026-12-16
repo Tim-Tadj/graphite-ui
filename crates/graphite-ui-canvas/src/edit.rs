@@ -19,6 +19,7 @@ pub enum EditKind {
         part: Part,
         to: DVec2,
         modifiers: Modifiers,
+        speed: Option<f64>,
     },
     /// The items scaled about a world point, as a selection box resizes.
     Scale {
@@ -177,33 +178,47 @@ pub(crate) fn constrain_world(
 ) -> Proposal {
     let to_item = placement.inverse();
     let local = match proposal {
-        Proposal::Move { by, modifiers } => Proposal::Move {
+        Proposal::Move {
+            by,
+            modifiers,
+            speed,
+        } => Proposal::Move {
             by: to_item.transform_vector2(by),
             modifiers,
+            speed,
         },
         Proposal::Handle {
             part,
             to,
             modifiers,
+            speed,
         } => Proposal::Handle {
             part,
             to: to_item.transform_point2(to),
             modifiers,
+            speed,
         },
     };
     match item.constrain(local) {
-        Proposal::Move { by, modifiers } => Proposal::Move {
+        Proposal::Move {
+            by,
+            modifiers,
+            speed,
+        } => Proposal::Move {
             by: placement.transform_vector2(by),
             modifiers,
+            speed,
         },
         Proposal::Handle {
             part,
             to,
             modifiers,
+            speed,
         } => Proposal::Handle {
             part,
             to: placement.transform_point2(to),
             modifiers,
+            speed,
         },
     }
 }

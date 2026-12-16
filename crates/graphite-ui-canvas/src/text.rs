@@ -618,7 +618,13 @@ impl Item for TextItem {
         box_handles(&self.rect)
     }
     /// A side or corner handle fixes the width; the height keeps fitting.
-    fn with_handle(&self, part: Part, to: DVec2, modifiers: Modifiers) -> Option<Arc<dyn Item>> {
+    fn with_handle(
+        &self,
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+        _speed: Option<f64>,
+    ) -> Option<Arc<dyn Item>> {
         if matches!(part.0, 5 | 7) {
             return None;
         }
@@ -788,7 +794,7 @@ bb",
         assert_eq!(typed.rect().size(), DVec2::new(80., 31.), "keeps its width");
         assert_eq!(auto.with_text("abcdefgh").rect().size().x, 47., "refits");
         let dragged = auto
-            .with_handle(Part(6), DVec2::new(160., 0.), Modifiers::NONE)
+            .with_handle(Part(6), DVec2::new(160., 0.), Modifiers::NONE, None)
             .unwrap();
         assert_eq!(
             dragged.bounds().size(),
