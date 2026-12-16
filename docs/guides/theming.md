@@ -72,9 +72,9 @@ theme::scope(|spec| spec.density = Density::Compact, || {
   shared metrics: `button` radius, height and padding; `panel` radius, padding
   and header; `table` row. `None` follows the metric; heights and padding follow
   density. Other components read the shared metrics only.
-- **Scrollbars:** `spec.components.scrollbar` styles graphite's scrolling
-  components; one overrides it with `.scrollbar(style)` or `.classic_scrollbar()`.
-  Kit's own surfaces (dialogs, sheets, pickers) take only its `visibility`.
+- **Scrollbars:** `spec.components.scrollbar` styles graphite's scrolling components; one overrides it with
+  `.scrollbar(style)` or `.classic_scrollbar()`. Kit's own surfaces (dialogs, sheets, pickers) take only its
+  `visibility`; a pan and zoom view uses `ScrollFrame` with `vertical_extent`/`horizontal_extent` over an `ExtentHandle`.
 - **Interface font:** `typography.ui_families` in preference order; the first
   installed is used for graphite and Kit text, else the system font.
   `typography.mono_families` works the same way for code and numbers.
