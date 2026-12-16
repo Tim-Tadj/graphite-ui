@@ -125,6 +125,13 @@ pub struct DecorationCx {
     pub handles: Vec<HandleSpot>,
 }
 
+/// `bounds` grown by one pixel, so a 1 px stroke on the result sits
+/// just outside `bounds` at any zoom; `bounds` already includes the
+/// drawn stroke, so the item's own stroke stays fully visible and clear.
+pub(crate) fn frame_rect(bounds: WorldRect, units_per_pixel: f64) -> WorldRect {
+    bounds.inflate(units_per_pixel.max(0.))
+}
+
 /// Draws selection, hover and handles above every layer, natively each
 /// frame. Replace it with `CanvasView::set_decorations`.
 pub trait Decorations {
@@ -147,7 +154,7 @@ impl Decorations for Outlines {
             painter.rect(*rect, &style);
         };
         for (_, rect) in &cx.selected {
-            outline(painter, rect, Paint::Token(Token::Accent), 2.);
+            outline(painter, rect, Paint::Token(Token::Accent), 1.);
         }
         if let Some((_, rect)) = &cx.hovered {
             outline(painter, rect, Paint::Token(Token::BorderStrong), 1.);
@@ -220,5 +227,52 @@ pub(crate) fn constrain_world(
             modifiers,
             speed,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drawing::{Op, Painter};
+    use crate::item::ItemId;
+    use crate::layer::LayerId;
+
+    #[test]
+    fn frame_sits_one_pixel_outside_the_bounds_at_every_zoom() {
+        let bounds = WorldRect::new(DVec2::new(10., 20.), DVec2::new(110., 220.));
+        for upp in [100., 4., 1., 0.25, 0.01] {
+            let frame = frame_rect(bounds, upp);
+            for gap in [
+                (bounds.min - frame.min).x / upp,
+                (frame.max - bounds.max).x / upp,
+            ] {
+                assert!((gap - 1.).abs() < 1e-9, "{upp} units per pixel: {gap}");
+            }
+            let grown = frame.size() - bounds.size() - DVec2::splat(2. * upp);
+            assert!(grown.length() < 1e-9, "{upp}: grown by {grown}");
+        }
+        assert_eq!(frame_rect(bounds, 0.), bounds, "no zoom, no growth");
+        assert_eq!(frame_rect(WorldRect::EMPTY, 1.), WorldRect::EMPTY);
+    }
+
+    #[test]
+    fn outlines_draw_the_selected_frame_at_one_pixel() {
+        let rect = WorldRect::new(DVec2::new(10., 20.), DVec2::new(110., 220.));
+        let cx = DecorationCx {
+            selected: vec![((LayerId(0), ItemId(0)), rect)],
+            ..DecorationCx::default()
+        };
+        let mut painter = Painter::new();
+        Outlines.paint(&cx, &mut painter);
+        let widths: Vec<Length> = painter
+            .finish()
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Shape { style, .. } => style.stroke.as_ref().map(|s| s.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, [Length::Pixels(1.)]);
     }
 }

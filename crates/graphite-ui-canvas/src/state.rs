@@ -1,6 +1,6 @@
 use crate::draw::{Drawn, Join};
 use crate::drawing::{Drawing, Painter};
-use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
+use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines, frame_rect};
 use crate::geom::WorldRect;
 use crate::grid::{GridLayer, GridStyle};
 use crate::ink::{InkSample, InkSamples};
@@ -905,10 +905,11 @@ impl CanvasState {
         let idle = self.lifted.is_empty() && edited.is_none();
         // A large selection is outlined from `selection_drawings` instead.
         let outlined = !self.tints_selection();
+        let upp = self.units_per_pixel();
         DecorationCx {
             selected: (self.selection.rows().iter())
                 .filter(|k| outlined && plain(k))
-                .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
+                .filter_map(|k| Some((*k, frame_rect(self.item_bounds(*k)?, upp))))
                 .collect(),
             hovered: self
                 .hover
@@ -917,7 +918,8 @@ impl CanvasState {
                 .and_then(|k| Some((k, self.item_bounds(k)?))),
             selection_box: self
                 .selection_box()
-                .filter(|_| idle && self.selection.len() > 1),
+                .filter(|_| idle && self.selection.len() > 1)
+                .map(|rect| frame_rect(rect, upp)),
             handles: if idle { self.handles() } else { Vec::new() },
         }
     }

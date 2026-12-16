@@ -157,7 +157,12 @@ impl Tint {
             let decorations = DecorationCx {
                 selected: keys
                     .iter()
-                    .filter_map(|k| Some((*k, cx.item_bounds(*k)?)))
+                    .filter_map(|k| {
+                        Some((
+                            *k,
+                            crate::edit::frame_rect(cx.item_bounds(*k)?, size / CELL),
+                        ))
+                    })
                     .collect(),
                 ..DecorationCx::default()
             };
