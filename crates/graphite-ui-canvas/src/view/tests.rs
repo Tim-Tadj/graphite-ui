@@ -554,6 +554,26 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
             c.state.hidden.values().map(Vec::len).sum::<usize>()
         });
         assert!(lifted > 0, "{name}: lifted out of the tiles while dragged");
+        let mid_drag = canvas.read_with(cx, |c, _| {
+            c.state
+                .lifted
+                .iter()
+                .filter(|l| l.key.1.0 == id)
+                .map(|l| (l.bounds.transform(&l.transform), l.transform))
+                .collect::<Vec<_>>()
+        });
+        for (shown, transform) in mid_drag {
+            if event != "requested"
+                && transform.matrix2 == glam::DMat2::IDENTITY
+                && transform.translation != DVec2::ZERO
+            {
+                assert!(
+                    (shown.min - expected.min).length() < 1e-6
+                        && (shown.max - expected.max).length() < 1e-6,
+                    "{name}: mid-drag {shown:?} != after release {expected:?}"
+                );
+            }
+        }
         cx.simulate_mouse_up(b, MouseButton::Left, modifiers);
         settle(cx);
         assert!(

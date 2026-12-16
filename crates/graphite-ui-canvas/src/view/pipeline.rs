@@ -100,6 +100,8 @@ impl CanvasView {
     pub(super) fn retire_sprites(&mut self) {
         self.retired
             .extend(self.sprites.drain().map(|(_, sprite)| sprite.image));
+        self.retired
+            .extend(self.lift_sprite.take().map(|s| s.image));
     }
     /// Turns what layers changed into tile revisions.
     pub(super) fn collect_changes(&mut self) {
@@ -357,6 +359,9 @@ impl CanvasView {
                 Flow::Consumed => false,
             },
         };
+        if matches!(input, ViewInput::Down { .. }) {
+            self.prepare_lift_sprite();
+        }
         // Held keys reach the bindings even when a tool took them, so that
         // holding a key suspends snapping during a drag.
         if passed || keyed {
@@ -1056,6 +1061,151 @@ impl CanvasView {
             size(px(extent.x as f32), px(extent.y as f32)),
         );
         batch.image(place, sprite.image.clone(), None);
+        true
+    }
+
+    /// Whether the kept lift sprite already holds `drawings` at `painting`.
+    pub(super) fn lift_kept(&self, drawings: &[Arc<Drawing>], painting: &Painting) -> bool {
+        let mut linear = [0; 6];
+        for (slot, value) in linear.iter_mut().zip(painting.to_screen.to_cols_array()) {
+            *slot = value.to_bits();
+        }
+        self.lift_sprite.as_ref().is_some_and(|s| {
+            s.linear == linear
+                && s.opacity == painting.opacity.to_bits()
+                && s.pixel == self.pixel.to_bits()
+                && s.drawings.len() == drawings.len()
+                && s.drawings
+                    .iter()
+                    .zip(drawings)
+                    .all(|(kept, d)| Arc::as_ptr(kept) == Arc::as_ptr(d))
+        })
+    }
+
+    /// Rasterises lifted items at a press, as the lift itself prepares them,
+    /// so the drag's frames only blit the image.
+    pub(super) fn prepare_lift_sprite(&mut self) {
+        if self.state.lifted.is_empty() {
+            return;
+        }
+        let drawings: Vec<Arc<Drawing>> = self
+            .state
+            .lifted
+            .iter()
+            .map(|l| l.drawing.clone())
+            .collect();
+        let (to_screen, turn) = match &self.plan {
+            Some(plan) => (plan.to_screen, plan.turn),
+            None => (
+                view_transform(&self.state.view, self.state.size),
+                self.state.view.screen_turn(),
+            ),
+        };
+        let palette = self.palette;
+        let painting = Painting {
+            to_screen,
+            turn,
+            origin: point(px(0.), px(0.)),
+            palette: &palette,
+            opacity: 1.,
+            min_dash: self.options.lod.min_dash_pixels,
+            recolor: None,
+        };
+        self.ensure_lift_sprite(&drawings, &painting);
+    }
+
+    /// Rasterises every lifted drawing together and adds the one image to
+    /// `batch`, shifted by the drag; kept while the drawings and their
+    /// placement stay the same. `false` when it cannot be kept, so the
+    /// caller paints the drawings natively instead.
+    pub(super) fn paint_lifted(
+        &mut self,
+        drawings: &[Arc<Drawing>],
+        painting: &Painting,
+        bounds: Bounds<Pixels>,
+        shift: DVec2,
+        batch: &mut Batch,
+    ) -> bool {
+        if !self.ensure_lift_sprite(drawings, painting) {
+            return false;
+        }
+        let Some(sprite) = self.lift_sprite.as_mut() else {
+            return true;
+        };
+        sprite.used = true;
+        let (at, extent) = (sprite.rect.min, sprite.rect.size());
+        let place = Bounds::new(
+            point(
+                bounds.origin.x + px((at.x + shift.x) as f32),
+                bounds.origin.y + px((at.y + shift.y) as f32),
+            ),
+            size(px(extent.x as f32), px(extent.y as f32)),
+        );
+        batch.image(place, sprite.image.clone(), None);
+        true
+    }
+
+    /// Keeps a sprite of `drawings` together at `painting`'s placement;
+    /// `false` when it cannot be kept (see [`Self::paint_lifted`]).
+    fn ensure_lift_sprite(&mut self, drawings: &[Arc<Drawing>], painting: &Painting) -> bool {
+        let to_screen = painting.to_screen;
+        let mut margin: f64 = 16.;
+        let mut rect = WorldRect::EMPTY;
+        for drawing in drawings {
+            for (text, _, style, index) in drawing.texts() {
+                let full = drawing.to_output(index, &to_screen, 1.);
+                let (_, size) = drawing.text_on_screen(style, index, &full, painting.turn, 1.);
+                margin = margin.max(size * (text.chars().count() as f64 * 0.7 + 1.));
+            }
+            rect = rect.union(drawing.bounds().transform(&to_screen));
+        }
+        let rect = rect.inflate(margin);
+        let frame = WorldRect::new(DVec2::ZERO, self.state.size);
+        if rect.is_empty() {
+            return true;
+        }
+        if rect.size().x > frame.size().x * 2. || rect.size().y > frame.size().y * 2. {
+            return false;
+        }
+        let mut linear = [0; 6];
+        for (slot, value) in linear.iter_mut().zip(to_screen.to_cols_array()) {
+            *slot = value.to_bits();
+        }
+        let kept = self.lift_kept(drawings, painting);
+        if !kept {
+            let p = self.pixel;
+            let (low, high) = ((rect.min * p).floor(), (rect.max * p).ceil());
+            let size = (high - low).max(DVec2::ONE);
+            let to_pixels = DAffine2::from_translation(-low)
+                * DAffine2::from_scale(DVec2::splat(p))
+                * to_screen;
+            let mut job = self.job(size.x as u32, size.y as u32, to_pixels, p);
+            job.turn = painting.turn;
+            job.native_text = false;
+            job.layers = vec![RasterLayer {
+                opacity: painting.opacity,
+                drawings: drawings.to_vec(),
+            }];
+            let Some(image) = self
+                .rasterizer
+                .rasterize(&job, &Cancel::default())
+                .and_then(image_of)
+            else {
+                self.lift_sprite = None;
+                return false;
+            };
+            self.stats.sprites += 1;
+            let old = self.lift_sprite.replace(LiftSprite {
+                drawings: drawings.to_vec(),
+                linear,
+                opacity: painting.opacity.to_bits(),
+                pixel: self.pixel.to_bits(),
+                rect: WorldRect::new(low / p, (low + size) / p),
+                image,
+                used: false,
+            });
+            self.retired.extend(old.map(|s| s.image));
+        }
         true
     }
 
