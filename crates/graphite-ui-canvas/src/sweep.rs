@@ -777,6 +777,7 @@ mod tests {
         rect: Rect,
         seen: Arc<std::sync::Mutex<(Modifiers, Option<f64>)>>,
         reshaped: Arc<std::sync::Mutex<Option<WorldRect>>>,
+        reject: Option<DVec2>,
     }
 
     impl Item for Constrained {
@@ -799,7 +800,9 @@ mod tests {
             modifiers: Modifiers,
             speed: Option<f64>,
         ) -> Option<Arc<dyn Item>> {
-            let made: Option<Arc<dyn Item>> = if part != Part(3) {
+            let made: Option<Arc<dyn Item>> = if self.reject == Some(to) {
+                None
+            } else if part != Part(3) {
                 self.rect.with_handle(part, to, modifiers, speed)
             } else if modifiers.alt {
                 let centre = self.rect.rect.center();
@@ -843,13 +846,14 @@ mod tests {
 
     #[test]
     fn modifiers_held_during_a_drag_reach_constrain() {
-        let setup = || {
+        let setup = |reject: Option<DVec2>| {
             let seen = Arc::new(std::sync::Mutex::new((Modifiers::NONE, None)));
             let reshaped = Arc::new(std::sync::Mutex::new(None));
             let item: Arc<dyn Item> = Arc::new(Constrained {
                 rect: Rect::new(rect(10., 10., 20., 30.), ShapeStyle::filled(Token::Accent)),
                 seen: seen.clone(),
                 reshaped: reshaped.clone(),
+                reject,
             });
             let mut cx = state(vec![(1, item, Placement::default())]);
             cx.snap_enabled = false;
@@ -937,7 +941,7 @@ mod tests {
                 Some(rect(5., 5., 25., 35.)),
             ),
         ] {
-            let (mut cx, seen, reshaped) = setup();
+            let (mut cx, seen, reshaped) = setup(None);
             let mut tool = SelectTool::new();
             if start.y > 20. {
                 press(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
@@ -972,6 +976,51 @@ mod tests {
             };
             assert_eq!(actual, expected, "{name}");
         }
+        let (mut cx, seen, _reshaped) = setup(Some(DVec2::new(30., 35.)));
+        let mut tool = SelectTool::new();
+        press(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
+        drag(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
+        press(&mut tool, &mut cx, DVec2::new(20., 30.), Modifiers::NONE);
+        let move_to = |tool: &mut SelectTool, cx: &mut CanvasState, to: DVec2| {
+            input(
+                tool,
+                cx,
+                ViewInput::Move {
+                    position: to,
+                    modifiers: Modifiers::NONE,
+                },
+            );
+        };
+        move_to(&mut tool, &mut cx, DVec2::new(25., 35.));
+        let preview_speed = seen.lock().unwrap().1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        move_to(&mut tool, &mut cx, DVec2::new(30., 35.));
+        let rejected_speed = seen.lock().unwrap().1;
+        assert!(preview_speed.is_some(), "the preview saw a speed");
+        assert_ne!(
+            preview_speed, rejected_speed,
+            "the rejected move ran at another speed"
+        );
+        input(
+            &mut tool,
+            &mut cx,
+            ViewInput::Up {
+                button: Button::Left,
+                position: DVec2::new(30., 35.),
+                modifiers: Modifiers::NONE,
+            },
+        );
+        assert_eq!(cx.requests.len(), 1);
+        assert_eq!(
+            cx.requests[0].kind,
+            EditKind::Handle {
+                part: Part(3),
+                to: DVec2::new(25., 35.),
+                modifiers: Modifiers::NONE,
+                speed: preview_speed,
+            },
+            "a rejected move keeps the last preview speed"
+        );
     }
 
     #[test]
