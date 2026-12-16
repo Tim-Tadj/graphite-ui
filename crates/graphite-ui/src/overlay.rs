@@ -216,6 +216,7 @@ impl Dialog {
                             IconButton::new("dialog-close", Glyph::Close, Text::Close.get())
                                 .on_click(move |_, window, cx| {
                                     if header_veto(window, cx) {
+                                        window.close_dialog(cx);
                                         header_close(window, cx)
                                     }
                                 }),
@@ -566,6 +567,66 @@ mod tests {
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
             assert_eq!(*seen.borrow(), [expected], "case {at}");
+        }
+    }
+
+    struct Probe {
+        allow: bool,
+    }
+
+    impl DialogView for Probe {
+        fn dialog(&mut self, _: &mut Window, _: &mut Context<Self>) -> Dialog {
+            Dialog::new("Probe").child(text::paragraph("Body"))
+        }
+
+        fn should_close(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
+            self.allow
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_header_close_dismisses_unless_vetoed(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Opener(cx.focus_handle()));
+            Root::new(view, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let cases = [(false, true, 0), (true, false, 1)];
+        for (allow, open, closes) in cases {
+            let seen = Rc::new(Cell::new(0));
+            let log = seen.clone();
+            cx.update(|window, cx| {
+                open_dialog(
+                    cx.new(|_| Probe { allow }),
+                    move |_, _| log.set(log.get() + 1),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            let at = cx.update(|window, _| {
+                let id: gpui_kit::ElementId = "dialog-close".into();
+                let mut found = gpui_base::test_support::find_all(window, &[], &id);
+                found.retain(gpui_base::test_support::ElementSnapshot::visible);
+                found.dedup_by_key(|e| format!("{:?}", e.bounds()));
+                assert_eq!(found.len(), 1, "the header close");
+                found[0].bounds().center()
+            });
+            cx.simulate_click(at, gpui_kit::Modifiers::default());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(window.has_active_dialog(cx), open, "allow {allow}");
+            });
+            assert_eq!(seen.get(), closes, "allow {allow}");
+            if open {
+                cx.update(|window, cx| window.close_dialog(cx));
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
         }
     }
 }
