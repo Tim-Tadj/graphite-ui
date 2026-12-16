@@ -295,6 +295,7 @@ pub(crate) struct Handle {
     width: Option<Pixels>,
     step: Option<Pixels>,
     markers: Option<Markers>,
+    extent_bar: bool,
 }
 
 impl Handle {
@@ -305,6 +306,15 @@ impl Handle {
             width: None,
             step: None,
             markers: None,
+            extent_bar: false,
+        }
+    }
+
+    /// Its thumb keeps the 24 px floor, as a long extent needs.
+    pub fn extent_bar(self) -> Self {
+        Self {
+            extent_bar: true,
+            ..self
         }
     }
 
@@ -372,6 +382,97 @@ impl ScrollbarHandle for Handle {
     }
 }
 
+/// The style `handle`'s bar draws with: an extent bar keeps the 24 px thumb
+/// floor where no style sets one, as the Kit's overlay default is taller.
+fn bar_style(style: Resolved, handle: &Handle, scale: f32) -> Resolved {
+    match (handle.extent_bar, style.min_thumb) {
+        (true, None) => Resolved {
+            min_thumb: Some(RESERVED_MIN_THUMB * scale),
+            ..style
+        },
+        _ => style,
+    }
+}
+
+/// A [`ScrollbarHandle`] for a pan and zoom view, which has no GPUI scroll
+/// offset: the caller gives the content extent and the viewport, both in
+/// view pixels, and sets its origin from the callback whenever a bar moves
+/// it. The origin is the content point at the viewport's top left, clamped
+/// so the viewport stays inside the extent.
+#[derive(Clone)]
+pub struct ExtentHandle {
+    extent: Size<Pixels>,
+    viewport: Size<Pixels>,
+    origin: Rc<Cell<Point<Pixels>>>,
+    on_origin: Rc<dyn Fn(Point<Pixels>)>,
+}
+
+impl ExtentHandle {
+    pub fn new(
+        extent: Size<Pixels>,
+        viewport: Size<Pixels>,
+        origin: Point<Pixels>,
+        on_origin: impl Fn(Point<Pixels>) + 'static,
+    ) -> Self {
+        Self {
+            extent,
+            viewport,
+            origin: Rc::new(Cell::new(clamped_origin(origin, extent, viewport))),
+            on_origin: Rc::new(on_origin),
+        }
+    }
+
+    /// The origin given to [`new`](Self::new), or last set by a bar.
+    pub fn origin(&self) -> Point<Pixels> {
+        self.origin.get()
+    }
+}
+
+impl ScrollbarHandle for ExtentHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        Bounds::new(Point::default(), self.viewport)
+    }
+    fn offset(&self) -> Point<Pixels> {
+        let origin = self.origin.get();
+        point(px(-f32::from(origin.x)), px(-f32::from(origin.y)))
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        let origin = clamped_origin(
+            point(px(-f32::from(offset.x)), px(-f32::from(offset.y))),
+            self.extent,
+            self.viewport,
+        );
+        if origin != self.origin.get() {
+            self.origin.set(origin);
+            (self.on_origin)(origin);
+        }
+    }
+    fn content_size(&self) -> Size<Pixels> {
+        self.extent
+    }
+}
+
+/// `origin` kept inside `extent`, per axis, so its viewport never leaves it.
+fn clamped_origin(
+    origin: Point<Pixels>,
+    extent: Size<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let axis = |at: Pixels, extent: Pixels, viewport: Pixels| {
+        let room = (f32::from(extent) - f32::from(viewport)).max(0.);
+        let at = f32::from(at);
+        px(if at.is_finite() {
+            at.clamp(0., room)
+        } else {
+            0.
+        })
+    };
+    point(
+        axis(origin.x, extent.width, viewport.width),
+        axis(origin.y, extent.height, viewport.height),
+    )
+}
+
 /// Content that scrolls through `vertical`, `horizontal` or both, with the
 /// bars `style` and the theme ask for. Fills its parent.
 pub(crate) fn frame(
@@ -396,7 +497,8 @@ pub(crate) fn frame(
             let custom = render.is_some();
             let place = |axis, h: Handle| {
                 let top = h.top;
-                let bar = Bar::new(&id, axis, h, r, render);
+                let style = bar_style(r, &h, theme::spec().ui_scale);
+                let bar = Bar::new(&id, axis, h, style, render);
                 match axis {
                     _ if !custom => layer().top(top).child(bar),
                     Axis::Vertical => div()
@@ -527,7 +629,13 @@ impl RenderOnce for Gutters {
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .child(layer().child(Bar::new(&id, axis, h.clone(), r, self.render))),
+                        .child(layer().child(Bar::new(
+                            &id,
+                            axis,
+                            h.clone(),
+                            bar_style(r, &h, theme::spec().ui_scale),
+                            self.render,
+                        ))),
                 )
                 .children(arrow(true))
         };
@@ -880,6 +988,12 @@ impl ScrollFrame {
         self
     }
 
+    /// A bar for an extent handle, which moves a pan and zoom view up and down.
+    pub fn vertical_extent(mut self, handle: &ExtentHandle) -> Self {
+        self.vertical = Some(Handle::new(handle).extent_bar());
+        self
+    }
+
     /// Ticks along the vertical bar, such as search hits, from `at` on each
     /// render.
     pub fn markers(mut self, at: impl Fn(&App) -> Vec<f32> + 'static, tone: Tone) -> Self {
@@ -890,6 +1004,12 @@ impl ScrollFrame {
     /// A bar for `handle`, which scrolls the content sideways.
     pub fn horizontal(mut self, handle: &(impl ScrollbarHandle + Clone + 'static)) -> Self {
         self.horizontal = Some(Handle::new(handle));
+        self
+    }
+
+    /// A bar for an extent handle, which moves a pan and zoom view sideways.
+    pub fn horizontal_extent(mut self, handle: &ExtentHandle) -> Self {
+        self.horizontal = Some(Handle::new(handle).extent_bar());
         self
     }
 
@@ -1034,6 +1154,93 @@ mod tests {
         ] {
             assert_eq!(buckets(at.clone()), expected, "{at:?}");
         }
+    }
+
+    #[test]
+    fn an_extent_origin_stays_inside_and_maps_back_through_offset() {
+        use std::cell::RefCell;
+        let extent = Size::new(px(1000.), px(600.));
+        let viewport = Size::new(px(400.), px(300.));
+        for (given, expected) in [
+            (point(px(0.), px(0.)), point(px(0.), px(0.))),
+            (point(px(100.), px(50.)), point(px(100.), px(50.))),
+            (point(px(600.), px(300.)), point(px(600.), px(300.))),
+            (point(px(900.), px(900.)), point(px(600.), px(300.))),
+            (point(px(-5.), px(-5.)), point(px(0.), px(0.))),
+            (
+                point(px(f32::INFINITY), px(f32::NAN)),
+                point(px(0.), px(0.)),
+            ),
+        ] {
+            assert_eq!(
+                clamped_origin(given, extent, viewport),
+                expected,
+                "origin {given:?} in {extent:?} by {viewport:?}"
+            );
+        }
+        let fitted = ExtentHandle::new(viewport, extent, point(px(9.), px(9.)), |_| {});
+        assert_eq!(
+            fitted.origin(),
+            Point::default(),
+            "a viewport covering the extent pins the origin"
+        );
+        assert_eq!(fitted.offset(), Point::default());
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let reported = seen.clone();
+        let handle = ExtentHandle::new(extent, viewport, point(px(100.), px(50.)), move |origin| {
+            reported.borrow_mut().push(origin)
+        });
+        assert_eq!(handle.content_size(), extent);
+        assert_eq!(handle.viewport_bounds().size, viewport);
+        // The offset delta and the origin delta are exact inverses, per axis.
+        handle.set_offset(point(px(-160.), px(-80.)));
+        assert_eq!(handle.origin(), point(px(160.), px(80.)));
+        assert_eq!(handle.offset(), point(px(-160.), px(-80.)));
+        handle.set_offset(point(px(-160.), px(-80.)));
+        handle.set_offset(point(px(10.), px(-9999.)));
+        assert_eq!(handle.origin(), point(px(0.), px(300.)));
+        assert_eq!(
+            *seen.borrow(),
+            [point(px(160.), px(80.)), point(px(0.), px(300.))],
+            "only changes reach the callback"
+        );
+    }
+
+    #[test]
+    fn an_extent_bar_keeps_the_thumb_floor_where_no_style_sets_one() {
+        let handle = ExtentHandle::new(
+            Size::new(px(1000.), px(1000.)),
+            Size::new(px(100.), px(100.)),
+            Point::default(),
+            |_| {},
+        );
+        let kit = resolve(ScrollbarStyle::default(), ScrollbarStyle::default(), 1.);
+        assert_eq!(kit.min_thumb, None);
+        let extent = Handle::new(&handle).extent_bar();
+        assert_eq!(
+            bar_style(kit, &extent, 1.).min_thumb,
+            Some(RESERVED_MIN_THUMB)
+        );
+        assert_eq!(
+            bar_style(kit, &extent, 2.).min_thumb,
+            Some(RESERVED_MIN_THUMB * 2.)
+        );
+        let plain = Handle::new(&handle);
+        assert_eq!(
+            bar_style(kit, &plain, 1.).min_thumb,
+            None,
+            "existing bars keep the Kit floor"
+        );
+        let own = Resolved {
+            min_thumb: Some(40.),
+            ..kit
+        };
+        assert_eq!(
+            bar_style(own, &extent, 1.).min_thumb,
+            Some(40.),
+            "an explicit floor wins"
+        );
     }
 
     #[test]
@@ -1444,6 +1651,74 @@ mod tests {
                 assert_eq!(offset, expected, "{surface:?}: a click at {x}, {y}");
             }
         }
+    }
+
+    struct ExtentProbe {
+        origin: Rc<Cell<Point<Pixels>>>,
+    }
+
+    impl Render for ExtentProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let origin = self.origin.clone();
+            let reported = origin.clone();
+            let handle = ExtentHandle::new(
+                Size::new(px(EXTENT_W), px(EXTENT_H)),
+                Size::new(px(W), px(H)),
+                origin.get(),
+                move |origin| reported.set(origin),
+            );
+            div()
+                .w(px(W))
+                .h(px(H))
+                .flex()
+                .flex_col()
+                .child(
+                    div().flex_1().min_h_0().child(
+                        ScrollFrame::new("extent", div().size_full())
+                            .vertical_extent(&handle)
+                            .horizontal_extent(&handle)
+                            .scrollbar(ScrollbarStyle {
+                                visibility: Some(Always),
+                                ..ScrollbarStyle::default()
+                            }),
+                    ),
+                )
+                .into_any_element()
+        }
+    }
+
+    const EXTENT_W: f32 = 1200.;
+    const EXTENT_H: f32 = 30000.;
+
+    #[gpui_kit::test]
+    fn an_extent_bar_drag_maps_pointer_travel_back_to_the_origin(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let origin = Rc::new(Cell::new(Point::default()));
+        let held = origin.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| ExtentProbe { origin: held });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // The fraction thumb is 3 px here, so the 24 px floor gives the
+        // travel; halfway down the travel halves the scrollable range.
+        let travel = H - RESERVED_MIN_THUMB;
+        let grab = point(px(W - OVERLAY_THICKNESS / 2.), px(10.));
+        let halfway = point(px(W - OVERLAY_THICKNESS / 2.), px(10. + travel / 2.));
+        let range = EXTENT_H - H;
+        cx.simulate_mouse_move(grab, None, Modifiers::default());
+        cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(halfway, MouseButton::Left, Modifiers::default());
+        assert!(
+            (f32::from(origin.get().y) - range / 2.).abs() < 0.01,
+            "halfway down the travel, origin {}",
+            f32::from(origin.get().y)
+        );
+        let end = point(px(W - OVERLAY_THICKNESS / 2.), px(H));
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(
+            f32::from(origin.get().y),
+            range,
+            "dragged to the end of the extent"
+        );
     }
 
     #[gpui_kit::test]

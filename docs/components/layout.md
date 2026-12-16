@@ -80,6 +80,7 @@ An open `select` under classic bars:
 | `ScrollbarStyle` | How bars look and sit; app-wide in `spec.components.scrollbar`, or per component. `classic()`, `hidden()`, `custom()`; `arrows` adds step buttons to a reserved bar. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollbarExt` | `scrollbar(style)` and `classic_scrollbar()` on every scrolling component. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollFrame` | An application's own scrolling element, tracked by its own Kit scroll handles, with graphite's bars. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
+| `ExtentHandle` | A scrollbar handle for a pan and zoom view: content extent and viewport in view pixels, origin reported by callback; use with `ScrollFrame::vertical_extent` or `horizontal_extent`. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollbarPlacement` | Overlaid (default), in a reserved gutter, or hidden. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollbarGutter` | A reserved gutter only while overflowing (default) or always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |
 | `ScrollbarVisibility` | While scrolling, on hover or always; reserved bars default to always. | [`scroll.rs`](../../crates/graphite-ui/src/scroll.rs) |

@@ -1,28 +1,36 @@
 //! Scrollbars: the overlaid default beside the classic reserved gutter, with
 //! and without step arrows, the visibilities, both axes with their corner, a
-//! stable gutter, hidden bars, a bar drawn by the application, and a menu and
-//! a select whose popups scroll under classic bars.
+//! stable gutter, hidden bars, a bar drawn by the application, extent bars
+//! over a drafted plan, and a menu and a select whose popups scroll under
+//! classic bars.
 use super::{FIELD_WIDTH, GalleryPage, sample};
 use crate::menu::MenuPopup;
-use crate::theme::{self, palette};
+use crate::theme::{self, Tone, palette};
 use crate::{
-    self as ui, Column, List, ListRow, Menu, MenuItem, ScrollbarExt, ScrollbarGutter,
-    ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility, SelectModel, Table,
-    TableRow, TableState, TextExt, text,
+    self as ui, Column, ExtentHandle, List, ListRow, Menu, MenuItem, ScrollFrame, ScrollbarExt,
+    ScrollbarGutter, ScrollbarParts, ScrollbarPlacement, ScrollbarStyle, ScrollbarVisibility,
+    SelectModel, Table, TableRow, TableState, TextExt, text,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Window, div,
-    px, relative,
+    AnyElement, App, AppContext, Context, Div, Entity, IntoElement, ParentElement, Pixels, Point,
+    Size, Styled, Window, div, point, px, relative,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 
 const HEIGHT: f32 = 168.;
 /// Narrower than the columns, so the table scrolls both ways.
 const TABLE_WIDTH: f32 = 440.;
+const EXTENT_W: f32 = 1200.;
+const EXTENT_H: f32 = 900.;
+const EXTENT_VIEW_H: f32 = 140.;
+const CELL: f32 = 150.;
 
 pub(super) struct Scrollbars {
     table: Entity<TableState<usize>>,
     menu: Entity<MenuPopup>,
     select: Entity<SelectModel>,
+    extent_origin: Rc<Cell<Point<Pixels>>>,
 }
 
 impl Scrollbars {
@@ -32,8 +40,36 @@ impl Scrollbars {
             table: cx.new(|cx| TableState::new(window, cx)),
             menu: MenuPopup::build(sheet_menu(), None, window, cx),
             select: ui::select_state(&sheets, 0, window, cx),
+            extent_origin: Rc::new(Cell::new(point(px(300.), px(220.)))),
         }
     }
+}
+
+/// A drafted plan the extent bars pan over: a grid of rooms at `origin`.
+fn drafting(origin: Point<Pixels>) -> Div {
+    let room = |col: usize, row: usize| {
+        div()
+            .absolute()
+            .left(px(col as f32 * CELL + 4.))
+            .top(px(row as f32 * CELL + 4.))
+            .w(px(CELL - 8.))
+            .h(px(CELL - 8.))
+            .border_1()
+            .border_color(palette().border_strong)
+            .pl(px(theme::metrics().s4))
+            .pt(px(theme::metrics().s2))
+            .child(text::small(format!("{}-{}", col + 1, row + 1)).muted())
+    };
+    let rooms = (0..6).flat_map(|row| (0..8).map(move |col| room(col, row)));
+    div().relative().size_full().overflow_hidden().child(
+        div()
+            .absolute()
+            .left(-origin.x)
+            .top(-origin.y)
+            .w(px(EXTENT_W))
+            .h(px(EXTENT_H))
+            .children(rooms),
+    )
 }
 
 fn sheet(at: usize) -> String {
@@ -198,6 +234,33 @@ impl GalleryPage {
             )
             .into_any_element(),
         ]);
+        let origin = self.scrollbars.extent_origin.clone();
+        let origin_value = origin.get();
+        let reported = origin.clone();
+        let handle = ExtentHandle::new(
+            Size::new(px(EXTENT_W), px(EXTENT_H)),
+            Size::new(px(TABLE_WIDTH), px(EXTENT_VIEW_H)),
+            origin_value,
+            move |moved| reported.set(moved),
+        );
+        let extent = labelled(
+            "A pan and zoom view, with markers",
+            div()
+                .w(px(TABLE_WIDTH))
+                .h(px(EXTENT_VIEW_H))
+                .flex()
+                .flex_col()
+                .child(
+                    ScrollFrame::new("extent", drafting(origin_value))
+                        .vertical_extent(&handle)
+                        .horizontal_extent(&handle)
+                        .markers(|_| vec![0.25, 0.55, 0.85], Tone::Info)
+                        .scrollbar(ScrollbarStyle {
+                            visibility: Some(ScrollbarVisibility::Always),
+                            ..ScrollbarStyle::default()
+                        }),
+                ),
+        );
         (
             vec![
                 sample("Placement", placements),
@@ -208,6 +271,7 @@ impl GalleryPage {
                 sample("Both axes, with arrows", both),
                 sample("Gutters", gutters),
                 sample("Drawn by the application", sheets("custom", 40, custom)),
+                sample("Extent bars", extent),
             ],
         )
     }
