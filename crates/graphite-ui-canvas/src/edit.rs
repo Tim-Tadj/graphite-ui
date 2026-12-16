@@ -6,6 +6,7 @@ use crate::paint::{Length, Paint, ShapeStyle, Stroke, Token};
 use crate::state::ItemKey;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::Modifiers;
 
 /// What a gesture or command does to items.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +18,7 @@ pub enum EditKind {
     Handle {
         part: Part,
         to: DVec2,
+        modifiers: Modifiers,
     },
     /// The items scaled about a world point, as a selection box resizes.
     Scale {
@@ -71,7 +73,7 @@ impl EditRequest {
 
 /// The scale about the fixed side of `rect` that drags box handle `part` to `to`.
 pub(crate) fn box_scale(rect: &WorldRect, part: Part, to: DVec2) -> Option<(DVec2, DVec2)> {
-    drag_box(rect, part, to)?;
+    drag_box(rect, part, to, Modifiers::NONE)?;
     let (min, max) = (rect.min, rect.max);
     let size = rect.size();
     let mut about = rect.center();
@@ -175,17 +177,33 @@ pub(crate) fn constrain_world(
 ) -> Proposal {
     let to_item = placement.inverse();
     let local = match proposal {
-        Proposal::Move(by) => Proposal::Move(to_item.transform_vector2(by)),
-        Proposal::Handle { part, to } => Proposal::Handle {
+        Proposal::Move { by, modifiers } => Proposal::Move {
+            by: to_item.transform_vector2(by),
+            modifiers,
+        },
+        Proposal::Handle {
+            part,
+            to,
+            modifiers,
+        } => Proposal::Handle {
             part,
             to: to_item.transform_point2(to),
+            modifiers,
         },
     };
     match item.constrain(local) {
-        Proposal::Move(by) => Proposal::Move(placement.transform_vector2(by)),
-        Proposal::Handle { part, to } => Proposal::Handle {
+        Proposal::Move { by, modifiers } => Proposal::Move {
+            by: placement.transform_vector2(by),
+            modifiers,
+        },
+        Proposal::Handle {
+            part,
+            to,
+            modifiers,
+        } => Proposal::Handle {
             part,
             to: placement.transform_point2(to),
+            modifiers,
         },
     }
 }

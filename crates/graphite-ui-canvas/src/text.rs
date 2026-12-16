@@ -4,6 +4,7 @@ use crate::item::{EditableText, Handle, Item, PaintCx, Part, box_handles, drag_b
 use crate::paint::{Align, Baseline, Length, Paint, Path, ShapeStyle, TextStyle};
 use glam::DVec2;
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::Modifiers;
 use rustybuzz::ttf_parser;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -617,13 +618,17 @@ impl Item for TextItem {
         box_handles(&self.rect)
     }
     /// A side or corner handle fixes the width; the height keeps fitting.
-    fn with_handle(&self, part: Part, to: DVec2) -> Option<Arc<dyn Item>> {
+    fn with_handle(&self, part: Part, to: DVec2, modifiers: Modifiers) -> Option<Arc<dyn Item>> {
         if matches!(part.0, 5 | 7) {
             return None;
         }
-        let dragged = drag_box(&self.rect, part, to)?;
+        let dragged = drag_box(&self.rect, part, to, modifiers)?;
         let least = 2. * self.fit.padding + self.size();
-        let (left, right) = if matches!(part.0, 1 | 4 | 8) {
+        let (left, right) = if modifiers.alt {
+            let centre = self.rect.center().x;
+            let width = (dragged.max.x - dragged.min.x).max(least);
+            (centre - width / 2., centre + width / 2.)
+        } else if matches!(part.0, 1 | 4 | 8) {
             (dragged.min.x.min(self.rect.max.x - least), self.rect.max.x)
         } else {
             (self.rect.min.x, dragged.max.x.max(self.rect.min.x + least))
@@ -782,7 +787,9 @@ bb",
         let typed = fixed.with_text("abcdefgh abcdefgh");
         assert_eq!(typed.rect().size(), DVec2::new(80., 31.), "keeps its width");
         assert_eq!(auto.with_text("abcdefgh").rect().size().x, 47., "refits");
-        let dragged = auto.with_handle(Part(6), DVec2::new(160., 0.)).unwrap();
+        let dragged = auto
+            .with_handle(Part(6), DVec2::new(160., 0.), Modifiers::NONE)
+            .unwrap();
         assert_eq!(
             dragged.bounds().size(),
             DVec2::new(60., 19.),

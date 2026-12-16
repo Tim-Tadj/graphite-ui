@@ -409,10 +409,34 @@ impl CanvasState {
     }
     /// The item under a point of the canvas, by the pick policy.
     pub fn pick(&self, screen: DVec2) -> Option<Pick> {
+        let candidates = self.candidates(screen);
+        self.pick_policy.choose(&candidates).map(|c| c.pick)
+    }
+    /// Every item under a point of the canvas, topmost first: the order
+    /// [`Self::pick_below`] steps through. Which of them may be selected
+    /// is the caller's to say.
+    pub fn picks(&self, screen: DVec2) -> Vec<Pick> {
+        let mut candidates = self.candidates(screen);
+        candidates.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+        candidates.into_iter().map(|c| c.pick).collect()
+    }
+    /// The hit under a point below `current` in [`Self::picks`] order,
+    /// wrapping to the topmost: `current` itself when it is the only hit,
+    /// the topmost when `current` is not under the point, and `None` when
+    /// nothing is.
+    pub fn pick_below(&self, screen: DVec2, current: Pick) -> Option<Pick> {
+        let hits = self.picks(screen);
+        let at = hits.iter().position(|p| p.key() == current.key());
+        match at {
+            Some(at) => Some(hits[(at + 1) % hits.len()]),
+            None => hits.first().copied(),
+        }
+    }
+    fn candidates(&self, screen: DVec2) -> Vec<PickCandidate<Pick>> {
         let world = self.to_world(screen);
         let tolerance = self.pick_policy.radius() / self.view.scale;
         let mut found = Vec::new();
-        for (rank, entry) in self.layers.iter().enumerate() {
+        for entry in self.layers.iter() {
             if !entry.props.visible || !entry.props.pickable {
                 continue;
             }
@@ -420,14 +444,14 @@ impl CanvasState {
             entry.layer.pick(world, tolerance, &mut hits);
             hits.sort_by(|a, b| a.order.total_cmp(&b.order));
             for hit in hits {
-                found.push((rank, hit, entry.id));
+                found.push((hit, entry.id));
             }
         }
         let count = found.len();
-        let candidates: Vec<_> = found
+        found
             .iter()
             .enumerate()
-            .map(|(i, (_, hit, layer))| PickCandidate {
+            .map(|(i, (hit, layer))| PickCandidate {
                 pick: Pick {
                     layer: *layer,
                     item: hit.item,
@@ -437,8 +461,7 @@ impl CanvasState {
                 distance: hit.hit.distance * self.view.scale,
                 depth: (count - i) as f64,
             })
-            .collect();
-        self.pick_policy.choose(&candidates).map(|c| c.pick)
+            .collect()
     }
     /// Selectable items in or touching a world rectangle, by their bounds.
     pub fn region(&self, rect: WorldRect, containment: Containment) -> Vec<ItemKey> {
@@ -1048,5 +1071,89 @@ fn without_text(drawing: &Drawing, edit: &EditableText, typed: &str) -> Drawing 
     match edit.wrap {
         Some(_) => drawing.without_lines(edit.at),
         None => drawing.without_run(typed, edit.at),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::item::Rect;
+    use crate::layer::ItemLayer;
+    use crate::paint::{ShapeStyle, Token};
+    use std::sync::Arc;
+
+    #[test]
+    fn picks_are_topmost_first_and_pick_below_steps_down_wrapping() {
+        let filled = |min: f64, side: f64| {
+            Arc::new(Rect::new(
+                WorldRect::new(DVec2::splat(min), DVec2::splat(min + side)),
+                ShapeStyle::filled(Token::Accent),
+            )) as Arc<dyn Item>
+        };
+        let below = ItemLayer::from_items([
+            (ItemId(1), filled(0., 100.), Placement::default()),
+            (ItemId(2), filled(20., 60.), Placement::default()),
+        ]);
+        let above = ItemLayer::from_items([(ItemId(1), filled(40., 20.), Placement::default())]);
+        let view = View2d {
+            center: DVec2::splat(100.),
+            ..View2d::default()
+        };
+        let cx = CanvasState::default()
+            .with_layer(LayerId(0), LayerProps::new("below"), below)
+            .with_layer(LayerId(1), LayerProps::new("above"), above)
+            .with_view(view, DVec2::splat(200.));
+        let key = |layer: u32, item: u64| (LayerId(layer), ItemId(item));
+        let over = DVec2::splat(50.);
+        let hits: Vec<ItemKey> = cx.picks(over).iter().map(|p| p.key()).collect();
+        assert_eq!(
+            hits,
+            vec![key(1, 1), key(0, 2), key(0, 1)],
+            "topmost first, across layers"
+        );
+        assert_eq!(cx.pick(over).map(|p| p.key()), Some(key(1, 1)));
+        // (point, current hit, hit below it)
+        for (name, at, current, expected) in [
+            ("next down", over, cx.picks(over)[0], Some(key(0, 2))),
+            ("down again", over, cx.picks(over)[1], Some(key(0, 1))),
+            ("wraps to the top", over, cx.picks(over)[2], Some(key(1, 1))),
+            (
+                "a lone hit wraps to itself",
+                DVec2::splat(10.),
+                cx.picks(DVec2::splat(10.))[0],
+                Some(key(0, 1)),
+            ),
+            (
+                "nothing under the point",
+                DVec2::splat(150.),
+                cx.picks(over)[0],
+                None,
+            ),
+            (
+                "current not under the point takes the top",
+                over,
+                Pick {
+                    layer: LayerId(0),
+                    item: ItemId(99),
+                    part: Part::BODY,
+                    world: over,
+                },
+                Some(key(1, 1)),
+            ),
+        ] {
+            assert_eq!(
+                cx.pick_below(at, current).map(|p| p.key()),
+                expected,
+                "{name}"
+            );
+        }
+        let mut other_part = cx.picks(over)[1];
+        other_part.part = Part(7);
+        assert_eq!(
+            cx.pick_below(over, other_part).map(|p| p.key()),
+            Some(key(0, 1)),
+            "matching is by item, not by part"
+        );
+        assert!(cx.picks(DVec2::splat(150.)).is_empty());
     }
 }

@@ -135,6 +135,7 @@ enum Grab {
     },
     Handle {
         to: DVec2,
+        modifiers: Modifiers,
     },
     Scale {
         about: DVec2,
@@ -297,7 +298,7 @@ impl SelectTool {
         }
     }
 
-    fn drag(&mut self, position: DVec2, cx: &mut CanvasState) {
+    fn drag(&mut self, position: DVec2, modifiers: Modifiers, cx: &mut CanvasState) {
         let Some(press) = &mut self.press else {
             return;
         };
@@ -310,7 +311,10 @@ impl SelectTool {
                 (Some(spot), _) if lifted => {
                     cx.prepare_snapping(spot.handle.anchor);
                     match spot.item {
-                        Some(_) => Grab::Handle { to: spot.handle.at },
+                        Some(_) => Grab::Handle {
+                            to: spot.handle.at,
+                            modifiers,
+                        },
                         None => Grab::Scale {
                             about: DVec2::ZERO,
                             factor: DVec2::ONE,
@@ -351,8 +355,11 @@ impl SelectTool {
                 let mut moved = proposed + snapped.offset;
                 if let [key] = cx.lifted()[..]
                     && let Some((item, placement)) = cx.item(key)
-                    && let Proposal::Move(m) =
-                        constrain_world(item.as_ref(), &placement.transform, Proposal::Move(moved))
+                    && let Proposal::Move { by: m, .. } = constrain_world(
+                        item.as_ref(),
+                        &placement.transform,
+                        Proposal::move_by(moved, modifiers),
+                    )
                 {
                     moved = m;
                 }
@@ -360,7 +367,10 @@ impl SelectTool {
                 cx.set_lift_transform(DAffine2::from_translation(moved));
                 snap_marks(&snapped, &mut painter);
             }
-            Grab::Handle { to } => {
+            Grab::Handle {
+                to,
+                modifiers: held,
+            } => {
                 let Some(spot) = press.handle else {
                     return;
                 };
@@ -375,18 +385,20 @@ impl SelectTool {
                 let Some((item, placement)) = cx.item(key) else {
                     return;
                 };
-                let proposal = Proposal::Handle {
-                    part: spot.handle.part,
-                    to: grabbed + snapped.offset,
-                };
-                let Proposal::Handle { to: target, .. } =
-                    constrain_world(item.as_ref(), &placement.transform, proposal)
+                let proposal =
+                    Proposal::handle(spot.handle.part, grabbed + snapped.offset, modifiers);
+                let Proposal::Handle {
+                    to: target,
+                    modifiers: live,
+                    ..
+                } = constrain_world(item.as_ref(), &placement.transform, proposal)
                 else {
                     return;
                 };
                 let local = placement.transform.inverse().transform_point2(target);
-                if let Some(reshaped) = item.with_handle(spot.handle.part, local) {
+                if let Some(reshaped) = item.with_handle(spot.handle.part, local, live) {
                     *to = target;
+                    *held = live;
                     cx.set_lifted_item(key, reshaped.as_ref(), placement);
                     snap_marks(&snapped, &mut painter);
                 }
@@ -440,11 +452,15 @@ impl SelectTool {
                 };
                 cx.request_edit(EditRequest::new(items, kind, label.get()));
             }
-            Grab::Handle { to } => {
+            Grab::Handle { to, modifiers } => {
                 if let Some(part) = press.handle.map(|s| s.handle.part) {
                     let request = EditRequest::new(
                         items,
-                        EditKind::Handle { part, to },
+                        EditKind::Handle {
+                            part,
+                            to,
+                            modifiers,
+                        },
                         Text::CanvasReshape.get(),
                     );
                     cx.request_edit(request);
@@ -638,13 +654,17 @@ impl Tool<Space2d> for SelectTool {
                 modifiers,
                 clicks,
             } => self.down(*position, *modifiers, *clicks, cx),
-            ViewInput::Move { position, .. } => {
+            ViewInput::Move {
+                position,
+                modifiers,
+                ..
+            } => {
                 if self.press.is_none() {
                     let cursor = cx.handle_at(*position).map(|s| s.handle.cursor);
                     cx.set_cursor(cursor);
                     return Flow::Pass;
                 }
-                self.drag(*position, cx);
+                self.drag(*position, *modifiers, cx);
                 Flow::Consumed
             }
             ViewInput::Up {

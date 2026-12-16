@@ -5,6 +5,7 @@ use crate::plan::{line_height, line_origin};
 use crate::region::{Cover, RegionCx};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::Modifiers;
 
 /// The caller's id of an item, unique within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,13 +133,37 @@ impl Handle {
     }
 }
 
-/// What a gesture proposes to an item, in item coordinates.
+/// What a gesture proposes to an item, in item coordinates, with the
+/// modifiers held while it does: Shift locking a move to an axis, Alt
+/// resizing about the centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Proposal {
     /// Move the whole item by an offset.
-    Move(DVec2),
+    Move { by: DVec2, modifiers: Modifiers },
     /// Drag a handle to a point.
-    Handle { part: Part, to: DVec2 },
+    Handle {
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+    },
+}
+
+impl Proposal {
+    pub fn move_by(by: DVec2, modifiers: Modifiers) -> Self {
+        Self::Move { by, modifiers }
+    }
+    pub fn handle(part: Part, to: DVec2, modifiers: Modifiers) -> Self {
+        Self::Handle {
+            part,
+            to,
+            modifiers,
+        }
+    }
+    pub fn modifiers(&self) -> Modifiers {
+        match self {
+            Self::Move { modifiers, .. } | Self::Handle { modifiers, .. } => *modifiers,
+        }
+    }
 }
 
 /// Text of an item that the canvas edits in place: what it reads and how
@@ -203,7 +228,12 @@ pub trait Item: 'static {
         Vec::new()
     }
     /// The item with handle `part` dragged to `to`; `None` when it cannot reshape.
-    fn with_handle(&self, _part: Part, _to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+    fn with_handle(
+        &self,
+        _part: Part,
+        _to: DVec2,
+        _modifiers: Modifiers,
+    ) -> Option<std::sync::Arc<dyn Item>> {
         None
     }
     /// Restricts a proposed move or handle drag: a minimum size, a fixed
@@ -296,8 +326,14 @@ pub(crate) fn box_handles(rect: &WorldRect) -> Vec<Handle> {
         .collect()
 }
 
-/// `rect` with box handle `part` dragged to `to`.
-pub(crate) fn drag_box(rect: &WorldRect, part: Part, to: DVec2) -> Option<WorldRect> {
+/// `rect` with box handle `part` dragged to `to`; Alt mirrors the moved
+/// sides about the centre instead of keeping the opposite side.
+pub(crate) fn drag_box(
+    rect: &WorldRect,
+    part: Part,
+    to: DVec2,
+    modifiers: Modifiers,
+) -> Option<WorldRect> {
     let (mut min, mut max) = (rect.min, rect.max);
     match part.0 {
         1 => min = to,
@@ -309,6 +345,20 @@ pub(crate) fn drag_box(rect: &WorldRect, part: Part, to: DVec2) -> Option<WorldR
         7 => max.y = to.y,
         8 => min.x = to.x,
         _ => return None,
+    }
+    if modifiers.alt {
+        let opposite = rect.center() * 2. - to;
+        match part.0 {
+            1 => max = opposite,
+            2 => (min.x, max.y) = (opposite.x, opposite.y),
+            3 => min = opposite,
+            4 => (max.x, min.y) = (opposite.x, opposite.y),
+            5 => max.y = opposite.y,
+            6 => min.x = opposite.x,
+            7 => min.y = opposite.y,
+            8 => max.x = opposite.x,
+            _ => {}
+        }
     }
     Some(WorldRect::new(min, max))
 }
@@ -381,8 +431,13 @@ impl Item for Rect {
     fn handles(&self) -> Vec<Handle> {
         box_handles(&self.rect)
     }
-    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
-        let rect = drag_box(&self.rect, part, to)?;
+    fn with_handle(
+        &self,
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+    ) -> Option<std::sync::Arc<dyn Item>> {
+        let rect = drag_box(&self.rect, part, to, modifiers)?;
         Some(std::sync::Arc::new(Self {
             rect,
             ..self.clone()
@@ -446,8 +501,13 @@ impl Item for Ellipse {
     fn handles(&self) -> Vec<Handle> {
         box_handles(&self.bounds())
     }
-    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
-        let rect = drag_box(&self.bounds(), part, to)?;
+    fn with_handle(
+        &self,
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+    ) -> Option<std::sync::Arc<dyn Item>> {
+        let rect = drag_box(&self.bounds(), part, to, modifiers)?;
         Some(std::sync::Arc::new(Self {
             center: rect.center(),
             radii: rect.size() / 2.,
@@ -525,7 +585,12 @@ impl Item for Polyline {
             })
             .collect()
     }
-    fn with_handle(&self, part: Part, to: DVec2) -> Option<std::sync::Arc<dyn Item>> {
+    fn with_handle(
+        &self,
+        part: Part,
+        to: DVec2,
+        _modifiers: Modifiers,
+    ) -> Option<std::sync::Arc<dyn Item>> {
         let index = part.0.checked_sub(VERTEX_PART)? as usize;
         let mut points = self.points.clone();
         *points.get_mut(index)? = to;
@@ -666,6 +731,44 @@ mod tests {
     use crate::paint::{Length, Token};
 
     #[test]
+    fn proposals_carry_the_gestures_modifiers() {
+        let shift_alt = Modifiers::SHIFT.and(Modifiers::ALT);
+        for (proposal, expected) in [
+            (
+                Proposal::move_by(DVec2::new(8., 3.), Modifiers::SHIFT),
+                Modifiers::SHIFT,
+            ),
+            (
+                Proposal::move_by(DVec2::ZERO, Modifiers::NONE),
+                Modifiers::NONE,
+            ),
+            (
+                Proposal::handle(Part(3), DVec2::new(20., 20.), Modifiers::ALT),
+                Modifiers::ALT,
+            ),
+            (Proposal::handle(Part(3), DVec2::ZERO, shift_alt), shift_alt),
+        ] {
+            assert_eq!(proposal.modifiers(), expected, "{proposal:?}");
+        }
+        let placement =
+            DAffine2::from_scale_angle_translation(DVec2::splat(2.), 0., DVec2::new(10., 10.));
+        let item = Rect::new(
+            WorldRect::new(DVec2::ZERO, DVec2::splat(10.)),
+            ShapeStyle::filled(Token::Accent),
+        );
+        let world = crate::edit::constrain_world(
+            &item,
+            &placement,
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
+        );
+        assert_eq!(
+            world,
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
+            "a placed proposal keeps its modifiers"
+        );
+    }
+
+    #[test]
     fn handles_reshape_the_built_in_shapes() {
         let style = ShapeStyle::filled(Token::Accent);
         let unit = WorldRect::new(DVec2::ZERO, DVec2::splat(10.));
@@ -709,7 +812,7 @@ mod tests {
         for (name, item, count, part, bounds) in cases {
             let handles = item.handles();
             assert_eq!(handles.len(), count, "{name}");
-            let moved = item.with_handle(part, to).expect(name);
+            let moved = item.with_handle(part, to, Modifiers::NONE).expect(name);
             assert_eq!(moved.bounds(), bounds, "{name}");
         }
         assert_eq!(
@@ -718,8 +821,16 @@ mod tests {
             "the previous vertex"
         );
         assert!(
-            line.with_handle(Part(1), to).is_none(),
+            line.with_handle(Part(1), to, Modifiers::NONE).is_none(),
             "a segment is no handle"
+        );
+        let centred = Rect::new(unit, style.clone())
+            .with_handle(Part(3), DVec2::new(15., 15.), Modifiers::ALT)
+            .expect("alt corner");
+        assert_eq!(
+            centred.bounds(),
+            WorldRect::new(DVec2::new(-5., -5.), DVec2::new(15., 15.)),
+            "alt mirrors about the centre"
         );
     }
 
