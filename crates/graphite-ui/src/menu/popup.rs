@@ -3,8 +3,10 @@
 //! dismissal, around the library's scroll frame.
 use super::grid::{self, Cell, Grid};
 use super::{Entry, Menu, MenuItem};
+use crate::field;
 use crate::icons::icon_at;
 use crate::scroll::{self, Handle, ScrollbarStyle};
+use crate::strings::Text;
 use crate::swatch::{self, Step};
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
@@ -12,14 +14,15 @@ use gpui_kit::base::actions::{
     Cancel, Confirm, SelectDown, SelectFirst, SelectLast, SelectLeft, SelectRight, SelectUp,
 };
 use gpui_kit::base::{ElementExt, POPUP_PRIORITY};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Axis, Bounds, ClickEvent, Context, DismissEvent, Edges, ElementId,
     Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, accesskit::Toggled,
-    anchored, deferred, div, px, rems,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    accesskit::Toggled, anchored, deferred, div, px, rems,
 };
 
 const CONTEXT: &str = "GraphiteMenu";
@@ -83,6 +86,10 @@ pub(crate) struct MenuPopup {
     /// Drawn once laid out, so a gutter that only an overflow needs is
     /// measured before the menu is seen.
     shown: bool,
+    /// The search field of a filterable menu, and what it last held.
+    search: Option<Entity<InputState>>,
+    query: String,
+    _search: Option<Subscription>,
 }
 
 impl EventEmitter<DismissEvent> for MenuPopup {}
@@ -102,7 +109,25 @@ impl MenuPopup {
         cx: &mut App,
     ) -> Entity<Self> {
         let restore = restore.or_else(|| window.focused(cx));
-        cx.new(|cx| Self::new(menu, restore, None, POPUP_PRIORITY, cx))
+        let filter = menu.filter;
+        let popup = cx.new(|cx| Self::new(menu, restore, None, POPUP_PRIORITY, cx));
+        if filter {
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder(Text::Search.get()));
+            let focus = search.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            popup.update(cx, |this, cx| {
+                let watch = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.query = state.read(cx).value().to_string();
+                        this.highlighted = this.enabled().first().copied();
+                        cx.notify();
+                    }
+                });
+                this._search = Some(watch);
+                this.search = Some(search);
+            });
+        }
+        popup
     }
 
     fn new(
@@ -148,6 +173,9 @@ impl MenuPopup {
             submenu_at: (gpui_kit::Anchor::TopLeft, px(0.)),
             priority,
             shown: false,
+            search: None,
+            query: String::new(),
+            _search: None,
         }
     }
 
@@ -156,9 +184,34 @@ impl MenuPopup {
         self.rows.is_empty()
     }
 
+    /// Whether a search field holds the focus, so an opener leaves it there.
+    pub(crate) fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Whether row `at` passes the search field's text: items and submenu
+    /// heads by label or detail, grids only while it is empty.
+    fn shown(&self, at: usize) -> bool {
+        if self.query.is_empty() {
+            return true;
+        }
+        let query = self.query.to_lowercase();
+        let has = |text: &str| text.to_lowercase().contains(&query);
+        match &self.rows[at] {
+            Row::Item(item) => {
+                has(&item.label) || item.detail.as_ref().is_some_and(|detail| has(detail))
+            }
+            Row::Submenu(head, _) => has(&head.label),
+            Row::Label(_) | Row::Separator => true,
+            Row::Grid(_) => false,
+        }
+    }
+
     fn enabled(&self) -> Vec<usize> {
-        let rows = self.rows.iter().enumerate();
-        rows.filter(|(_, row)| row.enabled())
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(at, row)| self.shown(*at) && row.enabled())
             .map(|(at, _)| at)
             .collect()
     }
@@ -170,7 +223,9 @@ impl MenuPopup {
         {
             self.highlighted = at;
             self.cell = matches!(self.rows[row], Row::Grid(_)).then_some(0);
-            self.scroll.scroll_to_item(row);
+            // The scroll frame holds only the rows the search lets through.
+            let shown = (0..row).filter(|at| self.shown(*at)).count();
+            self.scroll.scroll_to_item(shown);
             cx.notify();
         }
     }
@@ -453,7 +508,7 @@ impl MenuPopup {
         text::column().flex_none().children(rows).into_any_element()
     }
 
-    fn row(&self, at: usize, icons: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, at: usize, icons: bool, marked_any: bool, cx: &mut Context<Self>) -> AnyElement {
         let (p, m) = (palette(), theme::metrics());
         let row = &self.rows[at];
         if let Row::Separator = row {
@@ -470,7 +525,7 @@ impl MenuPopup {
         }
         let lit = self.highlighted == Some(at);
         let enabled = row.enabled();
-        let slot = |glyph: Option<SharedString>, checked: bool, color| {
+        let slot = |glyph: Option<SharedString>, checked: bool, marked: bool, color| {
             icons.then(|| {
                 let icon = match glyph {
                     Some(path) => {
@@ -479,7 +534,16 @@ impl MenuPopup {
                     None if checked => Icon::new(IconName::Check),
                     None => Icon::empty(),
                 };
-                icon.xsmall()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(m.s8))
+                    .child(icon.xsmall())
+                    .children(marked_any.then(|| {
+                        div().w(px(m.icon_sm)).flex().justify_center().children(
+                            marked.then(|| div().size(px(m.s8)).rounded_full().bg(p.accent)),
+                        )
+                    }))
             })
         };
         let base = div()
@@ -521,34 +585,43 @@ impl MenuPopup {
                         .flex()
                         .items_center()
                         .gap_x_1()
-                        .children(slot(None, false, None))
+                        .children(slot(None, false, false, None))
                         .child(div().flex_1().child(label.clone())),
                 )
                 .into_any_element(),
             Row::Item(item) => {
                 let color = item.danger.then_some(p.danger.text);
+                let line = text::row()
+                    .flex_1()
+                    .justify_between()
+                    .gap(px(m.s16))
+                    .child(
+                        text::body(item.label.clone())
+                            .when_some(color, |this, c| this.text_color(c)),
+                    )
+                    .children(item.shortcut.clone().map(|keys| text::small(keys).faint()));
+                let label = text::column().flex_1().gap(px(m.s2)).child(line).children(
+                    item.detail.clone().map(|detail| {
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(text::small(detail).faint())
+                    }),
+                );
                 base.aria_label(item.label.clone())
                     .when(item.checked, |this| this.aria_toggled(Toggled::True))
-                    .h(ITEM_HEIGHT)
-                    .children(slot(item.glyph.clone(), item.checked, color))
-                    .child(
-                        text::row()
-                            .flex_1()
-                            .justify_between()
-                            .gap(px(m.s16))
-                            .child(
-                                text::body(item.label.clone())
-                                    .when_some(color, |this, c| this.text_color(c)),
-                            )
-                            .children(item.shortcut.clone().map(|keys| text::small(keys).faint())),
-                    )
+                    .when(item.detail.is_none(), |this| this.h(ITEM_HEIGHT))
+                    .children(slot(item.glyph.clone(), item.checked, item.marked, color))
+                    .child(label)
                     .into_any_element()
             }
             Row::Submenu(head, submenu) => base
                 .aria_label(head.label.clone())
                 .aria_expanded(lit)
                 .h(ITEM_HEIGHT)
-                .children(slot(head.glyph.clone(), false, None))
+                .children(slot(head.glyph.clone(), false, false, None))
                 .child(
                     div()
                         .flex()
@@ -596,16 +669,21 @@ impl Render for MenuPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.place_submenus(window, cx);
         let icons = self.rows.iter().any(|row| match row {
-            Row::Item(item) => item.glyph.is_some() || item.checked,
+            Row::Item(item) => item.glyph.is_some() || item.checked || item.marked,
             Row::Submenu(head, _) => head.glyph.is_some(),
             _ => false,
         });
+        let marked = self
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Item(item) if item.marked));
         let room = window.viewport_size().height - EDGE * 2.;
         let max_height = self
             .max_height
             .map_or(room, |height| px(height * theme::spec().ui_scale).min(room));
         let rows: Vec<AnyElement> = (0..self.rows.len())
-            .map(|at| self.row(at, icons, cx))
+            .filter(|at| self.shown(*at))
+            .map(|at| self.row(at, icons, marked, cx))
             .collect();
         let items = div()
             .id("items")
@@ -649,6 +727,11 @@ impl Render for MenuPopup {
             .relative()
             .occlude()
             .when(!self.shown, |this| this.opacity(0.))
+            .children(
+                self.search
+                    .as_ref()
+                    .map(|state| div().flex_none().p_1().child(field::search_field(state))),
+            )
             .child(scroll::frame(
                 "menu-scroll",
                 self.scrollbar,
@@ -872,5 +955,43 @@ mod tests {
             }
             assert_eq!(*log.borrow(), picked, "{name}");
         }
+    }
+
+    /// Typing in a filterable menu keeps only the entries whose detail
+    /// matches, lights the first of them, and Enter runs it.
+    #[gpui_kit::test]
+    fn typing_in_a_filterable_menu_shows_only_matches(cx: &mut TestAppContext) {
+        let picked = Rc::new(Cell::new(None::<String>));
+        let menu = (0..5).fold(Menu::new().filterable(), |menu, at| {
+            let picked = picked.clone();
+            menu.item(
+                MenuItem::new(format!("Sheet {at}"))
+                    .detail(format!("folder {at}"))
+                    .on_click(move |_, _, _| picked.set(Some(format!("Sheet {at}")))),
+            )
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+        });
+        let (host, cx) =
+            cx.add_window_view(|window, cx| Host(MenuPopup::build(menu, None, window, cx)));
+        let popup = host.read_with(cx, |host, _| host.0.clone());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_input("folder 3");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            popup.read_with(cx, |popup, _| popup.enabled()),
+            [3],
+            "only the matching entry is left"
+        );
+        assert_eq!(
+            popup.read_with(cx, |popup, _| popup.highlighted),
+            Some(3),
+            "the match is lit"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(picked.take(), Some("Sheet 3".to_string()), "Enter runs it");
     }
 }

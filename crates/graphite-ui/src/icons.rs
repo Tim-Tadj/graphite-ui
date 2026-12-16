@@ -108,6 +108,7 @@ icon_set! {
             Forward => "arrow-right",
             ChevronDown => "caret-down",
             ChevronUp => "caret-up",
+            ChevronLeft => "caret-left",
             ChevronRight => "caret-right",
             Expand => "arrows-out-simple",
             Collapse => "arrows-in-simple",

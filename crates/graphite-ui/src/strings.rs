@@ -94,6 +94,8 @@ texts! {
     ShortcutsEmpty, "shortcuts.empty", "No shortcuts";
     CloseTab, "shell.close_tab", "Close {title}";
     AllTabs, "shell.all_tabs", "All tabs";
+    ScrollTabsLeft, "shell.scroll_tabs_left", "Scroll tabs left";
+    ScrollTabsRight, "shell.scroll_tabs_right", "Scroll tabs right";
     ViewUnavailable, "shell.unavailable", "This view is no longer available.";
     NextRegion, "shell.next_region", "Next region";
     PreviousRegion, "shell.previous_region", "Previous region";

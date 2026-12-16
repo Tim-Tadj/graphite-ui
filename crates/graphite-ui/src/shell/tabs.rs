@@ -7,7 +7,7 @@ use super::rail::{DockTabs, Shared, Strip, StripKey};
 use crate::kept::KeptSlot;
 use crate::strings::Text;
 use crate::theme::{self, palette};
-use crate::{Glyph, Menu, MenuButton, MenuItem, icon, text};
+use crate::{Glyph, IconButton, Menu, MenuButton, MenuItem, icon, text};
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::base::dock::{
@@ -19,13 +19,26 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Axis, Bounds, Context, Div, Empty, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, point, px,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 const GROUP: &str = "graphite-tab";
+/// Scrolls the strip by one frameful, clamped to what it holds.
+fn page(scroll: &ScrollHandle, right: bool) {
+    let width = scroll.bounds().size.width;
+    let mut x = scroll.offset().x + if right { -width } else { width };
+    if x < -scroll.max_offset().x {
+        x = -scroll.max_offset().x;
+    }
+    if x > px(0.) {
+        x = px(0.);
+    }
+    scroll.set_offset(point(x, px(0.)));
+}
+
 /// What follows the cursor while a tab is dragged.
 fn preview() -> gpui_kit::Size<Pixels> {
     gpui_kit::size(px(theme::metrics().tab_drag), px(theme::metrics().row))
@@ -121,6 +134,7 @@ impl DockAreaRenderer for Skin {
             scroll: ScrollHandle::default(),
             overflowing: Cell::new(false),
             shown: Cell::new(None),
+            view_w: Cell::new(px(0.)),
             bar: RefCell::default(),
         })
     }
@@ -134,9 +148,22 @@ struct Tabs {
     overflowing: Cell<bool>,
     /// The displayed tab last frame, so a newly selected one is scrolled in.
     shown: Cell<Option<usize>>,
+    /// The scroll frame's width last frame, so a resize scrolls it in again.
+    view_w: Cell<Pixels>,
     /// The tab bar or the bottom rail, as a cached view.
     bar: RefCell<KeptSlot<BarKey>>,
 }
+
+/// Index, id, title, subtitle, dirty, closable and draggable of one visible tab.
+type TabKey = (
+    usize,
+    PanelId,
+    SharedString,
+    Option<SharedString>,
+    bool,
+    bool,
+    bool,
+);
 
 /// Everything a tab bar's drawing depends on.
 #[derive(PartialEq)]
@@ -144,8 +171,8 @@ enum BarKey {
     Rail(StripKey),
     Tabs {
         node: NodeId,
-        /// Index, id, title, dirty, closable and draggable of each visible tab.
-        tabs: Vec<(usize, PanelId, SharedString, bool, bool, bool)>,
+        /// Each visible tab, in order.
+        tabs: Vec<TabKey>,
         /// Every panel, hidden ones too: a drop on the spare space counts them.
         count: usize,
         /// The close and overflow labels, which follow the locale.
@@ -186,6 +213,7 @@ fn closable(group: &TabGroupContext, panel: &Arc<dyn PanelView>, loose: bool, cx
 /// What a tab shows, read from the panel.
 struct Label {
     title: SharedString,
+    subtitle: Option<SharedString>,
     dirty: bool,
 }
 
@@ -195,11 +223,13 @@ fn label(panel: &Arc<dyn PanelView>, cx: &App) -> Label {
             let panel = panel.read(cx);
             Label {
                 title: panel.title().clone(),
+                subtitle: panel.subtitle().cloned(),
                 dirty: panel.is_dirty(),
             }
         }
         Err(_) => Label {
             title: panel_name(panel, cx),
+            subtitle: None,
             dirty: false,
         },
     }
@@ -339,7 +369,7 @@ impl Bar {
         cx: &mut App,
     ) -> AnyElement {
         let p = palette();
-        let Label { title, dirty } = label(panel, cx);
+        let Label { title, dirty, .. } = label(panel, cx);
         let id = panel.panel_id(cx);
         let collapsed = group.is_collapsed();
         let node = group.node();
@@ -414,7 +444,8 @@ impl Bar {
             .group(GROUP)
             .relative()
             .flex()
-            .flex_none()
+            .flex_initial()
+            .min_w(px(theme::metrics().tab_min))
             .items_center()
             .gap(px(theme::metrics().s6))
             .h_full()
@@ -490,9 +521,12 @@ impl Bar {
                 self.tab(group, ix, panel, selected, visible.len() > 1, cx)
             })
             .collect();
-        let entries: Vec<(usize, SharedString)> = visible
+        let entries: Vec<(usize, SharedString, Option<SharedString>, bool)> = visible
             .iter()
-            .map(|&ix| (ix, label(&group.panels()[ix], cx).title))
+            .map(|&ix| {
+                let shown = label(&group.panels()[ix], cx);
+                (ix, shown.title, shown.subtitle, shown.dirty)
+            })
             .collect();
         let open = group.clone();
         let spare = div()
@@ -517,11 +551,24 @@ impl Bar {
             });
         text::row()
             .flex_none()
+            .w_full()
             .h(px(theme::metrics().row))
             .gap_0()
             .border_b_1()
             .border_color(p.border)
             .bg(p.sunken)
+            .when(overflow, |this| {
+                let scroll = self.scroll.clone();
+                this.child(
+                    IconButton::new(
+                        "graphite-tab-scroll-left",
+                        Glyph::ChevronLeft,
+                        Text::ScrollTabsLeft.get(),
+                    )
+                    .small()
+                    .on_click(move |_, _, _| page(&scroll, false)),
+                )
+            })
             .child(
                 div()
                     .on_children_prepainted(self.record())
@@ -536,7 +583,17 @@ impl Bar {
                     .child(spare),
             )
             .when(overflow, |this| {
+                let scroll = self.scroll.clone();
                 this.child(
+                    IconButton::new(
+                        "graphite-tab-scroll-right",
+                        Glyph::ChevronRight,
+                        Text::ScrollTabsRight.get(),
+                    )
+                    .small()
+                    .on_click(move |_, _, _| page(&scroll, true)),
+                )
+                .child(
                     MenuButton::icon_only(
                         "graphite-tab-overflow",
                         Glyph::ChevronDown,
@@ -546,15 +603,21 @@ impl Bar {
                     .small()
                     .align_end()
                     .menu(move |_, _| {
-                        entries.iter().fold(Menu::new(), |menu, (ix, title)| {
-                            let (open, ix) = (open.clone(), *ix);
-                            let current = ix == open.active_ix();
-                            menu.item(
-                                MenuItem::new(title.clone())
+                        entries.iter().fold(
+                            Menu::new().filterable().max_height(400.),
+                            |menu, (ix, title, subtitle, dirty)| {
+                                let (open, ix) = (open.clone(), *ix);
+                                let current = ix == open.active_ix();
+                                let mut item = MenuItem::new(title.clone())
                                     .checked(current)
-                                    .on_click(move |_, window, cx| open.select_tab(ix, window, cx)),
-                            )
-                        })
+                                    .marked(*dirty)
+                                    .on_click(move |_, window, cx| open.select_tab(ix, window, cx));
+                                if let Some(subtitle) = subtitle {
+                                    item = item.detail(subtitle.clone());
+                                }
+                                menu.item(item)
+                            },
+                        )
                     }),
                 )
             })
@@ -604,7 +667,9 @@ impl TabGroupRenderer for Tabs {
             .filter(|ix| group.panels()[*ix].visible(cx))
             .collect();
         let active_ix = group.active_ix();
-        if self.shown.replace(Some(active_ix)) != Some(active_ix)
+        let width = self.scroll.bounds().size.width;
+        let resized = width > px(0.) && self.view_w.replace(width) != width;
+        if (self.shown.replace(Some(active_ix)) != Some(active_ix) || resized)
             && let Some(at) = visible.iter().position(|ix| *ix == active_ix)
         {
             self.scroll.scroll_to_item(at);
@@ -620,11 +685,16 @@ impl TabGroupRenderer for Tabs {
         let landing = landing.map(|slot| slot.index());
         let tabs = visible.iter().map(|&ix| {
             let panel = &group.panels()[ix];
-            let Label { title, dirty } = label(panel, cx);
+            let Label {
+                title,
+                subtitle,
+                dirty,
+            } = label(panel, cx);
             (
                 ix,
                 panel.panel_id(cx),
                 title,
+                subtitle,
                 dirty,
                 !collapsed && closable(group, panel, loose, cx),
                 !collapsed && (group.is_draggable() || loose),

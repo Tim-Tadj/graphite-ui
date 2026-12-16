@@ -39,9 +39,11 @@ pub(super) type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
 #[derive(Clone)]
 pub struct MenuItem {
     label: SharedString,
+    detail: Option<SharedString>,
     glyph: Option<SharedString>,
     shortcut: Option<SharedString>,
     checked: bool,
+    marked: bool,
     danger: bool,
     disabled: bool,
     on_click: Option<Handler>,
@@ -53,9 +55,11 @@ impl MenuItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            detail: None,
             glyph: None,
             shortcut: None,
             checked: false,
+            marked: false,
             danger: false,
             disabled: false,
             on_click: None,
@@ -75,6 +79,18 @@ impl MenuItem {
     /// A check mark in the icon column, for toggles and the chosen one of a set.
     pub fn checked(mut self, checked: bool) -> Self {
         self.checked = checked;
+        self
+    }
+    /// A quiet line under the label, such as the folder an entry came from;
+    /// an empty one shows nothing.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        let detail = detail.into();
+        self.detail = (!detail.is_empty()).then_some(detail);
+        self
+    }
+    /// An accent dot beside the label, for entries with unsaved changes.
+    pub fn marked(mut self, marked: bool) -> Self {
+        self.marked = marked;
         self
     }
     pub fn danger(mut self) -> Self {
@@ -158,6 +174,7 @@ pub struct Menu {
     entries: Vec<Entry>,
     scrollbar: ScrollbarStyle,
     max_height: Option<f32>,
+    filter: bool,
 }
 
 impl Menu {
@@ -205,6 +222,12 @@ impl Menu {
     /// scrolls only where the window ends.
     pub fn max_height(mut self, height: f32) -> Self {
         self.max_height = Some(height);
+        self
+    }
+    /// A search field over the entries: typing shows only the items and
+    /// submenu heads whose label or detail contains it, ignoring case.
+    pub fn filterable(mut self) -> Self {
+        self.filter = true;
         self
     }
     /// Colour swatches in a grid, up to ten to a row: arrows move, Enter
@@ -386,7 +409,7 @@ pub(super) fn dropdown_at<T: Selectable + IntoElement + 'static>(
                 let menu = build.map_or_else(Menu::new, |build| build(window, cx));
                 let menu = MenuPopup::build(menu, None, window, cx);
                 let empty = menu.read(cx).is_empty();
-                if !empty {
+                if !empty && !menu.read(cx).searching() {
                     menu.focus_handle(cx).focus(window, cx);
                 }
                 let dismiss =
