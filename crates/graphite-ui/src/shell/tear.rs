@@ -46,6 +46,14 @@ impl Slot {
     pub fn index(&self) -> usize {
         self.index
     }
+
+    /// The slot `by` places further on, in the same group.
+    pub fn offset(self, by: usize) -> Self {
+        Self {
+            index: self.index + by,
+            ..self
+        }
+    }
 }
 
 /// The shells of the app's windows, the one last active first.
@@ -133,9 +141,10 @@ pub(super) struct Strip {
     pub row: Bounds<Pixels>,
 }
 
-/// A document tab of this shell dragged outside its window.
+/// Document tabs of this shell dragged outside its window: the one dragged,
+/// or every picked one when it is part of a multi-selection.
 pub(super) struct Tearing {
-    pub panel: Entity<ShellPanel>,
+    pub panels: Vec<Entity<ShellPanel>>,
     /// The shell under the pointer, or none outside every window.
     pub over: Option<Entity<Shell>>,
 }

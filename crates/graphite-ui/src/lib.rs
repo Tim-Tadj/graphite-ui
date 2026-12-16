@@ -178,7 +178,7 @@ pub use selection::{RowSelection, Selection};
 pub use settings::{SettingRow, SettingsSection, SettingsState, SettingsView};
 pub use shell::{
     AppState, DockPlacement, DockTabs, DocumentTarget, RailPanel, Region, Shell, ShellEvent,
-    ShellPanel, Slot, WindowState,
+    ShellPanel, Slot, TabMenu, WindowState,
 };
 pub use shortcut_editor::{ShortcutEditor, ShortcutEditorState, ShortcutsChanged};
 pub use shortcuts::{HotkeyChanged, HotkeyInput, HotkeyState, ShortcutSheet};
