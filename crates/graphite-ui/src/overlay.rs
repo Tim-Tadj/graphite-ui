@@ -584,7 +584,6 @@ mod tests {
         }
     }
 
-    /// The header X dismisses through the Kit: allowed closes once, vetoed stays.
     #[gpui_kit::test]
     fn the_header_close_dismisses_unless_vetoed(cx: &mut TestAppContext) {
         cx.update(crate::init);
