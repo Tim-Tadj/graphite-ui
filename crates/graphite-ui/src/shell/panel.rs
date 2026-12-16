@@ -1,6 +1,6 @@
 //! The one dockable panel type: a titled view, a document or a side panel.
 use crate::strings::Text;
-use crate::{Glyph, text};
+use crate::{Glyph, Menu, text};
 use gpui_kit::base::dock::{
     Panel, PanelEvent, PanelInfo, PanelState, PanelView, TabGroup, register_panel,
 };
@@ -36,6 +36,8 @@ struct Saved {
 
 type Badge = Rc<dyn Fn(&App) -> Option<usize>>;
 
+pub type TabMenu = Rc<dyn Fn(Entity<ShellPanel>, &mut Window, &mut App) -> Menu>;
+
 /// A view in the dock. `key` names it in saved layouts, so keep it stable; the
 /// application's `restore` function turns the key back into the view.
 pub struct ShellPanel {
@@ -44,6 +46,8 @@ pub struct ShellPanel {
     subtitle: Option<SharedString>,
     closable: bool,
     dirty: bool,
+    selected: bool,
+    tab_menu: Option<TabMenu>,
     hidden: bool,
     icon: Option<Glyph>,
     shortcut: Option<SharedString>,
@@ -112,6 +116,8 @@ impl ShellPanel {
             subtitle: None,
             closable,
             dirty: false,
+            selected: false,
+            tab_menu: None,
             hidden: false,
             icon: None,
             shortcut: None,
@@ -182,6 +188,25 @@ impl ShellPanel {
             self.dirty = dirty;
             self.changed(cx);
         }
+    }
+
+    pub(super) fn is_selected(&self) -> bool {
+        self.selected
+    }
+
+    pub(super) fn set_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
+        if self.selected != selected {
+            self.selected = selected;
+            self.changed(cx);
+        }
+    }
+
+    pub fn set_tab_menu(&mut self, menu: TabMenu) {
+        self.tab_menu = Some(menu);
+    }
+
+    pub(super) fn tab_menu(&self) -> Option<TabMenu> {
+        self.tab_menu.clone()
     }
 
     /// The tab bar is drawn by the group, which only redraws when told.

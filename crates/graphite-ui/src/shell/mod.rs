@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use gpui_kit::base::dock::{DockAreaState, DockPlacement};
-pub use panel::{RailPanel, ShellPanel};
+pub use panel::{RailPanel, ShellPanel, TabMenu};
 pub use rail::DockTabs;
 pub use regions::{BOTTOM, DOCUMENTS, LEFT, RIGHT, Region};
 pub use state::{AppState, WindowState};
@@ -45,6 +45,9 @@ pub enum ShellEvent {
     /// discard, then call [`Shell::close_document_now`], or do nothing to
     /// keep it.
     CloseRequested(Entity<ShellPanel>),
+    /// A document was closed with [`Shell::close_document_now`]; its panel
+    /// is already out of the dock.
+    DocumentClosed(Entity<ShellPanel>),
     /// [`Shell::active_document`] is now another document, or none.
     ActiveDocumentChanged(Option<Entity<ShellPanel>>),
     /// A panel was moved to another dock, by dragging its rail icon, from its
@@ -55,10 +58,11 @@ pub enum ShellEvent {
     },
     /// A document tab was dragged out of this window and let go over another
     /// window's shell or over no window of the app. It is still here: move
-    /// the document there ([`Shell::insert_document`], or a new window at the
-    /// point), or do nothing to keep it.
+    /// the documents there ([`Shell::insert_document`], or a new window at the
+    /// point), or do nothing to keep them. Dragging a tab of a multi-selection
+    /// reports every selected document, in tab order.
     DocumentDropped {
-        panel: Entity<ShellPanel>,
+        panels: Vec<Entity<ShellPanel>>,
         target: DocumentTarget,
     },
 }
@@ -68,6 +72,10 @@ pub struct Shell {
     regions: Vec<Region>,
     /// The active document last reported.
     active: Option<EntityId>,
+    /// The documents picked by Ctrl or Shift clicks on their tabs, in click order.
+    selected: Vec<PanelId>,
+    /// The tab a Shift click ranges from.
+    anchor: Option<PanelId>,
     shared: Rc<rail::Shared>,
     presets: Vec<arrange::Preset>,
     /// The side rails, each a cached view.
@@ -130,6 +138,8 @@ impl Shell {
             area,
             regions: Vec::new(),
             active: None,
+            selected: Vec::new(),
+            anchor: None,
             shared,
             presets: Vec::new(),
             rails: HashMap::new(),
@@ -280,14 +290,20 @@ impl Shell {
         }
         if !inside {
             let over = over.map(|(shell, _)| shell);
-            self.tearing = Some(tear::Tearing { panel, over });
+            let selected = self.selected_documents(window, cx);
+            let panels = if selected.len() > 1 && selected.contains(&panel) {
+                selected
+            } else {
+                vec![panel]
+            };
+            self.tearing = Some(tear::Tearing { panels, over });
         }
     }
 
     /// The pointer was let go at `at`: over another window or no window, a
     /// tab dragged out of this one is reported to the application.
     fn let_go(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tear::Tearing { panel, over }) = self.tearing.take() else {
+        let Some(tear::Tearing { panels, over }) = self.tearing.take() else {
             return;
         };
         let landing = over.as_ref().map(|shell| {
@@ -302,7 +318,7 @@ impl Shell {
             (Some(shell), Some(slot)) => DocumentTarget::Shell { shell, slot },
             _ => DocumentTarget::Screen(window.bounds().origin + at),
         };
-        cx.emit(ShellEvent::DocumentDropped { panel, target });
+        cx.emit(ShellEvent::DocumentDropped { panels, target });
     }
 
     /// Escape ends a tab drag out of the window as if it never left.
@@ -373,9 +389,81 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id = PanelId::from(document.entity_id());
+        self.selected.retain(|picked| *picked != id);
+        if self.anchor == Some(id) {
+            self.anchor = None;
+        }
         self.area.update(cx, |area, cx| {
             area.remove_panel(document.clone(), window, cx);
         });
+        cx.emit(ShellEvent::DocumentClosed(document.clone()));
+    }
+
+    /// A click on a document tab: a plain one shows it as the only pick, Ctrl
+    /// toggles it without showing it, Shift picks the range from the anchor.
+    pub(super) fn tab_clicked(
+        &mut self,
+        panel: Entity<ShellPanel>,
+        panels: Vec<PanelId>,
+        secondary: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked = PanelId::from(panel.entity_id());
+        let Some(at) = panels.iter().position(|id| *id == clicked) else {
+            return;
+        };
+        let active = self
+            .active_document(window, cx)
+            .map(|active| PanelId::from(active.entity_id()));
+        let (selected, anchor, show) = picked(
+            &self.selected,
+            self.anchor,
+            active,
+            &panels,
+            at,
+            secondary,
+            shift,
+        );
+        self.selected = selected;
+        self.anchor = anchor;
+        for document in self.documents(cx) {
+            let picked = self.selected.contains(&PanelId::from(document.entity_id()));
+            document.update(cx, |document, cx| document.set_selected(picked, cx));
+        }
+        if show {
+            self.area.update(cx, |area, cx| {
+                area.select_panel(clicked, window, cx);
+            });
+        }
+    }
+
+    /// Every document of this shell, in tab order.
+    pub fn documents(&self, cx: &App) -> Vec<Entity<ShellPanel>> {
+        let Some(tree) = self.area.read(cx).layout(DockPlacement::Center) else {
+            return Vec::new();
+        };
+        groups(tree)
+            .iter()
+            .flat_map(|group| group.panels.iter())
+            .filter_map(|id| self.document_of(*id, cx))
+            .collect()
+    }
+
+    /// The picked documents in tab order, or the one on show when none is picked.
+    pub fn selected_documents(&self, window: &Window, cx: &App) -> Vec<Entity<ShellPanel>> {
+        let picked: Vec<_> = self
+            .documents(cx)
+            .into_iter()
+            .filter(|document| self.selected.contains(&PanelId::from(document.entity_id())))
+            .collect();
+        if picked.is_empty() {
+            self.active_document(window, cx).into_iter().collect()
+        } else {
+            picked
+        }
     }
 
     fn request_close(
@@ -561,6 +649,16 @@ impl Render for Shell {
         let active = self.active_document(window, cx);
         let id = active.as_ref().map(Entity::entity_id);
         let center = self.area.read(cx).layout(DockPlacement::Center);
+        if let Some(tree) = &center {
+            let ids: Vec<PanelId> = groups(tree)
+                .iter()
+                .flat_map(|group| group.panels.iter().copied())
+                .collect();
+            self.selected.retain(|id| ids.contains(id));
+            if self.anchor.is_some_and(|anchor| !ids.contains(&anchor)) {
+                self.anchor = None;
+            }
+        }
         let root = center.map(|tree| tree.root().id());
         self.shared.empty.set(root.filter(|_| id.is_none()));
         if self.active != id {
@@ -632,6 +730,52 @@ fn tabs_of(panels: impl IntoIterator<Item = Entity<ShellPanel>>) -> DockLayout {
     panels
         .into_iter()
         .fold(DockLayout::tabs(), |layout, panel| layout.panel(panel))
+}
+
+fn picked(
+    selected: &[PanelId],
+    anchor: Option<PanelId>,
+    active: Option<PanelId>,
+    ids: &[PanelId],
+    at: usize,
+    secondary: bool,
+    shift: bool,
+) -> (Vec<PanelId>, Option<PanelId>, bool) {
+    let clicked = ids[at];
+    if shift {
+        let from = anchor
+            .filter(|anchor| ids.contains(anchor))
+            .or(active)
+            .and_then(|from| ids.iter().position(|id| *id == from))
+            .unwrap_or(at);
+        let range: Vec<PanelId> = ids[from.min(at)..=from.max(at)].to_vec();
+        let selected = if secondary {
+            let mut selected = selected.to_vec();
+            for id in range {
+                if !selected.contains(&id) {
+                    selected.push(id);
+                }
+            }
+            selected
+        } else {
+            range
+        };
+        return (selected, anchor, false);
+    }
+    if secondary {
+        let mut selected = if selected.is_empty() {
+            active.into_iter().collect()
+        } else {
+            selected.to_vec()
+        };
+        if let Some(at) = selected.iter().position(|id| *id == clicked) {
+            selected.remove(at);
+        } else {
+            selected.push(clicked);
+        }
+        return (selected, Some(clicked), false);
+    }
+    (vec![clicked], Some(clicked), true)
 }
 
 /// One tab group of a dock.
@@ -708,6 +852,7 @@ mod tests {
                 shown.borrow_mut().push(title);
             }
             ShellEvent::Changed
+            | ShellEvent::DocumentClosed(_)
             | ShellEvent::PanelMoved { .. }
             | ShellEvent::DocumentDropped { .. } => {}
         });
@@ -790,8 +935,8 @@ mod tests {
         let log = landed.clone();
         a.update(|_, cx| {
             cx.subscribe(&source, move |_, event: &ShellEvent, cx| {
-                if let ShellEvent::DocumentDropped { panel, target } = event {
-                    let title = panel.read(cx).title().to_string();
+                if let ShellEvent::DocumentDropped { panels, target } = event {
+                    let title = panels[0].read(cx).title().to_string();
                     let to = match target {
                         DocumentTarget::Shell { slot, .. } => Landed::Slot(slot.index()),
                         DocumentTarget::Screen(p) => Landed::Screen(p.x.into(), p.y.into()),
@@ -1198,5 +1343,400 @@ mod tests {
             Some("document-29.pdf"),
             "Escape closes the dropdown"
         );
+    }
+
+    fn three(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("three", window, cx));
+        let docs: Vec<_> = ["A", "B", "C"]
+            .map(|key| ShellPanel::new(key, key, cx.new(|_| Blank), cx))
+            .into();
+        shell.update(cx, |shell, cx| {
+            shell.set_documents(docs.clone(), window, cx)
+        });
+        let asks = cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {});
+        Host {
+            shell,
+            docs,
+            asked: Rc::new(RefCell::new(Vec::new())),
+            active: Rc::new(RefCell::new(Vec::new())),
+            _asks: asks,
+        }
+    }
+
+    fn side_docs(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("side", window, cx));
+        let docs: Vec<_> = ["A", "B"]
+            .map(|key| ShellPanel::new(key, key, cx.new(|_| Blank), cx))
+            .into();
+        shell.update(cx, |shell, cx| {
+            shell.set_dock(
+                DockPlacement::Bottom,
+                docs.clone(),
+                gpui_kit::px(200.),
+                window,
+                cx,
+            )
+        });
+        let asks = cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {});
+        Host {
+            shell,
+            docs,
+            asked: Rc::new(RefCell::new(Vec::new())),
+            active: Rc::new(RefCell::new(Vec::new())),
+            _asks: asks,
+        }
+    }
+
+    #[test]
+    fn a_click_picks_plain_ctrl_and_shift_ranges() {
+        let ids: Vec<PanelId> = [1, 2, 3, 4].into_iter().map(PanelId::from_u64).collect();
+        let at = |ix: usize| ids[ix];
+        // (pick before, anchor, active, clicked, ctrl, shift, pick after, anchor after, shown)
+        for (before, anchor, active, clicked, ctrl, shift, after, kept, shown) in [
+            (
+                vec![],
+                None,
+                Some(at(0)),
+                2,
+                false,
+                false,
+                vec![at(2)],
+                Some(at(2)),
+                true,
+            ),
+            (
+                vec![],
+                None,
+                Some(at(0)),
+                1,
+                true,
+                false,
+                vec![at(0), at(1)],
+                Some(at(1)),
+                false,
+            ),
+            (
+                vec![],
+                None,
+                Some(at(0)),
+                0,
+                true,
+                false,
+                vec![],
+                Some(at(0)),
+                false,
+            ),
+            (
+                vec![at(0), at(1)],
+                Some(at(1)),
+                Some(at(0)),
+                1,
+                true,
+                false,
+                vec![at(0)],
+                Some(at(1)),
+                false,
+            ),
+            (
+                vec![at(0), at(1)],
+                Some(at(1)),
+                Some(at(0)),
+                3,
+                false,
+                true,
+                vec![at(1), at(2), at(3)],
+                Some(at(1)),
+                false,
+            ),
+            (
+                vec![at(0)],
+                Some(at(1)),
+                Some(at(0)),
+                3,
+                true,
+                true,
+                vec![at(0), at(1), at(2), at(3)],
+                Some(at(1)),
+                false,
+            ),
+            (
+                vec![at(3)],
+                Some(at(2)),
+                Some(at(3)),
+                0,
+                false,
+                true,
+                vec![at(0), at(1), at(2)],
+                Some(at(2)),
+                false,
+            ),
+            (
+                vec![],
+                None,
+                Some(at(1)),
+                3,
+                false,
+                true,
+                vec![at(1), at(2), at(3)],
+                None,
+                false,
+            ),
+        ] {
+            let got = picked(&before, anchor, active, &ids, clicked, ctrl, shift);
+            assert_eq!(
+                got,
+                (after, kept, shown),
+                "click {clicked} ctrl {ctrl} shift {shift}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_and_shift_clicks_pick_without_showing(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let keys = |control: bool, shift: bool| Modifiers {
+            control,
+            shift,
+            ..Default::default()
+        };
+        let mut window = testing::open_view(cx, three);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let state = |window: &mut TestWindow<Host>| {
+            window.update(|w, cx| {
+                let shell = shell.read(cx);
+                let titles = |docs: Vec<Entity<ShellPanel>>, cx: &App| {
+                    docs.iter()
+                        .map(|doc| doc.read(cx).title().to_string())
+                        .collect::<Vec<_>>()
+                };
+                (
+                    titles(shell.selected_documents(w, cx), cx),
+                    titles(shell.active_document(w, cx).into_iter().collect(), cx),
+                )
+            })
+        };
+        // (tab clicked, ctrl, shift, picked afterwards, shown afterwards)
+        for (tab, control, shift, picked, shown) in [
+            ("B", true, false, vec!["A", "B"], vec!["A"]),
+            ("C", false, true, vec!["B", "C"], vec!["A"]),
+            ("C", false, false, vec!["C"], vec!["C"]),
+            ("C", true, false, vec!["C"], vec!["C"]),
+        ] {
+            window.click_with(By::name(tab), keys(control, shift));
+            window.settle();
+            let want = (
+                picked.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                shown.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            );
+            assert_eq!(state(&mut window), want, "click {tab}");
+        }
+        let docs = window.update_view(|host, _, _| host.docs.clone());
+        window.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.close_document_now(&docs[2], window, cx)
+            })
+        });
+        window.settle();
+        assert_eq!(
+            state(&mut window).0,
+            ["B"],
+            "closing the pick leaves the shown tab picked"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_click_on_a_tab_in_a_collapsed_group_reopens_it(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let mut window = testing::open_view(cx, side_docs);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let collapse = |window: &mut TestWindow<Host>| {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_panels(DockPlacement::Bottom, w, cx)
+                })
+            });
+            window.settle();
+        };
+        let open = |window: &mut TestWindow<Host>| {
+            window.update(|_, cx| shell.read(cx).is_open(DockPlacement::Bottom, cx))
+        };
+        collapse(&mut window);
+        assert!(!open(&mut window), "the bottom dock is collapsed");
+        let control = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        window.click_with(By::name("B"), control);
+        window.settle();
+        assert!(!open(&mut window), "a Ctrl click leaves it collapsed");
+        window.click(By::name("B"));
+        window.settle();
+        assert!(open(&mut window), "a plain click reopens it");
+    }
+
+    #[gpui_kit::test]
+    fn a_pick_in_one_group_clears_the_highlight_in_another(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let mut window = testing::open_view(cx, host);
+        window.settle();
+        let (shell, docs) =
+            window.update_view(|host, _, _| (host.shell.clone(), host.docs.clone()));
+        let flags = |window: &mut TestWindow<Host>| {
+            window.update(|_, cx| {
+                docs.iter()
+                    .map(|doc| doc.read(cx).is_selected())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let control = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        window.click_with(By::name("B"), control);
+        window.settle();
+        assert_eq!(
+            flags(&mut window),
+            [true, true, false],
+            "Ctrl picks A and B"
+        );
+        window.click(By::name("A"));
+        window.settle();
+        assert_eq!(flags(&mut window), [true, false, false], "plain A clears B");
+        let picked = window.update(|w, cx| {
+            shell
+                .read(cx)
+                .selected_documents(w, cx)
+                .iter()
+                .map(|doc| doc.read(cx).title().to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(picked, ["A"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_plain_click_in_the_all_tabs_dropdown_picks_and_shows_one_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px, size};
+        let at = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let mut window = testing::open_view_at(cx, at, many);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let control = gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        window.click_with(By::name("document-01.pdf"), control);
+        window.settle();
+        let draw = |window: &mut TestWindow<Host>| window.update(|w, cx| w.draw(cx).clear(cx));
+        for _ in 0..6 {
+            draw(&mut window);
+        }
+        let chevron = window
+            .update(|w, _| {
+                let id = gpui_kit::ElementId::from("graphite-tab-overflow");
+                gpui_base::test_support::find_all(w, &[], &id)
+                    .iter()
+                    .find(|s| s.visible())
+                    .map(|s| s.bounds().center())
+            })
+            .expect("the chevron");
+        for _ in 0..6 {
+            window.pointer_down(chevron);
+            for _ in 0..4 {
+                window.advance(std::time::Duration::from_millis(50));
+                window.draw();
+            }
+            if window
+                .snapshots()
+                .iter()
+                .any(|s| s.label().is_some_and(|label| label == "Search"))
+            {
+                break;
+            }
+        }
+        window.click(By::name("document-05.pdf"));
+        window.settle();
+        let picked = window.update(|w, cx| {
+            let shell = shell.read(cx);
+            let titles = |docs: Vec<Entity<ShellPanel>>, cx: &App| {
+                docs.iter()
+                    .map(|doc| doc.read(cx).title().to_string())
+                    .collect::<Vec<_>>()
+            };
+            (
+                titles(shell.selected_documents(w, cx), cx),
+                titles(shell.active_document(w, cx).into_iter().collect(), cx),
+            )
+        });
+        assert_eq!(picked.0, ["document-05.pdf"], "the dropdown pick is single");
+        assert_eq!(picked.1, ["document-05.pdf"], "the dropdown choice shows");
+    }
+
+    #[gpui_kit::test]
+    fn a_right_click_on_a_tab_opens_its_menu(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, three);
+        window.settle();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let (log, menu_log) = (opened.clone(), opened);
+        let docs = window.update_view(|host, _, _| host.docs.clone());
+        window.update(|_, cx| {
+            let menu_log = menu_log.clone();
+            docs[1].update(cx, |doc, _| {
+                doc.set_tab_menu(Rc::new(move |panel, _, cx| {
+                    let title = panel.read(cx).title().to_string();
+                    let log = menu_log.clone();
+                    crate::Menu::new().item(
+                        crate::MenuItem::new("Pin tab")
+                            .on_click(move |_, _, _| log.borrow_mut().push(title.clone())),
+                    )
+                }));
+            });
+        });
+        window.right_click(By::name("B"));
+        window.settle();
+        window.press("down enter");
+        window.settle();
+        assert_eq!(*log.borrow(), ["B"]);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_picked_tab_drags_every_picked_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px, size};
+        let at = |x: f32| Bounds::new(point(px(x), px(0.)), size(px(800.), px(600.)));
+        let mut a = testing::open_view_at(cx, at(0.), three);
+        let mut b = testing::open_view_at(cx, at(1000.), lone);
+        a.settle();
+        b.settle();
+        let source = a.update_view(|host, _, _| host.shell.clone());
+        let control = gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        a.click_with(By::name("B"), control);
+        a.settle();
+        let landed = Rc::new(RefCell::new(Vec::new()));
+        let log = landed.clone();
+        a.update(|_, cx| {
+            cx.subscribe(&source, move |_, event: &ShellEvent, cx| {
+                if let ShellEvent::DocumentDropped { panels, .. } = event {
+                    log.borrow_mut().push(
+                        panels
+                            .iter()
+                            .map(|panel| panel.read(cx).title().to_string())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            })
+            .detach()
+        });
+        let d = b.find(By::name("D")).expect("B's tab").bounds();
+        let to = point(d.left() + px(1004.), d.center().y);
+        a.drag_start(By::name("A"), 30., 0.);
+        a.pointer_move_held(to);
+        b.settle();
+        a.pointer_up(to);
+        b.settle();
+        assert_eq!(*landed.borrow(), [["A", "B"]]);
     }
 }

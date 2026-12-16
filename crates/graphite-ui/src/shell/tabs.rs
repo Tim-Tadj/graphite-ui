@@ -7,7 +7,7 @@ use super::rail::{DockTabs, Shared, Strip, StripKey};
 use crate::kept::KeptSlot;
 use crate::strings::Text;
 use crate::theme::{self, palette};
-use crate::{Glyph, IconButton, Menu, MenuButton, MenuItem, icon, text};
+use crate::{Glyph, IconButton, Menu, MenuButton, MenuItem, context_menu, icon, text};
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::base::ResizeHandleContext;
 use gpui_kit::base::dock::{
@@ -17,9 +17,10 @@ use gpui_kit::base::dock::{
 use gpui_kit::component::dock::DockSkin;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Axis, Bounds, Context, Div, Empty, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window, div, point, px,
+    AnyElement, AnyView, App, AppContext, Axis, Bounds, Context, Div, Empty, Entity,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity,
+    Window, div, point, px,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -150,11 +151,20 @@ struct Tabs {
     bar: RefCell<KeptSlot<BarKey>>,
 }
 
+type Entry = (
+    usize,
+    SharedString,
+    Option<SharedString>,
+    bool,
+    Option<Entity<ShellPanel>>,
+);
+
 type TabKey = (
     usize,
     PanelId,
     SharedString,
     Option<SharedString>,
+    bool,
     bool,
     bool,
     bool,
@@ -209,6 +219,7 @@ struct Label {
     title: SharedString,
     subtitle: Option<SharedString>,
     dirty: bool,
+    selected: bool,
 }
 
 fn label(panel: &Arc<dyn PanelView>, cx: &App) -> Label {
@@ -219,12 +230,14 @@ fn label(panel: &Arc<dyn PanelView>, cx: &App) -> Label {
                 title: panel.title().clone(),
                 subtitle: panel.subtitle().cloned(),
                 dirty: panel.is_dirty(),
+                selected: panel.is_selected(),
             }
         }
         Err(_) => Label {
             title: panel_name(panel, cx),
             subtitle: None,
             dirty: false,
+            selected: false,
         },
     }
 }
@@ -363,11 +376,20 @@ impl Bar {
         cx: &mut App,
     ) -> AnyElement {
         let p = palette();
-        let Label { title, dirty, .. } = label(panel, cx);
+        let Label {
+            title,
+            dirty,
+            selected: marked,
+            ..
+        } = label(panel, cx);
         let id = panel.panel_id(cx);
         let collapsed = group.is_collapsed();
         let node = group.node();
         let document = panel.view().downcast::<ShellPanel>().ok();
+        let multi = document
+            .as_ref()
+            .is_some_and(|document| document.read(cx).is_closable());
+        let close_document = document.clone();
         let closable = !collapsed && closable(group, panel, self.loose, cx);
         let drag = (!collapsed && (group.is_draggable() || self.loose))
             .then(|| group.drag_panel(ix, cx))
@@ -394,6 +416,7 @@ impl Bar {
             .when(closable, |this| {
                 let group = group.clone();
                 let shell = self.shell.clone();
+                let document = close_document.clone();
                 let hidden = !selected && !dirty;
                 this.child(
                     BaseButton::new(("close-tab", ix))
@@ -434,7 +457,13 @@ impl Bar {
                 }
             }
         };
-        BaseButton::new(("tab", ix))
+        let (clicked, onto, tab_shell, reopen_area) = (
+            document.clone(),
+            group.clone(),
+            self.shell.clone(),
+            self.area.clone(),
+        );
+        let tab = BaseButton::new(("tab", ix))
             .group(GROUP)
             .relative()
             .flex()
@@ -449,12 +478,40 @@ impl Bar {
             .border_r_1()
             .border_color(p.border)
             .text_size(px(theme::typography().body))
-            .text_color(if selected { p.text } else { p.muted })
-            .bg(if selected { p.surface } else { p.sunken })
-            .when(!selected, |this| this.hover(|style| style.bg(p.hover)))
+            .text_color(if selected || marked { p.text } else { p.muted })
+            .bg(if selected {
+                p.surface
+            } else if marked {
+                p.selected
+            } else {
+                p.sunken
+            })
+            .when(!selected && !marked, |this| {
+                this.hover(|style| style.bg(p.hover))
+            })
             .accessibility_label(title.clone())
             .selected(selected)
-            .on_click(move |_, window, cx| select(window, cx))
+            .on_click(move |event, window, cx| {
+                if multi && let Some(panel) = clicked.clone() {
+                    let panels: Vec<PanelId> = onto
+                        .panels()
+                        .iter()
+                        .map(|panel| panel.panel_id(cx))
+                        .collect();
+                    let (secondary, shift) =
+                        (event.modifiers().secondary(cx), event.modifiers().shift);
+                    let plain = !secondary && !shift;
+                    if plain && onto.is_collapsed() {
+                        reopen(&reopen_area, node, window, cx);
+                    }
+                    let pick = move |shell: &mut Shell, cx: &mut Context<Shell>| {
+                        shell.tab_clicked(panel, panels, secondary, shift, window, cx)
+                    };
+                    tab_shell.update(cx, pick).ok();
+                    return;
+                }
+                select(window, cx)
+            })
             .child(
                 div()
                     .min_w_0()
@@ -465,7 +522,7 @@ impl Bar {
                     .child(title.clone()),
             )
             .when(closable || dirty, |this| this.child(marker))
-            .when(selected && several, |this| {
+            .when((selected || marked) && several, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -498,8 +555,17 @@ impl Bar {
                 .on_drop(move |item: &AnyDrag, window, cx| {
                     other.drop_item(item.clone(), None, window, cx);
                 })
-            })
-            .into_any_element()
+            });
+        let menu = document
+            .as_ref()
+            .and_then(|document| document.read(cx).tab_menu());
+        match (menu, document) {
+            (Some(build), Some(panel)) => {
+                context_menu(tab, move |window, cx| build(panel.clone(), window, cx))
+                    .into_any_element()
+            }
+            _ => tab.into_any_element(),
+        }
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> AnyElement {
@@ -515,14 +581,17 @@ impl Bar {
                 self.tab(group, ix, panel, selected, visible.len() > 1, cx)
             })
             .collect();
-        let entries: Vec<(usize, SharedString, Option<SharedString>, bool)> = visible
+        let entries: Vec<Entry> = visible
             .iter()
             .map(|&ix| {
-                let shown = label(&group.panels()[ix], cx);
-                (ix, shown.title, shown.subtitle, shown.dirty)
+                let panel = &group.panels()[ix];
+                let shown = label(panel, cx);
+                let document = panel.view().downcast::<ShellPanel>().ok();
+                (ix, shown.title, shown.subtitle, shown.dirty, document)
             })
             .collect();
         let open = group.clone();
+        let tab_shell = self.shell.clone();
         let spare = div()
             .id("graphite-tab-spare")
             .flex_1()
@@ -599,13 +668,41 @@ impl Bar {
                     .menu(move |_, _| {
                         entries.iter().fold(
                             Menu::new().filterable().max_height(400.),
-                            |menu, (ix, title, subtitle, dirty)| {
+                            |menu, (ix, title, subtitle, dirty, document)| {
                                 let (open, ix) = (open.clone(), *ix);
+                                let (shell, document) = (tab_shell.clone(), document.clone());
                                 let current = ix == open.active_ix();
                                 let mut item = MenuItem::new(title.clone())
                                     .checked(current)
                                     .marked(*dirty)
-                                    .on_click(move |_, window, cx| open.select_tab(ix, window, cx));
+                                    .on_click(move |_, window, cx| {
+                                        let picked = document
+                                            .clone()
+                                            .filter(|panel| panel.read(cx).is_closable());
+                                        match picked {
+                                            Some(panel) => {
+                                                let panels: Vec<PanelId> = open
+                                                    .panels()
+                                                    .iter()
+                                                    .map(|panel| panel.panel_id(cx))
+                                                    .collect();
+                                                let pick =
+                                                    move |shell: &mut Shell,
+                                                          cx: &mut Context<Shell>| {
+                                                        shell.tab_clicked(
+                                                            panel,
+                                                            panels,
+                                                            false,
+                                                            false,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    };
+                                                shell.update(cx, pick).ok();
+                                            }
+                                            None => open.select_tab(ix, window, cx),
+                                        }
+                                    });
                                 if let Some(subtitle) = subtitle {
                                     item = item.detail(subtitle.clone());
                                 }
@@ -681,6 +778,7 @@ impl TabGroupRenderer for Tabs {
                 title,
                 subtitle,
                 dirty,
+                selected: marked,
             } = label(panel, cx);
             (
                 ix,
@@ -690,6 +788,7 @@ impl TabGroupRenderer for Tabs {
                 dirty,
                 !collapsed && closable(group, panel, loose, cx),
                 !collapsed && (group.is_draggable() || loose),
+                marked,
             )
         });
         let key = BarKey::Tabs {
