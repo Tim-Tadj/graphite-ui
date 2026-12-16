@@ -224,8 +224,8 @@ impl Menu {
         self.max_height = Some(height);
         self
     }
-    /// A search field over the entries: typing shows only the items and
-    /// submenu heads whose label or detail contains it, ignoring case.
+    /// A search field over the entries: typing shows only the items whose
+    /// label or detail contains it, ignoring case.
     pub fn filterable(mut self) -> Self {
         self.filter = true;
         self

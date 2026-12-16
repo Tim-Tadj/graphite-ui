@@ -189,29 +189,23 @@ impl MenuPopup {
         self.search.is_some()
     }
 
-    /// Whether row `at` passes the search field's text: items and submenu
-    /// heads by label or detail, grids only while it is empty.
-    fn shown(&self, at: usize) -> bool {
+    /// Whether row `at` passes the search field's text: only items, by
+    /// label or detail. Other rows hide while the field holds text.
+    fn kept(&self, at: usize) -> bool {
         if self.query.is_empty() {
             return true;
         }
         let query = self.query.to_lowercase();
         let has = |text: &str| text.to_lowercase().contains(&query);
-        match &self.rows[at] {
-            Row::Item(item) => {
-                has(&item.label) || item.detail.as_ref().is_some_and(|detail| has(detail))
-            }
-            Row::Submenu(head, _) => has(&head.label),
-            Row::Label(_) | Row::Separator => true,
-            Row::Grid(_) => false,
-        }
+        matches!(&self.rows[at], Row::Item(item)
+            if has(&item.label) || item.detail.as_ref().is_some_and(|detail| has(detail)))
     }
 
     fn enabled(&self) -> Vec<usize> {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(at, row)| self.shown(*at) && row.enabled())
+            .filter(|(at, row)| self.kept(*at) && row.enabled())
             .map(|(at, _)| at)
             .collect()
     }
@@ -224,8 +218,8 @@ impl MenuPopup {
             self.highlighted = at;
             self.cell = matches!(self.rows[row], Row::Grid(_)).then_some(0);
             // The scroll frame holds only the rows the search lets through.
-            let shown = (0..row).filter(|at| self.shown(*at)).count();
-            self.scroll.scroll_to_item(shown);
+            let kept = (0..row).filter(|at| self.kept(*at)).count();
+            self.scroll.scroll_to_item(kept);
             cx.notify();
         }
     }
@@ -681,10 +675,23 @@ impl Render for MenuPopup {
         let max_height = self
             .max_height
             .map_or(room, |height| px(height * theme::spec().ui_scale).min(room));
-        let rows: Vec<AnyElement> = (0..self.rows.len())
-            .filter(|at| self.shown(*at))
+        let mut rows: Vec<AnyElement> = (0..self.rows.len())
+            .filter(|at| self.kept(*at))
             .map(|at| self.row(at, icons, marked, cx))
             .collect();
+        if rows.is_empty() && !self.query.is_empty() {
+            rows.push(
+                div()
+                    .h(ITEM_HEIGHT)
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .text_sm()
+                    .text_color(palette().muted)
+                    .child(Text::NoMatches.get())
+                    .into_any_element(),
+            );
+        }
         let items = div()
             .id("items")
             .flex()
@@ -958,7 +965,8 @@ mod tests {
     }
 
     /// Typing in a filterable menu keeps only the entries whose detail
-    /// matches, lights the first of them, and Enter runs it.
+    /// matches and lights the first of them; a query with no match lights
+    /// nothing, and Enter runs the match.
     #[gpui_kit::test]
     fn typing_in_a_filterable_menu_shows_only_matches(cx: &mut TestAppContext) {
         let picked = Rc::new(Cell::new(None::<String>));
@@ -989,6 +997,29 @@ mod tests {
             popup.read_with(cx, |popup, _| popup.highlighted),
             Some(3),
             "the match is lit"
+        );
+        // No match: nothing is lit, and the rows drawn are the no-matches
+        // cue alone, so Enter can run nothing.
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("9");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            popup.read_with(cx, |popup, _| popup.enabled()),
+            Vec::<usize>::new(),
+            "no entry passes"
+        );
+        assert_eq!(
+            popup.read_with(cx, |popup, _| popup.highlighted),
+            None,
+            "nothing is lit"
+        );
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("3");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            popup.read_with(cx, |popup, _| popup.enabled()),
+            [3],
+            "the match is back"
         );
         cx.simulate_keystrokes("enter");
         cx.update(|window, cx| window.draw(cx).clear(cx));

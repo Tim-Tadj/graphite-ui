@@ -134,7 +134,6 @@ impl DockAreaRenderer for Skin {
             scroll: ScrollHandle::default(),
             overflowing: Cell::new(false),
             shown: Cell::new(None),
-            view_w: Cell::new(px(0.)),
             bar: RefCell::default(),
         })
     }
@@ -148,8 +147,6 @@ struct Tabs {
     overflowing: Cell<bool>,
     /// The displayed tab last frame, so a newly selected one is scrolled in.
     shown: Cell<Option<usize>>,
-    /// The scroll frame's width last frame, so a resize scrolls it in again.
-    view_w: Cell<Pixels>,
     /// The tab bar or the bottom rail, as a cached view.
     bar: RefCell<KeptSlot<BarKey>>,
 }
@@ -667,9 +664,7 @@ impl TabGroupRenderer for Tabs {
             .filter(|ix| group.panels()[*ix].visible(cx))
             .collect();
         let active_ix = group.active_ix();
-        let width = self.scroll.bounds().size.width;
-        let resized = width > px(0.) && self.view_w.replace(width) != width;
-        if (self.shown.replace(Some(active_ix)) != Some(active_ix) || resized)
+        if self.shown.replace(Some(active_ix)) != Some(active_ix)
             && let Some(at) = visible.iter().position(|ix| *ix == active_ix)
         {
             self.scroll.scroll_to_item(at);
