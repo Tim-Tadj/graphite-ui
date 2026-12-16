@@ -555,6 +555,84 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
             c.state.hidden.values().map(Vec::len).sum::<usize>()
         });
         assert!(lifted > 0, "{name}: lifted out of the tiles while dragged");
+        let mid_drag = canvas.read_with(cx, |c, _| {
+            c.state
+                .lifted
+                .iter()
+                .map(|l| (l.bounds.transform(&l.transform), l.transform))
+                .collect::<Vec<_>>()
+        });
+        let delta = to - from;
+        let shown_expected = if event == "requested" {
+            WorldRect::new(expected.min + delta, expected.max + delta)
+        } else {
+            expected
+        };
+        let blit = !mid_drag.is_empty()
+            && mid_drag
+                .iter()
+                .all(|(_, t)| t.matrix2 == glam::DMat2::IDENTITY && *t == mid_drag[0].1)
+            && mid_drag[0].1.translation != DVec2::ZERO;
+        if blit {
+            assert!(
+                mid_drag.iter().any(|(shown, _)| {
+                    (shown.min - shown_expected.min).length() < 1e-6
+                        && (shown.max - shown_expected.max).length() < 1e-6
+                }),
+                "{name}: mid-drag lifted bounds {:?} != {shown_expected:?}",
+                mid_drag.iter().map(|(shown, _)| *shown).collect::<Vec<_>>()
+            );
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            let (sprite_rect, to_screen, turn) = canvas
+                .read_with(cx, |c, _| {
+                    c.lift_sprite.as_ref().map(|s| {
+                        let plan = c.plan.as_ref().expect("a plan mid-drag");
+                        (s.rect, plan.to_screen, plan.turn)
+                    })
+                })
+                .unwrap_or_else(|| panic!("{name}: blitted sprite kept after a frame"));
+            let shift = to_screen.matrix2.mul_vec2(mid_drag[0].1.translation);
+            let (blitted, placed) = canvas.update(cx, |c, _| {
+                let drawings: Vec<Arc<Drawing>> =
+                    c.state.lifted.iter().map(|l| l.drawing.clone()).collect();
+                let palette = c.palette;
+                let painting = crate::native::Painting {
+                    to_screen,
+                    turn,
+                    origin: point(px(0.), px(0.)),
+                    palette: &palette,
+                    opacity: 1.,
+                    min_dash: c.options.lod.min_dash_pixels,
+                    recolor: None,
+                };
+                let bounds = Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(c.state.size.x as f32), px(c.state.size.y as f32)),
+                );
+                let mut batch = crate::native::Batch::new();
+                let blitted = c.paint_lifted(&drawings, &painting, bounds, shift, &mut batch);
+                let placed = batch.entries.iter().map(|e| e.bounds).collect::<Vec<_>>();
+                (blitted, placed)
+            });
+            let want = WorldRect::new(sprite_rect.min + shift, sprite_rect.max + shift);
+            assert!(blitted, "{name}: lifted items blitted mid-drag");
+            assert_eq!(placed.len(), 1, "{name}: one recorded blit, got {placed:?}");
+            assert!(
+                (placed[0].min - want.min).length() < 1.
+                    && (placed[0].max - want.max).length() < 1.,
+                "{name}: recorded blit {:?} != moved sprite {want:?}",
+                placed[0]
+            );
+            let covered = placed[0].transform(&to_screen.inverse());
+            assert!(
+                covered.min.x <= shown_expected.min.x + 1.
+                    && covered.min.y <= shown_expected.min.y + 1.
+                    && covered.max.x >= shown_expected.max.x - 1.
+                    && covered.max.y >= shown_expected.max.y - 1.,
+                "{name}: blit covers {shown_expected:?}, got {covered:?}"
+            );
+        }
         cx.simulate_mouse_up(b, MouseButton::Left, modifiers);
         settle(cx);
         assert!(
