@@ -45,6 +45,9 @@ pub enum ShellEvent {
     /// discard, then call [`Shell::close_document_now`], or do nothing to
     /// keep it.
     CloseRequested(Entity<ShellPanel>),
+    /// A document was closed with [`Shell::close_document_now`]; its panel
+    /// is already out of the dock.
+    DocumentClosed(Entity<ShellPanel>),
     /// [`Shell::active_document`] is now another document, or none.
     ActiveDocumentChanged(Option<Entity<ShellPanel>>),
     /// A panel was moved to another dock, by dragging its rail icon, from its
@@ -394,6 +397,7 @@ impl Shell {
         self.area.update(cx, |area, cx| {
             area.remove_panel(document.clone(), window, cx);
         });
+        cx.emit(ShellEvent::DocumentClosed(document.clone()));
     }
 
     /// A click on a document tab: a plain one shows it as the only pick, Ctrl
@@ -848,6 +852,7 @@ mod tests {
                 shown.borrow_mut().push(title);
             }
             ShellEvent::Changed
+            | ShellEvent::DocumentClosed(_)
             | ShellEvent::PanelMoved { .. }
             | ShellEvent::DocumentDropped { .. } => {}
         });
