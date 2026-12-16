@@ -590,7 +590,8 @@ impl CanvasState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::{Item, ItemId, Polyline, Rect};
+    use crate::edit::EditKind;
+    use crate::item::{Item, ItemId, Part, Polyline, Proposal, Rect};
     use crate::layer::{ItemLayer, LayerId, LayerProps, Placement};
     use crate::paint::{Length, ShapeStyle, Stroke, Token};
     use crate::tools::{PanTool, SelectTool};
@@ -770,6 +771,148 @@ mod tests {
             time: 0.,
         };
         tool.event(&event, cx);
+    }
+
+    struct Constrained {
+        rect: Rect,
+        seen: Arc<std::sync::Mutex<Modifiers>>,
+    }
+
+    impl Item for Constrained {
+        fn bounds(&self) -> WorldRect {
+            self.rect.bounds()
+        }
+        fn paint(&self, painter: &mut crate::drawing::Painter, cx: &crate::item::PaintCx) {
+            self.rect.paint(painter, cx)
+        }
+        fn hit(&self, at: DVec2, tolerance: f64) -> Option<crate::item::Hit> {
+            self.rect.hit(at, tolerance)
+        }
+        fn handles(&self) -> Vec<crate::item::Handle> {
+            self.rect.handles()
+        }
+        fn with_handle(&self, part: Part, to: DVec2) -> Option<Arc<dyn Item>> {
+            if part != Part(3) {
+                return self.rect.with_handle(part, to);
+            }
+            let centre = self.rect.rect.center();
+            let rect = WorldRect::new(centre * 2. - to, to);
+            Some(Arc::new(Rect::new(rect, self.rect.style.clone())))
+        }
+        fn constrain(&self, proposal: Proposal) -> Proposal {
+            *self.seen.lock().unwrap() = proposal.modifiers();
+            match proposal {
+                Proposal::Move { by, modifiers } if modifiers.shift => {
+                    let locked = if by.x.abs() >= by.y.abs() {
+                        DVec2::new(by.x, 0.)
+                    } else {
+                        DVec2::new(0., by.y)
+                    };
+                    Proposal::move_by(locked, modifiers)
+                }
+                Proposal::Handle {
+                    part,
+                    to,
+                    modifiers,
+                } if modifiers.shift && !modifiers.alt => {
+                    let (min, size) = (self.rect.rect.min, self.rect.rect.size());
+                    let ratio = ((to.x - min.x) / size.x).max((to.y - min.y) / size.y);
+                    Proposal::handle(part, min + size * ratio, modifiers)
+                }
+                other => other,
+            }
+        }
+    }
+
+    #[test]
+    fn modifiers_held_during_a_drag_reach_constrain() {
+        let setup = || {
+            let seen = Arc::new(std::sync::Mutex::new(Modifiers::NONE));
+            let item: Arc<dyn Item> = Arc::new(Constrained {
+                rect: Rect::new(rect(10., 10., 20., 30.), ShapeStyle::filled(Token::Accent)),
+                seen: seen.clone(),
+            });
+            let mut cx = state(vec![(1, item, Placement::default())]);
+            cx.snap_enabled = false;
+            (cx, seen)
+        };
+        let press = |tool: &mut SelectTool, cx: &mut CanvasState, at: DVec2, modifiers| {
+            input(
+                tool,
+                cx,
+                ViewInput::Down {
+                    button: Button::Left,
+                    position: at,
+                    modifiers,
+                    clicks: 1,
+                },
+            );
+        };
+        let drag = |tool: &mut SelectTool, cx: &mut CanvasState, to: DVec2, modifiers| {
+            input(
+                tool,
+                cx,
+                ViewInput::Move {
+                    position: to,
+                    modifiers,
+                },
+            );
+            input(
+                tool,
+                cx,
+                ViewInput::Up {
+                    button: Button::Left,
+                    position: to,
+                    modifiers,
+                },
+            );
+        };
+        // (name, start on the body or its corner, drag to, modifiers held, edit asked for)
+        for (name, start, to, modifiers, expected) in [
+            (
+                "shift locks a body move to its dominant axis",
+                DVec2::new(15., 15.),
+                DVec2::new(23., 18.),
+                Modifiers::SHIFT,
+                EditKind::Move(DVec2::new(8., 0.)),
+            ),
+            (
+                "shift keeps a corner drag's aspect",
+                DVec2::new(20., 30.),
+                DVec2::new(30., 30.),
+                Modifiers::SHIFT,
+                EditKind::Handle {
+                    part: Part(3),
+                    to: DVec2::new(30., 50.),
+                },
+            ),
+            (
+                "alt reaches a corner drag about its centre",
+                DVec2::new(20., 30.),
+                DVec2::new(25., 35.),
+                Modifiers::ALT,
+                EditKind::Handle {
+                    part: Part(3),
+                    to: DVec2::new(25., 35.),
+                },
+            ),
+        ] {
+            let (mut cx, seen) = setup();
+            let mut tool = SelectTool::new();
+            if start.y > 20. {
+                press(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
+                drag(&mut tool, &mut cx, DVec2::new(15., 15.), Modifiers::NONE);
+            }
+            press(&mut tool, &mut cx, start, Modifiers::NONE);
+            drag(&mut tool, &mut cx, to, modifiers);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                modifiers,
+                "{name}: constrain saw them"
+            );
+            assert_eq!(cx.requests.len(), 1, "{name}");
+            assert_eq!(cx.requests[0].kind, expected, "{name}");
+        }
     }
 
     #[test]

@@ -297,7 +297,7 @@ impl SelectTool {
         }
     }
 
-    fn drag(&mut self, position: DVec2, cx: &mut CanvasState) {
+    fn drag(&mut self, position: DVec2, modifiers: Modifiers, cx: &mut CanvasState) {
         let Some(press) = &mut self.press else {
             return;
         };
@@ -351,8 +351,11 @@ impl SelectTool {
                 let mut moved = proposed + snapped.offset;
                 if let [key] = cx.lifted()[..]
                     && let Some((item, placement)) = cx.item(key)
-                    && let Proposal::Move(m) =
-                        constrain_world(item.as_ref(), &placement.transform, Proposal::Move(moved))
+                    && let Proposal::Move { by: m, .. } = constrain_world(
+                        item.as_ref(),
+                        &placement.transform,
+                        Proposal::move_by(moved, modifiers),
+                    )
                 {
                     moved = m;
                 }
@@ -375,10 +378,8 @@ impl SelectTool {
                 let Some((item, placement)) = cx.item(key) else {
                     return;
                 };
-                let proposal = Proposal::Handle {
-                    part: spot.handle.part,
-                    to: grabbed + snapped.offset,
-                };
+                let proposal =
+                    Proposal::handle(spot.handle.part, grabbed + snapped.offset, modifiers);
                 let Proposal::Handle { to: target, .. } =
                     constrain_world(item.as_ref(), &placement.transform, proposal)
                 else {
@@ -638,13 +639,17 @@ impl Tool<Space2d> for SelectTool {
                 modifiers,
                 clicks,
             } => self.down(*position, *modifiers, *clicks, cx),
-            ViewInput::Move { position, .. } => {
+            ViewInput::Move {
+                position,
+                modifiers,
+                ..
+            } => {
                 if self.press.is_none() {
                     let cursor = cx.handle_at(*position).map(|s| s.handle.cursor);
                     cx.set_cursor(cursor);
                     return Flow::Pass;
                 }
-                self.drag(*position, cx);
+                self.drag(*position, *modifiers, cx);
                 Flow::Consumed
             }
             ViewInput::Up {

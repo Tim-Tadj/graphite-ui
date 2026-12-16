@@ -859,6 +859,14 @@ impl CanvasView {
     pub fn pick(&self, screen: DVec2) -> Option<Pick> {
         self.state.pick(screen)
     }
+    /// Every item under a point of the canvas, topmost first.
+    pub fn picks(&self, screen: DVec2) -> Vec<Pick> {
+        self.state.picks(screen)
+    }
+    /// The hit under a point below `current`, wrapping to the topmost.
+    pub fn pick_below(&self, screen: DVec2, current: Pick) -> Option<Pick> {
+        self.state.pick_below(screen, current)
+    }
     pub fn selection(&self) -> &Selection<ItemKey> {
         &self.state.selection
     }

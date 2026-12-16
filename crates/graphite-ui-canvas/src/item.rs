@@ -5,6 +5,7 @@ use crate::plan::{line_height, line_origin};
 use crate::region::{Cover, RegionCx};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::SharedString;
+use graphite_ui_view::Modifiers;
 
 /// The caller's id of an item, unique within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -132,13 +133,37 @@ impl Handle {
     }
 }
 
-/// What a gesture proposes to an item, in item coordinates.
+/// What a gesture proposes to an item, in item coordinates, with the
+/// modifiers held while it does: Shift locking a move to an axis, Alt
+/// resizing about the centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Proposal {
     /// Move the whole item by an offset.
-    Move(DVec2),
+    Move { by: DVec2, modifiers: Modifiers },
     /// Drag a handle to a point.
-    Handle { part: Part, to: DVec2 },
+    Handle {
+        part: Part,
+        to: DVec2,
+        modifiers: Modifiers,
+    },
+}
+
+impl Proposal {
+    pub fn move_by(by: DVec2, modifiers: Modifiers) -> Self {
+        Self::Move { by, modifiers }
+    }
+    pub fn handle(part: Part, to: DVec2, modifiers: Modifiers) -> Self {
+        Self::Handle {
+            part,
+            to,
+            modifiers,
+        }
+    }
+    pub fn modifiers(&self) -> Modifiers {
+        match self {
+            Self::Move { modifiers, .. } | Self::Handle { modifiers, .. } => *modifiers,
+        }
+    }
 }
 
 /// Text of an item that the canvas edits in place: what it reads and how
@@ -664,6 +689,44 @@ impl Item for Label {
 mod tests {
     use super::*;
     use crate::paint::{Length, Token};
+
+    #[test]
+    fn proposals_carry_the_gestures_modifiers() {
+        let shift_alt = Modifiers::SHIFT.and(Modifiers::ALT);
+        for (proposal, expected) in [
+            (
+                Proposal::move_by(DVec2::new(8., 3.), Modifiers::SHIFT),
+                Modifiers::SHIFT,
+            ),
+            (
+                Proposal::move_by(DVec2::ZERO, Modifiers::NONE),
+                Modifiers::NONE,
+            ),
+            (
+                Proposal::handle(Part(3), DVec2::new(20., 20.), Modifiers::ALT),
+                Modifiers::ALT,
+            ),
+            (Proposal::handle(Part(3), DVec2::ZERO, shift_alt), shift_alt),
+        ] {
+            assert_eq!(proposal.modifiers(), expected, "{proposal:?}");
+        }
+        let placement =
+            DAffine2::from_scale_angle_translation(DVec2::splat(2.), 0., DVec2::new(10., 10.));
+        let item = Rect::new(
+            WorldRect::new(DVec2::ZERO, DVec2::splat(10.)),
+            ShapeStyle::filled(Token::Accent),
+        );
+        let world = crate::edit::constrain_world(
+            &item,
+            &placement,
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
+        );
+        assert_eq!(
+            world,
+            Proposal::move_by(DVec2::new(4., 6.), Modifiers::ALT),
+            "a placed proposal keeps its modifiers"
+        );
+    }
 
     #[test]
     fn handles_reshape_the_built_in_shapes() {

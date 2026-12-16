@@ -175,17 +175,33 @@ pub(crate) fn constrain_world(
 ) -> Proposal {
     let to_item = placement.inverse();
     let local = match proposal {
-        Proposal::Move(by) => Proposal::Move(to_item.transform_vector2(by)),
-        Proposal::Handle { part, to } => Proposal::Handle {
+        Proposal::Move { by, modifiers } => Proposal::Move {
+            by: to_item.transform_vector2(by),
+            modifiers,
+        },
+        Proposal::Handle {
+            part,
+            to,
+            modifiers,
+        } => Proposal::Handle {
             part,
             to: to_item.transform_point2(to),
+            modifiers,
         },
     };
     match item.constrain(local) {
-        Proposal::Move(by) => Proposal::Move(placement.transform_vector2(by)),
-        Proposal::Handle { part, to } => Proposal::Handle {
+        Proposal::Move { by, modifiers } => Proposal::Move {
+            by: placement.transform_vector2(by),
+            modifiers,
+        },
+        Proposal::Handle {
+            part,
+            to,
+            modifiers,
+        } => Proposal::Handle {
             part,
             to: placement.transform_point2(to),
+            modifiers,
         },
     }
 }

@@ -25,7 +25,7 @@ or are reported for you to apply. Catalogue: [2D canvas](../components/canvas-2d
 
 Input goes to the `ToolStack` first, then to the preset's bindings and the
 `PanZoom2d` controller. `SelectTool`, the default, selects by click and by
-Ctrl and Shift click. One selected item shows its own handles.
+Ctrl and Shift click. One selected item shows its own handles. `CanvasState::picks` lists every hit under a point topmost first and `pick_below` steps to the next one down, wrapping; which hits may be selected is yours to filter.
 
 ![A node selected, with its eight handles](../images/canvas-select-light.png)
 
@@ -46,7 +46,7 @@ reports `CanvasEvent::Clicked` so links follow in Pan.
 
 A drag lifts its items out of the tiles and draws them natively until it
 commits, so nothing flashes. A handle reshapes one item, the box of several
-resizes them all; Alt-drag and Ctrl+D duplicate. A linked note drags alone.
+resizes them all; Alt-drag and Ctrl+D duplicate. A linked note drags alone. `Item::constrain` receives the modifiers held during the drag in its `Proposal`: Shift can lock a move to an axis or keep a corner drag's aspect, Alt can resize about the centre.
 
 ![A node and its label being moved](../images/canvas-move-light.png)
 
