@@ -954,4 +954,249 @@ mod tests {
             assert_eq!(reported.as_deref(), left, "active after closing {focus}");
         }
     }
+
+    fn many(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("many", window, cx));
+        let docs: Vec<_> = (0..30usize)
+            .map(|ix| {
+                let doc = ShellPanel::new(
+                    format!("k{ix}"),
+                    format!("document-{ix:02}.pdf"),
+                    cx.new(|_| Blank),
+                    cx,
+                );
+                doc.update(cx, |doc, cx| {
+                    doc.set_subtitle(format!("folder-{}", ix % 3), cx);
+                    if ix == 7 {
+                        doc.set_dirty(true, cx);
+                    }
+                });
+                doc
+            })
+            .collect();
+        shell.update(cx, |shell, cx| {
+            shell.set_documents(docs.clone(), window, cx)
+        });
+        let asks = cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {});
+        Host {
+            shell,
+            docs,
+            asked: Rc::new(RefCell::new(Vec::new())),
+            active: Rc::new(RefCell::new(Vec::new())),
+            _asks: asks,
+        }
+    }
+
+    fn tab_bounds(window: &mut TestWindow<Host>, ix: usize) -> Option<Bounds<Pixels>> {
+        window.update(|w, _| {
+            let id = gpui_kit::ElementId::from(("tab", ix));
+            gpui_base::test_support::find_all(w, &[], &id)
+                .first()
+                .map(|s| s.bounds())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn thirty_tabs_at_1280_shrink_to_the_minimum_and_stay_stable(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px, size};
+        let at = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let mut window = testing::open_view_at(cx, at, many);
+        let draw = |window: &mut TestWindow<Host>| window.update(|w, cx| w.draw(cx).clear(cx));
+        let mut frames = Vec::new();
+        for frame in 0..6 {
+            draw(&mut window);
+            let widths: Vec<f32> = (0..30)
+                .map(|ix| {
+                    tab_bounds(&mut window, ix)
+                        .map(|b| f32::from(b.size.width))
+                        .unwrap_or(-1.)
+                })
+                .collect();
+            let controls = [
+                "graphite-tab-overflow",
+                "graphite-tab-scroll-left",
+                "graphite-tab-scroll-right",
+            ]
+            .map(|id| {
+                window.update(|w, _| {
+                    !gpui_base::test_support::find_all(w, &[], &gpui_kit::ElementId::from(id))
+                        .is_empty()
+                })
+            });
+            frames.push((widths, controls));
+            if frame == 2 {
+                let before = crate::kept::builds();
+                draw(&mut window);
+                draw(&mut window);
+                draw(&mut window);
+                assert_eq!(
+                    crate::kept::builds() - before,
+                    0,
+                    "the bar rebuilds itself every frame"
+                );
+            }
+        }
+        let min = crate::theme::metrics().tab_min;
+        for (widths, controls) in &frames[1..] {
+            assert!(
+                widths.iter().all(|w| *w == min),
+                "tabs shrink to the minimum first: {widths:?}"
+            );
+            assert!(
+                controls.iter().all(|shown| *shown),
+                "the overflow controls stay shown: {controls:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_tab_strip_scrolls_and_its_dropdown_filters(cx: &mut TestAppContext) {
+        use gpui_kit::{point, px, size};
+        let at = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        let mut window = testing::open_view_at(cx, at, many);
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let draw = |window: &mut TestWindow<Host>| window.update(|w, cx| w.draw(cx).clear(cx));
+        for _ in 0..3 {
+            draw(&mut window);
+        }
+        let left = |window: &mut TestWindow<Host>| {
+            tab_bounds(window, 0)
+                .map(|b| f32::from(b.origin.x))
+                .unwrap_or(f32::NAN)
+        };
+        let in_view = |window: &mut TestWindow<Host>| -> usize {
+            (0..30)
+                .find(|ix| {
+                    tab_bounds(window, *ix)
+                        .is_some_and(|b| b.origin.x >= px(0.) && b.origin.x < px(1280.))
+                })
+                .expect("a tab in view")
+        };
+        let before = left(&mut window);
+        for (direction, expect) in [(-240., "left"), (240., "back")] {
+            let ix = in_view(&mut window);
+            window.scroll(
+                By::id(("tab", ix)),
+                gpui_kit::ScrollDelta::Pixels(point(px(direction), px(0.))),
+            );
+            draw(&mut window);
+            let now = left(&mut window);
+            let moved = if direction < 0. {
+                now < before - 200.
+            } else {
+                (now - before).abs() < 1.
+            };
+            assert!(moved, "the wheel scrolls {expect}: {before} -> {now}");
+        }
+        window.click(By::id("graphite-tab-scroll-right"));
+        draw(&mut window);
+        assert!(left(&mut window) < before - 200., "the right arrow pages");
+        window.click(By::id("graphite-tab-scroll-left"));
+        draw(&mut window);
+        assert!(
+            (left(&mut window) - before).abs() < 1.,
+            "the left arrow pages back"
+        );
+        let extra =
+            window.update(|_, cx| ShellPanel::new("k30", "document-30.pdf", cx.new(|_| Blank), cx));
+        window.update(|window, cx| {
+            shell.update(cx, |shell, cx| shell.open_document(extra, window, cx))
+        });
+        for _ in 0..3 {
+            draw(&mut window);
+        }
+        let shown = tab_bounds(&mut window, 30).expect("the new tab");
+        assert!(
+            shown.origin.x >= px(0.) && shown.right() <= px(1280.),
+            "a newly opened tab is scrolled into view: {shown:?}"
+        );
+        let open = |window: &mut TestWindow<Host>| {
+            let at = window
+                .update(|w, _| {
+                    let id = gpui_kit::ElementId::from("graphite-tab-overflow");
+                    gpui_base::test_support::find_all(w, &[], &id)
+                        .iter()
+                        .find(|s| s.visible())
+                        .map(|s| s.bounds().center())
+                })
+                .expect("the chevron");
+            for _ in 0..6 {
+                window.pointer_down(at);
+                for _ in 0..4 {
+                    window.advance(std::time::Duration::from_millis(50));
+                    window.draw();
+                }
+                if window
+                    .snapshots()
+                    .iter()
+                    .any(|s| s.label().is_some_and(|label| label == "Search"))
+                {
+                    return;
+                }
+            }
+        };
+        open(&mut window);
+        let active_title = |window: &mut TestWindow<Host>| {
+            window.update(|w, cx| {
+                shell
+                    .read(cx)
+                    .active_document(w, cx)
+                    .map(|doc| doc.read(cx).title().to_string())
+            })
+        };
+        open(&mut window);
+        assert!(
+            window
+                .snapshots()
+                .iter()
+                .any(|s| s.label().is_some_and(|label| label == "Search")),
+            "the dropdown opens with its search field"
+        );
+        window.type_text("folder-2");
+        window.draw();
+        window.press("enter");
+        window.draw();
+        assert_eq!(
+            active_title(&mut window).as_deref(),
+            Some("document-02.pdf"),
+            "Enter switches to the first tab of the folder"
+        );
+        for _ in 0..3 {
+            draw(&mut window);
+        }
+        let shown = tab_bounds(&mut window, 2).expect("the chosen tab");
+        assert!(
+            shown.origin.x >= px(0.) && shown.right() <= px(1280.),
+            "the chosen tab is scrolled into view: {shown:?}"
+        );
+        open(&mut window);
+        window.type_text("document-29");
+        window.draw();
+        window.press("enter");
+        window.draw();
+        assert_eq!(
+            active_title(&mut window).as_deref(),
+            Some("document-29.pdf"),
+            "Enter switches to the named tab"
+        );
+        for _ in 0..3 {
+            draw(&mut window);
+        }
+        let shown = tab_bounds(&mut window, 29).expect("the chosen tab");
+        assert!(
+            shown.origin.x >= px(0.) && shown.right() <= px(1280.),
+            "the chosen tab is scrolled into view: {shown:?}"
+        );
+        open(&mut window);
+        window.press("escape");
+        window.draw();
+        window.type_text("document-05");
+        window.press("enter");
+        window.draw();
+        assert_eq!(
+            active_title(&mut window).as_deref(),
+            Some("document-29.pdf"),
+            "Escape closes the dropdown"
+        );
+    }
 }

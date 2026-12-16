@@ -30,6 +30,8 @@ struct Saved {
     closable: bool,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    subtitle: Option<String>,
 }
 
 type Badge = Rc<dyn Fn(&App) -> Option<usize>>;
@@ -39,6 +41,7 @@ type Badge = Rc<dyn Fn(&App) -> Option<usize>>;
 pub struct ShellPanel {
     key: SharedString,
     title: SharedString,
+    subtitle: Option<SharedString>,
     closable: bool,
     dirty: bool,
     hidden: bool,
@@ -106,6 +109,7 @@ impl ShellPanel {
         cx.new(|cx| Self {
             key,
             title,
+            subtitle: None,
             closable,
             dirty: false,
             hidden: false,
@@ -124,6 +128,16 @@ impl ShellPanel {
 
     pub fn title(&self) -> &SharedString {
         &self.title
+    }
+
+    pub fn subtitle(&self) -> Option<&SharedString> {
+        self.subtitle.as_ref()
+    }
+
+    pub fn set_subtitle(&mut self, subtitle: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let subtitle = subtitle.into();
+        self.subtitle = (!subtitle.is_empty()).then_some(subtitle);
+        self.changed(cx);
     }
 
     pub fn is_closable(&self) -> bool {
@@ -214,6 +228,7 @@ impl Panel for ShellPanel {
             title: self.title.to_string(),
             closable: self.closable,
             hidden: self.hidden,
+            subtitle: self.subtitle.as_ref().map(ToString::to_string),
         };
         PanelState {
             info: PanelInfo::panel(serde_json::to_value(saved).unwrap_or_default()),
@@ -255,6 +270,7 @@ pub(super) fn register(cx: &mut App) {
             title: String::new(),
             closable: true,
             hidden: false,
+            subtitle: None,
         });
         let known = cx.try_global::<Restoring>().and_then(|restoring| {
             let mut known = restoring.1.iter();
@@ -277,6 +293,10 @@ pub(super) fn register(cx: &mut App) {
             content,
             cx,
         );
+        if let Some(subtitle) = &saved.subtitle {
+            let subtitle = subtitle.clone();
+            panel.update(cx, |panel, _| panel.subtitle = Some(subtitle.into()));
+        }
         Arc::new(panel) as Arc<dyn PanelView>
     });
 }

@@ -148,6 +148,7 @@ metrics! {
         ruler_tick: 5.,
         /// The widest a document tab grows before its title is cut short.
         tab_max: 200.,
+        tab_min: 120.,
         /// The width of the tab that follows the cursor while one is dragged.
         tab_drag: 120.,
     }

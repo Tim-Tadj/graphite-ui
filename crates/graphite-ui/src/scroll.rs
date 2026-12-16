@@ -538,14 +538,17 @@ impl RenderOnce for Gutters {
             .flex()
             .flex_col()
             .child(
+                // Hazard: a zero flex basis collapses where height is measured from content (a popover).
                 div()
                     .flex()
-                    .flex_1()
+                    .flex_grow(1.)
+                    .flex_shrink(1.)
                     .min_h_0()
                     .child(
                         div()
                             .relative()
-                            .flex_1()
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
