@@ -1,5 +1,6 @@
 //! Component gallery: every component in every variant and state, for visual
 //! review in both themes.
+mod backstage;
 mod categorical;
 mod charts;
 mod chrome;
@@ -86,6 +87,7 @@ const CATEGORIES: [(&str, &[(usize, &str)]); 7] = [
             (FINDERS, "Palette and pagination"),
             (CHROME, "Application chrome"),
             (DOCKS, "Dock and documents"),
+            (BACKSTAGE, "Backstage"),
         ],
     ),
     (
@@ -149,7 +151,8 @@ const SWATCHES: usize = 26;
 const TILES: usize = 27;
 const MARKUPS: usize = 28;
 const SETTINGS: usize = 29;
-const PAGES: usize = 30;
+const BACKSTAGE: usize = 30;
+const PAGES: usize = 31;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
 pub const OVERLAYS: [(&str, usize); 30] = [
     ("select", 0),
@@ -262,6 +265,7 @@ pub struct GalleryPage {
     tiles: Lazy<tiles::Tiles>,
     settings: Lazy<settings::Settings>,
     docks: Lazy<docks::Docks>,
+    backstage: Lazy<backstage::BackstageSample>,
     panes: panes::Panes,
     platform: Lazy<platform::Platform>,
     more: Lazy<more::More>,
@@ -359,6 +363,7 @@ impl GalleryPage {
             tiles: Lazy::default(),
             settings: Lazy::default(),
             docks: Lazy::default(),
+            backstage: Lazy::default(),
             panes: panes::Panes::new(cx),
             platform: Lazy::default(),
             more: Lazy::default(),
@@ -428,6 +433,10 @@ impl GalleryPage {
             DOCKS => {
                 self.docks
                     .get_or_insert_with(|| docks::Docks::new(window, cx));
+            }
+            BACKSTAGE => {
+                self.backstage
+                    .get_or_insert_with(|| backstage::BackstageSample::new(window, cx));
             }
             PLATFORM => {
                 self.platform
@@ -681,6 +690,7 @@ impl Render for GalleryPage {
             MORE => columns(self.more(), window),
             TOOLS => columns(self.tools(cx), window),
             DOCKS => self.docks(window, cx),
+            BACKSTAGE => self.backstage_page(window, cx),
             PANES => self.panes(window, cx),
             ICONS => div().child(self.icons(cx)),
             CATEGORICAL => div().child(categorical::categorical()),

@@ -99,3 +99,13 @@ tabs and layouts are Kit's, the look is Graphite's.
 | `DockTabs` | How a dock picks its panels: tabs, or one icon each on a rail that stays when the dock collapses, with drag to move and a context menu. Moves report `ShellEvent::PanelMoved`; `Shell::reset_layout` restores the first layout. See the [panels guide](../guides/panels.md). | [`shell/rail.rs`](../../crates/graphite-ui/src/shell/rail.rs) |
 | `AppState`, `WindowState` | One serialisable value: window bounds, maximised flag, display and dock layout. The application stores the JSON; a missing display opens centred on the primary one. | [`shell/state.rs`](../../crates/graphite-ui/src/shell/state.rs) |
 | `Region` | A part of the window F6 and Shift+F6 move focus to, in order: title bar (`Region::TITLE_BAR`), ribbon, panels, documents, or your own. | [`shell/regions.rs`](../../crates/graphite-ui/src/shell/regions.rs) |
+
+## Backstage
+
+![Backstage](../images/gallery/backstage-light.png)
+
+Example: [`gallery/backstage.rs`](../../crates/graphite-ui/src/gallery/backstage.rs). The host opens it with `BackstageState::open` in place of the window body below the title bar and hides it from `on_close`.
+
+| Component | For | Module |
+| --- | --- | --- |
+| `Backstage`, `BackstageItem`, `BackstageState`, `backstage_state` | A full-window page below the title bar: a Back item, items, separators and a footer group in a left rail, the caller's page beside it. Up, Down, Home and End move the selection among enabled items and a click selects one; Escape anywhere (unless a dialog is open) and Back close it, focus returns to whatever held it at open, then `on_close` runs. The state owns selection and focus only. | [`backstage.rs`](../../crates/graphite-ui/src/backstage.rs) |

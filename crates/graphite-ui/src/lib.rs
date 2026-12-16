@@ -1,6 +1,7 @@
 //! A component library on GPUI Kit. Pages compose these and never set raw
 //! colours, font sizes, radii or control heights themselves.
 mod avatar;
+mod backstage;
 mod breakpoint;
 mod button;
 mod carousel;
@@ -87,6 +88,7 @@ mod undo;
 mod virtual_list;
 
 pub use avatar::{Avatar, AvatarGroup, AvatarSize};
+pub use backstage::{Backstage, BackstageItem, BackstageState, backstage_state};
 pub use breakpoint::Breakpoint;
 pub use button::{Button, IconButton, Variant};
 pub use carousel::{Carousel, CarouselIndex, carousel_state};
