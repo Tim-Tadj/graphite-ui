@@ -22,16 +22,81 @@ pub(super) struct Preset {
     pub size: Pixels,
 }
 
+/// A dock taken away while hidden, put back as it was when it is shown again.
+pub(super) struct HiddenDock {
+    pub panels: Vec<Entity<ShellPanel>>,
+    pub active: Option<PanelId>,
+    pub size: Pixels,
+    pub open: bool,
+}
+
 impl Shell {
-    /// Chooses how the panels of a side or bottom dock are picked.
+    /// Chooses how the panels of a side or bottom dock are picked. A hidden
+    /// dock is taken away, so it keeps no layout size in any placement; the
+    /// mode that shows it again puts it back at its old size.
     pub fn set_dock_tabs(
         &mut self,
         placement: DockPlacement,
         tabs: DockTabs,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.shared.mode(placement);
+        if tabs == DockTabs::Hidden && previous != DockTabs::Hidden {
+            self.hide_dock(placement, window, cx);
+        } else if tabs != DockTabs::Hidden && previous == DockTabs::Hidden {
+            self.show_dock(placement, window, cx);
+        }
         self.shared.set_mode(placement, tabs);
         cx.notify();
+    }
+
+    fn hide_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.area.read(cx);
+        let Some(size) = area.dock_size(placement) else {
+            return;
+        };
+        let open = area.is_dock_open(placement);
+        let active = area
+            .layout(placement)
+            .and_then(first_group)
+            .and_then(|group| group.panels.get(group.active).copied());
+        let panels = area
+            .layout(placement)
+            .map(|tree| tree.panels().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let panels = panels
+            .into_iter()
+            .filter_map(|id| self.panel_entity(id, cx))
+            .collect();
+        self.hidden_docks.insert(
+            placement,
+            HiddenDock {
+                panels,
+                active,
+                size,
+                open,
+            },
+        );
+        self.area.update(cx, |area, cx| {
+            area.remove_dock(placement, window, cx);
+        });
+    }
+
+    fn show_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dock) = self.hidden_docks.remove(&placement) else {
+            return;
+        };
+        let active = dock.active;
+        self.area.update(cx, |area, cx| {
+            area.set_dock(placement, super::tabs_of(dock.panels), window, cx);
+            area.set_dock_size(placement, dock.size, window, cx);
+            if !dock.open {
+                area.toggle_dock(placement, window, cx);
+            } else if let Some(active) = active {
+                area.select_panel(active, window, cx);
+            }
+        });
     }
 
     pub fn dock_tabs(&self, placement: DockPlacement) -> DockTabs {

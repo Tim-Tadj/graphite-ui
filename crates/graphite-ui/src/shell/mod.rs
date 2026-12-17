@@ -78,6 +78,7 @@ pub struct Shell {
     anchor: Option<PanelId>,
     shared: Rc<rail::Shared>,
     presets: Vec<arrange::Preset>,
+    hidden_docks: HashMap<DockPlacement, arrange::HiddenDock>,
     /// The side rails, each a cached view.
     rails: HashMap<DockPlacement, KeptSlot<rail::StripKey>>,
     /// A document tab of this shell dragged outside its window.
@@ -142,6 +143,7 @@ impl Shell {
             anchor: None,
             shared,
             presets: Vec::new(),
+            hidden_docks: HashMap::new(),
             rails: HashMap::new(),
             tearing: None,
             _changed: changed,
@@ -1760,13 +1762,24 @@ mod tests {
             assert!(tab(&mut window, name), "tab {name} shows");
         }
         let hide = |window: &mut TestWindow<Host>, placement| {
-            window.update(|_, cx| {
+            window.update(|w, cx| {
                 shell.update(cx, |shell, cx| {
-                    shell.set_dock_tabs(placement, DockTabs::Hidden, cx)
+                    shell.set_dock_tabs(placement, DockTabs::Hidden, w, cx)
                 })
             });
             window.settle();
         };
+        let size = |window: &mut TestWindow<Host>, placement| {
+            window.update(|_, cx| shell.read(cx).area.read(cx).dock_size(placement))
+        };
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            Some(gpui_kit::px(200.))
+        );
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            Some(gpui_kit::px(200.))
+        );
         hide(&mut window, DockPlacement::Bottom);
         assert_eq!(
             panels(&mut window),
@@ -1778,6 +1791,11 @@ mod tests {
             "the hidden bottom dock shows no tab"
         );
         assert!(tab(&mut window, "S"), "the left dock is untouched");
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            None,
+            "the hidden bottom dock keeps no layout size"
+        );
         hide(&mut window, DockPlacement::Left);
         assert_eq!(
             panels(&mut window),
@@ -1786,6 +1804,30 @@ mod tests {
         );
         assert!(!tab(&mut window, "S"), "the hidden left dock shows no tab");
         assert!(tab(&mut window, "D"), "the document area is untouched");
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            None,
+            "the hidden left dock keeps no layout size"
+        );
+        for placement in [DockPlacement::Bottom, DockPlacement::Left] {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.set_dock_tabs(placement, DockTabs::Rail, w, cx)
+                })
+            });
+        }
+        window.settle();
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            Some(gpui_kit::px(200.)),
+            "showing the bottom dock restores its size"
+        );
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            Some(gpui_kit::px(200.)),
+            "showing the left dock restores its size"
+        );
+        assert_eq!(panels(&mut window), 2, "both dock panels show again");
     }
 
     #[gpui_kit::test]

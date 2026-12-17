@@ -48,7 +48,7 @@ fn host(window: &mut Window, cx: &mut Context<Host>) -> Host {
             DockPlacement::Right,
             DockPlacement::Bottom,
         ] {
-            shell.set_dock_tabs(placement, DockTabs::Rail, cx);
+            shell.set_dock_tabs(placement, DockTabs::Rail, window, cx);
         }
     });
     let moved = Rc::new(RefCell::new(Vec::new()));
