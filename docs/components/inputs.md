@@ -16,6 +16,7 @@ Example: [`gallery/controls.rs`](../../crates/graphite-ui/src/gallery/controls.r
 | --- | --- | --- |
 | `Button`, `Variant` | A text action, optionally with an icon; primary, secondary, ghost or danger, medium or small. One primary per surface. | [`button.rs`](../../crates/graphite-ui/src/button.rs) |
 | `IconButton` | A square icon-only action; its label is the tooltip and accessible name. | [`button.rs`](../../crates/graphite-ui/src/button.rs) |
+| `StatusItem` | A status bar pill: 20 px high in a 24 px bar, at least 24 px wide, `small` tabular text with an optional `icon_sm` glyph. `icon_only()` shows the glyph alone, its label as tooltip and accessible name. | [`button.rs`](../../crates/graphite-ui/src/button.rs) |
 | `Segmented` | A track of exclusive options that changes a mode in place. | [`choice.rs`](../../crates/graphite-ui/src/choice.rs) |
 | `Tabs` | Underline tabs for the sub-views of a page, panel or `Dialog`. | [`choice.rs`](../../crates/graphite-ui/src/choice.rs) |
 | `text_field`, `input_state` | A single-line text input on Kit's `InputState`; changes arrive as `InputEvent`. | [`field.rs`](../../crates/graphite-ui/src/field.rs) |

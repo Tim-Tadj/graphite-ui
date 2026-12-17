@@ -1,7 +1,9 @@
 //! Buttons, choices, fields and toggles.
 use super::{FIELD_WIDTH, GalleryPage, VARIANTS, field, sample, sample_group, wrap};
 use crate::theme;
-use crate::{self as ui, Button, Glyph, IconButton, PathField, Segmented, Tabs, TextExt, text};
+use crate::{
+    self as ui, Button, Glyph, IconButton, PathField, Segmented, StatusItem, Tabs, TextExt, text,
+};
 use gpui_kit::{AnyElement, Context, ParentElement, Styled, div, px};
 
 impl GalleryPage {
@@ -74,6 +76,15 @@ impl GalleryPage {
                     .small()
                     .disabled(true),
             );
+        let status_items = wrap()
+            .child(StatusItem::new("si-text", "1:100").icon(Glyph::Ruler))
+            .child(
+                StatusItem::new("si-icon", "Previous page")
+                    .icon(Glyph::ChevronLeft)
+                    .icon_only(),
+            )
+            .child(StatusItem::new("si-selected", "Fit width").selected(true))
+            .child(StatusItem::new("si-disabled", "87%").disabled(true));
         let choices = sample_group("Segmented")
             .child(
                 wrap()
@@ -195,6 +206,7 @@ impl GalleryPage {
             vec![
                 sample("Buttons", buttons(false).child(buttons(true))),
                 sample("Icon buttons", icon_buttons),
+                sample("Status items", status_items),
                 sample("Checkbox and switch", toggles),
                 sample("Icon vocabulary", glyphs),
             ],
