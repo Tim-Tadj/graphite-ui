@@ -48,6 +48,7 @@ pub(crate) struct CommandButton {
     selected: bool,
     pub(crate) disabled: bool,
     caret: bool,
+    tick: bool,
     bar: Option<Paint>,
     on_press: Option<Press>,
 }
@@ -69,6 +70,7 @@ impl CommandButton {
             selected: false,
             disabled: false,
             caret: false,
+            tick: false,
             bar: None,
             on_press: None,
         }
@@ -106,6 +108,13 @@ impl CommandButton {
             Commands::dispatch_to(id.clone(), target, window, cx);
         }));
         button
+    }
+
+    /// A tick slot before a small button's icon, ticked while selected, so
+    /// a list of them lines up.
+    pub(crate) fn check(mut self) -> Self {
+        self.tick = true;
+        self
     }
 
     /// Opens a menu instead of running the command.
@@ -197,6 +206,21 @@ impl RenderOnce for CommandButton {
                 .h(px(theme::metrics().control_sm))
                 .px(px(theme::metrics().s4))
                 .gap(px(theme::metrics().s6))
+                .when(self.tick, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .w(px(theme::metrics().icon_sm))
+                            .h(px(theme::metrics().icon_sm))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .children(
+                                self.selected
+                                    .then(|| icon(Glyph::Check, theme::metrics().icon_sm).muted()),
+                            ),
+                    )
+                })
                 .child(match bar {
                     Some(bar) => bar_icon(glyph, bar).into_any_element(),
                     None => icon_at(glyph, theme::metrics().icon_sm).into_any_element(),
@@ -290,6 +314,13 @@ mod tests {
                 );
                 assert_eq!(found, (label, selected, disabled, tooltip), "{id}");
             }
+            let ticked =
+                CommandButton::command("b".into(), "on", ButtonSize::Small, None, window, cx)
+                    .check();
+            assert!(
+                ticked.tick && ticked.selected,
+                "a check button ticks while on"
+            );
         });
     }
 }

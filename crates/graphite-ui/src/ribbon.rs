@@ -59,6 +59,7 @@ type Tint = Rc<dyn Fn(&App) -> bool>;
 enum Item {
     Large(SharedString, Option<Build>),
     Small(SharedString),
+    Check(SharedString),
     SmallMenu(SharedString, Build),
     Split(SharedString, Build, Option<Face>),
     LargeSplit(SharedString, Build),
@@ -89,6 +90,7 @@ impl Item {
         match self {
             Item::Large(command, _)
             | Item::Small(command)
+            | Item::Check(command)
             | Item::SmallMenu(command, _)
             | Item::Split(command, ..)
             | Item::LargeSplit(command, _) => Some(command),
@@ -274,6 +276,12 @@ pub struct RibbonRow {
 
 impl RibbonRow {
     small_items!();
+    /// A small item with a tick slot for its command's checked state, so
+    /// every row's label lines up.
+    pub fn check(mut self, command: impl Into<SharedString>) -> Self {
+        self.items.push(Item::Check(command.into()));
+        self
+    }
 }
 
 /// One tab of groups. A contextual tab is hidden until the application shows
@@ -356,6 +364,7 @@ struct Press {
 /// view drawn again draws every view inside it again.
 pub struct Ribbon {
     tabs: Vec<RibbonTab>,
+    pinned: Option<RibbonGroup>,
     active: SharedString,
     before_contextual: Option<SharedString>,
     collapsed: bool,
@@ -515,6 +524,7 @@ fn faces(group: &RibbonGroup, window: &Window, cx: &App) -> Option<Vec<ButtonFac
             match item {
                 Item::Large(id, _)
                 | Item::Small(id)
+                | Item::Check(id)
                 | Item::SmallMenu(id, _)
                 | Item::LargeSplit(id, _) => out.push(face(id, None)),
                 Item::Split(id, _, swatch) => out.push(face(id, swatch.as_ref())),
@@ -688,6 +698,7 @@ impl Ribbon {
         let trailing = cx.new(|_| Trailing { slot: slot.clone() });
         Self {
             tabs: Vec::new(),
+            pinned: None,
             active: SharedString::default(),
             before_contextual: None,
             collapsed: false,
@@ -740,6 +751,12 @@ impl Ribbon {
     /// right-click menu of every command button.
     pub fn quick_access(mut self, quick: &Entity<QuickAccess>) -> Self {
         self.quick = Some(quick.clone());
+        self
+    }
+    /// A group shown left of every tab's groups, contextual tabs included,
+    /// at full size at every width: it never collapses.
+    pub fn pinned_group(mut self, group: RibbonGroup) -> Self {
+        self.pinned = Some(group);
         self
     }
     pub fn tab(mut self, tab: RibbonTab) -> Self {
@@ -813,6 +830,14 @@ impl Ribbon {
             .collect()
     }
 
+    /// Tab `id`'s groups with the pinned group first, for key tips.
+    fn groups_of(&self, id: &str) -> Vec<&RibbonGroup> {
+        let Some(tab) = self.visible().find(|tab| tab.id == id) else {
+            return Vec::new();
+        };
+        self.pinned.iter().chain(&tab.groups).collect()
+    }
+
     /// Asks the split button of `command` to open its menu as it next draws.
     pub(crate) fn open_menu(&mut self, command: SharedString, cx: &mut Context<Self>) {
         self.menu_request = Some(command);
@@ -833,11 +858,11 @@ impl Ribbon {
             }
         }
         let mut out = Vec::new();
-        let groups = self
-            .visible()
-            .filter(|tab| tab.id == id)
-            .flat_map(|tab| &tab.groups);
-        for group in groups.filter(|g| g.visible.as_ref().is_none_or(|f| f(window, cx))) {
+        for group in self
+            .groups_of(id)
+            .into_iter()
+            .filter(|g| g.visible.as_ref().is_none_or(|f| f(window, cx)))
+        {
             walk(&group.items, &mut out);
         }
         out
@@ -851,6 +876,7 @@ impl Ribbon {
                 match item {
                     Item::Large(command, None)
                     | Item::Small(command)
+                    | Item::Check(command)
                     | Item::Split(command, ..)
                     | Item::LargeSplit(command, _) => out.push(command.clone()),
                     Item::Icons(commands) => out.extend(commands.iter().cloned()),
@@ -860,11 +886,11 @@ impl Ribbon {
             }
         }
         let mut out = Vec::new();
-        let groups = self
-            .visible()
-            .filter(|tab| tab.id == id)
-            .flat_map(|tab| &tab.groups);
-        for group in groups.filter(|g| g.visible.as_ref().is_none_or(|f| f(window, cx))) {
+        for group in self
+            .groups_of(id)
+            .into_iter()
+            .filter(|g| g.visible.as_ref().is_none_or(|f| f(window, cx)))
+        {
             walk(&group.items, &mut out);
         }
         out.into_iter().fold(Vec::new(), |mut all, id| {
@@ -960,12 +986,23 @@ impl Ribbon {
         .on_click(cx.listener(|ribbon, _, _, cx| ribbon.set_collapsed(!ribbon.collapsed, cx)))
     }
 
-    /// The tab on show and its groups.
+    /// The tab on show and its groups, the pinned group first.
     fn active_groups(&self) -> (SharedString, Vec<RibbonGroup>) {
         self.visible()
             .find(|tab| tab.id == self.active)
             .or_else(|| self.visible().next())
-            .map(|tab| (tab.id.clone(), tab.groups.clone()))
+            .map(|tab| {
+                let mut groups = Vec::with_capacity(tab.groups.len() + 1);
+                if let Some(pinned) = &self.pinned {
+                    // No collapse order: the fit counts its full width and
+                    // never steps it down.
+                    let mut pinned = pinned.clone();
+                    pinned.collapse_order = None;
+                    groups.push(pinned);
+                }
+                groups.extend(tab.groups.iter().cloned());
+                (tab.id.clone(), groups)
+            })
             .unwrap_or_default()
     }
 }
@@ -1814,6 +1851,12 @@ fn render_item(
             let face = button(command, ButtonSize::Small, window, cx).into_any_element();
             offer(face, id("quick"), command, false, cx)
         }
+        Item::Check(command) => {
+            let face = button(command, ButtonSize::Small, window, cx)
+                .check()
+                .into_any_element();
+            offer(face, id("quick"), command, false, cx)
+        }
         Item::SmallMenu(command, build) => {
             let face = button(command, ButtonSize::Small, window, cx).menu();
             let face = dropdown(id("menu"), face, false, Some(build.clone())).into_any_element();
@@ -2474,5 +2517,203 @@ mod tests {
         });
         window.draw();
         assert!(!said(&mut window));
+    }
+
+    /// The pinned group is left of every tab's groups, contextual tabs
+    /// included, full at every width and hidden while collapsed; a check
+    /// row item takes a tick slot while its command is checked, like the
+    /// plain small item beside it only without one.
+    #[gpui_kit::test]
+    fn the_pinned_group_shows_on_every_tab_and_check_items_tick(cx: &mut TestAppContext) {
+        testing::init(cx);
+        let read = Rc::new(Cell::new(true));
+        let pinned_shown = Rc::new(Cell::new(true));
+        cx.update(|cx| {
+            crate::Commands::register(
+                [
+                    crate::Command::new("pin", "Pin"),
+                    crate::Command::new("pinmenu", "Pin menu"),
+                    crate::Command::new("homemenu", "Home menu"),
+                    crate::Command::new("on", "Same").checked_when(move |_, _| read.get()),
+                    crate::Command::new("off", "Same").checked_when(|_, _| false),
+                    crate::Command::new("plain", "Same"),
+                ],
+                cx,
+            )
+            .detach();
+        });
+        let pinned_in = pinned_shown.clone();
+        let mut window = testing::open_view(cx, move |window, cx| Sized {
+            ribbon: cx.new(|cx| {
+                let shown = pinned_in.clone();
+                Ribbon::new(window, cx)
+                    .pinned_group(
+                        RibbonGroup::new("Pin")
+                            .collapse_order(1)
+                            .visible_when(move |_, _| shown.get())
+                            .large("pin")
+                            .small_split("pinmenu", |_, _| Menu::new()),
+                    )
+                    .tab(
+                        RibbonTab::new("home", "Home").group(
+                            RibbonGroup::new("One")
+                                .collapse_order(1)
+                                .large("one")
+                                .small("two")
+                                .small("three")
+                                .small("four")
+                                .small_split("homemenu", |_, _| Menu::new()),
+                        ),
+                    )
+                    .tab(
+                        RibbonTab::new("view", "View").group(RibbonGroup::new("Show").rows(
+                            |rows| {
+                                rows.row(|row| row.check("on"))
+                                    .row(|row| row.check("off"))
+                                    .row(|row| row.small("plain"))
+                            },
+                        )),
+                    )
+                    .tab(
+                        RibbonTab::new("table", "Table").contextual().group(
+                            RibbonGroup::new("Rows")
+                                .collapse_order(1)
+                                .large("one")
+                                .small("two")
+                                .small("three")
+                                .small("four"),
+                        ),
+                    )
+            }),
+            width: 2000.,
+        });
+        let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
+        window.draw();
+        window.draw();
+        let narrow = window.update(|_, cx| {
+            let fit = ribbon.read(cx).body.read(cx).fit.clone();
+            let fit = fit.borrow();
+            fit.need(2 * fit.steps).ceil()
+        });
+        let mut wide_pin: Option<f32> = None;
+        // (name, tab, width, collapsed, peeking, pinned shown, tab group's dropdown)
+        for (name, tab, width, collapsed, peeking, pinned, dropdown) in [
+            ("home, wide", "home", 2000., false, false, true, false),
+            ("home, narrow", "home", narrow, false, false, true, true),
+            ("view, wide", "view", 2000., false, false, true, false),
+            (
+                "contextual, wide",
+                "table",
+                2000.,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "contextual, narrow",
+                "table",
+                narrow,
+                false,
+                false,
+                true,
+                true,
+            ),
+            ("collapsed", "table", narrow, true, false, false, false),
+            ("peeking", "view", 2000., true, true, true, false),
+        ] {
+            window.update_view(|host, _, cx| {
+                host.width = width;
+                cx.notify();
+            });
+            window.update(|_, cx| {
+                ribbon.update(cx, |ribbon, cx| {
+                    ribbon.set_collapsed(collapsed, cx);
+                    if tab == "table" {
+                        ribbon.show_contextual("table", true, Focus::Select, cx);
+                    } else {
+                        ribbon.select(tab, cx);
+                    }
+                    if collapsed && !peeking {
+                        ribbon.peeking = false;
+                    }
+                })
+            });
+            window.draw();
+            window.draw();
+            let pin = window.find(By::id("ribbon-0-0-pin"));
+            assert_eq!(pin.is_some(), pinned, "{name}: the pinned group shows");
+            if let Some(pin) = &pin {
+                assert_eq!(pin.label(), Some("Pin"), "{name}");
+                let pin_width = f32::from(pin.bounds().size.width);
+                match wide_pin {
+                    None => wide_pin = Some(pin_width),
+                    Some(wide) => assert_eq!(
+                        pin_width, wide,
+                        "{name}: the pinned group stays Full at every width"
+                    ),
+                }
+            }
+            assert_eq!(
+                window.find(By::id("ribbon-1-collapsed")).is_some(),
+                dropdown,
+                "{name}: the tab's group collapses instead"
+            );
+            if tab == "view" && pinned {
+                let mut same = window.find_all(By::name("Same"));
+                same.sort_by(|a, b| {
+                    f32::from(a.bounds().origin.y)
+                        .partial_cmp(&f32::from(b.bounds().origin.y))
+                        .unwrap()
+                });
+                let widths: Vec<f32> = same
+                    .iter()
+                    .map(|e| f32::from(e.bounds().size.width))
+                    .collect();
+                assert_eq!(widths.len(), 3, "{name}: the three row items show");
+                assert!(
+                    widths[0] == widths[1] && widths[0] > widths[2],
+                    "{name}: check items take a tick slot, the small item does not: {widths:?}"
+                );
+            }
+        }
+        window.update_view(|host, _, cx| {
+            host.width = 2000.;
+            cx.notify();
+        });
+        window.update(|_, cx| {
+            ribbon.update(cx, |ribbon, cx| {
+                ribbon.set_collapsed(false, cx);
+                ribbon.select("home", cx);
+            })
+        });
+        window.draw();
+        window.draw();
+        let (commands, arrows) = window.update(|window, cx| {
+            let ribbon = ribbon.read(cx);
+            (
+                ribbon.tip_commands("home", window, cx),
+                ribbon.tip_arrows("home", window, cx),
+            )
+        });
+        let words =
+            |ids: Vec<SharedString>| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            words(commands),
+            ["pin", "pinmenu", "one", "two", "three", "four", "homemenu"],
+            "key tips walk the pinned group first"
+        );
+        assert_eq!(
+            words(arrows),
+            ["pinmenu", "homemenu"],
+            "split arrows walk the pinned group first"
+        );
+        pinned_shown.set(false);
+        window.draw();
+        window.draw();
+        assert!(
+            window.find(By::id("ribbon-0-0-pin")).is_none(),
+            "a pinned group hidden by its predicate shows no pin button"
+        );
     }
 }
