@@ -125,9 +125,7 @@ pub struct DecorationCx {
     pub handles: Vec<HandleSpot>,
 }
 
-/// `bounds` grown by one pixel, so a 1 px stroke on the result sits
-/// just outside `bounds` at any zoom; `bounds` already includes the
-/// drawn stroke, so the item's own stroke stays fully visible and clear.
+/// `bounds` grown by one pixel, so a 1 px stroke sits just outside it at any zoom.
 pub(crate) fn frame_rect(bounds: WorldRect, units_per_pixel: f64) -> WorldRect {
     bounds.inflate(units_per_pixel.max(0.))
 }
