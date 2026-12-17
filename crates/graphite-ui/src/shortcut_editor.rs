@@ -32,6 +32,13 @@ pub(crate) struct Entry {
     pub id: SharedString,
     pub label: SharedString,
     pub keys: Vec<SharedString>,
+    pub base: Vec<SharedString>,
+}
+
+impl Entry {
+    fn is_changed(&self) -> bool {
+        self.keys != self.base
+    }
 }
 
 /// Whether two bindings cannot both fire: the same chord, or one the start of
@@ -52,12 +59,17 @@ pub(crate) fn clashes<'a>(entries: &'a [Entry], id: &str, keys: &str) -> Vec<&'a
 
 fn entries(window: &Window, cx: &App) -> Vec<Entry> {
     let commands = Commands::all(window, cx);
+    let profile = Commands::profile(cx);
     commands
         .iter()
         .map(|c| Entry {
             id: c.id().clone(),
             label: c.label().clone(),
             keys: c.all_shortcut_keys().to_vec(),
+            base: profile
+                .get(c.id())
+                .map(<[_]>::to_vec)
+                .unwrap_or_else(|| c.default_shortcuts().to_vec()),
         })
         .collect()
 }
@@ -230,14 +242,14 @@ impl ShortcutEditorState {
         cx.emit(ShortcutsChanged);
     }
 
-    /// Returns the command `id` to the shortcuts it was defined with.
+    /// Returns the command `id` to the active profile's shortcuts.
     pub fn reset(&mut self, id: &str, cx: &mut Context<Self>) {
         Commands::reset_binding(id, cx);
         cx.emit(ShortcutsChanged);
         cx.notify();
     }
 
-    /// Returns every command to its defined shortcuts.
+    /// Returns every command to the active profile's shortcuts.
     pub fn reset_all(&mut self, cx: &mut Context<Self>) {
         Commands::set_keymap(Keymap::new(), cx);
         cx.emit(ShortcutsChanged);
@@ -277,9 +289,10 @@ impl RenderOnce for ShortcutEditor {
                 Some((id.clone(), vec![keys.clone()], Some(others.clone())))
             }
         };
-        let overrides = Commands::keymap(cx);
         let terms = terms(&query);
-        let rows = entries(window, cx).into_iter().filter_map(|entry| {
+        let all = entries(window, cx);
+        let changed = all.iter().any(Entry::is_changed);
+        let rows = all.into_iter().filter_map(|entry| {
             let hit = matches(&terms, &entry.label, "", &entry.id)?;
             Some((entry, hit.label))
         });
@@ -332,7 +345,7 @@ impl RenderOnce for ShortcutEditor {
                         }
                     })
                     .child(face);
-                let reset = overrides.get(&id).is_some().then(|| {
+                let reset = entry.is_changed().then(|| {
                     let state = self.state.clone();
                     let target = id.clone();
                     IconButton::new(
@@ -402,7 +415,7 @@ impl RenderOnce for ShortcutEditor {
                 (self.id.clone(), "reset-all"),
                 Text::ShortcutsResetAll.get(),
             )
-            .disabled(overrides.is_empty())
+            .disabled(!changed)
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.reset_all(cx)))
         };
         text::column()
@@ -447,10 +460,12 @@ mod tests {
     use gpui_kit::{Context, ParentElement, Render, TestAppContext};
 
     fn entry(id: &str, keys: &[&str]) -> Entry {
+        let keys: Vec<_> = keys.iter().map(|k| (*k).to_owned().into()).collect();
         Entry {
             id: id.to_owned().into(),
             label: id.to_owned().into(),
-            keys: keys.iter().map(|k| (*k).to_owned().into()).collect(),
+            keys: keys.clone(),
+            base: keys,
         }
     }
 
@@ -553,5 +568,39 @@ mod tests {
         win.update(|_, cx| state.update(cx, |s, cx| s.reset_all(cx)));
         assert_eq!(bindings("file.save", &mut win), ["ctrl-s"]);
         win.update(|_, cx| assert!(Commands::keymap(cx).is_empty()));
+
+        win.update(|_, cx| {
+            let profile = Keymap::new()
+                .bind("file.save", "ctrl-shift-s")
+                .bind("view.grid", "ctrl-g");
+            Commands::set_profile(profile, cx);
+        });
+        win.update_view(|_, _, cx| cx.notify());
+        assert_eq!(bindings("file.save", &mut win), ["ctrl-shift-s"]);
+        assert_eq!(bindings("view.grid", &mut win), ["ctrl-g"]);
+        let reset = |win: &mut crate::testing::TestWindow<Host>, label: &str| {
+            let name = Text::ShortcutsReset.fill(&[("command", &label)]);
+            win.find(By::role(Role::Button, name)).is_some()
+        };
+        assert!(!reset(&mut win, "Save"), "no marker under the profile");
+        begin(&mut win, "Save");
+        win.press("ctrl-alt-s");
+        win.press("enter");
+        assert_eq!(bindings("file.save", &mut win), ["ctrl-alt-s"]);
+        assert!(reset(&mut win, "Save"), "marker once an override differs");
+        win.update(|_, cx| state.update(cx, |s, cx| s.reset("file.save", cx)));
+        assert_eq!(
+            bindings("file.save", &mut win),
+            ["ctrl-shift-s"],
+            "reset returns to the profile, not the default"
+        );
+        assert!(!reset(&mut win, "Save"));
+        begin(&mut win, "Save");
+        win.press("ctrl-alt-s");
+        win.press("enter");
+        win.update(|_, cx| state.update(cx, |s, cx| s.reset_all(cx)));
+        assert_eq!(bindings("file.save", &mut win), ["ctrl-shift-s"]);
+        assert_eq!(bindings("view.grid", &mut win), ["ctrl-g"]);
+        assert!(win.update(|_, cx| Commands::keymap(cx).is_empty()));
     }
 }

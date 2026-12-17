@@ -169,6 +169,10 @@ impl Command {
     pub fn default_shortcut(&self) -> Option<&str> {
         self.shortcuts.first().map(|keys| &**keys)
     }
+    /// Every shortcut the command was defined with.
+    pub fn default_shortcuts(&self) -> &[SharedString] {
+        &self.shortcuts
+    }
     fn resolved(mut self, window: &Window, cx: &App) -> Self {
         if let Some(label) = &self.label_with {
             self.label = label(window, cx);
@@ -202,12 +206,18 @@ struct Registry {
     #[cfg(windows)]
     faked_alt: Option<Instant>,
     keymap: Keymap,
+    profile: Keymap,
     issues: Vec<KeymapIssue>,
 }
 
 impl Registry {
     fn with_keymap(&self, mut command: Command) -> Command {
-        command.rebound = self.keymap.get(&command.id).map(<[_]>::to_vec);
+        // Overrides win, then the active profile, then the command's defaults.
+        command.rebound = self
+            .keymap
+            .get(&command.id)
+            .or_else(|| self.profile.get(&command.id))
+            .map(<[_]>::to_vec);
         command
     }
     fn token(&mut self) -> usize {
@@ -308,9 +318,29 @@ impl Commands {
         Self::set_keymap(keymap, cx)
     }
 
-    /// Returns `id` to the shortcuts it was defined with.
+    /// Replaces the profile under the overrides and rebinds every command at
+    /// once, keeping every override; a command the profile does not list
+    /// keeps its defaults, and one listed with no keys is unbound. See
+    /// [`Self::set_keymap`].
+    pub fn set_profile(profile: Keymap, cx: &mut App) -> Vec<KeymapIssue> {
+        let registry = shared(cx);
+        registry.borrow_mut().profile = profile;
+        let issues = sync_bindings(&registry, cx);
+        cx.refresh_windows();
+        issues
+    }
+
+    /// Returns `id` to the active profile's shortcuts, or to the shortcuts it
+    /// was defined with when the profile does not list it.
     pub fn reset_binding(id: &str, cx: &mut App) -> Vec<KeymapIssue> {
         Self::set_keymap(Self::keymap(cx).reset(id), cx)
+    }
+
+    /// The profile now in force, under the overrides.
+    pub fn profile(cx: &App) -> Keymap {
+        cx.try_global::<Commands>()
+            .map(|registry| registry.0.borrow().profile.clone())
+            .unwrap_or_default()
     }
 
     /// The overrides now in force; save it with [`Keymap::to_text`].
@@ -1046,6 +1076,58 @@ mod tests {
             Commands::keymap(cx)
         });
         assert!(kept.is_empty());
+        window.update(|window, cx| {
+            let shown = |window: &Window, cx: &App, id: &str| {
+                Commands::get(id, window, cx).and_then(|c| c.shortcut_keys().map(ToOwned::to_owned))
+            };
+            let profile = Keymap::new()
+                .bind("file.save", "ctrl-shift-s")
+                .unbind("view.grid");
+            assert!(Commands::set_profile(profile, cx).is_empty());
+            Commands::set_keymap(Keymap::new().bind("edit.copy", "ctrl-alt-c"), cx);
+            for (id, keys) in [
+                ("file.save", Some("ctrl-shift-s")),
+                ("edit.copy", Some("ctrl-alt-c")),
+                ("view.grid", None),
+                ("edit.redo", Some("ctrl-y")),
+            ] {
+                assert_eq!(shown(window, cx, id).as_deref(), keys, "{id}");
+            }
+            Commands::bind("file.save", Some("ctrl-s"), cx);
+            assert_eq!(shown(window, cx, "file.save").as_deref(), Some("ctrl-s"));
+            Commands::reset_binding("file.save", cx);
+            assert_eq!(
+                shown(window, cx, "file.save").as_deref(),
+                Some("ctrl-shift-s"),
+                "reset returns to the profile, not the default"
+            );
+            Commands::set_profile(Keymap::new().bind("file.save", "f6"), cx);
+            assert_eq!(
+                shown(window, cx, "edit.copy").as_deref(),
+                Some("ctrl-alt-c"),
+                "an override survives a profile switch"
+            );
+            assert_eq!(shown(window, cx, "file.save").as_deref(), Some("f6"));
+            Commands::set_keymap(Keymap::new(), cx);
+            assert_eq!(shown(window, cx, "edit.copy").as_deref(), Some("ctrl-c"));
+            assert_eq!(shown(window, cx, "file.save").as_deref(), Some("f6"));
+            let clashing = Commands::set_profile(Keymap::new().bind("edit.copy", "ctrl-s"), cx);
+            assert_eq!(
+                clashing.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                ["ctrl-s is used by file.save, edit.copy"]
+            );
+            Commands::set_profile(Keymap::new(), cx);
+        });
+        window.update(|_, cx| cx.default_global::<Log>().0.clear());
+        window.simulate_keystrokes("f6");
+        assert_eq!(first(window), None, "f6 no longer binds save");
+        window.update(|_, cx| cx.default_global::<Log>().0.clear());
+        window.simulate_keystrokes("ctrl-s");
+        assert_eq!(
+            first(window),
+            Some("save"),
+            "the default key is bound again"
+        );
     }
 
     #[gpui_kit::test]
