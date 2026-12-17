@@ -218,20 +218,18 @@ impl<const C: bool> ChoiceModel<C> {
 
     /// An option was confirmed: a multiple combobox toggles it and stays
     /// open, anything else closes with it chosen.
-    fn pick(&mut self, value: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick(
+        &mut self,
+        picked: (IndexPath, SharedString),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.multiple {
-            return self.close(Some(value), window, cx);
+            return self.close(Some(picked), window, cx);
         }
-        let options = &self.list.read(cx).delegate().choices;
-        match self
-            .selection
-            .iter()
-            .position(|(_, chosen)| *chosen == value)
-        {
+        match self.selection.iter().position(|(ix, _)| *ix == picked.0) {
             Some(at) => drop(self.selection.remove(at)),
-            None => self
-                .selection
-                .extend(options.position(&value).map(|ix| (ix, value))),
+            None => self.selection.push(picked),
         }
         cx.emit(ComboboxEvent::<Choices>::Change(self.values()));
         let chosen = self.values();
@@ -242,15 +240,18 @@ impl<const C: bool> ChoiceModel<C> {
 
     /// Closes the list with `picked` chosen, or nothing changed, and hands
     /// focus back to the trigger.
-    fn close(&mut self, picked: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(
+        &mut self,
+        picked: Option<(IndexPath, SharedString)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.open {
             return;
         }
-        let options = &self.list.read(cx).delegate().choices;
-        let picked = picked.and_then(|value| Some((options.position(&value)?, value)));
         let changed = picked
             .as_ref()
-            .is_some_and(|(_, value)| self.values() != [value.clone()]);
+            .is_some_and(|picked| self.selection != [picked.clone()]);
         if let Some(picked) = picked.clone() {
             self.selection = vec![picked];
         }
@@ -430,7 +431,7 @@ struct Options<const C: bool> {
 impl<const C: bool> Options<C> {
     fn close(
         &self,
-        picked: Option<SharedString>,
+        picked: Option<(IndexPath, SharedString)>,
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
@@ -440,7 +441,7 @@ impl<const C: bool> Options<C> {
         window.defer(cx, move |window, cx| {
             model
                 .update(cx, |model, cx| match picked {
-                    Some(value) => model.pick(value, window, cx),
+                    Some(picked) => model.pick(picked, window, cx),
                     None => model.close(None, window, cx),
                 })
                 .ok();
@@ -492,8 +493,7 @@ impl<const C: bool> ListDelegate for Options<C> {
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let picked = self
             .highlighted
-            .and_then(|ix| self.choices.item(ix))
-            .cloned();
+            .and_then(|ix| self.choices.item(ix).cloned().map(|value| (ix, value)));
         if picked.is_some() {
             self.close(picked, window, cx);
         }
@@ -945,6 +945,41 @@ mod tests {
                 assert_eq!(now, Some(expected), "{name}");
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_duplicate_label_picks_its_own_index(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let seen: Log = Log::default();
+        let logged = seen.clone();
+        let (bench, cx) = cx.add_window_view(|window, cx| {
+            let select = select_state(&["Acrobat", "Acrobat"], 0, window, cx);
+            let log = logged.clone();
+            cx.subscribe(&select, move |_, select, event: &SelectChange, cx| {
+                let SelectEvent::Confirm(value) = event;
+                let at = select.read(cx).selected_index(cx).map(|ix| ix.row);
+                log.borrow_mut()
+                    .push(format!("{} at {at:?}", value.clone().unwrap_or_default()));
+            })
+            .detach();
+            Bench {
+                select,
+                combo: combobox_state(&["Continuous"], None, window, cx),
+                other: cx.focus_handle(),
+                style: ScrollbarStyle::default(),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        let select = bench.read_with(cx, |bench, _| bench.select.clone());
+        let at = select.read_with(cx, |model, _| model.bounds.center());
+        cx.simulate_click(at, Modifiers::default());
+        draw(cx);
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(*seen.borrow(), ["Acrobat at Some(1)"]);
     }
 
     #[gpui_kit::test]
