@@ -23,7 +23,7 @@ use graphite_ui_view::{
 };
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// A finished shape, its item, the layer to add it to and how it joins.
@@ -891,6 +891,44 @@ impl CanvasState {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, spot)| spot)
     }
+    /// One frame per unit, on its least shown member, so cells split across a unit frame it once.
+    pub(crate) fn selection_frames(
+        &self,
+        keys: &[ItemKey],
+        shown: &BTreeSet<ItemKey>,
+        upp: f64,
+    ) -> Vec<(ItemKey, WorldRect)> {
+        let mut seen = HashSet::new();
+        let mut frames = Vec::new();
+        for &key in keys {
+            let members: Vec<ItemKey> = self
+                .unit(key)
+                .into_iter()
+                .filter(|member| shown.contains(member))
+                .collect();
+            if members.len() > 1 {
+                let anchor = *members.iter().min().unwrap();
+                if key == anchor && seen.insert(anchor) {
+                    let bounds = members
+                        .iter()
+                        .filter_map(|member| self.item_bounds(*member))
+                        .fold(WorldRect::EMPTY, WorldRect::union);
+                    if !bounds.is_empty() {
+                        frames.push((anchor, frame_rect(bounds, upp)));
+                    }
+                }
+                continue;
+            }
+            if self.item(key).is_some_and(|(item, _)| !item.framed()) {
+                continue;
+            }
+            if let Some(bounds) = self.item_bounds(key) {
+                frames.push((key, frame_rect(bounds, upp)));
+            }
+        }
+        frames
+    }
+
     pub(crate) fn decoration_cx(&self) -> DecorationCx {
         if self.preview_rows().is_some() {
             // The preview is drawn instead, from `preview_drawing`.
@@ -906,11 +944,16 @@ impl CanvasState {
         // A large selection is outlined from `selection_drawings` instead.
         let outlined = !self.tints_selection();
         let upp = self.units_per_pixel();
+        let shown: Vec<ItemKey> = self
+            .selection
+            .rows()
+            .iter()
+            .copied()
+            .filter(|k| outlined && plain(k))
+            .collect();
+        let shown_set: BTreeSet<ItemKey> = shown.iter().copied().collect();
         DecorationCx {
-            selected: (self.selection.rows().iter())
-                .filter(|k| outlined && plain(k))
-                .filter_map(|k| Some((*k, frame_rect(self.item_bounds(*k)?, upp))))
-                .collect(),
+            selected: self.selection_frames(&shown, &shown_set, upp),
             hovered: self
                 .hover
                 .map(|h| h.key())
@@ -1231,5 +1274,87 @@ mod tests {
         for rect in grown.iter().chain([&box_grown]) {
             assert!(painted.contains(rect), "Outlines paints {rect:?}");
         }
+    }
+
+    struct Frameless(Rect);
+
+    impl Item for Frameless {
+        fn bounds(&self) -> WorldRect {
+            self.0.bounds()
+        }
+        fn paint(&self, painter: &mut Painter, cx: &PaintCx) {
+            self.0.paint(painter, cx)
+        }
+        fn framed(&self) -> bool {
+            false
+        }
+    }
+
+    struct Pair(ItemKey, ItemKey);
+
+    impl ItemFilter for Pair {
+        fn unit(&self, key: ItemKey, out: &mut Vec<ItemKey>) {
+            if key == self.0 || key == self.1 {
+                out.extend([self.0, self.1]);
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_cx_frames_a_unit_once_and_skips_a_frameless_item() {
+        let rect = |min: DVec2, max: DVec2, frameless: bool| {
+            let item = Rect::new(WorldRect::new(min, max), ShapeStyle::filled(Token::Accent));
+            if frameless {
+                Arc::new(Frameless(item)) as Arc<dyn Item>
+            } else {
+                Arc::new(item) as Arc<dyn Item>
+            }
+        };
+        let layer = ItemLayer::from_items([
+            (
+                ItemId(1),
+                rect(DVec2::new(0., 0.), DVec2::new(100., 60.), false),
+                Placement::default(),
+            ),
+            (
+                ItemId(2),
+                rect(DVec2::new(20., 10.), DVec2::new(80., 90.), false),
+                Placement::default(),
+            ),
+            (
+                ItemId(3),
+                rect(DVec2::new(150., 150.), DVec2::new(170., 170.), true),
+                Placement::default(),
+            ),
+            (
+                ItemId(4),
+                rect(DVec2::new(200., 0.), DVec2::new(260., 40.), false),
+                Placement::default(),
+            ),
+        ]);
+        let view = View2d {
+            scale: 0.25,
+            ..View2d::default()
+        };
+        let mut state = CanvasState::default()
+            .with_layer(LayerId(0), LayerProps::new("below"), layer)
+            .with_view(view, DVec2::splat(200.));
+        state.item_filter = Box::new(Pair((LayerId(0), ItemId(1)), (LayerId(0), ItemId(2))));
+        let keys: Vec<ItemKey> = (1..=4).map(|id| (LayerId(0), ItemId(id))).collect();
+        assert!(state.select(SelectOp::Replace, &keys));
+        assert_eq!(
+            state.decoration_cx().selected,
+            vec![
+                (
+                    (LayerId(0), ItemId(1)),
+                    WorldRect::new(DVec2::new(-4., -4.), DVec2::new(104., 94.))
+                ),
+                (
+                    (LayerId(0), ItemId(4)),
+                    WorldRect::new(DVec2::new(196., -4.), DVec2::new(264., 44.))
+                ),
+            ],
+            "one frame round the unit, none round the frameless item, the solo item's own"
+        );
     }
 }
