@@ -452,6 +452,56 @@ impl Shell {
             .collect()
     }
 
+    /// Shows `panel`, a document of this shell, where it sits.
+    pub fn activate_document(
+        &mut self,
+        panel: &Entity<ShellPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.area.update(cx, |area, cx| {
+            area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+        });
+    }
+
+    /// The next document in tab order, wrapping at the end.
+    pub fn next_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.step_document(true, window, cx)
+    }
+
+    /// The previous document in tab order, wrapping at the start.
+    pub fn previous_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.step_document(false, window, cx)
+    }
+
+    fn step_document(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let documents = self.documents(cx);
+        if documents.len() < 2 {
+            return false;
+        }
+        let active = self
+            .active_document(window, cx)
+            .and_then(|active| {
+                documents
+                    .iter()
+                    .position(|document| document.entity_id() == active.entity_id())
+            })
+            .unwrap_or(0);
+        let at = if forward {
+            (active + 1) % documents.len()
+        } else {
+            (active + documents.len() - 1) % documents.len()
+        };
+        let panel = documents[at].clone();
+        self.activate_document(&panel, window, cx);
+        true
+    }
+
     /// The picked documents in tab order, or the one on show when none is picked.
     pub fn selected_documents(&self, window: &Window, cx: &App) -> Vec<Entity<ShellPanel>> {
         let picked: Vec<_> = self
@@ -601,8 +651,24 @@ impl Shell {
                 })),
         ];
         commands.push(
+            Command::new("window.next_document", Text::NextDocument.get())
+                .shortcuts(["ctrl-tab", "ctrl-pagedown"])
+                .enabled_when(Self::ask(this, |s, _, cx| s.documents(cx).len() > 1))
+                .on_run(Self::run_on(this, |s, w, cx| {
+                    s.next_document(w, cx);
+                })),
+        );
+        commands.push(
+            Command::new("window.previous_document", Text::PreviousDocument.get())
+                .shortcuts(["ctrl-shift-tab", "ctrl-pageup"])
+                .enabled_when(Self::ask(this, |s, _, cx| s.documents(cx).len() > 1))
+                .on_run(Self::run_on(this, |s, w, cx| {
+                    s.previous_document(w, cx);
+                })),
+        );
+        commands.push(
             Command::new("window.close_document", Text::CloseDocument.get())
-                .shortcut("ctrl-w")
+                .shortcuts(["ctrl-w", "secondary-f4"])
                 .enabled_when(Self::ask(this, |s, w, cx| s.document(w, cx).is_some()))
                 .on_run(Self::run_on(this, |s, w, cx| {
                     s.close_document(w, cx);
@@ -1543,6 +1609,65 @@ mod tests {
             ["B"],
             "closing the pick leaves the shown tab picked"
         );
+    }
+
+    #[gpui_kit::test]
+    fn next_and_previous_document_cycle_in_tab_order(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, three);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let shown = |window: &mut TestWindow<Host>| {
+            window.update(|w, cx| {
+                shell
+                    .read(cx)
+                    .active_document(w, cx)
+                    .map(|doc| doc.read(cx).title().to_string())
+            })
+        };
+        assert_eq!(shown(&mut window).as_deref(), Some("A"));
+        for (forward, want) in [
+            (true, "B"),
+            (true, "C"),
+            (true, "A"),
+            (false, "C"),
+            (false, "B"),
+        ] {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    let stepped = if forward {
+                        shell.next_document(w, cx)
+                    } else {
+                        shell.previous_document(w, cx)
+                    };
+                    assert!(stepped);
+                })
+            });
+            window.settle();
+            assert_eq!(
+                shown(&mut window).as_deref(),
+                Some(want),
+                "forward={forward}"
+            );
+        }
+        let commands = Shell::commands(&shell);
+        for (id, want) in [
+            ("window.next_document", vec!["ctrl-tab", "ctrl-pagedown"]),
+            (
+                "window.previous_document",
+                vec!["ctrl-shift-tab", "ctrl-pageup"],
+            ),
+            ("window.close_document", vec!["ctrl-w", "secondary-f4"]),
+        ] {
+            let found: Vec<&str> = commands
+                .iter()
+                .find(|command| command.id() == id)
+                .unwrap_or_else(|| panic!("{id} is a shell command"))
+                .all_shortcut_keys()
+                .iter()
+                .map(|keys| &**keys)
+                .collect();
+            assert_eq!(found, want, "{id}");
+        }
     }
 
     #[gpui_kit::test]
