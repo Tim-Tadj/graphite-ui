@@ -322,8 +322,7 @@ impl Tabs {
         tree.is_some_and(|tree| holds(tree.root(), node))
     }
 
-    /// The dock of `node` when that dock is drawn as a rail.
-    fn rail_of(&self, node: NodeId, cx: &App) -> Option<DockPlacement> {
+    fn placement_of(&self, node: NodeId, cx: &App) -> Option<DockPlacement> {
         let area = self.area.upgrade()?;
         let area = area.read(cx);
         [
@@ -332,11 +331,21 @@ impl Tabs {
             DockPlacement::Bottom,
         ]
         .into_iter()
-        .filter(|placement| self.shared.mode(*placement) == DockTabs::Rail)
         .find(|placement| {
             area.layout(*placement)
                 .is_some_and(|tree| holds(tree.root(), node))
         })
+    }
+
+    /// The dock of `node` when that dock is drawn as a rail.
+    fn rail_of(&self, node: NodeId, cx: &App) -> Option<DockPlacement> {
+        self.placement_of(node, cx)
+            .filter(|placement| self.shared.mode(*placement) == DockTabs::Rail)
+    }
+
+    fn is_hidden(&self, node: NodeId, cx: &App) -> bool {
+        self.placement_of(node, cx)
+            .is_some_and(|placement| self.shared.mode(placement) == DockTabs::Hidden)
     }
 }
 
@@ -734,6 +743,9 @@ impl TabGroupRenderer for Tabs {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        if self.is_hidden(group.node(), cx) {
+            return Empty.into_any_element();
+        }
         if let Some(placement) = self.rail_of(group.node(), cx) {
             if placement != DockPlacement::Bottom {
                 return Empty.into_any_element();
@@ -828,9 +840,9 @@ impl TabGroupRenderer for Tabs {
         panel: AnyView,
         group: &TabGroupContext,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
-        if group.is_collapsed() {
+        if group.is_collapsed() || self.is_hidden(group.node(), cx) {
             return Empty.into_any_element();
         }
         div()
