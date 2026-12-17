@@ -891,9 +891,7 @@ impl CanvasState {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, spot)| spot)
     }
-    /// The frames for `keys`, drawn from the shown set `shown`: an item's own
-    /// bounds, one union round a unit of several shown members (at its least
-    /// key), and nothing for an item that turns its frame off.
+    /// One frame per unit, on its least shown member, so cells split across a unit frame it once.
     pub(crate) fn selection_frames(
         &self,
         keys: &[ItemKey],

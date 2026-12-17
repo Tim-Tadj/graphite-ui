@@ -193,6 +193,17 @@ impl Tint {
                             self.homes.remove(&key);
                         }
                         touched.insert(at);
+                        // The unit frame lives on its least shown member, so its cell records again too.
+                        if let Some(anchor) = cx
+                            .unit(key)
+                            .into_iter()
+                            .filter(|member| shown.contains(member))
+                            .min()
+                            && anchor != key
+                            && let Some(at) = cell_of(anchor)
+                        {
+                            touched.insert(at);
+                        }
                     }
                     for at in touched {
                         let Some(cell) = self.cells.get_mut(&at) else {
@@ -1389,6 +1400,56 @@ mod tests {
             frames,
             vec![rect(9., 9., 31., 31.), rect(69., 9., 101., 61.)],
             "the solo frame and one round the unit, at 1 px, without handles"
+        );
+    }
+
+    #[test]
+    fn a_lone_non_anchor_change_reframes_the_anchor_cell() {
+        let mut cx = state(vec![
+            (1, filled(rect(10., 10., 30., 30.)), Placement::default()),
+            (2, filled(rect(100., 10., 120., 30.)), Placement::default()),
+        ]);
+        let key = |id| (LAYER, ItemId(id));
+        cx.item_filter = Box::new(Groups(vec![vec![key(1), key(2)]], key(1000)));
+        let shown: BTreeSet<ItemKey> = [key(1), key(2)].into_iter().collect();
+        let frames = |drawings: &[(Arc<Drawing>, bool)]| {
+            drawings
+                .iter()
+                .flat_map(|(drawing, _)| &drawing.ops)
+                .filter_map(|op| match op {
+                    crate::drawing::Op::Shape {
+                        shape: crate::drawing::Shape::Rect { rect, .. },
+                        style,
+                        ..
+                    } if style
+                        .stroke
+                        .as_ref()
+                        .is_some_and(|s| s.width == Length::Pixels(1.)) =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut tint = Tint::default();
+        assert_eq!(
+            frames(&tint.update(&cx, &shown)),
+            vec![rect(9., 9., 121., 31.)],
+            "one frame round the unit"
+        );
+        let layer = cx.layers[0].layer.as_mut() as &mut dyn std::any::Any;
+        let items = layer.downcast_mut::<ItemLayer>().expect("an item layer");
+        items.insert_placed(
+            ItemId(2),
+            filled(rect(100., 10., 150., 30.)),
+            Placement::default(),
+        );
+        tint.pending.as_mut().expect("cells").push(key(2));
+        assert_eq!(
+            frames(&tint.update(&cx, &shown)),
+            vec![rect(9., 9., 151., 31.)],
+            "the anchor cell reframed, with no stale union or solo frame"
         );
     }
 
