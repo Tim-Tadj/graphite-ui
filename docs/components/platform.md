@@ -20,6 +20,7 @@ Example: [`gallery/platform.rs`](../../crates/graphite-ui/src/gallery/platform.r
 | `COPY`, `tsv` | The `edit.copy` id that tables, trees and lists answer, and the tab-separated formatter they copy with. | [`clipboard.rs`](../../crates/graphite-ui/src/clipboard.rs) |
 | `set_native_menus`, `has_native_menus` | Hands a `MenuBar`'s command items to the macOS menu bar; elsewhere the drawn bar stays. | [`desktop.rs`](../../crates/graphite-ui/src/desktop.rs) |
 | `add_recent_document` | Adds a path to the platform's recent documents. | [`desktop.rs`](../../crates/graphite-ui/src/desktop.rs) |
+| `activate_window` | Brings a window to the front with focus; on Windows the first bare Alt release just after is the fake tap that takes the foreground, so it opens nothing. | [`commands.rs`](../../crates/graphite-ui/src/commands.rs) |
 
 ## Testing
 

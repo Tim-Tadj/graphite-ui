@@ -173,6 +173,7 @@ pub struct Button {
     disabled: bool,
     caret: bool,
     join: Join,
+    fill: bool,
     tooltip: Option<SharedString>,
     on_click: Option<Click>,
 }
@@ -189,6 +190,7 @@ impl Button {
             disabled: false,
             caret: false,
             join: Join::None,
+            fill: false,
             tooltip: None,
             on_click: None,
         }
@@ -200,6 +202,10 @@ impl Button {
     }
     pub(super) fn join(mut self, join: Join) -> Self {
         self.join = join;
+        self
+    }
+    pub(super) fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
     pub fn variant(mut self, variant: Variant) -> Self {
@@ -264,6 +270,7 @@ impl RenderOnce for Button {
         .h(px(height))
         .px(px(inset))
         .gap(px(theme::metrics().s6))
+        .when(self.fill, |this| this.flex_1().w_full().justify_between())
         .accessibility_label(self.label.clone())
         .children(self.icon.map(|path| icon_at(path, glyph)))
         .child(
@@ -271,7 +278,8 @@ impl RenderOnce for Button {
                 text::heading(self.label)
             } else {
                 text::body(self.label)
-            },
+            }
+            .when(self.fill, |this| this.flex_1()),
         )
         .when(self.caret, |this| {
             this.child(icon(Glyph::ChevronDown, theme::metrics().icon_sm))

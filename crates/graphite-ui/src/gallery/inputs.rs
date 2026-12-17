@@ -4,7 +4,8 @@ use super::{FIELD_WIDTH, GalleryPage, field, sample, sample_group, wrap};
 use crate::theme;
 use crate::{
     self as ui, ColorPickerState, ComboboxModel, FormRow, FormSection, InputEvent, InputState,
-    NumberField, NumberRange, RadioGroup, Slider, SliderEvent, SliderState, TextareaState, text,
+    Menu, MenuItem, NumberField, NumberRange, RadioGroup, Slider, SliderEvent, SliderState,
+    TextareaState, text,
 };
 use gpui_kit::{AnyElement, Context, Entity, Hsla, ParentElement, Styled, Window, div, px, rgb};
 
@@ -39,6 +40,7 @@ pub struct Inputs {
     lineweight: Entity<InputState>,
     copies: Entity<InputState>,
     small_copies: Entity<InputState>,
+    preset_lineweight: Entity<InputState>,
     form_lineweight: Entity<InputState>,
     out_of_range: Entity<InputState>,
     disabled_number: Entity<InputState>,
@@ -86,6 +88,7 @@ impl Inputs {
             lineweight,
             copies: ui::number_state("2", COPIES, window, cx),
             small_copies: ui::number_state("12", COPIES, window, cx),
+            preset_lineweight: ui::number_state("0.50", LINEWEIGHT, window, cx),
             form_lineweight,
             out_of_range,
             disabled_number: ui::number_state("1.00", LINEWEIGHT, window, cx),
@@ -132,7 +135,24 @@ impl GalleryPage {
                         NumberField::new(&inputs.small_copies, COPIES, "Small copies")
                             .width(80.)
                             .small(),
-                    ),
+                    )
+                    .child({
+                        let preset = inputs.preset_lineweight.clone();
+                        NumberField::new(&preset, LINEWEIGHT, "Lineweight presets")
+                            .width(160.)
+                            .small()
+                            .unit("mm")
+                            .presets(move |_, _| {
+                                let preset = preset.clone();
+                                Menu::new().item(MenuItem::new("0.25 mm").on_click(
+                                    move |_, window, cx| {
+                                        preset.update(cx, |state, cx| {
+                                            state.set_value("0.25", window, cx)
+                                        })
+                                    },
+                                ))
+                            })
+                    }),
             )
             .child(text::section_label("Invalid, outside a form"))
             .child(ui::validated(

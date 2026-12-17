@@ -97,7 +97,6 @@ metrics! {
         empty_icon: 24.,
         log_row: 18.,
         stepper: 18.,
-        stepper_chevron: 10.,
         number_width: 120.,
         readout: 48.,
         toast_travel: 12.,
