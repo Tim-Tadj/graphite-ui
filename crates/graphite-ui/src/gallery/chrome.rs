@@ -599,6 +599,15 @@ impl Chrome {
             Ribbon::new(window, cx)
                 .quick_access(&first)
                 .trailing(move |_, cx| chip(&repaint, cx).into_any_element())
+                .pinned_group(
+                    RibbonGroup::new("Clipboard")
+                        .launcher(said("Clipboard options"))
+                        .large_split("edit.paste", paste_menu)
+                        .small("edit.undo")
+                        .small("edit.redo")
+                        .small("edit.copy")
+                        .small("edit.delete"),
+                )
                 .tab(
                     RibbonTab::new("home", "Home")
                         .group(
@@ -606,15 +615,6 @@ impl Chrome {
                                 .large("file.new")
                                 .small("file.open")
                                 .small_split("file.save", save_menu),
-                        )
-                        .group(
-                            RibbonGroup::new("Clipboard")
-                                .launcher(said("Clipboard options"))
-                                .large_split("edit.paste", paste_menu)
-                                .small("edit.undo")
-                                .small("edit.redo")
-                                .small("edit.copy")
-                                .small("edit.delete"),
                         )
                         .group(
                             RibbonGroup::new("Drafting aids")
@@ -641,14 +641,11 @@ impl Chrome {
                 )
                 .tab(
                     RibbonTab::new("view", "View")
-                        .group(
-                            RibbonGroup::new("Show")
-                                .small("view.grid")
-                                .small("view.snap")
-                                .small("view.ortho")
-                                .small("view.lineweights")
-                                .small("view.table-tools"),
-                        )
+                        .group(RibbonGroup::new("Show").rows(|rows| {
+                            rows.row(|row| row.check("view.grid").check("view.snap"))
+                                .row(|row| row.check("view.ortho").check("view.lineweights"))
+                                .row(|row| row.check("view.table-tools"))
+                        }))
                         .group(
                             RibbonGroup::new("Navigate")
                                 .large_menu("view.zoom", zoom_menu)
@@ -706,7 +703,11 @@ impl Chrome {
                                     ),
                                 )
                             })
-                            .row(|row| row.icons(TOGGLES))
+                            .row(|row| {
+                                row.check("view.grid")
+                                    .check("view.snap")
+                                    .check("view.ortho")
+                            })
                         }))
                         .group(
                             RibbonGroup::new("Selection")
