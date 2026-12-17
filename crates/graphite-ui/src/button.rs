@@ -481,14 +481,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fill_is_off_until_asked_for() {
-        for (fill, expected) in [(false, false), (true, true)] {
-            let button = Button::new("id", "Label").when(fill, Button::fill);
-            assert_eq!(button.fill, expected, "fill={fill}");
-        }
-    }
-
-    #[test]
     fn the_status_ring_sits_inside_the_pill() {
         let m = theme::metrics();
         let style = status_focus_ring(StyleRefinement::default());

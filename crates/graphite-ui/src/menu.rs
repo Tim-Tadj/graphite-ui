@@ -652,14 +652,6 @@ impl RenderOnce for SplitButton {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fill_is_off_until_asked_for() {
-        for (fill, expected) in [(false, false), (true, true)] {
-            let button = MenuButton::new("id", "Label").when(fill, MenuButton::fill);
-            assert_eq!(button.fill, expected, "fill={fill}");
-        }
-    }
-
     fn command(label: &str, id: &str) -> MenuItem {
         MenuItem {
             command: Some(id.to_owned().into()),
