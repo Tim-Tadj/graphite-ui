@@ -30,6 +30,8 @@ pub enum DockTabs {
     Tabs,
     /// One icon per panel on a rail, which stays when the dock is collapsed.
     Rail,
+    /// No rail and no tab strip: the dock is closed away, as in full screen.
+    Hidden,
 }
 
 /// State shared by the shell and the dock it draws.

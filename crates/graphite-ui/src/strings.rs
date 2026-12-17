@@ -100,6 +100,8 @@ texts! {
     ViewUnavailable, "shell.unavailable", "This view is no longer available.";
     NextRegion, "shell.next_region", "Next region";
     PreviousRegion, "shell.previous_region", "Previous region";
+    NextDocument, "shell.next_document", "Next document";
+    PreviousDocument, "shell.previous_document", "Previous document";
     CloseDocument, "shell.close_document", "Close document";
     Documents, "shell.documents", "Documents";
     LeftPanel, "shell.left_panel", "Left panel";

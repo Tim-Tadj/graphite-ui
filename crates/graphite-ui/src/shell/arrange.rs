@@ -3,8 +3,10 @@
 use super::panel::ShellPanel;
 use super::rail::{DockTabs, Entry, Strip};
 use super::{Shell, ShellEvent, first_group, groups};
-use gpui_kit::base::dock::{DockLayout, DockPlacement, InsertTarget, NodeId, PanelId, PanelView};
-use gpui_kit::{AnyElement, App, Context, Entity, Pixels, Window, px};
+use gpui_kit::base::dock::{
+    DockLayout, DockPlacement, InsertTarget, NodeId, PaneNode, PaneRef, PanelId, PanelView,
+};
+use gpui_kit::{AnyElement, App, Axis, Context, Entity, Pixels, Window, px};
 use std::sync::Arc;
 
 /// The default width, or height for the bottom dock, of a dock that a panel
@@ -22,16 +24,129 @@ pub(super) struct Preset {
     pub size: Pixels,
 }
 
+/// A dock taken away while hidden, put back as it was when it is shown again.
+pub(super) struct HiddenDock {
+    pub layout: HiddenLayout,
+    pub size: Pixels,
+    pub open: bool,
+}
+
+pub(super) enum HiddenLayout {
+    Split {
+        axis: Axis,
+        children: Vec<(HiddenLayout, Option<Pixels>)>,
+    },
+    Tabs {
+        panels: Vec<Entity<ShellPanel>>,
+        active: usize,
+    },
+}
+
+impl HiddenLayout {
+    fn into_layout(self) -> DockLayout {
+        match self {
+            Self::Split { axis, children } => {
+                let split = match axis {
+                    Axis::Horizontal => DockLayout::h_split(),
+                    Axis::Vertical => DockLayout::v_split(),
+                };
+                children.into_iter().fold(split, |split, (child, size)| {
+                    split.child(child.into_layout(), size)
+                })
+            }
+            Self::Tabs { panels, active } => panels
+                .into_iter()
+                .fold(DockLayout::tabs(), |layout, panel| layout.panel(panel))
+                .active_index(active),
+        }
+    }
+}
+
 impl Shell {
-    /// Chooses how the panels of a side or bottom dock are picked.
+    /// Chooses how the panels of a side or bottom dock are picked. A hidden
+    /// dock is taken away, so it keeps no layout size in any placement; the
+    /// mode that shows it again puts it back at its old size.
     pub fn set_dock_tabs(
         &mut self,
         placement: DockPlacement,
         tabs: DockTabs,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.shared.mode(placement);
+        if tabs == DockTabs::Hidden && previous != DockTabs::Hidden {
+            self.hide_dock(placement, window, cx);
+        } else if tabs != DockTabs::Hidden && previous == DockTabs::Hidden {
+            self.show_dock(placement, window, cx);
+        }
         self.shared.set_mode(placement, tabs);
         cx.notify();
+    }
+
+    fn hide_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.area.read(cx);
+        let Some(size) = area.dock_size(placement) else {
+            return;
+        };
+        let open = area.is_dock_open(placement);
+        let Some(layout) = area
+            .layout(placement)
+            .and_then(|tree| self.hidden_layout(tree.root(), cx))
+        else {
+            return;
+        };
+        self.hidden_docks
+            .insert(placement, HiddenDock { layout, size, open });
+        self.area.update(cx, |area, cx| {
+            area.remove_dock(placement, window, cx);
+        });
+    }
+
+    fn hidden_layout(&self, node: &PaneNode, cx: &App) -> Option<HiddenLayout> {
+        match node.kind() {
+            PaneRef::Split {
+                axis,
+                children,
+                sizes,
+            } => {
+                let children: Vec<_> = children
+                    .iter()
+                    .zip(sizes.iter())
+                    .filter_map(|(child, size)| {
+                        self.hidden_layout(child, cx).map(|child| (child, *size))
+                    })
+                    .collect();
+                (!children.is_empty()).then_some(HiddenLayout::Split { axis, children })
+            }
+            PaneRef::Tabs { panels, active_ix } => {
+                let active_id = panels.get(active_ix).copied();
+                let panels: Vec<_> = panels
+                    .iter()
+                    .filter_map(|id| self.panel_entity(*id, cx).map(|panel| (*id, panel)))
+                    .collect();
+                let active = panels
+                    .iter()
+                    .position(|(id, _)| Some(*id) == active_id)
+                    .unwrap_or(0);
+                Some(HiddenLayout::Tabs {
+                    panels: panels.into_iter().map(|(_, panel)| panel).collect(),
+                    active,
+                })
+            }
+        }
+    }
+
+    fn show_dock(&mut self, placement: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dock) = self.hidden_docks.remove(&placement) else {
+            return;
+        };
+        self.area.update(cx, |area, cx| {
+            area.set_dock(placement, dock.layout.into_layout(), window, cx);
+            area.set_dock_size(placement, dock.size, window, cx);
+            if !dock.open {
+                area.toggle_dock(placement, window, cx);
+            }
+        });
     }
 
     pub fn dock_tabs(&self, placement: DockPlacement) -> DockTabs {
@@ -232,6 +347,7 @@ impl Shell {
         if let Some(node) = existing(self, cx) {
             return Some(node);
         }
+        self.hidden_docks.remove(&to);
         let size = self.size_of(to);
         let layout = DockLayout::tabs().panel(panel.clone());
         self.area.update(cx, |area, cx| {

@@ -2,6 +2,7 @@ use super::*;
 use crate::Glyph;
 use crate::shell::{AppState, RailPanel};
 use crate::testing::{self, By, TestWindow};
+use gpui_kit::base::dock::{PaneNode, PaneRef};
 use gpui_kit::{
     AppContext, Context, IntoElement, ParentElement, Render, Role, Styled, TestAppContext, div,
 };
@@ -48,7 +49,7 @@ fn host(window: &mut Window, cx: &mut Context<Host>) -> Host {
             DockPlacement::Right,
             DockPlacement::Bottom,
         ] {
-            shell.set_dock_tabs(placement, DockTabs::Rail, cx);
+            shell.set_dock_tabs(placement, DockTabs::Rail, window, cx);
         }
     });
     let moved = Rc::new(RefCell::new(Vec::new()));
@@ -375,4 +376,143 @@ fn kept_rails_and_tab_bars_match_a_fresh_draw(cx: &mut TestAppContext) {
     }
     gpui_kit::component::set_locale("en");
     crate::strings::reset();
+}
+
+fn set_tabs(
+    window: &mut TestWindow<Host>,
+    shell: &Entity<Shell>,
+    placement: DockPlacement,
+    tabs: DockTabs,
+) {
+    window
+        .update(|w, cx| shell.update(cx, |shell, cx| shell.set_dock_tabs(placement, tabs, w, cx)));
+    window.settle();
+}
+
+#[gpui_kit::test]
+fn a_closed_hidden_dock_restores_its_active_panel(cx: &mut TestAppContext) {
+    let mut window = testing::open_view(cx, host);
+    let shell = window.update_view(|host, _, _| host.shell.clone());
+    run(&mut window, &Do::Click("B"));
+    run(&mut window, &Do::Click("B"));
+    assert_eq!(seen(&mut window), "L- a b* | R+ c* | B+ d* e");
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Hidden);
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Rail);
+    assert_eq!(seen(&mut window), "L- a b* | R+ c* | B+ d* e");
+}
+
+fn tree_desc(shell: &Entity<Shell>, cx: &App) -> String {
+    fn walk(shell: &Shell, node: &PaneNode, cx: &App) -> String {
+        match node.kind() {
+            PaneRef::Split {
+                axis,
+                children,
+                sizes,
+            } => {
+                let kids: Vec<_> = children
+                    .iter()
+                    .zip(sizes.iter())
+                    .map(|(child, size)| format!("{}@{size:?}", walk(shell, child, cx)))
+                    .collect();
+                format!("S{axis:?}[{}]", kids.join(" "))
+            }
+            PaneRef::Tabs { panels, active_ix } => {
+                let keys: Vec<_> = panels
+                    .iter()
+                    .map(|id| {
+                        shell
+                            .panel_entity(*id, cx)
+                            .expect("a panel")
+                            .read(cx)
+                            .key()
+                            .to_string()
+                    })
+                    .collect();
+                format!("T[{}]^{active_ix}", keys.join(" "))
+            }
+        }
+    }
+    let shell = shell.read(cx);
+    let area = shell.area.read(cx);
+    let Some(tree) = area.layout(DockPlacement::Left) else {
+        return "none".into();
+    };
+    let open = area.is_dock_open(DockPlacement::Left);
+    format!(
+        "{} {}",
+        if open { "+" } else { "-" },
+        walk(shell, tree.root(), cx)
+    )
+}
+
+#[gpui_kit::test]
+fn a_split_hidden_dock_restores_its_groups(cx: &mut TestAppContext) {
+    let mut window = testing::open_view(cx, |window, cx| {
+        let shell = cx.new(|cx| Shell::new("split-shell", window, cx));
+        shell.update(cx, |shell, cx| {
+            let panels = ["w", "x", "y", "z"].map(|key| {
+                ShellPanel::pinned(key, key.to_uppercase(), cx.new(|_| Blank), cx)
+                    .icon(Glyph::File, cx)
+            });
+            let doc = ShellPanel::new("doc", "Doc", cx.new(|_| Blank), cx);
+            shell.set_documents([doc], window, cx);
+            let layout = DockLayout::h_split()
+                .child(
+                    DockLayout::tabs()
+                        .panel(panels[0].clone())
+                        .panel(panels[1].clone())
+                        .active_index(1),
+                    Some(px(120.)),
+                )
+                .child(
+                    DockLayout::tabs()
+                        .panel(panels[2].clone())
+                        .panel(panels[3].clone())
+                        .active_index(1),
+                    None,
+                );
+            shell.area.update(cx, |area, cx| {
+                area.set_dock(DockPlacement::Left, layout, window, cx);
+                area.set_dock_size(DockPlacement::Left, px(200.), window, cx);
+            });
+            shell.set_dock_tabs(DockPlacement::Left, DockTabs::Rail, window, cx);
+        });
+        Host {
+            moved: Rc::default(),
+            _moves: cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {}),
+            shell,
+        }
+    });
+    window.settle();
+    let shell = window.update_view(|host, _, _| host.shell.clone());
+    let before = window.update(|_, cx| tree_desc(&shell, cx));
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Hidden);
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Rail);
+    assert_eq!(window.update(|_, cx| tree_desc(&shell, cx)), before);
+}
+
+#[gpui_kit::test]
+fn a_dock_replaced_while_hidden_keeps_the_new_placement(cx: &mut TestAppContext) {
+    let mut window = testing::open_view(cx, host);
+    let shell = window.update_view(|host, _, _| host.shell.clone());
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Hidden);
+    window.update(|w, cx| {
+        shell.update(cx, |shell, cx| {
+            let z = ShellPanel::pinned("z", "Z", cx.new(|_| Blank), cx).icon(Glyph::File, cx);
+            shell.set_dock(DockPlacement::Left, [z], px(260.), w, cx);
+        })
+    });
+    window.settle();
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Rail);
+    assert_eq!(seen(&mut window), "L+ z* | R+ c* | B+ d* e");
+    let size = window.update(|_, cx| shell.read(cx).area.read(cx).dock_size(DockPlacement::Left));
+    assert_eq!(size, Some(px(260.)));
+
+    let mut window = testing::open_view(cx, host);
+    let shell = window.update_view(|host, _, _| host.shell.clone());
+    run(&mut window, &Do::Move("a", DockPlacement::Bottom));
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Hidden);
+    run(&mut window, &Do::Reset);
+    set_tabs(&mut window, &shell, DockPlacement::Left, DockTabs::Rail);
+    assert_eq!(seen(&mut window), START);
 }

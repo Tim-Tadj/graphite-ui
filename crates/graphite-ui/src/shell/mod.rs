@@ -78,6 +78,7 @@ pub struct Shell {
     anchor: Option<PanelId>,
     shared: Rc<rail::Shared>,
     presets: Vec<arrange::Preset>,
+    hidden_docks: HashMap<DockPlacement, arrange::HiddenDock>,
     /// The side rails, each a cached view.
     rails: HashMap<DockPlacement, KeptSlot<rail::StripKey>>,
     /// A document tab of this shell dragged outside its window.
@@ -142,6 +143,7 @@ impl Shell {
             anchor: None,
             shared,
             presets: Vec::new(),
+            hidden_docks: HashMap::new(),
             rails: HashMap::new(),
             tearing: None,
             _changed: changed,
@@ -198,6 +200,18 @@ impl Shell {
         }
         let panels: Vec<_> = panels.into_iter().collect();
         self.remember(placement, panels.clone(), size);
+        if self.shared.mode(placement) == DockTabs::Hidden {
+            self.hidden_docks.insert(
+                placement,
+                arrange::HiddenDock {
+                    layout: arrange::HiddenLayout::Tabs { panels, active: 0 },
+                    size,
+                    open: true,
+                },
+            );
+            cx.notify();
+            return;
+        }
         let layout = tabs_of(panels);
         self.area.update(cx, |area, cx| {
             area.set_dock(placement, layout, window, cx);
@@ -452,6 +466,51 @@ impl Shell {
             .collect()
     }
 
+    fn activate_document(
+        &mut self,
+        panel: &Entity<ShellPanel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.area.update(cx, |area, cx| {
+            area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+        });
+    }
+
+    pub fn next_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.step_document(true, window, cx)
+    }
+
+    pub fn previous_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.step_document(false, window, cx)
+    }
+
+    fn step_document(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let documents = self.documents(cx);
+        if documents.len() < 2 {
+            return false;
+        }
+        let active = self.active_document(window, cx).and_then(|active| {
+            documents
+                .iter()
+                .position(|document| document.entity_id() == active.entity_id())
+        });
+        let at = match active {
+            Some(at) if forward => (at + 1) % documents.len(),
+            Some(at) => (at + documents.len() - 1) % documents.len(),
+            None if forward => 0,
+            None => documents.len() - 1,
+        };
+        let panel = documents[at].clone();
+        self.activate_document(&panel, window, cx);
+        true
+    }
+
     /// The picked documents in tab order, or the one on show when none is picked.
     pub fn selected_documents(&self, window: &Window, cx: &App) -> Vec<Entity<ShellPanel>> {
         let picked: Vec<_> = self
@@ -601,8 +660,24 @@ impl Shell {
                 })),
         ];
         commands.push(
+            Command::new("window.next_document", Text::NextDocument.get())
+                .shortcuts(["ctrl-tab", "ctrl-pagedown"])
+                .enabled_when(Self::ask(this, |s, _, cx| s.documents(cx).len() > 1))
+                .on_run(Self::run_on(this, |s, w, cx| {
+                    s.next_document(w, cx);
+                })),
+        );
+        commands.push(
+            Command::new("window.previous_document", Text::PreviousDocument.get())
+                .shortcuts(["ctrl-shift-tab", "ctrl-pageup"])
+                .enabled_when(Self::ask(this, |s, _, cx| s.documents(cx).len() > 1))
+                .on_run(Self::run_on(this, |s, w, cx| {
+                    s.previous_document(w, cx);
+                })),
+        );
+        commands.push(
             Command::new("window.close_document", Text::CloseDocument.get())
-                .shortcut("ctrl-w")
+                .shortcuts(["ctrl-w", "secondary-f4"])
                 .enabled_when(Self::ask(this, |s, w, cx| s.document(w, cx).is_some()))
                 .on_run(Self::run_on(this, |s, w, cx| {
                     s.close_document(w, cx);
@@ -1008,6 +1083,30 @@ mod tests {
         }
     }
 
+    struct Plain {
+        focus: gpui_kit::FocusHandle,
+    }
+
+    impl gpui_kit::Focusable for Plain {
+        fn focus_handle(&self, _: &App) -> gpui_kit::FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl Render for Plain {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus).size_full()
+        }
+    }
+
+    impl gpui_kit::EventEmitter<gpui_kit::base::dock::PanelEvent> for Plain {}
+
+    impl gpui_kit::base::dock::Panel for Plain {
+        fn panel_name(&self) -> &'static str {
+            "plain"
+        }
+    }
+
     /// The tab bars are cached views: built again only when what they show changes.
     #[gpui_kit::test]
     fn tab_bars_build_only_when_their_tabs_change(cx: &mut TestAppContext) {
@@ -1387,6 +1486,64 @@ mod tests {
         }
     }
 
+    fn docked(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("docked", window, cx));
+        let doc = ShellPanel::new("d", "D", cx.new(|_| Blank), cx);
+        let left = ShellPanel::new("s", "S", cx.new(|_| Vacant), cx);
+        let bottom = ShellPanel::new("t", "T", cx.new(|_| Vacant), cx);
+        shell.update(cx, |shell, cx| {
+            shell.set_documents([doc.clone()], window, cx);
+            shell.set_dock(
+                DockPlacement::Left,
+                [left.clone()],
+                gpui_kit::px(200.),
+                window,
+                cx,
+            );
+            shell.set_dock(
+                DockPlacement::Bottom,
+                [bottom.clone()],
+                gpui_kit::px(200.),
+                window,
+                cx,
+            );
+        });
+        let asks = cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {});
+        Host {
+            shell,
+            docs: vec![doc, left, bottom],
+            asked: Rc::new(RefCell::new(Vec::new())),
+            active: Rc::new(RefCell::new(Vec::new())),
+            _asks: asks,
+        }
+    }
+
+    fn unshown(window: &mut Window, cx: &mut Context<Host>) -> Host {
+        let shell = cx.new(|cx| Shell::new("unshown", window, cx));
+        let docs: Vec<_> = ["A", "B"]
+            .map(|key| ShellPanel::new(key, key, cx.new(|_| Blank), cx))
+            .into();
+        let plain = cx.new(|cx| Plain {
+            focus: cx.focus_handle(),
+        });
+        let layout = DockLayout::h_split()
+            .child(DockLayout::tabs().panel(plain), None)
+            .child(tabs_of(docs.clone()), None);
+        shell.update(cx, |shell, cx| {
+            shell.area.update(cx, |area, cx| {
+                area.set_dock(DockPlacement::Center, layout, window, cx)
+            })
+        });
+        let asks = cx.subscribe(&shell, |_, _, _: &ShellEvent, _| {});
+        Host {
+            shell,
+            docs,
+            asked: Rc::new(RefCell::new(Vec::new())),
+            active: Rc::new(RefCell::new(Vec::new())),
+            _asks: asks,
+        }
+    }
+
     #[test]
     fn a_click_picks_plain_ctrl_and_shift_ranges() {
         let ids: Vec<PanelId> = [1, 2, 3, 4].into_iter().map(PanelId::from_u64).collect();
@@ -1543,6 +1700,186 @@ mod tests {
             ["B"],
             "closing the pick leaves the shown tab picked"
         );
+    }
+
+    #[gpui_kit::test]
+    fn next_and_previous_document_cycle_in_tab_order(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, three);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let shown = |window: &mut TestWindow<Host>| {
+            window.update(|w, cx| {
+                shell
+                    .read(cx)
+                    .active_document(w, cx)
+                    .map(|doc| doc.read(cx).title().to_string())
+            })
+        };
+        assert_eq!(shown(&mut window).as_deref(), Some("A"));
+        for (forward, want) in [
+            (true, "B"),
+            (true, "C"),
+            (true, "A"),
+            (false, "C"),
+            (false, "B"),
+        ] {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    let stepped = if forward {
+                        shell.next_document(w, cx)
+                    } else {
+                        shell.previous_document(w, cx)
+                    };
+                    assert!(stepped);
+                })
+            });
+            window.settle();
+            assert_eq!(
+                shown(&mut window).as_deref(),
+                Some(want),
+                "forward={forward}"
+            );
+        }
+        let commands = Shell::commands(&shell);
+        for (id, want) in [
+            ("window.next_document", vec!["ctrl-tab", "ctrl-pagedown"]),
+            (
+                "window.previous_document",
+                vec!["ctrl-shift-tab", "ctrl-pageup"],
+            ),
+            ("window.close_document", vec!["ctrl-w", "secondary-f4"]),
+        ] {
+            let found: Vec<&str> = commands
+                .iter()
+                .find(|command| command.id() == id)
+                .unwrap_or_else(|| panic!("{id} is a shell command"))
+                .all_shortcut_keys()
+                .iter()
+                .map(|keys| &**keys)
+                .collect();
+            assert_eq!(found, want, "{id}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_hidden_dock_draws_no_strip_and_no_panel(cx: &mut TestAppContext) {
+        let mut window = testing::open_view(cx, docked);
+        window.settle();
+        let shell = window.update_view(|host, _, _| host.shell.clone());
+        let panels =
+            |window: &mut TestWindow<Host>| window.find_all(By::name("Nothing open")).len();
+        let tab = |window: &mut TestWindow<Host>, name: &str| window.find(By::name(name)).is_some();
+        assert_eq!(panels(&mut window), 2, "both dock panels show");
+        for name in ["D", "S", "T"] {
+            assert!(tab(&mut window, name), "tab {name} shows");
+        }
+        let hide = |window: &mut TestWindow<Host>, placement| {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.set_dock_tabs(placement, DockTabs::Hidden, w, cx)
+                })
+            });
+            window.settle();
+        };
+        let size = |window: &mut TestWindow<Host>, placement| {
+            window.update(|_, cx| shell.read(cx).area.read(cx).dock_size(placement))
+        };
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            Some(gpui_kit::px(200.))
+        );
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            Some(gpui_kit::px(200.))
+        );
+        hide(&mut window, DockPlacement::Bottom);
+        assert_eq!(
+            panels(&mut window),
+            1,
+            "the hidden bottom dock shows no panel"
+        );
+        assert!(
+            !tab(&mut window, "T"),
+            "the hidden bottom dock shows no tab"
+        );
+        assert!(tab(&mut window, "S"), "the left dock is untouched");
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            None,
+            "the hidden bottom dock keeps no layout size"
+        );
+        hide(&mut window, DockPlacement::Left);
+        assert_eq!(
+            panels(&mut window),
+            0,
+            "the hidden left dock shows no panel"
+        );
+        assert!(!tab(&mut window, "S"), "the hidden left dock shows no tab");
+        assert!(tab(&mut window, "D"), "the document area is untouched");
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            None,
+            "the hidden left dock keeps no layout size"
+        );
+        for placement in [DockPlacement::Bottom, DockPlacement::Left] {
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.set_dock_tabs(placement, DockTabs::Rail, w, cx)
+                })
+            });
+        }
+        window.settle();
+        assert_eq!(
+            size(&mut window, DockPlacement::Bottom),
+            Some(gpui_kit::px(200.)),
+            "showing the bottom dock restores its size"
+        );
+        assert_eq!(
+            size(&mut window, DockPlacement::Left),
+            Some(gpui_kit::px(200.)),
+            "showing the left dock restores its size"
+        );
+        assert_eq!(panels(&mut window), 2, "both dock panels show again");
+    }
+
+    #[gpui_kit::test]
+    fn stepping_with_no_document_showing_goes_to_the_ends(cx: &mut TestAppContext) {
+        for (forward, want) in [(true, "A"), (false, "B")] {
+            let mut window = testing::open_view(cx, unshown);
+            window.settle();
+            let shell = window.update_view(|host, _, _| host.shell.clone());
+            let docs = window.update_view(|host, _, _| host.docs.clone());
+            let active = |window: &mut TestWindow<Host>| {
+                window.update(|w, cx| {
+                    shell
+                        .read(cx)
+                        .active_document(w, cx)
+                        .map(|doc| doc.read(cx).title().to_string())
+                })
+            };
+            assert_eq!(active(&mut window), None, "no document is showing");
+            window.update(|w, cx| {
+                shell.update(cx, |shell, cx| {
+                    let stepped = if forward {
+                        shell.next_document(w, cx)
+                    } else {
+                        shell.previous_document(w, cx)
+                    };
+                    assert!(stepped);
+                })
+            });
+            window.settle();
+            let want_doc = &docs[if want == "A" { 0 } else { 1 }];
+            window.update(|w, cx| {
+                want_doc.read(cx).focus_handle(cx).focus(w, cx);
+            });
+            window.settle();
+            assert_eq!(
+                active(&mut window).as_deref(),
+                Some(want),
+                "forward={forward}"
+            );
+        }
     }
 
     #[gpui_kit::test]

@@ -263,7 +263,7 @@ impl Docks {
                 DockPlacement::Right,
                 DockPlacement::Bottom,
             ] {
-                shell.set_dock_tabs(placement, DockTabs::Rail, cx);
+                shell.set_dock_tabs(placement, DockTabs::Rail, window, cx);
             }
             shell.set_documents(documents, window, cx);
         });

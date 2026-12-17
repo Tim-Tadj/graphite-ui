@@ -63,8 +63,8 @@ fn host(window: &mut Window, cx: &mut Context<Host>) -> Host {
         })
         .collect();
     shell.update(cx, |shell, cx| {
-        shell.set_dock_tabs(DockPlacement::Left, DockTabs::Rail, cx);
-        shell.set_dock_tabs(DockPlacement::Bottom, DockTabs::Rail, cx);
+        shell.set_dock_tabs(DockPlacement::Left, DockTabs::Rail, window, cx);
+        shell.set_dock_tabs(DockPlacement::Bottom, DockTabs::Rail, window, cx);
         shell.set_dock(DockPlacement::Left, left, px(240.), window, cx);
         shell.set_dock(DockPlacement::Right, right, px(260.), window, cx);
         shell.set_dock(DockPlacement::Bottom, bottom, px(180.), window, cx);
