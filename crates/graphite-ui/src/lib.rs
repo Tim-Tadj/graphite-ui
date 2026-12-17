@@ -121,7 +121,7 @@ pub use history::HistoryList;
 pub use hover_card::HoverCard;
 pub use icons::{Assets, EmbeddedAsset, Glyph, icon};
 pub use json_view::{JsonPath, JsonSeg, JsonView, JsonViewState, json_path, json_state};
-pub use keymap::{Keymap, KeymapIssue};
+pub use keymap::{KeyProfile, Keymap, KeymapIssue, ProfileIssue, ProfileStore};
 pub use list::{EmptyState, List, ListRow, drag_grip, list_section};
 pub use load::{LoadView, Loadable};
 pub use log::LogView;

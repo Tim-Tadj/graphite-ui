@@ -1,7 +1,8 @@
 # Shortcuts and rebinding
 
-A `Command`'s shortcuts are only its defaults. The application's `Keymap` maps
-command ids to keystrokes and wins over them, at startup or later. A command
+A `Command`'s shortcuts are only its defaults. A profile `Keymap` sits over
+them and the application's `Keymap` of overrides over that, at startup or
+later. A command
 may have several; the first is its primary one, which menus, tooltips, the
 ribbon and the toolbar show, while the palette and `ShortcutSheet` show all.
 The gallery's menus page rebinds Grid with a recorder, beside a cheat sheet.
@@ -28,7 +29,7 @@ let issues = Commands::set_keymap(
     cx,
 );
 Commands::bind("file.new", Some("ctrl-alt-n"), cx); // one command
-Commands::reset_binding("file.new", cx);            // back to its defaults
+Commands::reset_binding("file.new", cx);            // back to the active profile
 ```
 
 ## 2. Several shortcuts and the platform
@@ -87,4 +88,21 @@ Changes are bound at once and a clash is shown under the field.
 let state = cx.new(|cx| HotkeyState::for_command("view.grid", cx));
 HotkeyInput::new(&state).width(160.)
 ShortcutSheet::new().group("view", "View")
+```
+
+## 6. Profiles
+
+A `KeyProfile` is a named delta from the defaults: where its keys differ from
+a command's defaults, including unbound. `Commands::set_profile` puts it under
+the overrides at once, keeping every override; `reset_binding` and Reset all
+return to it. Its text form is `riffle-keys 1`, then `name` and `base` lines,
+then the delta rows; parse it against the registered ids and report the issues
+either way. A `ProfileStore` holds custom profiles by validated unique name;
+the application owns their `<slug>.riffle-keys` files.
+
+```rust
+Commands::set_profile(Keymap::new().bind("file.save", "ctrl-shift-s"), cx);
+let saved = KeyProfile::from_effective("Site team", "revu", &defaults, &effective);
+std::fs::write(path, saved.to_text())?;
+let (profile, skipped) = KeyProfile::parse(&std::fs::read_to_string(path)?, &known)?;
 ```
