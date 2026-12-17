@@ -201,6 +201,11 @@ impl KeyProfile {
     pub fn unknown_rows(&self) -> &[(String, String)] {
         &self.unknown
     }
+    /// This profile with `unknown` as its rows for commands this build does not know.
+    pub fn with_unknown_rows(mut self, unknown: Vec<(String, String)>) -> Self {
+        self.unknown = unknown;
+        self
+    }
     /// `name` as a file stem: lower case, runs of anything else one `-`.
     pub fn slug(&self) -> String {
         slug(&self.name)
@@ -756,5 +761,9 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         let renamed = store.get("Crew").expect("renamed").clone();
         assert_eq!(renamed.to_text(), profile.to_text());
         assert!(renamed.to_text().contains("future.cmd = ctrl-x\n"));
+        let carried = KeyProfile::from_effective("Crew", "revu", &Keymap::new(), &profile.keys)
+            .with_unknown_rows(profile.unknown_rows().to_vec());
+        assert!(carried.to_text().contains("future.cmd = ctrl-x\n"));
+        assert!(carried.to_text().contains("future.off =\n"));
     }
 }
