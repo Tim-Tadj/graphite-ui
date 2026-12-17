@@ -1,6 +1,6 @@
 use crate::draw::{Drawn, Join};
 use crate::drawing::{Drawing, Painter};
-use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines};
+use crate::edit::{DecorationCx, Decorations, EditRequest, HandleSpot, Outlines, frame_rect};
 use crate::geom::WorldRect;
 use crate::grid::{GridLayer, GridStyle};
 use crate::ink::{InkSample, InkSamples};
@@ -905,10 +905,11 @@ impl CanvasState {
         let idle = self.lifted.is_empty() && edited.is_none();
         // A large selection is outlined from `selection_drawings` instead.
         let outlined = !self.tints_selection();
+        let upp = self.units_per_pixel();
         DecorationCx {
             selected: (self.selection.rows().iter())
                 .filter(|k| outlined && plain(k))
-                .filter_map(|k| Some((*k, self.item_bounds(*k)?)))
+                .filter_map(|k| Some((*k, frame_rect(self.item_bounds(*k)?, upp))))
                 .collect(),
             hovered: self
                 .hover
@@ -917,7 +918,8 @@ impl CanvasState {
                 .and_then(|k| Some((k, self.item_bounds(k)?))),
             selection_box: self
                 .selection_box()
-                .filter(|_| idle && self.selection.len() > 1),
+                .filter(|_| idle && self.selection.len() > 1)
+                .map(|rect| frame_rect(rect, upp)),
             handles: if idle { self.handles() } else { Vec::new() },
         }
     }
@@ -1155,5 +1157,79 @@ mod tests {
             "matching is by item, not by part"
         );
         assert!(cx.picks(DVec2::splat(150.)).is_empty());
+    }
+
+    #[test]
+    fn decoration_cx_grows_selected_and_box_one_pixel_at_zoom() {
+        use crate::drawing::{Op, Shape};
+        use crate::paint::Length;
+
+        let filled = |min: DVec2, max: DVec2| {
+            Arc::new(Rect::new(
+                WorldRect::new(min, max),
+                ShapeStyle::filled(Token::Accent),
+            )) as Arc<dyn Item>
+        };
+        let layer = ItemLayer::from_items([
+            (
+                ItemId(1),
+                filled(DVec2::new(0., 0.), DVec2::new(100., 60.)),
+                Placement::default(),
+            ),
+            (
+                ItemId(2),
+                filled(DVec2::new(20., 10.), DVec2::new(80., 90.)),
+                Placement::default(),
+            ),
+        ]);
+        let view = View2d {
+            scale: 0.25,
+            ..View2d::default()
+        };
+        let mut state = CanvasState::default()
+            .with_layer(LayerId(0), LayerProps::new("below"), layer)
+            .with_view(view, DVec2::splat(200.));
+        let keys = [(LayerId(0), ItemId(1)), (LayerId(0), ItemId(2))];
+        assert!(state.select(SelectOp::Replace, &keys));
+        let decorations = state.decoration_cx();
+        let grown = [
+            WorldRect::new(DVec2::new(-4., -4.), DVec2::new(104., 64.)),
+            WorldRect::new(DVec2::new(16., 6.), DVec2::new(84., 94.)),
+        ];
+        let box_grown = WorldRect::new(DVec2::new(-4., -4.), DVec2::new(104., 94.));
+        assert_eq!(
+            decorations
+                .selected
+                .iter()
+                .map(|(_, rect)| *rect)
+                .collect::<Vec<_>>(),
+            grown,
+            "selected rects handed to Outlines"
+        );
+        assert_eq!(decorations.selection_box, Some(box_grown));
+        let mut painter = Painter::new();
+        state.decorations.paint(&decorations, &mut painter);
+        let painted: Vec<WorldRect> = painter
+            .finish()
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Shape {
+                    shape: Shape::Rect { rect, .. },
+                    style,
+                    ..
+                } if style
+                    .stroke
+                    .as_ref()
+                    .is_some_and(|s| s.width == Length::Pixels(1.)) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        for rect in grown.iter().chain([&box_grown]) {
+            assert!(painted.contains(rect), "Outlines paints {rect:?}");
+        }
     }
 }
