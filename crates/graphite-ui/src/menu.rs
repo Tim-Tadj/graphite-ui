@@ -444,6 +444,7 @@ pub struct MenuButton {
     small: bool,
     disabled: bool,
     end: bool,
+    fill: bool,
     build: Option<Build>,
 }
 
@@ -473,6 +474,7 @@ impl MenuButton {
             small: false,
             disabled: false,
             end: false,
+            fill: false,
             build: None,
         }
     }
@@ -500,6 +502,12 @@ impl MenuButton {
         self.disabled = disabled;
         self
     }
+    /// Fills the container width; a long label ellipsizes to a tooltip of the
+    /// full label and the caret stays at the right edge.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
     /// Aligns the menu with the trailing edge of the button.
     pub fn align_end(mut self) -> Self {
         self.end = true;
@@ -517,16 +525,23 @@ impl RenderOnce for MenuButton {
         let (id, build, end) = (self.id.clone(), self.build, self.end);
         match self.face {
             Face::Text(label, glyph) => {
-                let button = Button::new(self.id, label)
+                let button = Button::new(self.id, label.clone())
                     .variant(self.variant)
                     .disabled(self.disabled)
                     .caret()
-                    .when(self.small, Button::small);
+                    .when(self.small, Button::small)
+                    .when(self.fill, Button::fill)
+                    .when(self.fill, |this| this.tooltip(label.clone()));
                 let button = match glyph {
                     Some(path) => button.icon(Path(path)),
                     None => button,
                 };
-                dropdown(id, button, end, build).into_any_element()
+                let menu = dropdown(id, button, end, build);
+                if self.fill {
+                    div().flex_1().w_full().child(menu).into_any_element()
+                } else {
+                    menu.into_any_element()
+                }
             }
             Face::Icon(glyph, label) => {
                 let button = IconButton::new(self.id, Path(glyph), label)
@@ -636,6 +651,14 @@ impl RenderOnce for SplitButton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_is_off_until_asked_for() {
+        for (fill, expected) in [(false, false), (true, true)] {
+            let button = MenuButton::new("id", "Label").when(fill, MenuButton::fill);
+            assert_eq!(button.fill, expected, "fill={fill}");
+        }
+    }
 
     fn command(label: &str, id: &str) -> MenuItem {
         MenuItem {

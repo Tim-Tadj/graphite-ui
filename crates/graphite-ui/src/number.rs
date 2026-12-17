@@ -1,8 +1,11 @@
 //! Numeric inputs on Kit's spin button and slider. Kit owns the keys, buttons
 //! and thumb dragging; the text is read and written in the locale's format
 //! here, since Kit's number mask only knows a decimal point.
+use super::button::{IconButton, Variant};
 use super::field::frame;
+use super::menu::{Build, dropdown};
 use super::text::{self, TextExt};
+use crate::Menu;
 use crate::icons::{Glyph, icon};
 use crate::strings::Text;
 use crate::theme::{self, palette};
@@ -13,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, Entity, EntityInputHandler, Focusable, InteractiveElement,
     IntoElement, ParentElement, RenderOnce, ScrollDelta, SharedString, StatefulInteractiveElement,
-    Styled, Window, px,
+    Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -320,6 +323,16 @@ fn step(
     });
 }
 
+fn chevron_size(small: bool) -> f32 {
+    let m = theme::metrics();
+    let control = if small { m.control_sm } else { m.control };
+    control / 2. - 2. * m.s2
+}
+
+fn slider_inset() -> f32 {
+    theme::metrics().s12
+}
+
 /// A number with step buttons. The arrow keys and, while it has focus, the
 /// wheel step it too.
 #[derive(IntoElement)]
@@ -330,7 +343,9 @@ pub struct NumberField {
     unit: Option<SharedString>,
     width: f32,
     small: bool,
+    fill: bool,
     disabled: bool,
+    presets: Option<Build>,
 }
 
 impl NumberField {
@@ -347,7 +362,9 @@ impl NumberField {
             unit: None,
             width: theme::metrics().number_width,
             small: false,
+            fill: false,
             disabled: false,
+            presets: None,
         }
     }
     /// A quiet suffix such as `mm`.
@@ -367,6 +384,16 @@ impl NumberField {
         self.disabled = disabled;
         self
     }
+    /// Fills the width of its container instead of the set width.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
+    }
+    /// A presets caret inside the frame, after the steppers, opening `build`.
+    pub fn presets(mut self, build: impl Fn(&mut Window, &mut App) -> Menu + 'static) -> Self {
+        self.presets = Some(Rc::new(build));
+        self
+    }
 }
 
 impl RenderOnce for NumberField {
@@ -379,7 +406,8 @@ impl RenderOnce for NumberField {
         } else {
             theme::metrics().control
         };
-        let stepper = |glyph: Glyph, name: Text| {
+        let chevron = chevron_size(self.small);
+        let stepper = move |glyph: Glyph, name: Text| {
             move |button: gpui_kit::base::Button| {
                 button
                     .accessibility_label(name.get())
@@ -392,14 +420,32 @@ impl RenderOnce for NumberField {
                         this.hover(|style| style.bg(p.hover).text_color(p.text))
                             .active(|style| style.bg(p.pressed))
                     })
-                    .child(icon(glyph, theme::metrics().stepper_chevron))
+                    .child(icon(glyph, chevron))
             }
         };
         let (state, range) = (self.state.clone(), self.range);
+        let presets = self.presets.clone().map(|build| {
+            let caret = IconButton::new(
+                ("number-presets", self.state.entity_id()),
+                Glyph::ChevronDown,
+                Text::MoreOptions.fill(&[("label", &self.name)]),
+            )
+            .variant(Variant::Ghost)
+            .disabled(disabled)
+            .when(self.small, IconButton::small);
+            dropdown(
+                ("number-presets", self.state.entity_id()).into(),
+                caret,
+                true,
+                Some(build),
+            )
+            .into_any_element()
+        });
         frame(focused, disabled, window, cx)
             .id(("number-field", self.state.entity_id()))
-            .flex_none()
-            .w(px(self.width))
+            .when(self.fill, |this| this.flex_1().min_w_0())
+            .when(!self.fill, |this| this.flex_none().w(px(self.width)))
+            .when(presets.is_some(), |this| this.flex().items_center())
             .h(px(height))
             .when(focused, |this| {
                 this.on_scroll(move |event, window, cx| {
@@ -423,6 +469,7 @@ impl RenderOnce for NumberField {
                     .disabled(disabled)
                     .accessibility_label(self.name.clone())
                     .size_full()
+                    .when(presets.is_some(), |this| this.flex_1().min_w_0())
                     .controls_right()
                     .increment_button(stepper(Glyph::ChevronUp, Text::Increase))
                     .decrement_button(stepper(Glyph::ChevronDown, Text::Decrease))
@@ -432,12 +479,19 @@ impl RenderOnce for NumberField {
                             .appearance(false)
                             .disabled(disabled)
                             .h_full()
+                            .text_right()
+                            .gap(px(0.))
                             .px(px(theme::metrics().s8))
                             .when_some(self.unit, |input, unit| {
-                                input.suffix(text::small(unit).faint())
+                                input.suffix(
+                                    div()
+                                        .ml(px(theme::metrics().s4))
+                                        .child(text::small(unit).faint()),
+                                )
                             }),
                     ),
             )
+            .children(presets)
     }
 }
 
@@ -494,15 +548,17 @@ impl RenderOnce for Slider {
         text::row()
             .flex_1()
             .h(px(theme::metrics().control))
-            .gap(px(theme::metrics().s12))
+            .gap(px(0.))
             .when(self.disabled, |this| {
                 this.opacity(theme::palette().alpha.disabled)
             })
             .child(
-                KitSlider::new(&self.state)
-                    .accessibility_label(self.name)
-                    .disabled(self.disabled)
-                    .flex_1(),
+                div().flex_1().min_w_0().px(px(slider_inset())).child(
+                    KitSlider::new(&self.state)
+                        .accessibility_label(self.name)
+                        .disabled(self.disabled)
+                        .flex_1(),
+                ),
             )
             .children(self.readout.map(|format| {
                 text::body(format(value))
@@ -517,7 +573,20 @@ impl RenderOnce for Slider {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberFormat, NumberRange};
+    use super::{NumberFormat, NumberRange, chevron_size, slider_inset};
+    use crate::theme;
+
+    #[test]
+    fn stepper_chevrons_keep_s2_from_the_frame_at_both_heights() {
+        let m = theme::metrics();
+        for (small, control, expected) in [(true, m.control_sm, 8.), (false, m.control, 10.)] {
+            let chevron = chevron_size(small);
+            assert_eq!(chevron, expected, "small={small}");
+            assert_eq!((control / 2. - chevron) / 2., m.s2, "small={small}");
+        }
+        assert!(slider_inset() >= 11., "thumb half plus hover ring");
+        assert_eq!(slider_inset(), m.s12);
+    }
 
     #[test]
     fn number_text_is_parsed_and_held_to_its_range() {

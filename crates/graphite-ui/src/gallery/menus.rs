@@ -162,6 +162,16 @@ impl GalleryPage {
                     ),
             )
             .child(
+                wrap().child(
+                    div().w(px(160.)).child(
+                        MenuButton::new("menu-fill", "A very long layer name that truncates")
+                            .small()
+                            .fill()
+                            .menu(menu()),
+                    ),
+                ),
+            )
+            .child(
                 wrap()
                     .child(MenuButton::new("menu-small", "Layer").small().menu(menu()))
                     .child(
