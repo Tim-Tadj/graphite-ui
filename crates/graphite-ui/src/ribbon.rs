@@ -933,6 +933,9 @@ impl Ribbon {
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let ids: Vec<SharedString> = self.visible().map(|tab| tab.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
         let Some(at) = ids.iter().position(|id| *id == self.active) else {
             let next = if forward { 0 } else { ids.len() - 1 };
             self.select(&ids[next].clone(), cx);
@@ -2077,6 +2080,21 @@ mod tests {
             });
             let _ = cx.new(|_| ());
         }
+    }
+
+    #[gpui_kit::test]
+    fn stepping_with_no_visible_tab_stays_inactive(cx: &mut TestAppContext) {
+        let (ribbon, window) = cx.add_window_view(|window, cx| {
+            Ribbon::new(window, cx).tab(RibbonTab::new("table", "Table").contextual())
+        });
+        window.update(|_, cx| {
+            ribbon.update(cx, |ribbon, cx| {
+                ribbon.clear_active(cx);
+                ribbon.step(true, cx);
+                ribbon.step(false, cx);
+                assert_eq!(ribbon.active.as_ref(), "");
+            });
+        });
     }
 
     /// What each step builds again, beside a group that collapses: how many
