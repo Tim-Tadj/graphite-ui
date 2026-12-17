@@ -2527,10 +2527,13 @@ mod tests {
     fn the_pinned_group_shows_on_every_tab_and_check_items_tick(cx: &mut TestAppContext) {
         testing::init(cx);
         let read = Rc::new(Cell::new(true));
+        let pinned_shown = Rc::new(Cell::new(true));
         cx.update(|cx| {
             crate::Commands::register(
                 [
                     crate::Command::new("pin", "Pin"),
+                    crate::Command::new("pinmenu", "Pin menu"),
+                    crate::Command::new("homemenu", "Home menu"),
                     crate::Command::new("on", "Same").checked_when(move |_, _| read.get()),
                     crate::Command::new("off", "Same").checked_when(|_, _| false),
                     crate::Command::new("plain", "Same"),
@@ -2539,10 +2542,18 @@ mod tests {
             )
             .detach();
         });
-        let mut window = testing::open_view(cx, |window, cx| Sized {
+        let pinned_in = pinned_shown.clone();
+        let mut window = testing::open_view(cx, move |window, cx| Sized {
             ribbon: cx.new(|cx| {
+                let shown = pinned_in.clone();
                 Ribbon::new(window, cx)
-                    .pinned_group(RibbonGroup::new("Pin").collapse_order(1).large("pin"))
+                    .pinned_group(
+                        RibbonGroup::new("Pin")
+                            .collapse_order(1)
+                            .visible_when(move |_, _| shown.get())
+                            .large("pin")
+                            .small_split("pinmenu", |_, _| Menu::new()),
+                    )
                     .tab(
                         RibbonTab::new("home", "Home").group(
                             RibbonGroup::new("One")
@@ -2550,7 +2561,8 @@ mod tests {
                                 .large("one")
                                 .small("two")
                                 .small("three")
-                                .small("four"),
+                                .small("four")
+                                .small_split("homemenu", |_, _| Menu::new()),
                         ),
                     )
                     .tab(
@@ -2583,6 +2595,7 @@ mod tests {
             let fit = fit.borrow();
             fit.need(2 * fit.steps).ceil()
         });
+        let mut wide_pin: Option<f32> = None;
         // (name, tab, width, collapsed, peeking, pinned shown, tab group's dropdown)
         for (name, tab, width, collapsed, peeking, pinned, dropdown) in [
             ("home, wide", "home", 2000., false, false, true, false),
@@ -2632,6 +2645,14 @@ mod tests {
             assert_eq!(pin.is_some(), pinned, "{name}: the pinned group shows");
             if let Some(pin) = &pin {
                 assert_eq!(pin.label(), Some("Pin"), "{name}");
+                let pin_width = f32::from(pin.bounds().size.width);
+                match wide_pin {
+                    None => wide_pin = Some(pin_width),
+                    Some(wide) => assert_eq!(
+                        pin_width, wide,
+                        "{name}: the pinned group stays Full at every width"
+                    ),
+                }
             }
             assert_eq!(
                 window.find(By::id("ribbon-1-collapsed")).is_some(),
@@ -2656,5 +2677,43 @@ mod tests {
                 );
             }
         }
+        window.update_view(|host, _, cx| {
+            host.width = 2000.;
+            cx.notify();
+        });
+        window.update(|_, cx| {
+            ribbon.update(cx, |ribbon, cx| {
+                ribbon.set_collapsed(false, cx);
+                ribbon.select("home", cx);
+            })
+        });
+        window.draw();
+        window.draw();
+        let (commands, arrows) = window.update(|window, cx| {
+            let ribbon = ribbon.read(cx);
+            (
+                ribbon.tip_commands("home", window, cx),
+                ribbon.tip_arrows("home", window, cx),
+            )
+        });
+        let words =
+            |ids: Vec<SharedString>| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            words(commands),
+            ["pin", "pinmenu", "one", "two", "three", "four", "homemenu"],
+            "key tips walk the pinned group first"
+        );
+        assert_eq!(
+            words(arrows),
+            ["pinmenu", "homemenu"],
+            "split arrows walk the pinned group first"
+        );
+        pinned_shown.set(false);
+        window.draw();
+        window.draw();
+        assert!(
+            window.find(By::id("ribbon-0-0-pin")).is_none(),
+            "a pinned group hidden by its predicate shows no pin button"
+        );
     }
 }
