@@ -465,10 +465,18 @@ fn host() -> OperatingSystem {
 }
 
 /// The strokes of `keys`, or `None` when empty or not keystroke syntax.
+/// A `+`-joined spelling such as `Ctrl+D` reads as the same stroke as `ctrl-d`.
 pub(crate) fn strokes(keys: &str) -> Option<Vec<Keystroke>> {
     let strokes: Result<Vec<_>, _> = keys
         .split_whitespace()
-        .map(|stroke| Keystroke::parse_with_os(stroke, host()))
+        .map(|stroke| {
+            let joined = stroke.contains('+') && !stroke.ends_with('+');
+            if joined {
+                Keystroke::parse_with_os(&stroke.replace('+', "-").to_lowercase(), host())
+            } else {
+                Keystroke::parse_with_os(stroke, host())
+            }
+        })
         .collect();
     strokes.ok().filter(|strokes| !strokes.is_empty())
 }
@@ -542,6 +550,8 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         for (a, b) in [
             ("ctrl-shift-s", "shift-ctrl-s"),
             ("ctrl-k ctrl-s", "ctrl-k  ctrl-s"),
+            ("Ctrl+D", "ctrl-d"),
+            ("Ctrl+Shift+P", "ctrl-shift-p"),
         ] {
             assert_eq!(canonical(a), canonical(b), "{a}");
             assert!(canonical(a).is_some());
