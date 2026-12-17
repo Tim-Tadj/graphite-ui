@@ -200,6 +200,18 @@ impl Shell {
         }
         let panels: Vec<_> = panels.into_iter().collect();
         self.remember(placement, panels.clone(), size);
+        if self.shared.mode(placement) == DockTabs::Hidden {
+            self.hidden_docks.insert(
+                placement,
+                arrange::HiddenDock {
+                    layout: arrange::HiddenLayout::Tabs { panels, active: 0 },
+                    size,
+                    open: true,
+                },
+            );
+            cx.notify();
+            return;
+        }
         let layout = tabs_of(panels);
         self.area.update(cx, |area, cx| {
             area.set_dock(placement, layout, window, cx);
