@@ -110,11 +110,11 @@ impl Keymap {
         self.0
             .iter()
             .map(|(id, keys)| {
-                format!(
-                    "{id} = {}
-",
-                    keys.join(", ")
-                )
+                if keys.is_empty() {
+                    format!("{id} =\n")
+                } else {
+                    format!("{id} = {}\n", keys.join(", "))
+                }
             })
             .collect()
     }
@@ -246,7 +246,7 @@ impl KeyProfile {
             let named = |keyword: &str| {
                 line.strip_prefix(keyword)
                     .filter(|rest| !rest.trim_start().starts_with('='))
-                    .map(str::trim)
+                    .map(|rest| rest.split('#').next().unwrap_or("").trim())
             };
             if let Some(name) = named("name ").or_else(|| named("name\t")) {
                 profile.name = name.to_owned();
@@ -493,6 +493,11 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
             assert_eq!(found, expected, "{id}");
         }
         assert_eq!(issues.len(), 2);
+        assert_eq!(
+            map.to_text(),
+            "edit.redo = ctrl-y, ctrl-shift-z\nfile.save = ctrl-shift-s\n\
+             view.grid =\nview.pan = ctrl-k ctrl-s, f5, ctrl-,\n"
+        );
         assert_eq!(Keymap::parse(&map.to_text()), (map, vec![]));
     }
 
@@ -543,7 +548,7 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         assert_eq!(
             profile.to_text(),
             "riffle-keys 1\nname Site team\nbase revu\n\
-             edit.redo = ctrl-y, ctrl-shift-z\nfile.save = ctrl-shift-s\nview.grid = \n"
+             edit.redo = ctrl-y, ctrl-shift-z\nfile.save = ctrl-shift-s\nview.grid =\n"
         );
         let (parsed, issues) = KeyProfile::parse(&profile.to_text(), &known).unwrap();
         assert!(issues.is_empty(), "{issues:?}");
@@ -608,12 +613,12 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
             let (_, issues) = KeyProfile::parse(&text, &known).unwrap();
             assert!(issues.is_empty(), "{text:.40}");
         }
-        let text = "riffle-keys 1\nname Site team\nbase revu\n\
+        let text = "riffle-keys 1\nname Site # team\nbase revu # mine\n\
                     file.save = ctrl-shift-s\nfile.save = ctrl-alt-s\n\
                     unknown.cmd = ctrl-a\nedit.copy = hyper-c\nnonsense row\n\
                     edit.duplicate = $(rm -rf /)\ntool.cloud = ctrl-c # mine\n";
         let (profile, issues) = KeyProfile::parse(text, &known).unwrap();
-        assert_eq!(profile.name(), "Site team");
+        assert_eq!(profile.name(), "Site");
         assert_eq!(profile.base(), "revu");
         for (id, expected) in [
             ("file.save", Some(vec!["ctrl-alt-s"])),
