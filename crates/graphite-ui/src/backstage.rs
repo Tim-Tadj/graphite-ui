@@ -215,11 +215,7 @@ fn nav_row(
         .when(item.enabled, |this| {
             this.role(Role::Button).aria_label(item.label.clone())
         })
-        .when(selected, |this| {
-            this.bg(p.hover)
-                .border_l(px(m.row_bar))
-                .border_color(p.accent)
-        })
+        .when(selected, |this| this.bg(p.hover))
         .when(item.enabled && !selected, |this| {
             this.hover(|style| style.bg(p.hover))
         })
@@ -364,6 +360,7 @@ impl RenderOnce for Backstage {
         }
         div()
             .id(self.id.clone())
+            .bg(p.background)
             .flex()
             .flex_1()
             .min_h_0()

@@ -816,6 +816,12 @@ impl Ribbon {
         self.peeking = self.collapsed;
         cx.notify();
     }
+    /// Leaves no tab active, as while a backstage page covers the ribbon.
+    pub fn clear_active(&mut self, cx: &mut Context<Self>) {
+        self.active = SharedString::default();
+        self.peeking = false;
+        cx.notify();
+    }
     /// The key tip of each tab on show, in order, for a key-tip layer.
     pub fn key_tips(&self) -> Vec<(SharedString, SharedString)> {
         self.visible()
@@ -927,7 +933,12 @@ impl Ribbon {
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         let ids: Vec<SharedString> = self.visible().map(|tab| tab.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
         let Some(at) = ids.iter().position(|id| *id == self.active) else {
+            let next = if forward { 0 } else { ids.len() - 1 };
+            self.select(&ids[next].clone(), cx);
             return;
         };
         let next = if forward { at + 1 } else { at + ids.len() - 1 } % ids.len();
@@ -1574,6 +1585,7 @@ impl RenderOnce for RibbonTabStrip {
         }
         let (label, look) = state
             .active()
+            .or_else(|| state.faces.first())
             .map(|face| (face.label.clone(), face.look))
             .unwrap_or((
                 SharedString::default(),
@@ -1961,6 +1973,7 @@ mod tests {
         Select(&'static str),
         Collapse(bool),
         Click(&'static str, usize),
+        Clear,
     }
 
     #[gpui_kit::test]
@@ -2038,6 +2051,8 @@ mod tests {
                 false,
                 false,
             ),
+            (&[Clear][..], "", false, false),
+            (&[Clear, Click("home", 1)][..], "home", false, false),
         ] {
             let (ribbon, window) = cx.add_window_view(tabs);
             window.update(|_, cx| {
@@ -2047,6 +2062,7 @@ mod tests {
                             Show(shown, focus) => ribbon.show_contextual("table", shown, focus, cx),
                             Select(id) => ribbon.select(id, cx),
                             Collapse(collapsed) => ribbon.set_collapsed(collapsed, cx),
+                            Clear => ribbon.clear_active(cx),
                             Click(id, count) => {
                                 let id = SharedString::from(id);
                                 ribbon.pressed = Some(Press {
@@ -2064,6 +2080,21 @@ mod tests {
             });
             let _ = cx.new(|_| ());
         }
+    }
+
+    #[gpui_kit::test]
+    fn stepping_with_no_visible_tab_stays_inactive(cx: &mut TestAppContext) {
+        let (ribbon, window) = cx.add_window_view(|window, cx| {
+            Ribbon::new(window, cx).tab(RibbonTab::new("table", "Table").contextual())
+        });
+        window.update(|_, cx| {
+            ribbon.update(cx, |ribbon, cx| {
+                ribbon.clear_active(cx);
+                ribbon.step(true, cx);
+                ribbon.step(false, cx);
+                assert_eq!(ribbon.active.as_ref(), "");
+            });
+        });
     }
 
     /// What each step builds again, beside a group that collapses: how many
