@@ -14,6 +14,7 @@ use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 actions!(graphite_ui, [FocusMenuBar, ToggleRibbon, OpenAppMenu]);
@@ -198,6 +199,7 @@ struct Registry {
     alt_used: Vec<WindowId>,
     alt_down: Vec<WindowId>,
     /// Until when a bare Alt release is the one [`activate_window`] fakes.
+    #[cfg(windows)]
     faked_alt: Option<Instant>,
     keymap: Keymap,
     issues: Vec<KeymapIssue>,
@@ -613,13 +615,22 @@ pub(crate) fn alt_away(window: &mut Window, cx: &mut App) {
 /// Alt to take the foreground, and the tap lands in whichever window has
 /// focus, so the first bare Alt release in any window soon after opens nothing.
 pub fn activate_window(window: &mut Window, cx: &mut App) {
-    shared(cx).borrow_mut().faked_alt = Some(Instant::now() + Duration::from_secs(1));
+    #[cfg(windows)]
+    {
+        shared(cx).borrow_mut().faked_alt = Some(Instant::now() + Duration::from_secs(1));
+    }
     window.activate_window();
 }
 
+#[cfg(windows)]
 fn faked_alt(cx: &mut App) -> bool {
     let until = shared(cx).borrow_mut().faked_alt.take();
     until.is_some_and(|until| Instant::now() <= until)
+}
+
+#[cfg(not(windows))]
+fn faked_alt(_cx: &mut App) -> bool {
+    false
 }
 
 fn run_window_action<A: Action>(window: &mut Window, cx: &mut App) -> bool {
