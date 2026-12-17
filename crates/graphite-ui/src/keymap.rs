@@ -543,7 +543,7 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         assert_eq!(
             profile.to_text(),
             "riffle-keys 1\nname Site team\nbase revu\n\
-             edit.redo = ctrl-y, ctrl-shift-z\nfile.save = ctrl-shift-s\nview.grid =\n"
+             edit.redo = ctrl-y, ctrl-shift-z\nfile.save = ctrl-shift-s\nview.grid = \n"
         );
         let (parsed, issues) = KeyProfile::parse(&profile.to_text(), &known).unwrap();
         assert!(issues.is_empty(), "{issues:?}");
