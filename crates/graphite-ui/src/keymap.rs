@@ -132,7 +132,7 @@ pub enum ProfileIssue {
     Refused(SharedString),
     /// One line was skipped; the rest of the file still applies.
     Skipped { line: usize, reason: SharedString },
-    /// A name over 40 characters, empty, or with a path separator or control.
+    /// A name over 40 characters, empty, or with a path separator, a `#` or a control.
     InvalidName(SharedString),
     /// A custom profile with this name, ignoring case and surrounding spaces,
     /// is already held.
@@ -159,6 +159,7 @@ pub struct KeyProfile {
     name: String,
     base: String,
     keys: Keymap,
+    unknown: Vec<(String, String)>,
 }
 
 impl KeyProfile {
@@ -167,6 +168,7 @@ impl KeyProfile {
             name: name.into(),
             base: base.into(),
             keys,
+            unknown: Vec::new(),
         }
     }
     /// The delta of `effective` from `defaults`, for export: a row whose keys
@@ -193,6 +195,16 @@ impl KeyProfile {
     }
     pub fn keys(&self) -> &Keymap {
         &self.keys
+    }
+    /// Rows naming commands this build does not know, kept so a rewrite of
+    /// the profile does not lose them.
+    pub fn unknown_rows(&self) -> &[(String, String)] {
+        &self.unknown
+    }
+    /// This profile with `unknown` as its rows for commands this build does not know.
+    pub fn with_unknown_rows(mut self, unknown: Vec<(String, String)>) -> Self {
+        self.unknown = unknown;
+        self
     }
     /// `name` as a file stem: lower case, runs of anything else one `-`.
     pub fn slug(&self) -> String {
@@ -271,6 +283,11 @@ impl KeyProfile {
             };
             if !known.contains(&id) {
                 issues.push(skip(format!("unknown command {id}")));
+                if let Some(held) = profile.unknown.iter_mut().find(|(held, _)| held == id) {
+                    held.1 = keys.to_owned();
+                } else {
+                    profile.unknown.push((id.to_owned(), keys.to_owned()));
+                }
                 continue;
             }
             if seen.iter().any(|held| held == id) {
@@ -299,6 +316,13 @@ impl KeyProfile {
             text.push_str(&format!("base {}\n", self.base));
         }
         text.push_str(&self.keys.to_text());
+        for (id, keys) in &self.unknown {
+            if keys.is_empty() {
+                text.push_str(&format!("{id} =\n"));
+            } else {
+                text.push_str(&format!("{id} = {keys}\n"));
+            }
+        }
         text
     }
 }
@@ -330,6 +354,7 @@ fn name_issue(name: &str) -> Result<(), ProfileIssue> {
         || name.chars().count() > 40
         || name.contains('/')
         || name.contains('\\')
+        || name.contains('#')
         || name.chars().any(char::is_control);
     if invalid {
         return Err(ProfileIssue::InvalidName(name.to_owned().into()));
@@ -445,10 +470,18 @@ fn host() -> OperatingSystem {
 }
 
 /// The strokes of `keys`, or `None` when empty or not keystroke syntax.
+/// A `+`-joined spelling such as `Ctrl+D` reads as the same stroke as `ctrl-d`.
 pub(crate) fn strokes(keys: &str) -> Option<Vec<Keystroke>> {
     let strokes: Result<Vec<_>, _> = keys
         .split_whitespace()
-        .map(|stroke| Keystroke::parse_with_os(stroke, host()))
+        .map(|stroke| {
+            let joined = stroke.contains('+') && !stroke.ends_with('+');
+            if joined {
+                Keystroke::parse_with_os(&stroke.replace('+', "-").to_lowercase(), host())
+            } else {
+                Keystroke::parse_with_os(stroke, host())
+            }
+        })
         .collect();
     strokes.ok().filter(|strokes| !strokes.is_empty())
 }
@@ -522,6 +555,8 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         for (a, b) in [
             ("ctrl-shift-s", "shift-ctrl-s"),
             ("ctrl-k ctrl-s", "ctrl-k  ctrl-s"),
+            ("Ctrl+D", "ctrl-d"),
+            ("Ctrl+Shift+P", "ctrl-shift-p"),
         ] {
             assert_eq!(canonical(a), canonical(b), "{a}");
             assert!(canonical(a).is_some());
@@ -665,6 +700,7 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
             "a\\b".to_owned(),
             "a\tb".to_owned(),
             "a\nb".to_owned(),
+            "Team #2".to_owned(),
         ] {
             assert!(
                 matches!(store.add(profile(&name)), Err(ProfileIssue::InvalidName(_))),
@@ -684,6 +720,10 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
             Err(ProfileIssue::DuplicateName(_))
         ));
         assert_eq!(store.iter().count(), 2);
+        assert!(matches!(
+            store.rename("Crew", "Team #2"),
+            Err(ProfileIssue::InvalidName(_))
+        ));
         assert!(store.remove("CREW").is_some());
         assert!(store.remove("CREW").is_none());
         for (name, slug) in [
@@ -695,5 +735,35 @@ view.pan = ctrl-k ctrl-s, f5, ctrl-,
         ] {
             assert_eq!(profile(name).slug(), slug, "{name}");
         }
+    }
+
+    #[test]
+    fn unknown_rows_survive_a_rewrite() {
+        let (mut profile, issues) = KeyProfile::parse(
+            "riffle-keys 1\nname Team\nbase revu\nfile.save = ctrl-s\nfuture.cmd = ctrl-x\nfuture.off =\n",
+            &["file.save"],
+        )
+        .expect("parses");
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(
+            profile.unknown_rows(),
+            &[
+                ("future.cmd".to_owned(), "ctrl-x".to_owned()),
+                ("future.off".to_owned(), String::new())
+            ]
+        );
+        let (again, _) = KeyProfile::parse(&profile.to_text(), &["file.save"]).expect("reparses");
+        assert_eq!(again, profile);
+        let mut store = ProfileStore::new();
+        store.add(profile.clone()).expect("held");
+        assert_eq!(store.rename("Team", "Crew"), Ok(true));
+        profile.name = "Crew".to_owned();
+        let renamed = store.get("Crew").expect("renamed").clone();
+        assert_eq!(renamed.to_text(), profile.to_text());
+        assert!(renamed.to_text().contains("future.cmd = ctrl-x\n"));
+        let carried = KeyProfile::from_effective("Crew", "revu", &Keymap::new(), &profile.keys)
+            .with_unknown_rows(profile.unknown_rows().to_vec());
+        assert!(carried.to_text().contains("future.cmd = ctrl-x\n"));
+        assert!(carried.to_text().contains("future.off =\n"));
     }
 }
