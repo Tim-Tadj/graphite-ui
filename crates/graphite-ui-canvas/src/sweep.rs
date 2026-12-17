@@ -155,15 +155,7 @@ impl Tint {
         };
         let record = |keys: &[ItemKey]| {
             let decorations = DecorationCx {
-                selected: keys
-                    .iter()
-                    .filter_map(|k| {
-                        Some((
-                            *k,
-                            crate::edit::frame_rect(cx.item_bounds(*k)?, size / CELL),
-                        ))
-                    })
-                    .collect(),
+                selected: cx.selection_frames(keys, shown, size / CELL),
                 ..DecorationCx::default()
             };
             let mut painter = Painter::new();
@@ -596,7 +588,7 @@ impl CanvasState {
 mod tests {
     use super::*;
     use crate::edit::EditKind;
-    use crate::item::{Item, ItemId, Part, Polyline, Proposal, Rect};
+    use crate::item::{Item, ItemId, PaintCx, Part, Polyline, Proposal, Rect};
     use crate::layer::{ItemLayer, LayerId, LayerProps, Placement};
     use crate::paint::{Length, ShapeStyle, Stroke, Token};
     use crate::tools::{PanTool, SelectTool};
@@ -1330,6 +1322,73 @@ mod tests {
         assert!(
             kept.iter().all(|(_, fresh)| !fresh),
             "settled, so drawn as images"
+        );
+    }
+
+    struct Frameless(Rect);
+
+    impl Item for Frameless {
+        fn bounds(&self) -> WorldRect {
+            self.0.bounds()
+        }
+        fn paint(&self, painter: &mut crate::drawing::Painter, cx: &PaintCx) {
+            self.0.paint(painter, cx)
+        }
+        fn framed(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn ui_sh_122_the_live_preview_frames_once_round_a_unit_and_skips_frameless_items() {
+        let frameless = |r: WorldRect| {
+            Arc::new(Frameless(Rect::new(r, ShapeStyle::filled(Token::Accent)))) as Arc<dyn Item>
+        };
+        let mut cx = state(vec![
+            (1, filled(rect(10., 10., 30., 30.)), Placement::default()),
+            (2, frameless(rect(40., 10., 60., 30.)), Placement::default()),
+            (3, filled(rect(70., 10., 90., 30.)), Placement::default()),
+            (4, filled(rect(80., 40., 100., 60.)), Placement::default()),
+        ]);
+        let key = |id| (LAYER, ItemId(id));
+        cx.item_filter = Box::new(Groups(vec![vec![key(3), key(4)]], key(1000)));
+        let mut tool = SelectTool::new().preview(true);
+        for event in [
+            ViewInput::Down {
+                button: Button::Left,
+                position: DVec2::splat(0.5),
+                modifiers: Modifiers::NONE,
+                clicks: 1,
+            },
+            ViewInput::Move {
+                position: DVec2::splat(199.5),
+                modifiers: Modifiers::NONE,
+            },
+        ] {
+            input(&mut tool, &mut cx, event);
+        }
+        let mut frames = Vec::new();
+        for (drawing, _) in cx.preview_drawings().expect("a preview") {
+            for op in &drawing.ops {
+                if let crate::drawing::Op::Shape {
+                    shape: crate::drawing::Shape::Rect { rect, .. },
+                    style,
+                    ..
+                } = op
+                    && style
+                        .stroke
+                        .as_ref()
+                        .is_some_and(|s| s.width == Length::Pixels(1.))
+                {
+                    frames.push(*rect);
+                }
+            }
+        }
+        frames.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(
+            frames,
+            vec![rect(9., 9., 31., 31.), rect(69., 9., 101., 61.)],
+            "the solo frame and one round the unit, at 1 px, without handles"
         );
     }
 

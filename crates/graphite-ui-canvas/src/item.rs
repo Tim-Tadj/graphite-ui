@@ -287,6 +287,11 @@ pub trait Item: 'static {
     fn paints_state(&self) -> bool {
         false
     }
+    /// Whether a selection draws a frame round it; items shown by their own
+    /// handles alone, such as line endpoints, turn it off.
+    fn framed(&self) -> bool {
+        true
+    }
     /// This item after the parent it is [linked](crate::CanvasView::link)
     /// to changed, or it changed itself: a note routes its leader to the
     /// shape again. `to_item` maps the parent's coordinates into this
