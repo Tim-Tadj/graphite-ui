@@ -43,6 +43,19 @@ pub(super) fn focus_ring(style: StyleRefinement) -> StyleRefinement {
     }])
 }
 
+/// The status ring sits inside the pill: spread outward it would cross the
+/// bar's border, which sits `s2` from a `status_bar - 2*s2` pill.
+pub(super) fn status_focus_ring(style: StyleRefinement) -> StyleRefinement {
+    let accent = palette().accent;
+    style.border_color(accent).shadow(vec![BoxShadow {
+        color: accent.opacity(theme::palette().alpha.focus_ring),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(theme::metrics().s2),
+        inset: true,
+    }])
+}
+
 pub(super) fn tooltip<E: StatefulInteractiveElement>(element: E, text: Option<SharedString>) -> E {
     match text {
         Some(text) => {
@@ -354,6 +367,7 @@ impl RenderOnce for IconButton {
 
 /// A status bar item: a ghost pill `s2` clear of the bar's top and bottom,
 /// at least `control_sm` wide, with `small` tabular text and `icon_sm` glyphs.
+/// Its focus ring sits inside the pill, never crossing the bar's edge.
 /// The label of an icon-only item is its tooltip and accessible name.
 #[derive(IntoElement)]
 pub struct StatusItem {
@@ -421,6 +435,7 @@ impl RenderOnce for StatusItem {
             self.disabled,
             Join::None,
         )
+        .focus_visible(status_focus_ring)
         .h(px(m.status_bar - 2. * m.s2))
         .min_w(px(m.control_sm))
         .px(px(m.s6))
@@ -452,3 +467,26 @@ macro_rules! selectable {
 selectable!(Button);
 selectable!(IconButton);
 selectable!(StatusItem);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_status_ring_sits_inside_the_pill() {
+        let m = theme::metrics();
+        let style = status_focus_ring(StyleRefinement::default());
+        assert_eq!(style.border_color, Some(palette().accent));
+        let shadows = style.box_shadow.as_deref().expect("one ring shadow");
+        assert_eq!(shadows.len(), 1, "one ring shadow");
+        let shadow = &shadows[0];
+        assert!(shadow.inset, "the ring is drawn inside the pill");
+        assert_eq!(f32::from(shadow.spread_radius), m.s2);
+        assert_eq!(f32::from(shadow.blur_radius), 0.);
+        assert_eq!(shadow.offset, point(px(0.), px(0.)));
+        let plain = focus_ring(StyleRefinement::default());
+        let plain = plain.box_shadow.as_deref().expect("one plain ring shadow");
+        assert_eq!(plain.len(), 1, "one plain ring shadow");
+        assert!(!plain[0].inset, "the plain ring spreads outward");
+    }
+}
