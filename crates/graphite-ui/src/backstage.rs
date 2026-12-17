@@ -133,7 +133,8 @@ impl BackstageState {
         self.selected.as_deref()
     }
 
-    fn select(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// Selects the item with this id, as a click on it would.
+    pub fn select(&mut self, id: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.selected = Some(id.into());
         cx.notify();
     }
@@ -554,6 +555,23 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(selected(&cx).as_deref(), Some(want), "click at {y}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_caller_can_select_an_item(cx: &mut TestAppContext) {
+        let (host, mut cx) = show(cx);
+        let state = host.read_with(&cx, |host, _| host.state.clone());
+        let current = host.read_with(&cx, |host, _| host.current.clone());
+        open_at(&mut cx, &host, &current);
+        state.update(&mut cx, |state, cx| state.select("help", cx));
+        cx.run_until_parked();
+        assert_eq!(
+            state
+                .read_with(&cx, |state, _| state.selected().map(str::to_owned))
+                .as_deref(),
+            Some("help"),
+            "the caller's selection shows"
+        );
     }
 
     #[gpui_kit::test]
