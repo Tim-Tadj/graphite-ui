@@ -614,10 +614,10 @@ pub(crate) fn alt_away(window: &mut Window, cx: &mut App) {
 /// Brings `window` to the front with focus. On Windows GPUI fakes a tap of
 /// Alt to take the foreground, and the tap lands in whichever window has
 /// focus, so the first bare Alt release in any window soon after opens nothing.
-pub fn activate_window(window: &mut Window, cx: &mut App) {
+pub fn activate_window(window: &mut Window, _cx: &mut App) {
     #[cfg(windows)]
     {
-        shared(cx).borrow_mut().faked_alt = Some(Instant::now() + Duration::from_secs(1));
+        shared(_cx).borrow_mut().faked_alt = Some(Instant::now() + Duration::from_secs(1));
     }
     window.activate_window();
 }

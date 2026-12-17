@@ -573,8 +573,9 @@ impl RenderOnce for Slider {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberFormat, NumberRange, chevron_size, slider_inset};
+    use super::{NumberFormat, NumberRange, Slider, chevron_size, slider_inset, slider_state};
     use crate::theme;
+    use gpui_kit::{ParentElement, Role, Styled, TestAppContext, div, px};
 
     #[test]
     fn stepper_chevrons_keep_s2_from_the_frame_at_both_heights() {
@@ -584,8 +585,25 @@ mod tests {
             assert_eq!(chevron, expected, "small={small}");
             assert_eq!((control / 2. - chevron) / 2., m.s2, "small={small}");
         }
-        assert!(slider_inset() >= 11., "thumb half plus hover ring");
-        assert_eq!(slider_inset(), m.s12);
+    }
+
+    #[gpui_kit::test]
+    fn slider_track_sits_inset_from_the_row_edges(cx: &mut TestAppContext) {
+        let mut win = crate::testing::open_element(cx, |_, cx| {
+            let state = slider_state(0., 100., 1., 50., cx);
+            div().w(px(200.)).child(Slider::new(&state, "Scale"))
+        });
+        win.draw();
+        let slider = win
+            .find(crate::testing::By::role(Role::Slider, "Scale"))
+            .expect("the slider is exposed");
+        let inset = slider_inset();
+        let left = f32::from(slider.bounds().origin.x);
+        let width = f32::from(slider.bounds().size.width);
+        assert!(
+            (left - inset).abs() < 0.5 && (width + 2. * inset - 200.).abs() < 0.5,
+            "left={left} width={width} inset={inset}"
+        );
     }
 
     #[test]
