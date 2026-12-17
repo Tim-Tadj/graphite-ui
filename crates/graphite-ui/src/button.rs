@@ -1,6 +1,6 @@
 //! Text and icon buttons on Kit's unstyled button, which owns focus, keyboard
 //! activation and accessibility.
-use super::text;
+use super::text::{self, TextExt};
 use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{self, palette};
 use gpui_kit::base::{Button as BaseButton, Selectable};
@@ -40,6 +40,19 @@ pub(super) fn focus_ring(style: StyleRefinement) -> StyleRefinement {
         blur_radius: px(0.),
         spread_radius: px(theme::metrics().s2),
         inset: false,
+    }])
+}
+
+/// The status ring sits inside the pill: spread outward it would cross the
+/// bar's border, which sits `s2` from a `status_bar - 2*s2` pill.
+pub(super) fn status_focus_ring(style: StyleRefinement) -> StyleRefinement {
+    let accent = palette().accent;
+    style.border_color(accent).shadow(vec![BoxShadow {
+        color: accent.opacity(theme::palette().alpha.focus_ring),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(theme::metrics().s2),
+        inset: true,
     }])
 }
 
@@ -352,6 +365,92 @@ impl RenderOnce for IconButton {
     }
 }
 
+/// A status bar item: a ghost pill `s2` clear of the bar's top and bottom,
+/// at least `control_sm` wide, with `small` tabular text and `icon_sm` glyphs.
+/// Its focus ring sits inside the pill, never crossing the bar's edge.
+/// The label of an icon-only item is its tooltip and accessible name.
+#[derive(IntoElement)]
+pub struct StatusItem {
+    id: ElementId,
+    label: SharedString,
+    glyph: Option<SharedString>,
+    icon_only: bool,
+    selected: bool,
+    disabled: bool,
+    tooltip: Option<SharedString>,
+    on_click: Option<Click>,
+}
+
+impl StatusItem {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            glyph: None,
+            icon_only: false,
+            selected: false,
+            disabled: false,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+    pub fn icon(mut self, glyph: impl IconNamed) -> Self {
+        self.glyph = Some(glyph.path());
+        self
+    }
+    /// Show only the glyph; the label becomes the tooltip and accessible name.
+    pub fn icon_only(mut self) -> Self {
+        self.icon_only = true;
+        self
+    }
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+    pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(f));
+        self
+    }
+}
+
+impl RenderOnce for StatusItem {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let m = theme::metrics();
+        let tip = self
+            .tooltip
+            .or_else(|| self.icon_only.then(|| self.label.clone()));
+        let button = control(
+            self.id,
+            Variant::Ghost,
+            self.icon_only,
+            self.selected,
+            self.disabled,
+            Join::None,
+        )
+        .focus_visible(status_focus_ring)
+        .h(px(m.status_bar - 2. * m.s2))
+        .min_w(px(m.control_sm))
+        .px(px(m.s6))
+        .gap(px(m.s6))
+        .items_center()
+        .accessibility_label(self.label.clone())
+        .children(self.glyph.map(|path| icon_at(path, m.icon_sm)))
+        .when(!self.icon_only, |this| {
+            this.child(text::small(self.label.clone()).tabular())
+        })
+        .when_some(self.on_click, |this, f| this.on_click(f));
+        tooltip(button, tip)
+    }
+}
+
 macro_rules! selectable {
     ($name:ident) => {
         /// Lets a popover or menu hold its trigger in the selected state while open.
@@ -367,3 +466,27 @@ macro_rules! selectable {
 }
 selectable!(Button);
 selectable!(IconButton);
+selectable!(StatusItem);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_status_ring_sits_inside_the_pill() {
+        let m = theme::metrics();
+        let style = status_focus_ring(StyleRefinement::default());
+        assert_eq!(style.border_color, Some(palette().accent));
+        let shadows = style.box_shadow.as_deref().expect("one ring shadow");
+        assert_eq!(shadows.len(), 1, "one ring shadow");
+        let shadow = &shadows[0];
+        assert!(shadow.inset, "the ring is drawn inside the pill");
+        assert_eq!(f32::from(shadow.spread_radius), m.s2);
+        assert_eq!(f32::from(shadow.blur_radius), 0.);
+        assert_eq!(shadow.offset, point(px(0.), px(0.)));
+        let plain = focus_ring(StyleRefinement::default());
+        let plain = plain.box_shadow.as_deref().expect("one plain ring shadow");
+        assert_eq!(plain.len(), 1, "one plain ring shadow");
+        assert!(!plain[0].inset, "the plain ring spreads outward");
+    }
+}

@@ -90,7 +90,7 @@ mod virtual_list;
 pub use avatar::{Avatar, AvatarGroup, AvatarSize};
 pub use backstage::{Backstage, BackstageItem, BackstageState, backstage_state};
 pub use breakpoint::Breakpoint;
-pub use button::{Button, IconButton, Variant};
+pub use button::{Button, IconButton, StatusItem, Variant};
 pub use carousel::{Carousel, CarouselIndex, carousel_state};
 pub use chip::{Chip, ChipPart, Dash};
 pub use choice::{RadioGroup, Segmented, Stepper, Tabs};
@@ -239,7 +239,7 @@ pub mod prelude {
         ActionBar, Badge, Banner, Button, Dialog, DialogSize, DialogView, EmptyState, ExtentHandle,
         FormRow, FormSection, Glyph, IconButton, IconNamed, List, ListRow, LogView, PageBar,
         PanelHeader, PathField, RowSelection, ScrollbarExt, Section, Segmented, Selection,
-        SplitSizes, StatusBar, Tabs, TextExt, Toast, Tree, TreeEvent, TreeItem, TreeRow, TreeState,
-        Variant, icon, text,
+        SplitSizes, StatusBar, StatusItem, Tabs, TextExt, Toast, Tree, TreeEvent, TreeItem,
+        TreeRow, TreeState, Variant, icon, text,
     };
 }
