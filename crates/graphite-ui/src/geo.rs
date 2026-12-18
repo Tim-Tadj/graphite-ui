@@ -123,6 +123,8 @@ icon_set! {
             // 2D drawing and vector
             Arc => "arc",
             Ellipse => "ellipse",
+            AreaHighlight => "area-highlight",
+            Redaction => "redaction",
             Node => "node",
             AddNode => "node-add",
             RemoveNode => "node-remove",
@@ -268,6 +270,8 @@ impl GeoGlyph {
                 Self::Circle,
                 Self::Ellipse,
                 Self::Rectangle,
+                Self::AreaHighlight,
+                Self::Redaction,
                 Self::Polygon,
                 Self::Spline,
                 Self::Pen,
