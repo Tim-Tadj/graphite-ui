@@ -171,10 +171,18 @@ impl EllipseArc {
     }
 }
 
-impl RTreeObject for EllipseArc {
+/// An arc with its envelope worked out once: bulk loading asks for the
+/// envelope on every comparison, and queries on every visited leaf.
+#[derive(Clone, Debug)]
+struct IndexedArc {
+    arc: EllipseArc,
+    envelope: AABB<[f64; 2]>,
+}
+
+impl RTreeObject for IndexedArc {
     type Envelope = AABB<[f64; 2]>;
     fn envelope(&self) -> Self::Envelope {
-        EllipseArc::envelope(self)
+        self.envelope
     }
 }
 
@@ -185,7 +193,7 @@ impl RTreeObject for EllipseArc {
 pub struct SegmentIndex {
     tree: RTree<Seg>,
     centers: RTree<[f64; 2]>,
-    arcs: RTree<EllipseArc>,
+    arcs: RTree<IndexedArc>,
     arc_centers: RTree<[f64; 2]>,
 }
 
@@ -286,7 +294,14 @@ impl SegmentIndex {
             .filter(|a| a.radii.x > 0. && a.radii.y > 0. && a.sweep != 0.)
             .collect();
         self.arc_centers = RTree::bulk_load(arcs.iter().map(|a| a.center.to_array()).collect());
-        self.arcs = RTree::bulk_load(arcs);
+        self.arcs = RTree::bulk_load(
+            arcs.into_iter()
+                .map(|arc| IndexedArc {
+                    envelope: arc.envelope(),
+                    arc,
+                })
+                .collect(),
+        );
         self
     }
     pub fn len(&self) -> usize {
@@ -571,7 +586,8 @@ impl SegmentIndex {
                 [at.x - radius, at.y - radius],
                 [at.x + radius, at.y + radius],
             );
-            for arc in self.arcs.locate_in_envelope_intersecting(&reach) {
+            for indexed in self.arcs.locate_in_envelope_intersecting(&reach) {
+                let arc = &indexed.arc;
                 if wants(&SnapKind::QUADRANT) {
                     for (angle, point) in [0., 1., 2., 3.]
                         .map(|n| n * std::f64::consts::FRAC_PI_2)
