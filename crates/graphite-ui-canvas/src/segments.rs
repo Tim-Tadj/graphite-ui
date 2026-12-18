@@ -146,8 +146,15 @@ impl EllipseArc {
     }
     fn envelope(&self) -> AABB<[f64; 2]> {
         let mut points = vec![self.point(self.start), self.point(self.start + self.sweep)];
-        let q = std::f64::consts::FRAC_PI_2;
-        for angle in [0., q, 2. * q, 3. * q] {
+        let (sin, cos) = self.rotation.sin_cos();
+        let x = [self.radii.x * cos, -self.radii.y * sin];
+        let y = [self.radii.x * sin, self.radii.y * cos];
+        for angle in [
+            x[1].atan2(x[0]),
+            x[1].atan2(x[0]) + std::f64::consts::PI,
+            y[1].atan2(y[0]),
+            y[1].atan2(y[0]) + std::f64::consts::PI,
+        ] {
             if self.on_arc(angle) {
                 points.push(self.point(angle));
             }
@@ -817,6 +824,71 @@ mod tests {
             assert_eq!(hit.kind, kind, "{at}");
             assert!(hit.position.distance(expected) < 1e-9, "{hit:?}");
         }
+    }
+
+    #[test]
+    fn arc_envelope_covers_the_true_extent() {
+        let q = std::f64::consts::FRAC_PI_2;
+        let rows: [EllipseArc; 5] = [
+            // Radii 10x1 turned 45 degrees, swept a quarter turn: the true
+            // ymax is 7.106 at about 6 degrees, past the endpoints at 7.071.
+            EllipseArc {
+                center: DVec2::ZERO,
+                radii: DVec2::new(10., 1.),
+                rotation: std::f64::consts::FRAC_PI_4,
+                start: 0.,
+                sweep: q,
+            },
+            EllipseArc {
+                center: DVec2::new(3., -2.),
+                radii: DVec2::new(10., 3.),
+                rotation: 0.7,
+                start: 0.,
+                sweep: std::f64::consts::TAU,
+            },
+            EllipseArc {
+                center: DVec2::ZERO,
+                radii: DVec2::new(5., 2.),
+                rotation: -0.4,
+                start: 1.,
+                sweep: -2.,
+            },
+            EllipseArc {
+                center: DVec2::ZERO,
+                radii: DVec2::new(10., 5.),
+                rotation: 0.,
+                start: 0.3,
+                sweep: 1.2,
+            },
+            EllipseArc {
+                center: DVec2::new(-1., 4.),
+                radii: DVec2::splat(4.),
+                rotation: 1.1,
+                start: 2.,
+                sweep: 2.5,
+            },
+        ];
+        for arc in rows {
+            let env = arc.envelope();
+            for i in 0..=360 {
+                let p = arc.point(arc.start + arc.sweep * i as f64 / 360.);
+                assert!(
+                    p.x >= env.lower()[0] - 1e-9
+                        && p.x <= env.upper()[0] + 1e-9
+                        && p.y >= env.lower()[1] - 1e-9
+                        && p.y <= env.upper()[1] + 1e-9,
+                    "{arc:?} at {p}: outside {env:?}"
+                );
+            }
+        }
+        let bulge = EllipseArc {
+            center: DVec2::ZERO,
+            radii: DVec2::new(10., 1.),
+            rotation: std::f64::consts::FRAC_PI_4,
+            start: 0.,
+            sweep: q,
+        };
+        assert!(bulge.envelope().upper()[1] > 7.10, "{:?}", bulge.envelope());
     }
 
     /// A million segments of a jittered grid of short strokes; prints the
