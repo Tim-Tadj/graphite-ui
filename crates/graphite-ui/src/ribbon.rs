@@ -51,6 +51,7 @@ pub(crate) fn init(cx: &mut App) {
 type Element = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 type Visible = Rc<dyn Fn(&Window, &App) -> bool>;
+type ContentKey = Rc<dyn Fn(&Window, &App) -> u64>;
 type Face = Rc<dyn Fn(&App) -> Swatch>;
 type TabGlyph = Rc<dyn Fn(&App) -> Option<Glyph>>;
 type Tint = Rc<dyn Fn(&App) -> bool>;
@@ -183,6 +184,7 @@ pub struct RibbonGroup {
     label: SharedString,
     launcher: Option<Run>,
     visible: Option<Visible>,
+    content: Option<ContentKey>,
     collapse_order: Option<u8>,
     collapsed_icon: Option<SharedString>,
     items: Vec<Item>,
@@ -194,6 +196,7 @@ impl RibbonGroup {
             label: label.into(),
             launcher: None,
             visible: None,
+            content: None,
             collapse_order: None,
             collapsed_icon: None,
             items: Vec::new(),
@@ -220,6 +223,13 @@ impl RibbonGroup {
     /// Shows the group only while `f` holds, read each time the tab is built.
     pub fn visible_when(mut self, f: impl Fn(&Window, &App) -> bool + 'static) -> Self {
         self.visible = Some(Rc::new(f));
+        self
+    }
+    /// A version of what the group draws, read each time the tab is built;
+    /// a change re-measures the group without a tab switch. For a control
+    /// group, whose drawn width no label or index captures.
+    pub fn content_key(mut self, f: impl Fn(&Window, &App) -> u64 + 'static) -> Self {
+        self.content = Some(Rc::new(f));
         self
     }
     /// A large icon over the label, for the group's main command.
@@ -551,6 +561,8 @@ struct FitKey {
     shown: Vec<usize>,
     /// The labels they show, so that a longer label measures again.
     labels: Vec<Vec<SharedString>>,
+    /// Their content keys, so a control group that draws wider measures again.
+    contents: Vec<u64>,
     metrics: theme::Metrics,
     typography: theme::Typography,
 }
@@ -1279,6 +1291,10 @@ impl Render for RibbonBody {
                 shown: groups.iter().map(|(index, _)| *index).collect(),
                 labels: (shown_faces.iter())
                     .map(|faces| faces.iter().flatten().map(|f| f.label.clone()).collect())
+                    .collect(),
+                contents: groups
+                    .iter()
+                    .map(|(_, group)| group.content.as_ref().map_or(0, |f| f(window, cx)))
                     .collect(),
                 metrics: theme::metrics(),
                 typography: theme::typography(),
@@ -2548,6 +2564,93 @@ mod tests {
         });
         window.draw();
         assert!(!said(&mut window));
+    }
+
+    /// A control group that draws wider under a bumped content key measures
+    /// again without a tab switch; without the bump its old width stands.
+    #[gpui_kit::test]
+    fn a_widened_control_group_remeasures_under_a_bumped_content_key(cx: &mut TestAppContext) {
+        testing::init(cx);
+        cx.update(|cx| {
+            crate::Commands::register(
+                [
+                    crate::Command::new("one", "One"),
+                    crate::Command::new("two", "Two"),
+                    crate::Command::new("three", "Three"),
+                ],
+                cx,
+            )
+            .detach();
+        });
+        let wide = Rc::new(Cell::new(60.));
+        let key = Rc::new(Cell::new(0u64));
+        let sized = wide.clone();
+        let version = key.clone();
+        let mut window = testing::open_view(cx, move |window, cx| Sized {
+            ribbon: cx.new(|cx| {
+                let sized = sized.clone();
+                let version = version.clone();
+                Ribbon::new(window, cx).tab(
+                    RibbonTab::new("home", "Home")
+                        .group(
+                            RibbonGroup::new("Gallery")
+                                .collapse_order(2)
+                                .content_key(move |_, _| version.get())
+                                .control(move |_, _| {
+                                    div().w(px(sized.get())).h(px(24.)).into_any_element()
+                                }),
+                        )
+                        .group(
+                            RibbonGroup::new("Find")
+                                .collapse_order(1)
+                                .large("one")
+                                .small("two")
+                                .small("three"),
+                        ),
+                )
+            }),
+            width: 2000.,
+        });
+        let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
+        window.draw();
+        window.draw();
+        let fit_width = window.update(|_, cx| {
+            let fit = ribbon.read(cx).body.read(cx).fit.clone();
+            let fit = fit.borrow();
+            fit.need(0).ceil()
+        });
+        let dropdown = |window: &mut testing::TestWindow<Sized>| {
+            window.find(By::id("ribbon-0-collapsed")).is_some()
+        };
+        window.update_view(|host, _, cx| {
+            host.width = fit_width;
+            cx.notify();
+        });
+        window.draw();
+        window.draw();
+        assert!(!dropdown(&mut window), "both groups fit at full");
+        wide.set(4000.);
+        window.update(|_, cx| ribbon.update(cx, |_, cx| cx.notify()));
+        window.draw();
+        window.draw();
+        assert!(!dropdown(&mut window), "no bump, no re-measure");
+        key.set(1);
+        window.update(|_, cx| ribbon.update(cx, |_, cx| cx.notify()));
+        window.draw();
+        window.draw();
+        window.draw();
+        let stage = window.update(|_, cx| {
+            let fit = ribbon.read(cx).body.read(cx).fit.clone();
+            let fit = fit.borrow();
+            (fit.stage(1, fit.level), fit.widths[0][0])
+        });
+        assert!(dropdown(&mut window), "the bump re-measures in place");
+        assert_eq!(stage.0, Stage::Icons, "Find stepped down to icons");
+        assert!(
+            stage.1 > 4000.,
+            "the widened control was measured: {}",
+            stage.1
+        );
     }
 
     /// The pinned group is left of every tab's groups, contextual tabs
