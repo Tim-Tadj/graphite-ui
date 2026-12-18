@@ -1037,6 +1037,74 @@ fn shapes_and_measurements_land_on_snapped_points(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn area_takes_the_loop_under_the_cursor(cx: &mut TestAppContext) {
+    use crate::measure::{Calibration, MeasureKind, MeasureTool};
+    let (canvas, cx) = scene(cx);
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&canvas, move |_, event: &CanvasEvent, _| {
+            if matches!(event, CanvasEvent::Measured { .. }) {
+                seen.borrow_mut().push(event.clone());
+            }
+        })
+        .detach()
+    });
+    let p = DVec2::new;
+    let square = [p(0., 0.), p(40., 0.), p(40., 40.), p(0., 40.)];
+    canvas.update(cx, |c, cx| {
+        let index = Arc::new(SegmentIndex::from_polylines([(&square[..], true)]));
+        c.set_segments(7, index, DAffine2::IDENTITY);
+        c.set_tool(
+            Box::new(MeasureTool::new(MeasureKind::Area)) as Box<dyn Tool<Space2d>>,
+            cx,
+        );
+    });
+    settle(cx);
+    canvas.update(cx, |c, cx| {
+        let position = c.world_to_screen(p(20., 20.));
+        let modifiers = graphite_ui_view::Modifiers::NONE;
+        let button = graphite_ui_view::Button::Left;
+        c.input(
+            ViewInput::Move {
+                position,
+                modifiers,
+            },
+            cx,
+        );
+        c.input(
+            ViewInput::Down {
+                button,
+                position,
+                modifiers,
+                clicks: 1,
+            },
+            cx,
+        );
+        c.input(
+            ViewInput::Up {
+                button,
+                position,
+                modifiers,
+            },
+            cx,
+        );
+    });
+    settle(cx);
+    let events = events.borrow();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let Some(CanvasEvent::Measured { measurement: m, .. }) = events.first() else {
+        panic!("nothing measured");
+    };
+    assert_eq!((m.kind, m.points.len()), (MeasureKind::Area, 4));
+    assert_eq!(
+        m.value(&Calibration::default()),
+        Some(1600.),
+        "the loop's area"
+    );
+}
+
+#[gpui::test]
 fn moves_snap_and_cancel_walks_back(cx: &mut TestAppContext) {
     let (canvas, cx) = scene(cx);
     canvas.update(cx, |c, cx| {

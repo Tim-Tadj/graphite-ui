@@ -5,6 +5,7 @@ use crate::draw::Placing;
 use crate::drawing::Painter;
 use crate::geom::{circle_through, signed_area};
 use crate::paint::{Length, Paint, Path, ShapeStyle, Stroke, TextStyle, Token};
+use crate::segments::{Loop, loop_pick};
 use crate::state::{CanvasEvent, CanvasState, Space2d};
 use crate::tools::snap_marks;
 use crate::typed::{Constraint, EntryKey, Pill, page_angle};
@@ -399,6 +400,7 @@ pub struct MeasureTool {
     /// Loops already closed: the outline, then holes.
     loops: Vec<Vec<DVec2>>,
     placing: Placing,
+    picked: Option<Loop>,
 }
 
 impl MeasureTool {
@@ -411,6 +413,7 @@ impl MeasureTool {
             start: None,
             loops: Vec::new(),
             placing: Placing::default(),
+            picked: None,
         }
     }
     /// The scale of the sheet measured on; a typed length is in its units.
@@ -498,11 +501,48 @@ impl MeasureTool {
             scale: self.scale,
         }
     }
+    /// The loop of drawing lines at `at`, while an Area has nothing placed.
+    fn pick(&mut self, at: DVec2, cx: &CanvasState) {
+        self.picked = (self.kind == MeasureKind::Area
+            && self.placing.points.is_empty()
+            && self.loops.is_empty())
+        .then(|| loop_pick(&cx.segments, at, cx.snap_radius * cx.units_per_pixel()))
+        .flatten();
+    }
+    fn take_picked(&mut self, found: Loop, cx: &mut CanvasState) {
+        self.picked = None;
+        let measurement = Measurement::new(self.kind, found.points);
+        if measurement.is_complete()
+            && let Some(last) = measurement.last_point()
+        {
+            cx.emit(CanvasEvent::Measured { measurement, last });
+            cx.finish_tool(None);
+        }
+    }
     fn show(&self, cx: &mut CanvasState) {
         let mut painter = Painter::new();
         let measurement = self.measurement(self.placing.shown());
         let format = self.readout.is_none().then_some(&*self.format);
         measurement.paint_parts(&mut painter, &self.scale, format);
+        if self.placing.points.is_empty()
+            && self.loops.is_empty()
+            && let Some(found) = &self.picked
+        {
+            let stroke = Stroke::new(Token::Accent, Length::Pixels(2.));
+            let mut path = Path::new().fill_even_odd(true);
+            for (i, point) in found.points.iter().enumerate() {
+                path = if i == 0 {
+                    path.move_to(*point)
+                } else {
+                    path.line_to(*point)
+                };
+            }
+            path = path.close();
+            painter.path(
+                &path,
+                &ShapeStyle::filled(Paint::Faded(Token::Accent, 0.12)).stroke(stroke),
+            );
+        }
         if let Some(snapped) = &self.placing.snapped {
             snap_marks(snapped, &mut painter);
         }
@@ -530,6 +570,7 @@ impl MeasureTool {
     }
     /// Places `at` as the next point, finishing a measurement it completes.
     fn add(&mut self, at: DVec2, cx: &mut CanvasState) {
+        self.picked = None;
         self.placing.add(at, cx);
         if self.kind.points() == Some(self.placing.points.len()) {
             self.finish(false, cx);
@@ -575,6 +616,7 @@ impl Tool<Space2d> for MeasureTool {
             } => {
                 let at = self.placing.place(*position, *modifiers, false, cx);
                 self.placing.hover = Some(at);
+                self.pick(cx.to_world(*position), cx);
                 self.show(cx);
                 if self.placing.pressed.is_some() {
                     Flow::Consumed
@@ -589,6 +631,13 @@ impl Tool<Space2d> for MeasureTool {
                 clicks,
             } => {
                 self.placing.pressed = Some(*position);
+                if *clicks == 1 {
+                    self.pick(cx.to_world(*position), cx);
+                    if let Some(found) = self.picked.take() {
+                        self.take_picked(found, cx);
+                        return Flow::Consumed;
+                    }
+                }
                 if *clicks >= 2 && self.kind.points().is_none() {
                     self.finish(modifiers.alt, cx);
                     return Flow::Consumed;
@@ -651,11 +700,13 @@ impl Tool<Space2d> for MeasureTool {
         }
         let had = !self.placing.take(cx).is_empty() || !self.loops.is_empty();
         self.loops.clear();
+        self.picked = None;
         had
     }
     fn deactivate(&mut self, cx: &mut CanvasState) {
         self.placing.take(cx);
         self.loops.clear();
+        self.picked = None;
     }
 }
 
