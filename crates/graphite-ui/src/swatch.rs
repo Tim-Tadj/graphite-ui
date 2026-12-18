@@ -123,7 +123,7 @@ impl Swatch {
         self.name = Some(name.into());
         self
     }
-    /// The key that picks this swatch in a [`SwatchGrid`] or menu.
+    /// The key that picks this swatch in a [`SwatchGrid`] or menu, drawn as a keycap on its corner.
     pub fn key_hint(mut self, key: impl Into<SharedString>) -> Self {
         self.hint = Some(key.into());
         self
@@ -248,6 +248,7 @@ impl RenderOnce for Swatch {
         };
         let clickable = self.on_click.is_some();
         let lit = self.lit;
+        let hint = self.hint.clone();
         let mut ring = div()
             .id(self.id)
             .role(if clickable { Role::Button } else { Role::Image })
@@ -269,7 +270,22 @@ impl RenderOnce for Swatch {
                         this.hover(|style| style.border_color(p.border_strong))
                     })
             })
-            .child(face);
+            .child(face)
+            .when(hint.is_some(), |this| {
+                this.relative().child(
+                    div()
+                        .debug_selector(|| "swatch-keycap".into())
+                        .absolute()
+                        .bottom(px(m.s2))
+                        .right(px(m.s2))
+                        .px(px(m.s2))
+                        .rounded(px(m.s4))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.surface)
+                        .child(text::small(hint.unwrap_or_default()).text_color(p.text)),
+                )
+            });
         if lit {
             // The accent ring of a focused control, kept over the selection ring.
             let mut style = focus_ring(StyleRefinement::default());
@@ -505,6 +521,35 @@ mod tests {
         let hints: Vec<Option<SharedString>> = vec![Some("1".into()), None, Some("2".into())];
         let find = |key| hinted(key, hints.iter().map(Option::as_ref));
         assert_eq!((find("1"), find("2"), find("3")), (Some(0), Some(2), None));
+    }
+
+    struct KeycapHost(Option<&'static str>);
+
+    impl Render for KeycapHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let swatch = Swatch::new(gpui_kit::rgb(0xff0000).into());
+            let swatch = match self.0 {
+                Some(key) => swatch.key_hint(key),
+                None => swatch,
+            };
+            div().child(swatch)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_key_hint_draws_its_keycap(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for (hint, shown) in [(Some("1"), true), (None, false)] {
+            let (_, cx) = cx.add_window_view(|_, _| KeycapHost(hint));
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                cx.debug_bounds("swatch-keycap").is_some(),
+                shown,
+                "hint {hint:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! A filter bar: a search field, the filters in force as removable chips, a
 //! menu to add one and the count of rows that pass.
 use crate::field::search_field;
-use crate::icons::{Glyph, icon};
+use crate::icons::{Glyph, icon, icon_at};
 use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, palette};
 use crate::{Menu, MenuButton};
 use gpui_kit::ElementId;
 use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::IconNamed;
 use gpui_kit::component::ThemeStyled;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
@@ -26,7 +27,7 @@ type Build = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
 pub struct FilterBar {
     id: ElementId,
     field: Option<Entity<InputState>>,
-    chips: Vec<(SharedString, Remove)>,
+    chips: Vec<(Option<SharedString>, SharedString, Remove)>,
     add: Option<Build>,
     count: Option<SharedString>,
 }
@@ -52,7 +53,18 @@ impl FilterBar {
         label: impl Into<SharedString>,
         on_remove: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        self.chips.push((label.into(), Rc::new(on_remove)));
+        self.chips.push((None, label.into(), Rc::new(on_remove)));
+        self
+    }
+    /// A filter in force whose value carries a glyph, such as a markup type.
+    pub fn chip_with_icon(
+        mut self,
+        label: impl Into<SharedString>,
+        glyph: impl IconNamed,
+        on_remove: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.chips
+            .push((Some(glyph.path()), label.into(), Rc::new(on_remove)));
         self
     }
     /// The menu of the filters that can be added, built each time it opens.
@@ -81,7 +93,7 @@ impl RenderOnce for FilterBar {
             .chips
             .into_iter()
             .enumerate()
-            .map(|(at, (label, remove))| {
+            .map(|(at, (glyph, label, remove))| {
                 let focus = window
                     .use_keyed_state((id.clone(), format!("chip-{at}")), cx, |_, cx| {
                         cx.focus_handle().tab_stop(true)
@@ -110,6 +122,7 @@ impl RenderOnce for FilterBar {
                             by_key(window, cx);
                         }
                     })
+                    .children(glyph.map(|path| icon_at(path, m.icon_sm).text_color(p.text)))
                     .child(text::small(label.clone()).text_color(p.text).truncate())
                     .child(
                         BaseButton::new((id.clone(), format!("remove-{at}")))
@@ -177,10 +190,30 @@ mod tests {
             div().child(
                 FilterBar::new("filters")
                     .chip("Status: Open", drop("status", &self.removed))
-                    .chip("Layer: A-WALL", drop("layer", &self.removed))
+                    .chip_with_icon("Layer: A-WALL", Glyph::Layers, drop("layer", &self.removed))
                     .count("2/240"),
             )
         }
+    }
+
+    #[test]
+    fn an_icon_chip_stores_its_glyph_and_a_plain_chip_none() {
+        let bar = FilterBar::new("filters")
+            .chip("Status: Open", |_, _| {})
+            .chip_with_icon("Type: Area", Glyph::Chart, |_, _| {});
+        let stored: Vec<(Option<SharedString>, SharedString)> = bar
+            .chips
+            .iter()
+            .map(|(glyph, label, _)| (glyph.clone(), label.clone()))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                (None, SharedString::from("Status: Open")),
+                (Some(Glyph::Chart.path()), SharedString::from("Type: Area")),
+            ],
+            "the glyph rides before its label"
+        );
     }
 
     #[gpui_kit::test]
