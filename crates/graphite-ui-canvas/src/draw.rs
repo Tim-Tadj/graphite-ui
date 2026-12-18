@@ -38,6 +38,8 @@ const SNAP_ORDER: [&[SnapKind]; 3] = [
         SnapKind::INTERSECTION,
         SnapKind::MIDPOINT,
         SnapKind::CENTER,
+        SnapKind::QUADRANT,
+        SnapKind::TANGENT,
         SnapKind::VERTEX,
     ],
     &[SnapKind::PERPENDICULAR, SnapKind::NEAREST],
