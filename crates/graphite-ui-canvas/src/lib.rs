@@ -77,7 +77,7 @@ pub use raster::{RasterJob, RasterLayer, Rasterizer, TilePixels, VelloCpu};
 pub use region::{Cover, RegionCx, SelectRegion};
 pub use ruler::{CanvasRuler, RulerAxis, RulerEvent};
 pub use scale::{LinearScale, LogScale, Scale, Scales, Tick, TimeScale};
-pub use segments::{EllipseArc, SEGMENT_KINDS, SegmentHit, SegmentIndex, SegmentSnap};
+pub use segments::{EllipseArc, Loop, SEGMENT_KINDS, SegmentHit, SegmentIndex, SegmentSnap};
 pub use series::SampledLine;
 pub use sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
 pub use snapping::{

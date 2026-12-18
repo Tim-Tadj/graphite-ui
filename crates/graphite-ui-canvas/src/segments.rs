@@ -2,7 +2,7 @@
 //! the segments of each sheet once, the canvas indexes them, and a provider
 //! answers every pointer move from the index, so cost follows the segments
 //! near the pointer and not the size of the sheet.
-use crate::geom::{WorldRect, linear_scale};
+use crate::geom::{WorldRect, linear_scale, signed_area};
 use crate::state::{CanvasState, Space2d};
 use glam::{DAffine2, DVec2};
 use graphite_ui_view::{Axes, Snap, SnapKind, SnapProvider, SnapQuery};
@@ -189,6 +189,55 @@ pub struct SegmentIndex {
     arc_centers: RTree<[f64; 2]>,
 }
 
+/// A closed loop of segments, in the coordinates of the index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loop {
+    /// One point per segment, in order around the loop.
+    pub points: Vec<DVec2>,
+    /// The loop's segments, each oriented along the loop.
+    pub segments: Vec<[DVec2; 2]>,
+}
+
+/// The most segments a loop search gathers around its starting segment.
+const MAX_LOOP_SEGMENTS: usize = 512;
+
+fn loop_node(nodes: &mut Vec<DVec2>, fresh: &mut Vec<usize>, p: DVec2, gap: f64) -> usize {
+    if let Some(i) = nodes
+        .iter()
+        .position(|n| n.distance_squared(p) <= gap * gap)
+    {
+        return i;
+    }
+    nodes.push(p);
+    fresh.push(nodes.len() - 1);
+    nodes.len() - 1
+}
+
+fn loop_add(
+    nodes: &mut Vec<DVec2>,
+    fresh: &mut Vec<usize>,
+    segs: &mut Vec<[DVec2; 2]>,
+    ends: &mut Vec<[usize; 2]>,
+    seg: [DVec2; 2],
+    gap: f64,
+) {
+    let a = loop_node(nodes, fresh, seg[0], gap);
+    let b = loop_node(nodes, fresh, seg[1], gap);
+    segs.push(seg);
+    ends.push([a, b]);
+}
+
+fn loop_inside(points: &[DVec2], at: DVec2) -> bool {
+    let mut inside = false;
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        if (a.y > at.y) != (b.y > at.y) && at.x < a.x + (at.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 impl SegmentIndex {
     pub fn new(segments: impl IntoIterator<Item = [DVec2; 2]>) -> Self {
         Self {
@@ -253,6 +302,107 @@ impl SegmentIndex {
             .take(NEAR)
             .map(|(seg, d)| (seg.0, d.sqrt()))
             .collect()
+    }
+    /// The closed loop of segments at `at`, if it has one: the shortest
+    /// cycle through the segment nearest `at`, gathering only segments
+    /// joined end to end across gaps no wider than `radius`. Offered only
+    /// when `at` lies inside the loop or within `radius` of it.
+    pub fn loop_at(&self, at: DVec2, radius: f64) -> Option<Loop> {
+        let gap = radius;
+        let start = self
+            .tree
+            .nearest_neighbor_iter_with_distance_2(&at.to_array())
+            .map(|(s, _)| s.0)
+            .find(|s| s[0] != s[1])?;
+        let (mut nodes, mut fresh, mut segs, mut ends) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        loop_add(&mut nodes, &mut fresh, &mut segs, &mut ends, start, gap);
+        let mut expanded = 0;
+        while expanded < fresh.len() {
+            let node = nodes[fresh[expanded]];
+            expanded += 1;
+            let reach =
+                AABB::from_corners([node.x - gap, node.y - gap], [node.x + gap, node.y + gap]);
+            for seg in self.tree.locate_in_envelope_intersecting(&reach) {
+                let seg = seg.0;
+                if seg[0] == seg[1]
+                    || segs.iter().any(|e| *e == seg || *e == [seg[1], seg[0]])
+                    || !nodes.iter().any(|n| {
+                        n.distance_squared(seg[0]) <= gap * gap
+                            || n.distance_squared(seg[1]) <= gap * gap
+                    })
+                {
+                    continue;
+                }
+                loop_add(&mut nodes, &mut fresh, &mut segs, &mut ends, seg, gap);
+                if segs.len() > MAX_LOOP_SEGMENTS {
+                    return None;
+                }
+            }
+        }
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nodes.len()];
+        for (i, [a, b]) in ends.iter().enumerate() {
+            adj[*a].push((i, *b));
+            adj[*b].push((i, *a));
+        }
+        let (from_node, to_node) = (ends[0][1], ends[0][0]);
+        let mut parent: Vec<Option<(usize, usize)>> = vec![None; nodes.len()];
+        let mut queue = vec![from_node];
+        parent[from_node] = Some((usize::MAX, usize::MAX));
+        let mut head = 0;
+        while head < queue.len() && parent[to_node].is_none() {
+            let node = queue[head];
+            head += 1;
+            for &(seg, other) in &adj[node] {
+                if seg != 0 && parent[other].is_none() {
+                    parent[other] = Some((node, seg));
+                    queue.push(other);
+                }
+            }
+        }
+        parent[to_node]?;
+        let mut path = Vec::new();
+        let mut node = to_node;
+        while node != from_node {
+            let (prev, seg) = parent[node]?;
+            path.push((seg, prev, node));
+            node = prev;
+        }
+        path.reverse();
+        let mut cycle: Vec<[DVec2; 2]> = Vec::with_capacity(path.len() + 1);
+        let mut on_cycle: Vec<usize> = Vec::new();
+        let mut orient = |seg: usize, from: usize, cycle: &mut Vec<[DVec2; 2]>| {
+            let s = segs[seg];
+            cycle.push(if ends[seg][0] == from {
+                s
+            } else {
+                [s[1], s[0]]
+            });
+            on_cycle.push(ends[seg][0]);
+            on_cycle.push(ends[seg][1]);
+        };
+        orient(0, ends[0][0], &mut cycle);
+        for (seg, from, _) in path {
+            orient(seg, from, &mut cycle);
+        }
+        on_cycle.sort_unstable();
+        on_cycle.dedup();
+        if cycle.len() < 3 || on_cycle.len() < 3 {
+            return None;
+        }
+        let points: Vec<DVec2> = cycle.iter().map(|s| s[0]).collect();
+        if signed_area(&points).abs() == 0. {
+            return None;
+        }
+        let near = cycle
+            .iter()
+            .map(|s| closest(at, *s).distance_squared(at))
+            .fold(f64::INFINITY, f64::min)
+            <= radius * radius;
+        (near || loop_inside(&points, at)).then_some(Loop {
+            points,
+            segments: cycle,
+        })
     }
     /// The best snap within `radius` of `at` among the kinds `wants`: the
     /// nearest endpoint, crossing, midpoint or centre; else the foot of the
@@ -433,6 +583,25 @@ impl Placed {
         let hits = self.index.candidates(local, radius * scale, from, wants);
         hits.into_iter().map(|h| self.in_world(h, scale)).collect()
     }
+    /// The closed loop of this sheet at a world point, in world coordinates.
+    pub fn loop_at(&self, at: DVec2, radius: f64) -> Option<Loop> {
+        let to_sheet = self.to_world.inverse();
+        let scale = linear_scale(&to_sheet);
+        let local = to_sheet.transform_point2(at);
+        let found = self.index.loop_at(local, radius * scale)?;
+        Some(Loop {
+            points: found
+                .points
+                .iter()
+                .map(|p| self.to_world.transform_point2(*p))
+                .collect(),
+            segments: found
+                .segments
+                .iter()
+                .map(|s| s.map(|p| self.to_world.transform_point2(p)))
+                .collect(),
+        })
+    }
     fn in_world(&self, hit: SegmentHit, scale: f64) -> SegmentHit {
         SegmentHit {
             position: self.to_world.transform_point2(hit.position),
@@ -478,6 +647,23 @@ pub(crate) fn snap_candidates_placed(
             .then(b.rank().cmp(&a.rank()))
     });
     all
+}
+
+/// The loop nearest `at` over several sheets, in world coordinates.
+pub(crate) fn loop_pick(sheets: &[Placed], at: DVec2, radius: f64) -> Option<Loop> {
+    sheets
+        .iter()
+        .filter_map(|sheet| sheet.loop_at(at, radius))
+        .min_by(|a, b| {
+            let near = |found: &Loop| {
+                found
+                    .segments
+                    .iter()
+                    .map(|s| closest(at, *s).distance_squared(at))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            near(a).total_cmp(&near(b))
+        })
 }
 
 /// Snaps to the segments given to the canvas with
@@ -889,6 +1075,94 @@ mod tests {
             sweep: q,
         };
         assert!(bulge.envelope().upper()[1] > 7.10, "{:?}", bulge.envelope());
+    }
+
+    #[test]
+    fn loops_close_across_small_gaps_only() {
+        let p = DVec2::new;
+        let square = [p(0., 0.), p(10., 0.), p(10., 10.), p(0., 10.)];
+        let closed = || SegmentIndex::from_polylines([(&square[..], true)]);
+        let gapped = |drop: f64| {
+            SegmentIndex::new([
+                [p(0., 0.), p(10., 0.)],
+                [p(10., drop), p(10., 10.)],
+                [p(10., 10.), p(0., 10.)],
+                [p(0., 10.), p(0., 0.)],
+            ])
+        };
+        let open = || SegmentIndex::from_polylines([(&square[..], false)]);
+        let sides = |points: &[DVec2]| -> Vec<[DVec2; 2]> {
+            (0..points.len())
+                .map(|i| [points[i], points[(i + 1) % points.len()]])
+                .collect()
+        };
+        let norm = |segs: &[[DVec2; 2]]| -> Vec<[(f64, f64); 2]> {
+            let mut out: Vec<[(f64, f64); 2]> = segs
+                .iter()
+                .map(|s| {
+                    let mut ends = [(s[0].x, s[0].y), (s[1].x, s[1].y)];
+                    ends.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    ends
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                a[0].0
+                    .total_cmp(&b[0].0)
+                    .then(a[0].1.total_cmp(&b[0].1))
+                    .then(a[1].0.total_cmp(&b[1].0))
+                    .then(a[1].1.total_cmp(&b[1].1))
+            });
+            out
+        };
+        let points_of = |found: &Loop| -> Vec<(f64, f64)> {
+            let mut out: Vec<(f64, f64)> = found.points.iter().map(|q| (q.x, q.y)).collect();
+            out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            out
+        };
+        // (index, pointer, radius, loop segments and points when offered)
+        type Row = (
+            SegmentIndex,
+            DVec2,
+            f64,
+            Option<(Vec<[DVec2; 2]>, Vec<DVec2>)>,
+        );
+        let gap_points = vec![p(0., 0.), p(10., 1.5), p(10., 10.), p(0., 10.)];
+        let gap_sides = vec![
+            [p(0., 0.), p(10., 0.)],
+            [p(10., 1.5), p(10., 10.)],
+            [p(10., 10.), p(0., 10.)],
+            [p(0., 10.), p(0., 0.)],
+        ];
+        let rows: [Row; 6] = [
+            (
+                closed(),
+                p(5., 0.2),
+                1.,
+                Some((sides(&square), square.to_vec())),
+            ),
+            (
+                closed(),
+                p(5., 5.),
+                1.,
+                Some((sides(&square), square.to_vec())),
+            ),
+            (gapped(1.5), p(5., 0.2), 2., Some((gap_sides, gap_points))),
+            (gapped(3.), p(5., 0.2), 2., None),
+            (open(), p(5., 0.2), 1., None),
+            (closed(), p(50., 50.), 1., None),
+        ];
+        for (index, at, radius, expected) in rows {
+            let found = index.loop_at(at, radius);
+            match (&found, &expected) {
+                (Some(found), Some((segs, points))) => {
+                    assert_eq!(norm(&found.segments), norm(segs), "{at}");
+                    let mut want: Vec<(f64, f64)> = points.iter().map(|q| (q.x, q.y)).collect();
+                    want.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    assert_eq!(points_of(found), want, "{at}");
+                }
+                _ => assert_eq!(found.is_some(), expected.is_some(), "{at}"),
+            }
+        }
     }
 
     /// A million segments of a jittered grid of short strokes; prints the
