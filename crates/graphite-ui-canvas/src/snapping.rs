@@ -536,6 +536,8 @@ enum Glyph {
     Plus,
     RightAngle,
     Dot,
+    Quarter,
+    TangentMark,
 }
 
 /// The mark of a kind; none for the kinds shown by their guide line alone.
@@ -549,6 +551,8 @@ fn glyph(kind: &SnapKind) -> Option<Glyph> {
         k if *k == SnapKind::PERPENDICULAR => Glyph::RightAngle,
         k if *k == SnapKind::VERTEX => Glyph::Plus,
         k if *k == SnapKind::GRID => Glyph::Dot,
+        k if *k == SnapKind::QUADRANT => Glyph::Quarter,
+        k if *k == SnapKind::TANGENT => Glyph::TangentMark,
         k if [EDGE, SPACING, ANGLE, SnapKind::GUIDE].contains(k) => return None,
         _ => Glyph::Cross,
     })
@@ -605,6 +609,19 @@ pub(crate) fn snap_marks(snapped: &Snapped<DVec2>, painter: &mut Painter) {
                 );
             }
             Glyph::Dot => painter.ellipse(DVec2::ZERO, DVec2::splat(2.), &outline),
+            Glyph::Quarter => {
+                let arc: Vec<DVec2> = (0..=8)
+                    .map(|i| {
+                        let a = std::f64::consts::FRAC_PI_2 * i as f64 / 8.;
+                        at(a.cos(), a.sin())
+                    })
+                    .collect();
+                painter.polygon(&arc, &outline);
+            }
+            Glyph::TangentMark => {
+                painter.line(at(-1., 0.), at(1., 0.), &stroke);
+                painter.line(at(0., 0.), at(0., 1.), &stroke);
+            }
         }
         painter.pop_transform();
     }
@@ -872,6 +889,8 @@ mod tests {
             SnapKind::PERPENDICULAR,
             SnapKind::VERTEX,
             SnapKind::GRID,
+            SnapKind::QUADRANT,
+            SnapKind::TANGENT,
         ];
         let glyphs: Vec<_> = kinds.iter().map(glyph).collect();
         for (i, g) in glyphs.iter().enumerate() {

@@ -10,11 +10,13 @@ use rstar::{AABB, PointDistance, RTree, RTreeObject};
 use std::sync::Arc;
 
 /// The kinds [`SegmentSnap`] offers, strongest first.
-pub const SEGMENT_KINDS: [SnapKind; 6] = [
+pub const SEGMENT_KINDS: [SnapKind; 8] = [
     SnapKind::ENDPOINT,
     SnapKind::INTERSECTION,
     SnapKind::MIDPOINT,
     SnapKind::CENTER,
+    SnapKind::QUADRANT,
+    SnapKind::TANGENT,
     SnapKind::PERPENDICULAR,
     SnapKind::NEAREST,
 ];
@@ -90,6 +92,85 @@ impl SegmentHit {
     }
 }
 
+/// An elliptical arc in the coordinates of one sheet: `radii` along the
+/// axes turned by `rotation`, swept from `start` by `sweep` radians
+/// (either sign; a full turn is a circle or ellipse).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipseArc {
+    pub center: DVec2,
+    pub radii: DVec2,
+    pub rotation: f64,
+    pub start: f64,
+    pub sweep: f64,
+}
+
+fn turned(v: DVec2, angle: f64) -> DVec2 {
+    let (s, c) = angle.sin_cos();
+    DVec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+impl EllipseArc {
+    fn point(&self, angle: f64) -> DVec2 {
+        let local = DVec2::new(self.radii.x * angle.cos(), self.radii.y * angle.sin());
+        self.center + turned(local, self.rotation)
+    }
+    fn on_arc(&self, angle: f64) -> bool {
+        let turn = std::f64::consts::TAU;
+        let rel = if self.sweep >= 0. {
+            (angle - self.start).rem_euclid(turn)
+        } else {
+            (self.start - angle).rem_euclid(turn)
+        };
+        rel <= self.sweep.abs() + 1e-9 || rel >= turn - 1e-9
+    }
+    fn quadrants(&self) -> [DVec2; 4] {
+        let q = std::f64::consts::FRAC_PI_2;
+        [
+            self.point(0.),
+            self.point(q),
+            self.point(2. * q),
+            self.point(3. * q),
+        ]
+    }
+    fn tangent_angles(&self, anchor: DVec2) -> [f64; 2] {
+        let local = turned(anchor - self.center, -self.rotation);
+        let q = DVec2::new(local.x / self.radii.x, local.y / self.radii.y);
+        let len = q.length();
+        let at = q.y.atan2(q.x);
+        let spread = if len >= 1. {
+            (1. / len).acos()
+        } else {
+            f64::NAN
+        };
+        [at - spread, at + spread]
+    }
+    fn envelope(&self) -> AABB<[f64; 2]> {
+        let mut points = vec![self.point(self.start), self.point(self.start + self.sweep)];
+        let q = std::f64::consts::FRAC_PI_2;
+        for angle in [0., q, 2. * q, 3. * q] {
+            if self.on_arc(angle) {
+                points.push(self.point(angle));
+            }
+        }
+        let mut lower = points[0].to_array();
+        let mut upper = lower;
+        for p in points.iter().map(|p| p.to_array()) {
+            for i in 0..2 {
+                lower[i] = lower[i].min(p[i]);
+                upper[i] = upper[i].max(p[i]);
+            }
+        }
+        AABB::from_corners(lower, upper)
+    }
+}
+
+impl RTreeObject for EllipseArc {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        EllipseArc::envelope(self)
+    }
+}
+
 /// An immutable spatial index of line segments, and of the centres of the
 /// circles and arcs among them, in the coordinates of one sheet. Building
 /// it is the only cost that grows with the sheet.
@@ -97,6 +178,8 @@ impl SegmentHit {
 pub struct SegmentIndex {
     tree: RTree<Seg>,
     centers: RTree<[f64; 2]>,
+    arcs: RTree<EllipseArc>,
+    arc_centers: RTree<[f64; 2]>,
 }
 
 impl SegmentIndex {
@@ -104,6 +187,8 @@ impl SegmentIndex {
         Self {
             tree: RTree::bulk_load(segments.into_iter().map(Seg).collect()),
             centers: RTree::new(),
+            arcs: RTree::new(),
+            arc_centers: RTree::new(),
         }
     }
     /// The straight sides of polylines, closing those marked closed.
@@ -119,14 +204,34 @@ impl SegmentIndex {
         self.centers = RTree::bulk_load(centers.into_iter().map(|c| c.to_array()).collect());
         self
     }
+    /// Arcs to snap to: their true centres, the points where they meet
+    /// their axes, and the points where a line from the gesture's anchor
+    /// touches them.
+    pub fn arcs(mut self, arcs: impl IntoIterator<Item = EllipseArc>) -> Self {
+        let arcs: Vec<EllipseArc> = arcs
+            .into_iter()
+            .filter(|a| a.radii.x > 0. && a.radii.y > 0. && a.sweep != 0.)
+            .collect();
+        self.arc_centers = RTree::bulk_load(arcs.iter().map(|a| a.center.to_array()).collect());
+        self.arcs = RTree::bulk_load(arcs);
+        self
+    }
     pub fn len(&self) -> usize {
         self.tree.size()
     }
     pub fn is_empty(&self) -> bool {
-        self.tree.size() == 0 && self.centers.size() == 0
+        self.tree.size() == 0
+            && self.centers.size() == 0
+            && self.arcs.size() == 0
+            && self.arc_centers.size() == 0
     }
     pub fn bounds(&self) -> WorldRect {
-        let both = [self.tree.root().envelope(), self.centers.root().envelope()];
+        let both = [
+            self.tree.root().envelope(),
+            self.centers.root().envelope(),
+            self.arcs.root().envelope(),
+            self.arc_centers.root().envelope(),
+        ];
         both.into_iter()
             .filter(|b| b.lower()[0] <= b.upper()[0])
             .map(|b| WorldRect::new(b.lower().into(), b.upper().into()))
@@ -229,6 +334,39 @@ impl SegmentIndex {
             && let Some(center) = self.centers.nearest_neighbor(&at.to_array())
         {
             offer(DVec2::from_array(*center), SnapKind::CENTER, None);
+        }
+        if wants(&SnapKind::CENTER)
+            && let Some(center) = self.arc_centers.nearest_neighbor(&at.to_array())
+        {
+            offer(DVec2::from_array(*center), SnapKind::CENTER, None);
+        }
+        if (wants(&SnapKind::QUADRANT) || wants(&SnapKind::TANGENT)) && self.arcs.size() > 0 {
+            let reach = AABB::from_corners(
+                [at.x - radius, at.y - radius],
+                [at.x + radius, at.y + radius],
+            );
+            for arc in self.arcs.locate_in_envelope_intersecting(&reach) {
+                if wants(&SnapKind::QUADRANT) {
+                    for (angle, point) in [0., 1., 2., 3.]
+                        .map(|n| n * std::f64::consts::FRAC_PI_2)
+                        .into_iter()
+                        .zip(arc.quadrants())
+                    {
+                        if arc.on_arc(angle) {
+                            offer(point, SnapKind::QUADRANT, None);
+                        }
+                    }
+                }
+                if wants(&SnapKind::TANGENT)
+                    && let Some(anchor) = from
+                {
+                    for angle in arc.tangent_angles(anchor) {
+                        if arc.on_arc(angle) {
+                            offer(arc.point(angle), SnapKind::TANGENT, None);
+                        }
+                    }
+                }
+            }
         }
         if let Some(from) = from.filter(|_| wants(&SnapKind::PERPENDICULAR)) {
             for (seg, _) in &near {
@@ -523,6 +661,161 @@ mod tests {
             assert!(found.windows(2).all(|w| w[0].distance <= w[1].distance));
             let best = index.snap(at, radius, None, &all);
             assert!(best.is_none_or(|b| found.iter().any(|h| h.position == b.position)));
+        }
+    }
+
+    #[test]
+    fn arcs_offer_centre_quadrant_and_tangent() {
+        let circle = EllipseArc {
+            center: DVec2::new(20., 5.),
+            radii: DVec2::splat(10.),
+            rotation: 0.,
+            start: 0.,
+            sweep: std::f64::consts::TAU,
+        };
+        let small = EllipseArc {
+            start: std::f64::consts::FRAC_PI_6,
+            sweep: std::f64::consts::FRAC_PI_3,
+            ..circle
+        };
+        let ellipse = EllipseArc {
+            center: DVec2::ZERO,
+            radii: DVec2::new(10., 5.),
+            ..circle
+        };
+        let index = |arc: EllipseArc| SegmentIndex::new([]).arcs([arc]);
+        // (arc, pointer, anchor, kinds wanted, snapped point and kind)
+        type Row = (
+            EllipseArc,
+            DVec2,
+            Option<DVec2>,
+            &'static [SnapKind],
+            Option<(DVec2, SnapKind)>,
+        );
+        let rows: [Row; 10] = [
+            (
+                circle,
+                DVec2::new(20.3, 5.2),
+                None,
+                &[SnapKind::CENTER],
+                Some((DVec2::new(20., 5.), SnapKind::CENTER)),
+            ),
+            (
+                circle,
+                DVec2::new(29.8, 5.3),
+                None,
+                &[SnapKind::QUADRANT],
+                Some((DVec2::new(30., 5.), SnapKind::QUADRANT)),
+            ),
+            (
+                circle,
+                DVec2::new(20.2, 14.8),
+                None,
+                &[SnapKind::QUADRANT],
+                Some((DVec2::new(20., 15.), SnapKind::QUADRANT)),
+            ),
+            (
+                circle,
+                DVec2::new(25.2, 13.5),
+                Some(DVec2::new(40., 5.)),
+                &[SnapKind::TANGENT],
+                Some((DVec2::new(25., 5. + 75f64.sqrt()), SnapKind::TANGENT)),
+            ),
+            // The quadrant point at angle zero is not on an arc from 30 degrees.
+            (
+                small,
+                DVec2::new(29.8, 5.2),
+                None,
+                &[SnapKind::QUADRANT],
+                None,
+            ),
+            // Neither tangent point of an anchor below is on that arc.
+            (
+                small,
+                DVec2::new(28.7, 0.2),
+                Some(DVec2::new(20., -15.)),
+                &[SnapKind::TANGENT],
+                None,
+            ),
+            // A tangent snap needs the anchor a gesture started from.
+            (
+                circle,
+                DVec2::new(25.1, 13.7),
+                None,
+                &[SnapKind::TANGENT],
+                None,
+            ),
+            // An anchor inside the circle touches it nowhere.
+            (
+                circle,
+                DVec2::new(25.1, 13.7),
+                Some(DVec2::new(21., 5.)),
+                &[SnapKind::TANGENT],
+                None,
+            ),
+            (
+                ellipse,
+                DVec2::new(0.2, 4.8),
+                None,
+                &[SnapKind::QUADRANT],
+                Some((DVec2::new(0., 5.), SnapKind::QUADRANT)),
+            ),
+            (
+                ellipse,
+                DVec2::new(5.1, 4.2),
+                Some(DVec2::new(20., 0.)),
+                &[SnapKind::TANGENT],
+                Some((DVec2::new(5., 4.330_127_018_922_194), SnapKind::TANGENT)),
+            ),
+        ];
+        for (arc, at, from, kinds, expected) in rows {
+            let wants = |kind: &SnapKind| kinds.contains(kind);
+            let hit = index(arc)
+                .snap(at, 1., from, &wants)
+                .map(|h| (h.position, h.kind));
+            match (&hit, &expected) {
+                (Some((p, k)), Some((q, l))) => {
+                    assert!(
+                        p.distance(*q) < 1e-9 && k == l,
+                        "{at}: {hit:?} != {expected:?}"
+                    )
+                }
+                _ => assert_eq!(hit, expected, "{at}"),
+            }
+        }
+        // A placed sheet turns and scales its arcs with the sheet.
+        let placed = Placed {
+            sheet: 1,
+            index: Arc::new(index(EllipseArc {
+                center: DVec2::ZERO,
+                radii: DVec2::splat(10.),
+                rotation: 0.,
+                start: 0.,
+                sweep: std::f64::consts::TAU,
+            })),
+            to_world: DAffine2::from_scale_angle_translation(
+                DVec2::splat(2.),
+                std::f64::consts::FRAC_PI_2,
+                DVec2::new(100., 0.),
+            ),
+        };
+        let all = |_: &SnapKind| true;
+        for (at, kind, expected) in [
+            (
+                DVec2::new(100.5, 19.5),
+                SnapKind::QUADRANT,
+                DVec2::new(100., 20.),
+            ),
+            (
+                DVec2::new(100.4, 0.3),
+                SnapKind::CENTER,
+                DVec2::new(100., 0.),
+            ),
+        ] {
+            let hit = placed.snap(at, 2., None, &all);
+            let hit = hit.unwrap_or_else(|| panic!("an arc snap is in reach at {at}"));
+            assert_eq!(hit.kind, kind, "{at}");
+            assert!(hit.position.distance(expected) < 1e-9, "{hit:?}");
         }
     }
 

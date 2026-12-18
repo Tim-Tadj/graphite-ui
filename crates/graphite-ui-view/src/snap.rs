@@ -19,6 +19,10 @@ impl SnapKind {
     /// The closest point of a line or curve.
     pub const NEAREST: Self = Self(Cow::Borrowed("nearest"));
     pub const GUIDE: Self = Self(Cow::Borrowed("guide"));
+    /// A point where an arc meets one of its axes.
+    pub const QUADRANT: Self = Self(Cow::Borrowed("quadrant"));
+    /// A point where a line from the gesture's anchor touches an arc.
+    pub const TANGENT: Self = Self(Cow::Borrowed("tangent"));
 }
 
 /// A world point snapping works on, axis by axis.
