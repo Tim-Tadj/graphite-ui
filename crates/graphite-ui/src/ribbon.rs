@@ -225,9 +225,7 @@ impl RibbonGroup {
         self.visible = Some(Rc::new(f));
         self
     }
-    /// A version of what the group draws, read each time the tab is built;
-    /// a change re-measures the group without a tab switch. For a control
-    /// group, whose drawn width no label or index captures.
+    /// What the group draws, versioned; a change re-measures it, as no label captures a control group's width.
     pub fn content_key(mut self, f: impl Fn(&Window, &App) -> u64 + 'static) -> Self {
         self.content = Some(Rc::new(f));
         self
