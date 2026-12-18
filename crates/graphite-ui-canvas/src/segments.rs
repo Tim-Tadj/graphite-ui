@@ -200,12 +200,29 @@ pub struct Loop {
 
 /// The most segments a loop search gathers around its starting segment.
 const MAX_LOOP_SEGMENTS: usize = 512;
+/// Candidate cycles through the starting segment examined for one holding
+/// the cursor, and the edge steps spent finding them, per pointer move.
+const MAX_LOOP_CYCLES: usize = 64;
+const MAX_LOOP_STEPS: usize = 8192;
 
-fn loop_node(nodes: &mut Vec<DVec2>, fresh: &mut Vec<usize>, p: DVec2, gap: f64) -> usize {
-    if let Some(i) = nodes
-        .iter()
-        .position(|n| n.distance_squared(p) <= gap * gap)
-    {
+fn loop_node(
+    nodes: &mut Vec<DVec2>,
+    fresh: &mut Vec<usize>,
+    p: DVec2,
+    gap: f64,
+    exclude: Option<usize>,
+) -> usize {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        if Some(i) == exclude {
+            continue;
+        }
+        let d = n.distance_squared(p);
+        if d <= gap * gap && best.is_none_or(|(_, seen)| d < seen) {
+            best = Some((i, d));
+        }
+    }
+    if let Some((i, _)) = best {
         return i;
     }
     nodes.push(p);
@@ -221,8 +238,8 @@ fn loop_add(
     seg: [DVec2; 2],
     gap: f64,
 ) {
-    let a = loop_node(nodes, fresh, seg[0], gap);
-    let b = loop_node(nodes, fresh, seg[1], gap);
+    let a = loop_node(nodes, fresh, seg[0], gap, None);
+    let b = loop_node(nodes, fresh, seg[1], gap, Some(a));
     segs.push(seg);
     ends.push([a, b]);
 }
@@ -303,10 +320,11 @@ impl SegmentIndex {
             .map(|(seg, d)| (seg.0, d.sqrt()))
             .collect()
     }
-    /// The closed loop of segments at `at`, if it has one: the shortest
-    /// cycle through the segment nearest `at`, gathering only segments
-    /// joined end to end across gaps no wider than `radius`. Offered only
-    /// when `at` lies inside the loop or within `radius` of it.
+    /// The closed loop of segments at `at`, if it has one: a cycle through
+    /// the segment nearest `at` holding `at` when one exists, else the
+    /// shortest such cycle, gathering only segments joined end to end
+    /// across gaps no wider than `radius`. Offered only when `at` lies
+    /// inside the loop or within `radius` of it.
     pub fn loop_at(&self, at: DVec2, radius: f64) -> Option<Loop> {
         let gap = radius;
         let start = self
@@ -346,6 +364,35 @@ impl SegmentIndex {
             adj[*b].push((i, *a));
         }
         let (from_node, to_node) = (ends[0][1], ends[0][0]);
+        if from_node == to_node {
+            return None;
+        }
+        let build = |path: &[(usize, usize, usize)]| -> Option<(Vec<DVec2>, Vec<[DVec2; 2]>, f64)> {
+            let mut cycle: Vec<[DVec2; 2]> = Vec::with_capacity(path.len() + 1);
+            let mut on_cycle: Vec<usize> = Vec::new();
+            let mut orient = |seg: usize, from: usize| {
+                let s = segs[seg];
+                cycle.push(if ends[seg][0] == from {
+                    s
+                } else {
+                    [s[1], s[0]]
+                });
+                on_cycle.push(ends[seg][0]);
+                on_cycle.push(ends[seg][1]);
+            };
+            orient(0, ends[0][0]);
+            for &(seg, from, _) in path {
+                orient(seg, from);
+            }
+            on_cycle.sort_unstable();
+            on_cycle.dedup();
+            if cycle.len() < 3 || on_cycle.len() < 3 {
+                return None;
+            }
+            let points: Vec<DVec2> = cycle.iter().map(|s| s[0]).collect();
+            let area = signed_area(&points).abs();
+            (area != 0.).then_some((points, cycle, area))
+        };
         let mut parent: Vec<Option<(usize, usize)>> = vec![None; nodes.len()];
         let mut queue = vec![from_node];
         parent[from_node] = Some((usize::MAX, usize::MAX));
@@ -361,39 +408,61 @@ impl SegmentIndex {
             }
         }
         parent[to_node]?;
-        let mut path = Vec::new();
+        let mut shortest = Vec::new();
         let mut node = to_node;
         while node != from_node {
             let (prev, seg) = parent[node]?;
-            path.push((seg, prev, node));
+            shortest.push((seg, prev, node));
             node = prev;
         }
-        path.reverse();
-        let mut cycle: Vec<[DVec2; 2]> = Vec::with_capacity(path.len() + 1);
-        let mut on_cycle: Vec<usize> = Vec::new();
-        let mut orient = |seg: usize, from: usize, cycle: &mut Vec<[DVec2; 2]>| {
-            let s = segs[seg];
-            cycle.push(if ends[seg][0] == from {
-                s
+        shortest.reverse();
+        let mut chosen = build(&shortest);
+        let mut visited = vec![false; nodes.len()];
+        let mut stack: Vec<(usize, usize)> = vec![(from_node, 0)];
+        let mut path: Vec<(usize, usize, usize)> = Vec::new();
+        let mut containing: Option<(Vec<DVec2>, Vec<[DVec2; 2]>, f64)> = None;
+        let mut cycles = 0;
+        let mut steps = 0;
+        visited[from_node] = true;
+        while !stack.is_empty() && cycles < MAX_LOOP_CYCLES && steps < MAX_LOOP_STEPS {
+            let (node, idx) = *stack.last().unwrap();
+            if node == to_node {
+                cycles += 1;
+                if let Some(candidate) = build(&path)
+                    && loop_inside(&candidate.0, at)
+                    && containing
+                        .as_ref()
+                        .is_none_or(|(_, _, area)| candidate.2 < *area)
+                {
+                    containing = Some(candidate);
+                }
+                stack.pop();
+                visited[node] = false;
+                path.pop();
+                continue;
+            }
+            if idx < adj[node].len() {
+                stack.last_mut().unwrap().1 += 1;
+                steps += 1;
+                let (seg, other) = adj[node][idx];
+                if seg == 0 || visited[other] {
+                    continue;
+                }
+                visited[other] = true;
+                path.push((seg, node, other));
+                stack.push((other, 0));
             } else {
-                [s[1], s[0]]
-            });
-            on_cycle.push(ends[seg][0]);
-            on_cycle.push(ends[seg][1]);
-        };
-        orient(0, ends[0][0], &mut cycle);
-        for (seg, from, _) in path {
-            orient(seg, from, &mut cycle);
+                stack.pop();
+                visited[node] = false;
+                if !stack.is_empty() {
+                    path.pop();
+                }
+            }
         }
-        on_cycle.sort_unstable();
-        on_cycle.dedup();
-        if cycle.len() < 3 || on_cycle.len() < 3 {
-            return None;
+        if containing.is_some() {
+            chosen = containing;
         }
-        let points: Vec<DVec2> = cycle.iter().map(|s| s[0]).collect();
-        if signed_area(&points).abs() == 0. {
-            return None;
-        }
+        let (points, cycle, _) = chosen?;
         let near = cycle
             .iter()
             .map(|s| closest(at, *s).distance_squared(at))
@@ -1091,6 +1160,27 @@ mod tests {
             ])
         };
         let open = || SegmentIndex::from_polylines([(&square[..], false)]);
+        let short_start = || {
+            SegmentIndex::new([
+                [p(0., 0.), p(3., 0.)],
+                [p(3., 0.), p(20., 0.)],
+                [p(20., 0.), p(20., 10.)],
+                [p(20., 10.), p(0., 10.)],
+                [p(0., 10.), p(0., 0.)],
+            ])
+        };
+        let two_rooms = || {
+            SegmentIndex::new([
+                [p(20., 0.), p(20., 20.)],
+                [p(0., 0.), p(20., 0.)],
+                [p(20., 20.), p(0., 20.)],
+                [p(0., 10.), p(0., 0.)],
+                [p(0., 20.), p(0., 10.)],
+                [p(20., 0.), p(30., 0.)],
+                [p(30., 0.), p(30., 20.)],
+                [p(30., 20.), p(20., 20.)],
+            ])
+        };
         let sides = |points: &[DVec2]| -> Vec<[DVec2; 2]> {
             (0..points.len())
                 .map(|i| [points[i], points[(i + 1) % points.len()]])
@@ -1133,7 +1223,23 @@ mod tests {
             [p(10., 10.), p(0., 10.)],
             [p(0., 10.), p(0., 0.)],
         ];
-        let rows: [Row; 6] = [
+        let short_sides = vec![
+            [p(0., 0.), p(3., 0.)],
+            [p(3., 0.), p(20., 0.)],
+            [p(20., 0.), p(20., 10.)],
+            [p(20., 10.), p(0., 10.)],
+            [p(0., 10.), p(0., 0.)],
+        ];
+        let short_points = vec![p(0., 0.), p(3., 0.), p(20., 0.), p(20., 10.), p(0., 10.)];
+        let room_sides = vec![
+            [p(20., 0.), p(20., 20.)],
+            [p(0., 0.), p(20., 0.)],
+            [p(20., 20.), p(0., 20.)],
+            [p(0., 10.), p(0., 0.)],
+            [p(0., 20.), p(0., 10.)],
+        ];
+        let room_points = vec![p(0., 0.), p(0., 10.), p(0., 20.), p(20., 0.), p(20., 20.)];
+        let rows: [Row; 8] = [
             (
                 closed(),
                 p(5., 0.2),
@@ -1150,6 +1256,21 @@ mod tests {
             (gapped(3.), p(5., 0.2), 2., None),
             (open(), p(5., 0.2), 1., None),
             (closed(), p(50., 50.), 1., None),
+            // The nearest segment is shorter than the gap.
+            (
+                short_start(),
+                p(1.5, 0.2),
+                4.,
+                Some((short_sides, short_points)),
+            ),
+            // Inside the larger room near the shared wall, not the smaller
+            // adjacent room whose cycle through the wall is shorter.
+            (
+                two_rooms(),
+                p(19., 10.),
+                2.,
+                Some((room_sides, room_points)),
+            ),
         ];
         for (index, at, radius, expected) in rows {
             let found = index.loop_at(at, radius);
