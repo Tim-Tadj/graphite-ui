@@ -72,6 +72,7 @@ pub struct TitleBar {
     menu_bar: Option<Entity<MenuBar>>,
     title: Option<SharedString>,
     active: Option<bool>,
+    transparent: bool,
     embedded: bool,
     leading: Vec<AnyElement>,
     center: Vec<AnyElement>,
@@ -88,6 +89,7 @@ impl Default for TitleBar {
             menu_bar: None,
             title: None,
             active: None,
+            transparent: false,
             embedded: false,
             leading: Vec::new(),
             center: Vec::new(),
@@ -131,6 +133,11 @@ impl TitleBar {
     /// Forces the active or inactive look; by default it follows the window.
     pub fn active(mut self, active: bool) -> Self {
         self.active = Some(active);
+        self
+    }
+    /// Leaves the strip unpainted, so the window material behind it shows; the border stays.
+    pub fn transparent(mut self, transparent: bool) -> Self {
+        self.transparent = transparent;
         self
     }
     /// A bar shown inside another view, such as a mock window: no window
@@ -332,7 +339,7 @@ impl RenderOnce for TitleBar {
             .h(px(self.height))
             .border_b_1()
             .border_color(p.border)
-            .bg(p.surface)
+            .when(!self.transparent, |this| this.bg(p.surface))
             .text_color(ink)
             .when(!self.embedded, |this| {
                 this.child(drag_surface("title-bar-drag", moving.clone()).size_full())
@@ -454,6 +461,29 @@ mod tests {
         ] {
             view.click_at(at);
             assert_eq!(presses.get(), presses_after, "{region}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn transparent_leaves_the_strip_unpainted(cx: &mut TestAppContext) {
+        for (transparent, paints) in [(false, true), (true, false)] {
+            let mut view = testing::open_element(cx, move |_, _| {
+                TitleBar::new().embedded().transparent(transparent)
+            });
+            let bar = bar_bounds(&mut view);
+            let surface = palette().surface;
+            let painted = view.update(|window, _| {
+                let scale = window.scale_factor();
+                window.painted_quads().iter().any(|q| {
+                    let b = q.bounds;
+                    let scaled = gpui_kit::Bounds::new(
+                        point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
+                        gpui_kit::size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
+                    );
+                    scaled == bar && q.background.as_solid() == Some(surface)
+                })
+            });
+            assert_eq!(painted, paints, "transparent={transparent}");
         }
     }
 
