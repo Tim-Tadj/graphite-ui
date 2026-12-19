@@ -1064,13 +1064,20 @@ impl CanvasView {
         true
     }
 
+    /// Whether the kept sprite still shows `drawings`: the same matrix, and a translation within
+    /// a pixel, as a plan rounds the view's to whole pixels and the press that prepares the
+    /// sprite has no plan yet.
     pub(super) fn lift_kept(&self, drawings: &[Arc<Drawing>], painting: &Painting) -> bool {
         let mut linear = [0; 6];
         for (slot, value) in linear.iter_mut().zip(painting.to_screen.to_cols_array()) {
             *slot = value.to_bits();
         }
         self.lift_sprite.as_ref().is_some_and(|s| {
-            s.linear == linear
+            s.linear[..4] == linear[..4]
+                && (s.translation() - painting.to_screen.translation)
+                    .abs()
+                    .max_element()
+                    < 1.
                 && s.opacity == painting.opacity.to_bits()
                 && s.pixel == self.pixel.to_bits()
                 && s.drawings.len() == drawings.len()
@@ -1132,6 +1139,7 @@ impl CanvasView {
             return false;
         };
         sprite.used = true;
+        let shift = shift + painting.to_screen.translation - sprite.translation();
         let (at, extent) = (sprite.rect.min, sprite.rect.size());
         let place = Bounds::new(
             point(

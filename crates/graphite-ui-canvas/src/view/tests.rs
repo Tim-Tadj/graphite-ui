@@ -542,6 +542,12 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
             "requested",
         ),
     ];
+    // A pan that leaves the view a part of a pixel off the whole pixels a plan rounds to.
+    canvas.update(cx, |c, cx| {
+        let mut view = *c.view();
+        view.center += DVec2::new(0.37, 0.21);
+        c.set_view(view, cx);
+    });
     for (name, select, from, to, modifiers, id, expected, event) in cases {
         canvas.update(cx, |c, cx| {
             let keys: Vec<ItemKey> = select.iter().map(|i| (LayerId(0), ItemId(*i))).collect();
@@ -549,7 +555,15 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
         });
         settle(cx);
         let (a, b) = (at(&canvas, from, cx), at(&canvas, to, cx));
+        canvas.update(cx, |c, _| c.plan = None);
         cx.simulate_mouse_down(a, MouseButton::Left, modifiers);
+        let pressed = canvas.read_with(cx, |c, _| !c.state.lifted.is_empty());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let kept = canvas.read_with(cx, |c, _| c.lift_sprite.is_some());
+        assert_eq!(
+            kept, pressed,
+            "{name}: the sprite made at the press is the one the first frame blits"
+        );
         cx.simulate_mouse_move(b, MouseButton::Left, modifiers);
         let lifted = canvas.read_with(cx, |c, _| {
             c.state.hidden.values().map(Vec::len).sum::<usize>()

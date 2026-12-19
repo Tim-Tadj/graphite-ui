@@ -328,6 +328,15 @@ struct LiftSprite {
     used: bool,
 }
 
+impl LiftSprite {
+    fn translation(&self) -> DVec2 {
+        DVec2::new(
+            f64::from_bits(self.linear[4]),
+            f64::from_bits(self.linear[5]),
+        )
+    }
+}
+
 /// A drag that navigates above the tools: its button, the key its binding
 /// holds, and whether that key came up, which ends the pan but not the press.
 struct Navigation {
