@@ -8,7 +8,7 @@ use crate::native::{Batch, Painting};
 use crate::plan::{Band, Frame, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
 use crate::state::{CanvasEvent, Pick};
-use crate::tiles::TileKey;
+use crate::tiles::{TileGrid, TileKey};
 use crate::tools::box_overlay;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{AppContext, Bounds, Context, Pixels, point, px, size};
@@ -1064,20 +1064,13 @@ impl CanvasView {
         true
     }
 
-    /// Whether the kept sprite still shows `drawings`: the same matrix, and a translation within
-    /// a pixel, as a plan rounds the view's to whole pixels and the press that prepares the
-    /// sprite has no plan yet.
     pub(super) fn lift_kept(&self, drawings: &[Arc<Drawing>], painting: &Painting) -> bool {
         let mut linear = [0; 6];
         for (slot, value) in linear.iter_mut().zip(painting.to_screen.to_cols_array()) {
             *slot = value.to_bits();
         }
         self.lift_sprite.as_ref().is_some_and(|s| {
-            s.linear[..4] == linear[..4]
-                && (s.translation() - painting.to_screen.translation)
-                    .abs()
-                    .max_element()
-                    < 1.
+            s.linear == linear
                 && s.opacity == painting.opacity.to_bits()
                 && s.pixel == self.pixel.to_bits()
                 && s.drawings.len() == drawings.len()
@@ -1102,10 +1095,12 @@ impl CanvasView {
             .collect();
         let (to_screen, turn) = match &self.plan {
             Some(plan) => (plan.to_screen, plan.turn),
-            None => (
-                view_transform(&self.state.view, self.state.size),
-                self.state.view.screen_turn(),
-            ),
+            None => {
+                let view = &self.state.view;
+                let grid = TileGrid::for_view(view, self.options.tile_size, self.pixel);
+                let (stretch, offset) = grid.placement(view, self.state.size);
+                (grid.screen_transform(stretch, offset), view.screen_turn())
+            }
         };
         let palette = self.palette;
         let painting = Painting {
@@ -1139,7 +1134,6 @@ impl CanvasView {
             return false;
         };
         sprite.used = true;
-        let shift = shift + painting.to_screen.translation - sprite.translation();
         let (at, extent) = (sprite.rect.min, sprite.rect.size());
         let place = Bounds::new(
             point(

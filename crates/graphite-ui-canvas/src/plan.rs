@@ -229,10 +229,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     };
     let grid = TileGrid::for_view(&view, input.tile_size, frame.pixel);
     let (stretch, offset) = grid.placement(&frame.view, frame.size);
-    let to_screen = DAffine2::from_mat2_translation(
-        grid.linear() * (stretch / frame.pixel),
-        offset / frame.pixel,
-    );
+    let to_screen = grid.screen_transform(stretch, offset);
     let visible = frame.visible();
     let ppu = frame.view.scale;
     let mut stats = CanvasStats::default();

@@ -557,9 +557,10 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
         let (a, b) = (at(&canvas, from, cx), at(&canvas, to, cx));
         canvas.update(cx, |c, _| c.plan = None);
         cx.simulate_mouse_down(a, MouseButton::Left, modifiers);
-        let pressed = canvas.read_with(cx, |c, _| !c.state.lifted.is_empty());
+        let sprite = |c: &CanvasView| c.lift_sprite.as_ref().map(|s| Arc::as_ptr(&s.image));
+        let pressed = canvas.read_with(cx, |c, _| sprite(c));
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let kept = canvas.read_with(cx, |c, _| c.lift_sprite.is_some());
+        let kept = canvas.read_with(cx, |c, _| sprite(c));
         assert_eq!(
             kept, pressed,
             "{name}: the sprite made at the press is the one the first frame blits"
@@ -682,6 +683,98 @@ fn gestures_edit_items_through_transactions_and_history(cx: &mut TestAppContext)
     }
     cx.update(|window, cx| UndoStack::redo(&history, window, cx));
     assert_eq!(bounds(&canvas, 1, cx).min.x, 30., "redo moves again");
+}
+
+/// The sprite a press makes is the one the first frame blits, at pixel ratios the view's scale
+/// does not multiply into exactly.
+#[gpui::test]
+fn the_press_sprite_is_kept_at_fractional_pixel_ratios(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let mut layer = ItemLayer::new();
+    let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(40.));
+    layer.insert(
+        ItemId(1),
+        Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+    );
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    settle(cx);
+    let area = canvas.read_with(cx, |c, _| c.state.size);
+    let bounds = Bounds::new(
+        point(px(0.), px(0.)),
+        size(px(area.x as f32), px(area.y as f32)),
+    );
+    // (device pixels per logical pixel, view scale)
+    for (pixel, scale) in [(1., 1.), (1.5, 0.6), (1.25, 0.35), (1.75, 0.6)] {
+        cx.simulate_scale_factor_change(pixel as f32);
+        canvas.update(cx, |c, cx| {
+            let mut view = *c.view();
+            view.scale = scale;
+            view.center = DVec2::new(20.37, 20.21);
+            c.set_view(view, cx);
+            c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+        });
+        settle(cx);
+        let (made, kept) = canvas.update(cx, |c, cx| {
+            let sprite = |c: &CanvasView| c.lift_sprite.as_ref().map(|s| Arc::as_ptr(&s.image));
+            c.raster = crate::plan::RasterPose::of(&c.state.view);
+            c.plan = None;
+            let position = c.world_to_screen(DVec2::new(20., 20.));
+            let modifiers = graphite_ui_view::Modifiers::NONE;
+            c.handle(
+                ViewInput::Move {
+                    position,
+                    modifiers,
+                },
+                cx,
+            );
+            let button = graphite_ui_view::Button::Left;
+            c.handle(
+                ViewInput::Down {
+                    button,
+                    position,
+                    modifiers,
+                    clicks: 1,
+                },
+                cx,
+            );
+            let made = sprite(c);
+            c.prepare(bounds, pixel as f32, cx);
+            let plan = c.plan.as_ref().expect("a plan");
+            let (to_screen, turn, palette) = (plan.to_screen, plan.turn, c.palette);
+            let painting = crate::native::Painting {
+                to_screen,
+                turn,
+                origin: point(px(0.), px(0.)),
+                palette: &palette,
+                opacity: 1.,
+                min_dash: c.options.lod.min_dash_pixels,
+                recolor: None,
+            };
+            let drawings: Vec<Arc<Drawing>> =
+                c.state.lifted.iter().map(|l| l.drawing.clone()).collect();
+            let mut batch = crate::native::Batch::new();
+            c.paint_lifted(&drawings, &painting, bounds, DVec2::ZERO, &mut batch);
+            (made, sprite(c))
+        });
+        assert!(
+            made.is_some(),
+            "pixel {pixel}, scale {scale}: a sprite at the press"
+        );
+        assert_eq!(kept, made, "pixel {pixel}, scale {scale}");
+        canvas.update(cx, |c, cx| {
+            let up = ViewInput::Up {
+                button: graphite_ui_view::Button::Left,
+                position: c.world_to_screen(DVec2::new(20., 20.)),
+                modifiers: graphite_ui_view::Modifiers::NONE,
+            };
+            c.handle(up, cx);
+        });
+        settle(cx);
+    }
 }
 
 /// Tiles that finish together reach GPUI a few a frame, each frame
@@ -2264,10 +2357,10 @@ fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestApp
             Box::new(move |cx| {
                 open(first, cx);
                 cx.simulate_input("Valve ");
-                compose("弁", cx);
+                compose("å¼", cx);
                 blur(cx);
             }),
-            vec!["1 Valve 弁", "1 ended empty false"],
+            vec!["1 Valve å¼", "1 ended empty false"],
         ),
         (
             "opening another edit keeps what was typed",
@@ -2687,7 +2780,7 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
             .readout(|p| {
                 let mut readout = Readout::new().text(format!("{:.1}", p.length));
                 if p.held {
-                    readout = readout.text(format!("{:.0}°", p.angle));
+                    readout = readout.text(format!("{:.0}Â°", p.angle));
                 }
                 readout
             });
@@ -2708,7 +2801,7 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
     };
     assert_eq!(lines(cx), Some(vec!["30.0".to_owned()]));
     step(T("<90"), cx);
-    assert_eq!(lines(cx), Some(vec!["0.0".to_owned(), "90°".to_owned()]));
+    assert_eq!(lines(cx), Some(vec!["0.0".to_owned(), "90Â°".to_owned()]));
     step(K("esc"), cx);
     step(K("esc"), cx);
     assert_eq!(lines(cx), None, "the pill goes with the shape");
