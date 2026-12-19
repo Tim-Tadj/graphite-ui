@@ -20,10 +20,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Axis, Bounds, ClickEvent, Context, DismissEvent, Edges, ElementId,
     Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    accesskit::Toggled, anchored, deferred, div, px, rems,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, WeakEntity, Window, accesskit::Toggled, anchored, deferred, div, point, px, rems,
 };
+use std::time::Duration;
 
 const CONTEXT: &str = "GraphiteMenu";
 
@@ -33,6 +34,40 @@ const MAX_WIDTH: Pixels = px(500.);
 const EDGE: Pixels = px(4.);
 /// A submenu overlaps its parent by this much on the right, twice it on the left.
 const OVERLAP: Pixels = px(8.);
+/// Longest a row crossed on the way to an open submenu waits to be lit.
+const AIM_HOLD: Duration = Duration::from_millis(300);
+/// How far the aim triangle's base reaches past each end of the submenu.
+const AIM_SLACK: Pixels = px(4.);
+
+/// A row, and cell in it, entered while aiming at the open submenu.
+struct Hold {
+    target: Option<(usize, Option<usize>)>,
+    _timer: Task<()>,
+}
+
+/// Whether the move `from` to `to` heads for the submenu's near edge: `to`
+/// lies in the triangle from `from` to that edge, each end widened.
+fn aimed(
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    submenu: Bounds<Pixels>,
+    opens_left: bool,
+) -> bool {
+    let edge = if opens_left {
+        submenu.right()
+    } else {
+        submenu.left()
+    };
+    let (a, b) = (
+        point(edge, submenu.top() - AIM_SLACK),
+        point(edge, submenu.bottom() + AIM_SLACK),
+    );
+    let side = |p: Point<Pixels>, q: Point<Pixels>| {
+        f32::from(q.x - p.x) * f32::from(to.y - p.y) - f32::from(q.y - p.y) * f32::from(to.x - p.x)
+    };
+    let sides = [side(from, a), side(a, b), side(b, from)];
+    to != from && !(sides.iter().any(|d| *d < 0.) && sides.iter().any(|d| *d > 0.))
+}
 
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -79,6 +114,9 @@ pub(crate) struct MenuPopup {
     parent: Option<WeakEntity<Self>>,
     restore: Option<FocusHandle>,
     bounds: Bounds<Pixels>,
+    /// The last two pointer positions, tracked while a submenu is open.
+    pointer: (Point<Pixels>, Point<Pixels>),
+    hold: Option<Hold>,
     /// The corner submenus hang from and their offset from this menu.
     submenu_at: (gpui_kit::Anchor, Pixels),
     /// Each level paints over the one that opened it.
@@ -169,6 +207,8 @@ impl MenuPopup {
             parent,
             restore,
             bounds: Bounds::default(),
+            pointer: Default::default(),
+            hold: None,
             submenu_at: (gpui_kit::Anchor::TopLeft, px(0.)),
             priority,
             shown: false,
@@ -222,6 +262,7 @@ impl MenuPopup {
     /// The next enabled row down or up, wrapping round.
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.release(cx);
         if self.step_in_grid(if down { "down" } else { "up" }, cx) {
             return;
         }
@@ -283,6 +324,7 @@ impl MenuPopup {
 
     fn end(&mut self, last: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.release(cx);
         let enabled = self.enabled();
         let at = if last {
             enabled.last()
@@ -322,6 +364,7 @@ impl MenuPopup {
     /// Left and Right: into a submenu, back to the parent, or on to a menu
     /// bar when this is a top-level menu.
     fn sideways(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.release(cx);
         if self.step_in_grid(if right { "right" } else { "left" }, cx) {
             return cx.stop_propagation();
         }
@@ -344,6 +387,7 @@ impl MenuPopup {
     }
 
     fn activate(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.release(cx);
         match self.highlighted.and_then(|at| self.rows.get(at)) {
             Some(Row::Item(item)) if !item.disabled => {
                 if let Some(on_click) = item.on_click.clone() {
@@ -398,23 +442,17 @@ impl MenuPopup {
 
     fn hovered(&mut self, at: usize, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
         if hovered {
-            // Pointing elsewhere closes the open submenu; take back the focus
-            // the keyboard may have moved into it.
-            if self.highlighted != Some(at)
-                && self
-                    .submenu()
-                    .is_some_and(|submenu| submenu.focus_handle(cx).contains_focused(window, cx))
+            self.enter(at, None, window, cx);
+        } else {
+            self.leave((at, None));
+            if self.highlighted == Some(at)
+                && !matches!(self.rows[at], Row::Submenu(..))
+                // A key press ends hover under a still pointer; keep the light so
+                // the next arrow moves on from it.
+                && !window.last_input_was_keyboard()
             {
-                self.focus.focus(window, cx);
+                self.highlighted = None;
             }
-            self.highlighted = Some(at);
-        } else if self.highlighted == Some(at)
-            && !matches!(self.rows[at], Row::Submenu(..))
-            // A key press ends hover under a still pointer; keep the light so
-            // the next arrow moves on from it.
-            && !window.last_input_was_keyboard()
-        {
-            self.highlighted = None;
         }
         cx.notify();
     }
@@ -428,14 +466,104 @@ impl MenuPopup {
         cx: &mut Context<Self>,
     ) {
         if hovered {
-            self.hovered(at, true, window, cx);
-            self.cell = Some(cell);
-        } else if (self.highlighted, self.cell) == (Some(at), Some(cell))
-            && !window.last_input_was_keyboard()
-        {
-            (self.highlighted, self.cell) = (None, None);
+            self.enter(at, Some(cell), window, cx);
+        } else {
+            self.leave((at, Some(cell)));
+            if (self.highlighted, self.cell) == (Some(at), Some(cell))
+                && !window.last_input_was_keyboard()
+            {
+                (self.highlighted, self.cell) = (None, None);
+            }
         }
         cx.notify();
+    }
+
+    /// The pointer entered a row or cell: light it, unless it is on its way
+    /// to the open submenu, which then waits [`AIM_HOLD`] at most.
+    fn enter(
+        &mut self,
+        at: usize,
+        cell: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let aiming = self.highlighted != Some(at)
+            && self.submenu().is_some_and(|submenu| {
+                let bounds = submenu.read(cx).bounds;
+                aimed(
+                    self.pointer.1,
+                    window.mouse_position(),
+                    bounds,
+                    self.opens_left(),
+                )
+            });
+        if !aiming {
+            self.hold = None;
+            return self.light(at, cell, window, cx);
+        }
+        match &mut self.hold {
+            Some(hold) => hold.target = Some((at, cell)),
+            None => {
+                let timer = cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(AIM_HOLD).await;
+                    this.update_in(cx, |menu, window, cx| {
+                        if let Some(Hold {
+                            target: Some((at, cell)),
+                            ..
+                        }) = menu.hold.take()
+                        {
+                            menu.light(at, cell, window, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.hold = Some(Hold {
+                    target: Some((at, cell)),
+                    _timer: timer,
+                });
+            }
+        }
+    }
+
+    fn light(
+        &mut self,
+        at: usize,
+        cell: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Pointing elsewhere closes the open submenu; take back the focus
+        // the keyboard may have moved into it.
+        if self.highlighted != Some(at)
+            && self
+                .submenu()
+                .is_some_and(|submenu| submenu.focus_handle(cx).contains_focused(window, cx))
+        {
+            self.focus.focus(window, cx);
+        }
+        self.highlighted = Some(at);
+        self.cell = cell.or(self.cell);
+        if matches!(self.rows[at], Row::Submenu(..)) {
+            let here = window.mouse_position();
+            self.pointer = (here, here);
+        }
+    }
+
+    /// The pointer left a held row or cell: nothing is left to light.
+    fn leave(&mut self, target: (usize, Option<usize>)) {
+        if let Some(hold) = &mut self.hold
+            && hold.target == Some(target)
+        {
+            hold.target = None;
+        }
+    }
+
+    /// Ends a hold: the pointer reached the submenu or a key took over.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if self.hold.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Opens submenus to the right unless they would run past the window.
@@ -514,6 +642,8 @@ impl MenuPopup {
         }
         let lit = self.highlighted == Some(at);
         let enabled = row.enabled();
+        // The row crossed on the way to a submenu is not lit by the pointer.
+        let held = self.hold.is_some();
         let slot = |glyph: Option<SharedString>, checked: bool, marked: bool, color| {
             icons.then(|| {
                 let icon = match glyph {
@@ -551,7 +681,7 @@ impl MenuPopup {
             .text_color(p.text)
             .rounded(cx.theme().radius.min(px(8.)))
             .when(enabled, |this| {
-                this.hover(|style| style.bg(p.hover))
+                this.hover(|style| if held { style } else { style.bg(p.hover) })
                     .when(lit, |this| this.bg(p.hover))
                     .on_hover(cx.listener(move |menu, hovered: &bool, window, cx| {
                         menu.hovered(at, *hovered, window, cx)
@@ -723,6 +853,17 @@ impl Render for MenuPopup {
                 cx.listener(|menu, event: &KeyDownEvent, window, cx| menu.hint(event, window, cx)),
             )
             .on_mouse_down_out(cx.listener(Self::mouse_down_out))
+            .on_mouse_move(cx.listener(|menu, event: &MouseMoveEvent, _, _| {
+                if menu.submenu().is_some() {
+                    menu.pointer = (menu.pointer.1, event.position);
+                }
+            }))
+            .on_hover(cx.listener(|menu, hovered: &bool, _, cx| {
+                let parent = menu.parent.as_ref().and_then(WeakEntity::upgrade);
+                if *hovered && let Some(parent) = parent {
+                    parent.update(cx, |parent, cx| parent.release(cx));
+                }
+            }))
             .flex()
             .flex_col()
             .popover_style(cx)
@@ -765,6 +906,14 @@ mod tests {
     use gpui_kit::{TestAppContext, VisualTestContext};
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[derive(Clone, Copy)]
+    enum Goal {
+        Entry,
+        Below,
+        Paste,
+        Other,
+    }
 
     /// Lays a popup out at its own size, as the anchored layer does.
     struct Host(Entity<MenuPopup>);
@@ -869,6 +1018,156 @@ mod tests {
         let at = submenu.read_with(cx, |submenu, _| middle(submenu, 0));
         cx.simulate_click(at, Modifiers::default());
         assert!(picked.get(), "a click in the submenu runs its entry");
+    }
+
+    #[test]
+    fn aim_is_a_triangle_from_the_last_point_to_the_near_edge() {
+        let at = |x, y| point(px(x), px(y));
+        // A submenu 80 wide and 100 tall, its near edge at x = 120.
+        let submenu = Bounds::new(at(120., 40.), gpui_kit::size(px(80.), px(100.)));
+        let from = at(100., 50.);
+        for (name, to, aimed_at) in [
+            ("diagonal to the lower near corner", at(110., 90.), true),
+            ("diagonal to the upper near corner", at(110., 45.), true),
+            ("straight down", at(100., 70.), false),
+            ("away from the submenu", at(90., 50.), false),
+            ("no movement", from, false),
+        ] {
+            for opens_left in [false, true] {
+                // The mirror about x = 110 puts the submenu on the left.
+                let flip = |p: Point<Pixels>| {
+                    if opens_left {
+                        at(220. - f32::from(p.x), f32::from(p.y))
+                    } else {
+                        p
+                    }
+                };
+                let bounds = if opens_left {
+                    Bounds::new(at(20., 40.), submenu.size)
+                } else {
+                    submenu
+                };
+                assert_eq!(
+                    aimed(flip(from), flip(to), bounds, opens_left),
+                    aimed_at,
+                    "{name}, opens left: {opens_left}"
+                );
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn crossing_a_row_on_the_way_to_a_submenu_holds_it_open(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let picked = Rc::new(Cell::new(false));
+        let third = {
+            let picked = picked.clone();
+            MenuItem::new("Three").on_click(move |_, _, _| picked.set(true))
+        };
+        let more = Menu::new()
+            .item(MenuItem::new("One"))
+            .item(MenuItem::new("Two"))
+            .item(third);
+        // Copy, More >, Paste, Other >: rows 0 to 3.
+        let menu = || {
+            Menu::new()
+                .item(MenuItem::new("Copy"))
+                .submenu(MenuItem::new("More"), more.clone())
+                .item(MenuItem::new("Paste"))
+                .submenu(
+                    MenuItem::new("Other"),
+                    Menu::new().item(MenuItem::new("Four")),
+                )
+        };
+        let middle = |menu: &MenuPopup, at| {
+            let row = menu
+                .scroll
+                .bounds_for_item(at)
+                .expect("the row is laid out");
+            row.center() + menu.scroll.offset()
+        };
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        // (name, where the pointer walks to, key, lit after the walk, lit after 300 ms)
+        for (name, goal, key, walked, rested) in [
+            (
+                "diagonal across Paste to the third entry",
+                Goal::Entry,
+                None,
+                Some(1),
+                Some(1),
+            ),
+            (
+                "straight down onto Paste",
+                Goal::Below,
+                None,
+                Some(2),
+                Some(2),
+            ),
+            ("resting on Paste", Goal::Paste, None, Some(1), Some(2)),
+            ("resting on Other", Goal::Other, None, Some(1), Some(3)),
+            (
+                "a key during the hold",
+                Goal::Other,
+                Some("down"),
+                Some(2),
+                Some(2),
+            ),
+        ] {
+            picked.set(false);
+            let (popup, cx) = open(menu(), cx);
+            let head = popup.read_with(cx, |popup, _| middle(popup, 1));
+            cx.simulate_mouse_move(head, None, Modifiers::default());
+            draw(cx);
+            draw(cx);
+            let (submenu, left) = popup.read_with(cx, |popup, cx| match &popup.rows[1] {
+                Row::Submenu(_, submenu) => (submenu.clone(), submenu.read(cx).bounds.left()),
+                _ => unreachable!("the second row opens a submenu"),
+            });
+            let row =
+                |at| popup.read_with(cx, |popup, _| popup.scroll.bounds_for_item(at).unwrap());
+            let (paste, other) = (row(2), row(3));
+            let near = left - px(14.);
+            // The last leg enters Other at its top edge on a flat line, so it still
+            // heads for the submenu's near edge, which ends just below Other's top.
+            let route = match goal {
+                Goal::Entry => vec![submenu.read_with(cx, |submenu, _| middle(submenu, 2))],
+                Goal::Below => vec![point(head.x, paste.center().y)],
+                Goal::Paste => vec![point(near, paste.center().y)],
+                Goal::Other => vec![
+                    point(near, paste.center().y),
+                    point(near - px(38.), other.top() - px(3.5)),
+                    point(near + px(5.), other.top() + px(0.5)),
+                ],
+            };
+            let mut from = head;
+            for to in route.iter().copied() {
+                for step in 1..=8 {
+                    let at = from + (to - from) * (step as f32 / 8.);
+                    cx.simulate_mouse_move(at, None, Modifiers::default());
+                    draw(cx);
+                }
+                from = to;
+            }
+            if let Some(key) = key {
+                cx.simulate_keystrokes(key);
+            }
+            assert_eq!(
+                popup.read_with(cx, |popup, _| popup.highlighted),
+                walked,
+                "{name}: walking"
+            );
+            cx.executor().advance_clock(AIM_HOLD);
+            cx.run_until_parked();
+            assert_eq!(
+                popup.read_with(cx, |popup, _| popup.highlighted),
+                rested,
+                "{name}: resting"
+            );
+            if matches!(goal, Goal::Entry) {
+                cx.simulate_click(from, Modifiers::default());
+                assert!(picked.get(), "{name}: the click runs the entry");
+            }
+        }
     }
 
     #[gpui_kit::test]
