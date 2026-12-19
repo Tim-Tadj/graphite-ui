@@ -5,7 +5,7 @@ use crate::edit::EditKind;
 use crate::geom::WorldRect;
 use crate::layer::{DrawQuery, DrawSink, LayerCache, LoadCx};
 use crate::native::{Batch, Painting};
-use crate::plan::{Band, Frame, PlanInput, RasterPose, plan};
+use crate::plan::{Band, Frame, PlanInput, RasterPose, plan, raster_view};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
 use crate::state::{CanvasEvent, Pick};
 use crate::tiles::{TileGrid, TileKey};
@@ -1096,10 +1096,13 @@ impl CanvasView {
         let (to_screen, turn) = match &self.plan {
             Some(plan) => (plan.to_screen, plan.turn),
             None => {
-                let view = &self.state.view;
-                let grid = TileGrid::for_view(view, self.options.tile_size, self.pixel);
-                let (stretch, offset) = grid.placement(view, self.state.size);
-                (grid.screen_transform(stretch, offset), view.screen_turn())
+                let (view, ..) = raster_view(self.state.view, self.raster, self.live());
+                let grid = TileGrid::for_view(&view, self.options.tile_size, self.pixel);
+                let (stretch, offset) = grid.placement(&self.state.view, self.state.size);
+                (
+                    grid.screen_transform(stretch, offset),
+                    self.state.view.screen_turn(),
+                )
             }
         };
         let palette = self.palette;

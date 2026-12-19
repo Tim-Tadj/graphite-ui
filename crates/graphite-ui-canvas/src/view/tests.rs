@@ -777,6 +777,102 @@ fn the_press_sprite_is_kept_at_fractional_pixel_ratios(cx: &mut TestAppContext) 
     }
 }
 
+/// The sprite a press makes is the one the first frame blits in the rest window after a
+/// zoom: tiles still stand at the rested scale while the view is already zoomed.
+#[gpui::test]
+fn the_press_sprite_is_kept_in_the_rest_window_after_a_zoom(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let mut layer = ItemLayer::new();
+    let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(40.));
+    layer.insert(
+        ItemId(1),
+        Rect::new(rect, ShapeStyle::filled(Token::Accent)),
+    );
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::new(cx)
+            .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
+            .with_layer(LayerProps::new("items"), layer)
+    });
+    settle(cx);
+    let area = canvas.read_with(cx, |c, _| c.state.size);
+    let bounds = Bounds::new(
+        point(px(0.), px(0.)),
+        size(px(area.x as f32), px(area.y as f32)),
+    );
+    // (device pixels per logical pixel, rested scale, zoomed scale)
+    for (pixel, rested, zoomed) in [(1.5, 1., 0.6), (1.75, 1., 1.6)] {
+        cx.simulate_scale_factor_change(pixel as f32);
+        canvas.update(cx, |c, cx| {
+            let mut view = *c.view();
+            view.scale = rested;
+            view.center = DVec2::new(20.37, 20.21);
+            c.set_view(view, cx);
+            c.raster = crate::plan::RasterPose::of(&view);
+            view.scale = zoomed;
+            c.set_view(view, cx);
+            c.select(SelectOp::Replace, &[(LayerId(0), ItemId(1))], cx);
+        });
+        let (made, kept) = canvas.update(cx, |c, cx| {
+            let sprite = |c: &CanvasView| c.lift_sprite.as_ref().map(|s| Arc::as_ptr(&s.image));
+            assert_eq!(c.raster.scale, rested, "the rest window is still open");
+            c.plan = None;
+            let position = c.world_to_screen(DVec2::new(20., 20.));
+            let modifiers = graphite_ui_view::Modifiers::NONE;
+            c.handle(
+                ViewInput::Move {
+                    position,
+                    modifiers,
+                },
+                cx,
+            );
+            c.handle(
+                ViewInput::Down {
+                    button: graphite_ui_view::Button::Left,
+                    position,
+                    modifiers,
+                    clicks: 1,
+                },
+                cx,
+            );
+            let made = sprite(c);
+            c.prepare(bounds, pixel as f32, cx);
+            let plan = c.plan.as_ref().expect("a plan");
+            let (to_screen, turn, palette) = (plan.to_screen, plan.turn, c.palette);
+            let painting = crate::native::Painting {
+                to_screen,
+                turn,
+                origin: point(px(0.), px(0.)),
+                palette: &palette,
+                opacity: 1.,
+                min_dash: c.options.lod.min_dash_pixels,
+                recolor: None,
+            };
+            let drawings: Vec<Arc<Drawing>> =
+                c.state.lifted.iter().map(|l| l.drawing.clone()).collect();
+            let mut batch = crate::native::Batch::new();
+            c.paint_lifted(&drawings, &painting, bounds, DVec2::ZERO, &mut batch);
+            (made, sprite(c))
+        });
+        assert!(
+            made.is_some(),
+            "pixel {pixel}, rested {rested}, zoomed {zoomed}: a sprite at the press"
+        );
+        assert_eq!(
+            kept, made,
+            "pixel {pixel}, rested {rested}, zoomed {zoomed}"
+        );
+        canvas.update(cx, |c, cx| {
+            let up = ViewInput::Up {
+                button: graphite_ui_view::Button::Left,
+                position: c.world_to_screen(DVec2::new(20., 20.)),
+                modifiers: graphite_ui_view::Modifiers::NONE,
+            };
+            c.handle(up, cx);
+        });
+        settle(cx);
+    }
+}
+
 /// Tiles that finish together reach GPUI a few a frame, each frame
 /// asking for the next, so no frame uploads a whole view of them; once
 /// the view rests, a slow display's frames take more of them.
@@ -2357,10 +2453,10 @@ fn ui_mk_404_405_text_boxes_edit_on_lines_and_never_lose_typing(cx: &mut TestApp
             Box::new(move |cx| {
                 open(first, cx);
                 cx.simulate_input("Valve ");
-                compose("å¼", cx);
+                compose("弁", cx);
                 blur(cx);
             }),
-            vec!["1 Valve å¼", "1 ended empty false"],
+            vec!["1 Valve 弁", "1 ended empty false"],
         ),
         (
             "opening another edit keeps what was typed",
@@ -2780,7 +2876,7 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
             .readout(|p| {
                 let mut readout = Readout::new().text(format!("{:.1}", p.length));
                 if p.held {
-                    readout = readout.text(format!("{:.0}Â°", p.angle));
+                    readout = readout.text(format!("{:.0}°", p.angle));
                 }
                 readout
             });
@@ -2801,7 +2897,7 @@ fn ui_me_301_304_typed_entries_fix_the_next_point(cx: &mut TestAppContext) {
     };
     assert_eq!(lines(cx), Some(vec!["30.0".to_owned()]));
     step(T("<90"), cx);
-    assert_eq!(lines(cx), Some(vec!["0.0".to_owned(), "90Â°".to_owned()]));
+    assert_eq!(lines(cx), Some(vec!["0.0".to_owned(), "90°".to_owned()]));
     step(K("esc"), cx);
     step(K("esc"), cx);
     assert_eq!(lines(cx), None, "the pill goes with the shape");

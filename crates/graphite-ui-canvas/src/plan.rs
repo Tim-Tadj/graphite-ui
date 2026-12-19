@@ -213,20 +213,26 @@ impl PlanInput<'_> {
     }
 }
 
+/// The view tiles are drawn at, and whether it is a preview of the view: the
+/// tiles' pose at rest, the view itself while a turn or a live zoom previews.
+pub(crate) fn raster_view(view: View2d, raster: RasterPose, live: bool) -> (View2d, bool, bool) {
+    let turned = raster.rotation != view.rotation || raster.aspect != view.aspect;
+    let preview = turned || (live && raster.scale != view.scale);
+    let view = if preview {
+        view
+    } else {
+        View2d {
+            scale: raster.scale,
+            ..view
+        }
+    };
+    (view, preview, turned)
+}
+
 /// Plans a frame: tiles wanted per tile set, native drawings and labels. Pure.
 pub(crate) fn plan(input: &PlanInput) -> Plan {
     let frame = &input.frame;
-    let turned =
-        input.raster.rotation != frame.view.rotation || input.raster.aspect != frame.view.aspect;
-    let preview = turned || (input.live && input.raster.scale != frame.view.scale);
-    let view = if preview {
-        frame.view
-    } else {
-        View2d {
-            scale: input.raster.scale,
-            ..frame.view
-        }
-    };
+    let (view, preview, turned) = raster_view(frame.view, input.raster, input.live);
     let grid = TileGrid::for_view(&view, input.tile_size, frame.pixel);
     let (stretch, offset) = grid.placement(&frame.view, frame.size);
     let to_screen = grid.screen_transform(stretch, offset);
