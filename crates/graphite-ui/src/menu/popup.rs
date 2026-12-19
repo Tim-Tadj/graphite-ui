@@ -874,6 +874,10 @@ impl Render for MenuPopup {
                 menu.pointer = Some(menu.pointer.map_or(at, |apex| trailed(apex, at)));
             }))
             .on_hover(cx.listener(|menu, hovered: &bool, _, cx| {
+                // Moves outside the menu are not tracked, so the apex would go stale.
+                if !*hovered {
+                    menu.pointer = None;
+                }
                 let parent = menu.parent.as_ref().and_then(WeakEntity::upgrade);
                 if *hovered && let Some(parent) = parent {
                     parent.update(cx, |parent, cx| parent.release(cx));
@@ -1214,6 +1218,54 @@ mod tests {
                 assert!(picked.get(), "{name}: the click runs the entry");
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn coming_back_from_a_submenu_lights_the_row_at_once(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let menu = Menu::new()
+            .item(MenuItem::new("Copy"))
+            .submenu(
+                MenuItem::new("More"),
+                Menu::new()
+                    .item(MenuItem::new("One"))
+                    .item(MenuItem::new("Two")),
+            )
+            .item(MenuItem::new("Paste"));
+        let (popup, cx) = open(menu, cx);
+        let middle = |menu: &MenuPopup, at| {
+            let row = menu
+                .scroll
+                .bounds_for_item(at)
+                .expect("the row is laid out");
+            row.center() + menu.scroll.offset()
+        };
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        let go = |cx: &mut VisualTestContext, to| {
+            cx.simulate_mouse_move(to, None, Modifiers::default());
+            draw(cx);
+        };
+        let head = popup.read_with(cx, |popup, _| middle(popup, 1));
+        go(cx, head);
+        draw(cx);
+        let (submenu, left) = popup.read_with(cx, |popup, cx| match &popup.rows[1] {
+            Row::Submenu(_, submenu) => (submenu.clone(), submenu.read(cx).bounds.left()),
+            _ => unreachable!("the second row opens a submenu"),
+        });
+        let paste = popup.read_with(cx, |popup, _| middle(popup, 2));
+        // Ends the walk in the parent low and close to the submenu, then goes in.
+        for at in [
+            point(left - px(14.), paste.y),
+            point(left - px(4.), paste.y),
+        ] {
+            go(cx, at);
+        }
+        let inside = submenu.read_with(cx, |submenu, _| middle(submenu, 1));
+        go(cx, inside);
+        go(cx, point(left - px(9.), paste.y));
+        assert_eq!(popup.read_with(cx, |popup, _| popup.highlighted), Some(2));
+        assert!(popup.read_with(cx, |popup, _| popup.hold.is_none()));
+        assert!(popup.read_with(cx, |popup, _| popup.submenu().is_none()));
     }
 
     #[gpui_kit::test]
