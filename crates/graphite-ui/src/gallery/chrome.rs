@@ -997,10 +997,25 @@ fn title_bars(
     };
     sample(
         "Title bar and tab strip",
-        sample_group("The window's own bar is the one above this page; these are embedded copies: active, inactive, and narrow with the tabs folded into a dropdown")
+        sample_group("The window's own bar is the one above this page; these are embedded copies: active, inactive, narrow with the tabs folded into a dropdown, and one unpainted over its backdrop")
             .child(bar(0, true, false))
             .child(bar(1, false, false))
-            .child(bar(2, true, true)),
+            .child(bar(2, true, true))
+            .child(
+                div()
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded(px(theme::metrics().radius))
+                    .overflow_hidden()
+                    .bg(p.sunken)
+                    .child(
+                        TitleBar::new()
+                            .embedded()
+                            .active(true)
+                            .transparent(true)
+                            .title("A-101 Plan.pdf"),
+                    ),
+            ),
     )
 }
 
