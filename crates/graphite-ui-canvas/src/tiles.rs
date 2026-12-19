@@ -91,6 +91,10 @@ impl TileGrid {
         let offset = (frame * self.pixel / 2. - center).round();
         (stretch, offset)
     }
+    /// World to the canvas's logical pixels, for a `placement`.
+    pub fn screen_transform(&self, stretch: f64, offset: DVec2) -> DAffine2 {
+        DAffine2::from_mat2_translation(self.linear() * (stretch / self.pixel), offset / self.pixel)
+    }
 }
 
 /// A tile of a tile set at one scale and rotation, at the revision of the

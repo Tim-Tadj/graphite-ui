@@ -8,7 +8,7 @@ use crate::native::{Batch, Painting};
 use crate::plan::{Band, Frame, PlanInput, RasterPose, plan};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
 use crate::state::{CanvasEvent, Pick};
-use crate::tiles::TileKey;
+use crate::tiles::{TileGrid, TileKey};
 use crate::tools::box_overlay;
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{AppContext, Bounds, Context, Pixels, point, px, size};
@@ -1095,10 +1095,12 @@ impl CanvasView {
             .collect();
         let (to_screen, turn) = match &self.plan {
             Some(plan) => (plan.to_screen, plan.turn),
-            None => (
-                view_transform(&self.state.view, self.state.size),
-                self.state.view.screen_turn(),
-            ),
+            None => {
+                let view = &self.state.view;
+                let grid = TileGrid::for_view(view, self.options.tile_size, self.pixel);
+                let (stretch, offset) = grid.placement(view, self.state.size);
+                (grid.screen_transform(stretch, offset), view.screen_turn())
+            }
         };
         let palette = self.palette;
         let painting = Painting {
