@@ -38,11 +38,28 @@ const OVERLAP: Pixels = px(8.);
 const AIM_HOLD: Duration = Duration::from_millis(300);
 /// How far the aim triangle's base reaches past each end of the submenu.
 const AIM_SLACK: Pixels = px(4.);
+/// How far behind the pointer the aim triangle's apex trails, so the 0 to 2 px
+/// steps of a fast mouse still give a direction.
+const AIM_TRAIL: Pixels = px(8.);
 
 /// A row, and cell in it, entered while aiming at the open submenu.
 struct Hold {
     target: Option<(usize, Option<usize>)>,
     _timer: Task<()>,
+}
+
+/// The apex after the pointer moved to `to`: kept while within [`AIM_TRAIL`] of it,
+/// else drawn in along the line to it.
+fn trailed(apex: Point<Pixels>, to: Point<Pixels>) -> Point<Pixels> {
+    let behind = apex - to;
+    let (dx, dy) = (f32::from(behind.x), f32::from(behind.y));
+    let away = dx.hypot(dy);
+    let trail = f32::from(AIM_TRAIL);
+    if away <= trail {
+        apex
+    } else {
+        to + behind * (trail / away)
+    }
 }
 
 /// Whether the move `from` to `to` heads for the submenu's near edge: `to`
@@ -114,8 +131,8 @@ pub(crate) struct MenuPopup {
     parent: Option<WeakEntity<Self>>,
     restore: Option<FocusHandle>,
     bounds: Bounds<Pixels>,
-    /// The last two pointer positions, tracked while a submenu is open.
-    pointer: (Point<Pixels>, Point<Pixels>),
+    /// The apex of the aim triangle: a point [`AIM_TRAIL`] behind the pointer.
+    pointer: Option<Point<Pixels>>,
     hold: Option<Hold>,
     /// The corner submenus hang from and their offset from this menu.
     submenu_at: (gpui_kit::Anchor, Pixels),
@@ -207,7 +224,7 @@ impl MenuPopup {
             parent,
             restore,
             bounds: Bounds::default(),
-            pointer: Default::default(),
+            pointer: None,
             hold: None,
             submenu_at: (gpui_kit::Anchor::TopLeft, px(0.)),
             priority,
@@ -412,6 +429,7 @@ impl MenuPopup {
     /// Closes this menu and every menu that opened it.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.highlighted = None;
+        self.hold = None;
         cx.emit(DismissEvent);
         // A click handler that moved focus on, such as into a dialog, keeps it.
         let moved_on = window.focused(cx).is_some() && !self.focus.contains_focused(window, cx);
@@ -488,15 +506,13 @@ impl MenuPopup {
         cx: &mut Context<Self>,
     ) {
         let aiming = self.highlighted != Some(at)
-            && self.submenu().is_some_and(|submenu| {
-                let bounds = submenu.read(cx).bounds;
-                aimed(
-                    self.pointer.1,
-                    window.mouse_position(),
-                    bounds,
-                    self.opens_left(),
-                )
-            });
+            && self
+                .submenu()
+                .zip(self.pointer)
+                .is_some_and(|(submenu, from)| {
+                    let bounds = submenu.read(cx).bounds;
+                    aimed(from, window.mouse_position(), bounds, self.opens_left())
+                });
         if !aiming {
             self.hold = None;
             return self.light(at, cell, window, cx);
@@ -544,10 +560,6 @@ impl MenuPopup {
         }
         self.highlighted = Some(at);
         self.cell = cell.or(self.cell);
-        if matches!(self.rows[at], Row::Submenu(..)) {
-            let here = window.mouse_position();
-            self.pointer = (here, here);
-        }
     }
 
     /// The pointer left a held row or cell: nothing is left to light.
@@ -559,10 +571,14 @@ impl MenuPopup {
         }
     }
 
-    /// Ends a hold: the pointer reached the submenu or a key took over.
+    /// Ends the hold here and in every menu that opened this one: the pointer
+    /// reached the submenu or a key took over.
     fn release(&mut self, cx: &mut Context<Self>) {
         if self.hold.take().is_some() {
             cx.notify();
+        }
+        if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
+            parent.update(cx, |parent, cx| parent.release(cx));
         }
     }
 
@@ -854,9 +870,8 @@ impl Render for MenuPopup {
             )
             .on_mouse_down_out(cx.listener(Self::mouse_down_out))
             .on_mouse_move(cx.listener(|menu, event: &MouseMoveEvent, _, _| {
-                if menu.submenu().is_some() {
-                    menu.pointer = (menu.pointer.1, event.position);
-                }
+                let at = event.position;
+                menu.pointer = Some(menu.pointer.map_or(at, |apex| trailed(apex, at)));
             }))
             .on_hover(cx.listener(|menu, hovered: &bool, _, cx| {
                 let parent = menu.parent.as_ref().and_then(WeakEntity::upgrade);
@@ -1056,6 +1071,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fast_mouse_in_one_pixel_steps_still_aims() {
+        let at = |x, y| point(px(x), px(y));
+        let submenu = Bounds::new(at(120., 40.), gpui_kit::size(px(80.), px(100.)));
+        // The apex is read before the move that follows, as a row's hover is.
+        for (name, steps, aimed_at) in [
+            (
+                "steep diagonal to the lower near corner",
+                &[(0., 1.), (0., 1.), (1., 1.)][..],
+                true,
+            ),
+            (
+                "shallow diagonal to the upper near corner",
+                &[(1., 0.), (1., 0.), (1., -1.)],
+                true,
+            ),
+            ("straight down", &[(0., 1.)], false),
+            ("away from the submenu", &[(-1., 0.)], false),
+        ] {
+            let (mut now, mut apex) = (at(100., 50.), None);
+            for (count, (dx, dy)) in steps.iter().cycle().take(18).enumerate() {
+                now = at(f32::from(now.x) + dx, f32::from(now.y) + dy);
+                if count >= 8 {
+                    let hit = apex.is_some_and(|apex| aimed(apex, now, submenu, false));
+                    assert_eq!(hit, aimed_at, "{name}, step {count}");
+                }
+                apex = Some(apex.map_or(now, |apex| trailed(apex, now)));
+            }
+        }
+    }
+
     #[gpui_kit::test]
     fn crossing_a_row_on_the_way_to_a_submenu_holds_it_open(cx: &mut TestAppContext) {
         use gpui_kit::Modifiers;
@@ -1127,16 +1173,16 @@ mod tests {
                 |at| popup.read_with(cx, |popup, _| popup.scroll.bounds_for_item(at).unwrap());
             let (paste, other) = (row(2), row(3));
             let near = left - px(14.);
-            // The last leg enters Other at its top edge on a flat line, so it still
-            // heads for the submenu's near edge, which ends just below Other's top.
+            // The last leg is a long flat run into Other's top edge, so it still
+            // heads for the submenu's near edge, which ends just below it.
             let route = match goal {
                 Goal::Entry => vec![submenu.read_with(cx, |submenu, _| middle(submenu, 2))],
                 Goal::Below => vec![point(head.x, paste.center().y)],
                 Goal::Paste => vec![point(near, paste.center().y)],
                 Goal::Other => vec![
                     point(near, paste.center().y),
-                    point(near - px(38.), other.top() - px(3.5)),
-                    point(near + px(5.), other.top() + px(0.5)),
+                    point(paste.left() + px(6.), other.top() - px(0.5)),
+                    point(near + px(5.), other.top() + px(0.75)),
                 ],
             };
             let mut from = head;
