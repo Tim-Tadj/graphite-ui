@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// Hashes item keys by multiplying: they are small integers, not attacker input.
 #[derive(Default)]
-struct KeyHasher(u64);
+pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
@@ -36,8 +36,8 @@ impl Hasher for KeyHasher {
     }
 }
 
-type Keys<V> = HashMap<ItemKey, V, BuildHasherDefault<KeyHasher>>;
-type KeySet = HashSet<ItemKey, BuildHasherDefault<KeyHasher>>;
+pub(crate) type Keys<V> = HashMap<ItemKey, V, BuildHasherDefault<KeyHasher>>;
+pub(crate) type KeySet = HashSet<ItemKey, BuildHasherDefault<KeyHasher>>;
 
 /// The application's say over selection: which items may be selected (not
 /// locked, not on a locked or hidden layer, not filtered out) and which
@@ -170,7 +170,8 @@ impl Tint {
                     self.cells.values_mut().for_each(|c| c.fresh = false);
                     let mut touched = HashSet::new();
                     // Each unit's anchor, found once for all its members.
-                    let mut anchors: HashMap<ItemKey, Option<ItemKey>> = HashMap::new();
+                    let mut anchors: Keys<Option<ItemKey>> = Keys::default();
+                    let linked = cx.linked();
                     for key in keys.drain(..) {
                         let Some(at) = cell_of(key) else {
                             continue;
@@ -199,14 +200,16 @@ impl Tint {
                         let anchor = match anchors.get(&key) {
                             Some(anchor) => *anchor,
                             None => {
-                                let members = cx.unit(key);
+                                let (members, shared) = cx.shared_unit(key, &linked);
                                 let anchor = members
                                     .iter()
                                     .filter(|member| shown.contains(member))
                                     .min()
                                     .copied();
-                                // Shown or not: a deselected member would ask again.
-                                anchors.extend(members.into_iter().map(|m| (m, anchor)));
+                                if shared {
+                                    // Shown or not: a deselected member would ask again.
+                                    anchors.extend(members.into_iter().map(|m| (m, anchor)));
+                                }
                                 anchor
                             }
                         };
@@ -315,6 +318,18 @@ impl CanvasState {
         let mut seen = HashSet::new();
         out.retain(|k| seen.insert(*k) && self.is_selectable(*k));
         out
+    }
+    /// The items in a link, for [`Self::shared_unit`].
+    pub(crate) fn linked(&self) -> KeySet {
+        self.links.iter().flat_map(|l| [l.0, l.1]).collect()
+    }
+    /// The unit of `key`, and whether it is also the unit of each member, so one lookup
+    /// serves them all: true of the filter's groups, not once a link joins in, as a chain
+    /// of links gives its middle item a unit of its own.
+    pub(crate) fn shared_unit(&self, key: ItemKey, linked: &KeySet) -> (Vec<ItemKey>, bool) {
+        let unit = self.unit(key);
+        let shared = unit.first() == Some(&key) && !unit.iter().any(|m| linked.contains(m));
+        (unit, shared)
     }
     /// The selectable items a closed outline of world points selects by
     /// what they draw, stroke included, not by their bounds: `Touching`
@@ -1445,19 +1460,21 @@ mod tests {
             frames
         };
         let mut tint = Tint::default();
-        // (step, groups, shown, whether 2 grows, items changed, frames)
+        // (step, groups, links as (parent, child), shown, whether 2 grows, items changed, frames)
         type Step = (
             &'static str,
             &'static [&'static [u64]],
+            &'static [(u64, u64)],
             &'static [u64],
             bool,
             &'static [u64],
             Vec<WorldRect>,
         );
-        let steps: [Step; 6] = [
+        let steps: [Step; 7] = [
             (
                 "one frame round the unit",
                 &[&[1, 2]],
+                &[],
                 &[1, 2],
                 false,
                 &[],
@@ -1466,6 +1483,7 @@ mod tests {
             (
                 "a lone non-anchor change reframes the anchor cell, with no stale union or solo frame",
                 &[&[1, 2]],
+                &[],
                 &[1, 2],
                 true,
                 &[2],
@@ -1473,6 +1491,7 @@ mod tests {
             ),
             (
                 "ungrouped, each framed alone",
+                &[],
                 &[],
                 &[1, 2],
                 false,
@@ -1482,6 +1501,7 @@ mod tests {
             (
                 "regrouped with 3 selected too",
                 &[&[1, 2, 3]],
+                &[],
                 &[1, 2, 3],
                 false,
                 &[1, 2, 3],
@@ -1490,6 +1510,7 @@ mod tests {
             (
                 "1 deselected, the rest framed from 2",
                 &[&[1, 2, 3]],
+                &[],
                 &[2, 3],
                 false,
                 &[1],
@@ -1499,17 +1520,31 @@ mod tests {
                 "the unit deselected",
                 &[&[1, 2, 3]],
                 &[],
+                &[],
                 false,
                 &[2, 3],
                 vec![],
             ),
+            (
+                "chained links: 1 framed with 2, and 2 with 3",
+                &[],
+                &[(2, 3), (1, 2)],
+                &[1, 2, 3],
+                false,
+                &[1, 2, 3],
+                vec![rect(9., 9., 151., 31.), rect(99., 9., 181., 31.)],
+            ),
         ];
-        for (step, groups, shown, grows, changed, expected) in steps {
+        for (step, groups, links, shown, grows, changed, expected) in steps {
             let groups = groups
                 .iter()
                 .map(|g| g.iter().map(|id| key(*id)).collect())
                 .collect();
             cx.item_filter = Box::new(Groups(groups, key(1000)));
+            cx.links = links
+                .iter()
+                .map(|(parent, child)| (key(*parent), key(*child), crate::state::Link::Group))
+                .collect();
             if grows {
                 let layer = cx.layers[0].layer.as_mut() as &mut dyn std::any::Any;
                 let items = layer.downcast_mut::<ItemLayer>().expect("an item layer");
@@ -1524,6 +1559,12 @@ mod tests {
             }
             let shown: BTreeSet<ItemKey> = shown.iter().map(|id| key(*id)).collect();
             assert_eq!(frames(&tint.update(&cx, &shown)), expected, "{step}");
+            let keys: Vec<ItemKey> = shown.iter().copied().collect();
+            let mut native: Vec<WorldRect> = (cx.selection_frames(&keys, &shown, 1.).into_iter())
+                .map(|(_, frame)| frame)
+                .collect();
+            native.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+            assert_eq!(native, expected, "{step}, drawn natively");
         }
     }
 
