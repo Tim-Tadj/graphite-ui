@@ -11,7 +11,7 @@ use crate::layer::{CanvasLayer, LayerId, LayerProps, Placement};
 use crate::measure::Measurement;
 use crate::plan::LayerEntry;
 use crate::segments::{Placed, SegmentHit, snap_placed};
-use crate::sweep::{ItemFilter, SelectionTint, Sweep};
+use crate::sweep::{ItemFilter, KeySet, SelectionTint, Sweep};
 use glam::{DAffine2, DVec2};
 use graphite_ui::Selection;
 use graphite_ui::gpui_kit::SharedString;
@@ -23,7 +23,7 @@ use graphite_ui_view::{
 };
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// A finished shape, its item, the layer to add it to and how it joins.
@@ -898,17 +898,26 @@ impl CanvasState {
         shown: &BTreeSet<ItemKey>,
         upp: f64,
     ) -> Vec<(ItemKey, WorldRect)> {
-        let mut seen = HashSet::new();
+        // Asked once a member, a unit of thousands costs millions of lookups a frame.
+        let linked = self.linked();
+        let mut met = KeySet::default();
         let mut frames = Vec::new();
         for &key in keys {
-            let members: Vec<ItemKey> = self
-                .unit(key)
+            if met.contains(&key) {
+                continue;
+            }
+            let (unit, shared) = self.shared_unit(key, &linked);
+            let members: Vec<ItemKey> = unit
                 .into_iter()
                 .filter(|member| shown.contains(member))
                 .collect();
             if members.len() > 1 {
                 let anchor = *members.iter().min().unwrap();
-                if key == anchor && seen.insert(anchor) {
+                if shared {
+                    // A later member has `key` in its unit, so it frames nothing.
+                    met.extend(members.iter().filter(|m| **m > key));
+                }
+                if key == anchor {
                     let bounds = members
                         .iter()
                         .filter_map(|member| self.item_bounds(*member))
