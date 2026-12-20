@@ -898,9 +898,13 @@ impl CanvasState {
         shown: &BTreeSet<ItemKey>,
         upp: f64,
     ) -> Vec<(ItemKey, WorldRect)> {
-        let mut seen = HashSet::new();
+        // Asked once a member, a unit of thousands costs millions of lookups a frame.
+        let mut met: HashSet<ItemKey> = HashSet::new();
         let mut frames = Vec::new();
         for &key in keys {
+            if met.contains(&key) {
+                continue;
+            }
             let members: Vec<ItemKey> = self
                 .unit(key)
                 .into_iter()
@@ -908,7 +912,8 @@ impl CanvasState {
                 .collect();
             if members.len() > 1 {
                 let anchor = *members.iter().min().unwrap();
-                if key == anchor && seen.insert(anchor) {
+                met.extend(members.iter().filter(|m| key == anchor || **m != anchor));
+                if key == anchor {
                     let bounds = members
                         .iter()
                         .filter_map(|member| self.item_bounds(*member))

@@ -1,13 +1,14 @@
 //! Edits to one layer of 10,000 mixed items and the frames after them (#118,
 //! #120): `cargo bench -p graphite-ui-canvas --bench edit`. Each case prints
 //! the layer edit alone, the edit with the frame that shows it, and the next
-//! frame, beside a quiet frame, as p50, p99 and max. Drawn in a full-HD test
-//! window (CPU time; no GPU). Judged against T.
+//! frame, beside a quiet frame, as p50, p99 and max; a group of 1,000 selected
+//! is edited, and duplicated, too. Drawn in a full-HD test window (CPU time; no
+//! GPU). Judged against T.
 use graphite_ui::gpui_kit::{TestAppContext, VisualTestContext, px, size};
 use graphite_ui_canvas::glam::DVec2;
 use graphite_ui_canvas::{
-    CanvasView, Item, ItemId, ItemKey, ItemLayer, Label, LayerId, LayerProps, Length, Placement,
-    Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, VelloCpu, WorldRect,
+    CanvasView, Item, ItemFilter, ItemId, ItemKey, ItemLayer, Label, LayerId, LayerProps, Length,
+    Placement, Polyline, Rect, ShapeStyle, Stroke, TextStyle, Token, VelloCpu, WorldRect,
 };
 use graphite_ui_view::SelectOp;
 use std::sync::Arc;
@@ -16,6 +17,19 @@ use std::time::{Duration, Instant};
 const SIDE: usize = 100;
 const ITEMS: u64 = (SIDE * SIDE) as u64;
 const ROUNDS: usize = 30;
+const GROUP: u64 = 1000;
+
+/// The first 1,000 items go together as one unit, and so do their copies.
+struct Grouped;
+
+impl ItemFilter for Grouped {
+    fn unit(&self, key: ItemKey, out: &mut Vec<ItemKey>) {
+        let first = key.1.0 / ITEMS * ITEMS;
+        if key.1.0 - first < GROUP {
+            out.extend((first..first + GROUP).map(|i| (key.0, ItemId(i))));
+        }
+    }
+}
 
 fn mixed(i: usize, at: DVec2) -> Arc<dyn Item> {
     painted(i, at, Token::Accent)
@@ -130,18 +144,41 @@ fn main() {
     });
     let hide: Edit = Box::new(move |layer, _| _ = layer.set_hidden(ids(), true));
     let show: Edit = Box::new(move |layer, _| _ = layer.set_hidden(ids(), false));
-    // (name, edits in turn, items selected meanwhile)
-    let cases: Vec<(&str, Vec<Edit>, u64)> = vec![
-        ("replace 1", vec![replace(1)], 0),
-        ("replace 1 of 1,000 selected", vec![replace(1)], 1000),
-        ("replace 1,000", vec![replace(1000)], 0),
-        ("restyle 1,000", vec![restyle(1000)], 0),
-        ("10,000 removed, then inserted", vec![remove, insert], 0),
-        ("10,000 hidden, then shown", vec![hide, show], 0),
+    // (name, edits in turn, items selected meanwhile, whether they are one group)
+    let cases: Vec<(&str, Vec<Edit>, u64, bool)> = vec![
+        ("replace 1", vec![replace(1)], 0, false),
+        ("replace 1 of 1,000 selected", vec![replace(1)], 1000, false),
+        (
+            "replace 1 of a group of 1,000 selected",
+            vec![replace(1)],
+            GROUP,
+            true,
+        ),
+        (
+            "restyle 1 of a group of 1,000 selected",
+            vec![restyle(1)],
+            GROUP,
+            true,
+        ),
+        ("replace 1,000", vec![replace(1000)], 0, false),
+        ("restyle 1,000", vec![restyle(1000)], 0, false),
+        (
+            "10,000 removed, then inserted",
+            vec![remove, insert],
+            0,
+            false,
+        ),
+        ("10,000 hidden, then shown", vec![hide, show], 0, false),
     ];
-    for (name, edits, selected) in cases {
+    for (name, edits, selected, grouped) in cases {
         let keys: Vec<ItemKey> = (0..selected).map(|i| (LayerId(0), ItemId(i))).collect();
-        canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &keys, cx));
+        canvas.update(cx, |c, cx| {
+            match grouped {
+                true => c.set_item_filter(Box::new(Grouped)),
+                false => c.set_item_filter(Box::new(|_: ItemKey| true)),
+            }
+            c.select(SelectOp::Replace, &keys, cx)
+        });
         for _ in 0..3 {
             draw(cx);
         }
@@ -173,4 +210,40 @@ fn main() {
             report(&format!("{step}: next frame"), next);
         }
     }
+
+    // A selected group of 1,000 duplicated: its copies land beside it and are selected instead.
+    let originals: Vec<ItemKey> = (0..GROUP).map(|i| (LayerId(0), ItemId(i))).collect();
+    let copies: Vec<ItemKey> = (ITEMS..ITEMS + GROUP)
+        .map(|i| (LayerId(0), ItemId(i)))
+        .collect();
+    canvas.update(cx, |c, _| c.set_item_filter(Box::new(Grouped)));
+    let mut framed = Vec::new();
+    for _ in 0..ROUNDS {
+        canvas.update(cx, |c, cx| c.select(SelectOp::Replace, &originals, cx));
+        for _ in 0..3 {
+            draw(cx);
+        }
+        let start = Instant::now();
+        canvas.update(cx, |c, cx| {
+            c.update_layer::<ItemLayer, _>(LayerId(0), cx, |l| {
+                for (i, copy) in copies.iter().enumerate() {
+                    let (_, item, placement) = grid_item(i, 3.);
+                    l.insert_placed(copy.1, item, placement);
+                }
+            });
+            c.select(SelectOp::Replace, &copies, cx);
+        });
+        framed.push(start.elapsed() + draw(cx));
+        draw(cx);
+        canvas.update(cx, |c, cx| {
+            c.select(SelectOp::Replace, &originals, cx);
+            c.update_layer::<ItemLayer, _>(LayerId(0), cx, |l| {
+                copies.iter().for_each(|copy| _ = l.remove(copy.1))
+            });
+        });
+    }
+    report(
+        "duplicate a group of 1,000 selected: edit and its frame",
+        framed,
+    );
 }
