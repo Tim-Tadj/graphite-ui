@@ -125,13 +125,13 @@ enum Arrived {
     Done(Result<CanvasImage, String>),
 }
 
-/// Each arrival with the index its sheet was asked for at.
-type Inbox = Arc<Mutex<Vec<(Key, usize, Arrived)>>>;
+/// Each arrival with the moves of its sheet when it was asked for.
+type Inbox = Arc<Mutex<Vec<(Key, u32, Arrived)>>>;
 
 /// The answer to one [`SheetRequest`]. Dropped unanswered, it reports a failure.
 pub struct SheetReply {
     key: Key,
-    sheet: usize,
+    moves: u32,
     cancel: Cancel,
     inbox: Inbox,
     wake: Wake,
@@ -165,7 +165,7 @@ impl SheetReply {
             return;
         }
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        inbox.push((self.key, self.sheet, arrived));
+        inbox.push((self.key, self.moves, arrived));
         drop(inbox);
         self.wake.wake();
     }
@@ -271,6 +271,8 @@ pub struct SheetLayer {
     /// whether its own got any: several changes may pass before one is drawn.
     before: Vec<u32>,
     fresh: Vec<bool>,
+    /// How often `set_sheets` moved each sheet to another index.
+    moves: Vec<u32>,
     index: RTree<Node>,
     bounds: WorldRect,
     cache: SourceCache<Key, CanvasImage>,
@@ -315,6 +317,7 @@ impl SheetLayer {
             revisions: Vec::new(),
             before: Vec::new(),
             fresh: Vec::new(),
+            moves: Vec::new(),
             index: RTree::new(),
             bounds: WorldRect::EMPTY,
             cache: SourceCache::new(policy),
@@ -391,6 +394,7 @@ impl SheetLayer {
         let revisions = std::mem::take(&mut self.revisions);
         let before = std::mem::take(&mut self.before);
         let fresh = std::mem::take(&mut self.fresh);
+        let moves = std::mem::take(&mut self.moves);
         self.keyed.clear();
         for (index, sheet) in sheets.iter().enumerate() {
             let from = match sheet.key {
@@ -412,6 +416,8 @@ impl SheetLayer {
             self.revisions.push(from.map_or(0, |from| revisions[from]));
             self.before.push(from.map_or(0, |from| before[from]));
             self.fresh.push(from.is_some_and(|from| fresh[from]));
+            let moved = |from: usize| moves[from].wrapping_add(u32::from(from != index));
+            self.moves.push(from.map_or(0, moved));
         }
         let nodes = sheets.iter().enumerate().map(|(sheet, placed)| Node {
             sheet: sheet as u32,
@@ -652,7 +658,7 @@ impl SheetLayer {
         };
         let reply = SheetReply {
             key,
-            sheet,
+            moves: self.moves[sheet],
             cancel,
             inbox: self.inbox.clone(),
             wake: wake.clone(),
@@ -749,9 +755,9 @@ impl CanvasLayer for SheetLayer {
             (taken, end) = (taken + pixels, end + 1);
         }
         self.room = self.room.map(|room| room.saturating_sub(taken));
-        let arrived: Vec<(Key, usize, Arrived)> = inbox.drain(..end).collect();
+        let arrived: Vec<(Key, u32, Arrived)> = inbox.drain(..end).collect();
         drop(inbox);
-        for (key, asked, arrived) in arrived {
+        for (key, moves, arrived) in arrived {
             let Some(index) = self.index(key.sheet) else {
                 continue;
             };
@@ -759,8 +765,8 @@ impl CanvasLayer for SheetLayer {
                 continue;
             }
             let sheet = &self.sheets[index];
-            // The source drew the sheet at the index it was asked for, which a moved sheet left.
-            if asked != index {
+            // The source drew whatever was at the asked index, which a moved sheet left.
+            if moves != self.moves[index] {
                 self.cache.invalidate(&key);
                 self.dirty = self.dirty.merge(Dirty::Region(sheet.bounds()));
                 continue;
@@ -944,13 +950,17 @@ mod tests {
     #[test]
     fn keyed_sheets_keep_their_pixels_where_they_move() {
         let before: &[u64] = &[1, 2, 3];
-        // (the keys after, answered only after the replace, the keys asked for after)
-        for (after, late, asked) in [
-            (&[9, 1, 2, 3][..], false, &[9][..]),
-            (&[1, 3], false, &[]),
-            (&[3, 1, 2], false, &[]),
-            (&[1, 9, 2, 3], true, &[2, 3, 9]),
+        // (the lists set in turn, answered after the first by drawing what is
+        // at each asked index then, the keys asked for after the last)
+        for (lists, late, asked) in [
+            (&[&[9, 1, 2, 3][..]][..], false, &[9][..]),
+            (&[&[1, 3]], false, &[]),
+            (&[&[3, 1, 2]], false, &[]),
+            (&[&[1, 9, 2, 3]], true, &[2, 3, 9]),
+            (&[&[2, 1, 3], &[1, 2, 3]], true, &[1, 2]),
+            (&[&[1, 3], &[1, 2, 3]], true, &[2, 3]),
         ] {
+            let after = lists[lists.len() - 1];
             let keyed = |keys: &[u64]| -> Vec<Sheet> {
                 let sheets = Sheet::grid(keys.iter().map(|_| DVec2::splat(100.)), 4, 10.);
                 sheets
@@ -967,9 +977,10 @@ mod tests {
                 let mut asked: Vec<u64> = (source.0.lock().unwrap().drain(..))
                     .map(|(request, reply)| {
                         let pixels = image(&request);
-                        painted.insert(pixels.id(), keys[request.sheet]);
+                        let drawn = keys.get(request.sheet).copied().unwrap_or(0);
+                        painted.insert(pixels.id(), drawn);
                         reply.finish(pixels);
-                        keys[request.sheet]
+                        drawn
                     })
                     .collect();
                 asked.sort();
@@ -980,12 +991,14 @@ mod tests {
                 answer(before);
                 frame(&mut layer, view, 1., 0.1);
             }
-            layer.set_sheets(keyed(after));
-            if late {
-                answer(before);
+            for (turn, list) in lists.iter().enumerate() {
+                layer.set_sheets(keyed(list));
+                if late && turn == 0 {
+                    answer(list);
+                }
             }
             frame(&mut layer, view, 1., 0.2);
-            assert_eq!(answer(after), asked, "{after:?}");
+            assert_eq!(answer(after), asked, "{lists:?}");
             let mut shown = HashMap::new();
             for drawing in &draw(&mut layer, view, 1.).drawings {
                 for op in &drawing.ops {
@@ -998,7 +1011,7 @@ mod tests {
                 .iter()
                 .map(|s| (s.key.unwrap(), s.bounds()))
                 .collect();
-            assert_eq!(shown, places, "{after:?}");
+            assert_eq!(shown, places, "{lists:?}");
         }
     }
 
