@@ -98,9 +98,9 @@ canvas.update_layer::<SheetLayer, _>(id, cx, |layer| {
 });
 ```
 
-An invalidated sheet keeps showing its old pixels until the new ones
-arrive. `set_sheets` keeps the pixels of each index, so invalidate an index
-that now shows something else.
+An invalidated sheet keeps its old pixels until the new ones arrive. A sheet
+with a `Sheet::key` keeps its pixels wherever `set_sheets` moves it; one
+without keeps those of its index, so invalidate an index that changed.
 
 ## Memory
 
