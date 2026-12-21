@@ -29,7 +29,7 @@ in the [forms guide](../guides/forms.md).
 | Component | For | Module |
 | --- | --- | --- |
 | `FormSection` | A titled, collapsible panel of form rows. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
-| `SettingsView`, `SettingsSection`, `SettingRow` | A settings body: a searchable section list, rows of label, description and one control with marks for changed, locked and restart, `reveal(key)` and a footer. | [`settings.rs`](../../crates/graphite-ui/src/settings.rs) |
+| `SettingsView`, `SettingsSection`, `SettingRow` | A settings body: a searchable section list, rows of label, description and one control with marks for changed, locked and restart, `reveal(key)` and a footer; only rows near the view are laid out. | [`settings.rs`](../../crates/graphite-ui/src/settings.rs) |
 | `SettingsState` | The entity holding the search, scroll and the row being revealed. | [`settings.rs`](../../crates/graphite-ui/src/settings.rs) |
 | `FormRow` | A label column with a hint beside its control, and the one error presentation; stacks when compact. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
 | `validated` | That error presentation for a field outside a form. | [`form.rs`](../../crates/graphite-ui/src/form.rs) |
