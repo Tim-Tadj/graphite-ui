@@ -30,6 +30,7 @@ const MIN_PIXELS: f64 = 2.;
 pub struct Sheet {
     pub size: DVec2,
     pub transform: DAffine2,
+    key: Option<u64>,
 }
 
 impl Sheet {
@@ -37,6 +38,7 @@ impl Sheet {
         Self {
             size: size.max(DVec2::splat(1e-300)),
             transform: DAffine2::IDENTITY,
+            key: None,
         }
     }
     /// Places its first corner at `corner`, unscaled and level.
@@ -47,6 +49,13 @@ impl Sheet {
     /// screen, and through the rasteriser otherwise.
     pub fn transform(mut self, transform: DAffine2) -> Self {
         self.transform = transform;
+        self
+    }
+    /// Names the sheet across [`SheetLayer::set_sheets`], so its pixels follow
+    /// it to another index; unique within one list. A sheet without a key
+    /// keeps the pixels of its index.
+    pub fn key(mut self, key: u64) -> Self {
+        self.key = Some(key);
         self
     }
     pub fn bounds(&self) -> WorldRect {
@@ -116,11 +125,13 @@ enum Arrived {
     Done(Result<CanvasImage, String>),
 }
 
-type Inbox = Arc<Mutex<Vec<(Key, Arrived)>>>;
+/// Each arrival with the index its sheet was asked for at.
+type Inbox = Arc<Mutex<Vec<(Key, usize, Arrived)>>>;
 
 /// The answer to one [`SheetRequest`]. Dropped unanswered, it reports a failure.
 pub struct SheetReply {
     key: Key,
+    sheet: usize,
     cancel: Cancel,
     inbox: Inbox,
     wake: Wake,
@@ -154,7 +165,7 @@ impl SheetReply {
             return;
         }
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        inbox.push((self.key, arrived));
+        inbox.push((self.key, self.sheet, arrived));
         drop(inbox);
         self.wake.wake();
     }
@@ -168,10 +179,18 @@ impl Drop for SheetReply {
     }
 }
 
+/// Whose pixels a tile holds: an unkeyed sheet's index, or a keyed sheet's
+/// number, new each time its key enters the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Name {
+    Index(u32),
+    Keyed(u64),
+}
+
 /// A tile of a sheet's grid at one scale, or its overview when `scale` is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
-    sheet: u32,
+    sheet: Name,
     revision: u32,
     /// The bits of the device pixels per sheet unit.
     scale: u64,
@@ -206,6 +225,9 @@ fn envelope(rect: WorldRect) -> AABB<[f64; 2]> {
 
 /// Columns and rows, first and last.
 type Cells = (u32, u32, u32, u32);
+/// A key to ask for and its sheet's index, ordered by whether it is in the
+/// margin, whether it is a tile, then distance.
+type Wanted = ((bool, bool), f64, (Key, usize));
 
 /// Cuts requests in priority order to `most`, keeping up to half of it
 /// for tiles so that a view of very many sheets, whose overviews all come
@@ -240,6 +262,10 @@ fn count(cells: Cells) -> u64 {
 pub struct SheetLayer {
     source: Arc<dyn SheetSource>,
     sheets: Vec<Sheet>,
+    names: Vec<Name>,
+    /// The index of each keyed sheet's name, and the last name given.
+    keyed: HashMap<u64, usize>,
+    named: u64,
     revisions: Vec<u32>,
     /// The revision each sheet last got pixels of before its own, and
     /// whether its own got any: several changes may pass before one is drawn.
@@ -283,6 +309,9 @@ impl SheetLayer {
         let mut layer = Self {
             source,
             sheets: Vec::new(),
+            names: Vec::new(),
+            keyed: HashMap::new(),
+            named: 0,
             revisions: Vec::new(),
             before: Vec::new(),
             fresh: Vec::new(),
@@ -351,12 +380,39 @@ impl SheetLayer {
     pub fn sheets(&self) -> &[Sheet] {
         &self.sheets
     }
-    /// Replaces the sheets, keeping the pixels of each index: call
+    /// Replaces the sheets. A keyed sheet keeps the pixels of its key, at
+    /// whatever index; an unkeyed one those of its index, so call
     /// [`Self::invalidate`] for an index that now shows something else.
     pub fn set_sheets(&mut self, sheets: Vec<Sheet>) {
-        self.revisions.resize(sheets.len(), 0);
-        self.before.resize(sheets.len(), 0);
-        self.fresh.resize(sheets.len(), false);
+        let mut kept: HashMap<u64, usize> = (self.sheets.iter().enumerate())
+            .filter_map(|(index, sheet)| Some((sheet.key?, index)))
+            .collect();
+        let names = std::mem::take(&mut self.names);
+        let revisions = std::mem::take(&mut self.revisions);
+        let before = std::mem::take(&mut self.before);
+        let fresh = std::mem::take(&mut self.fresh);
+        self.keyed.clear();
+        for (index, sheet) in sheets.iter().enumerate() {
+            let from = match sheet.key {
+                Some(key) => kept.remove(&key),
+                None => (names.get(index) == Some(&Name::Index(index as u32))).then_some(index),
+            };
+            let name = match (sheet.key, from) {
+                (None, _) => Name::Index(index as u32),
+                (Some(_), Some(from)) => names[from],
+                (Some(_), None) => {
+                    self.named += 1;
+                    Name::Keyed(self.named)
+                }
+            };
+            if let Name::Keyed(name) = name {
+                self.keyed.insert(name, index);
+            }
+            self.names.push(name);
+            self.revisions.push(from.map_or(0, |from| revisions[from]));
+            self.before.push(from.map_or(0, |from| before[from]));
+            self.fresh.push(from.is_some_and(|from| fresh[from]));
+        }
         let nodes = sheets.iter().enumerate().map(|(sheet, placed)| Node {
             sheet: sheet as u32,
             bounds: placed.bounds(),
@@ -417,9 +473,19 @@ impl SheetLayer {
         }
         found
     }
+    /// The index a name is at now.
+    fn index(&self, name: Name) -> Option<usize> {
+        match name {
+            Name::Index(index) => {
+                let index = index as usize;
+                (self.names.get(index) == Some(&name)).then_some(index)
+            }
+            Name::Keyed(name) => self.keyed.get(&name).copied(),
+        }
+    }
     fn key(&self, sheet: usize, scale: f64, column: u32, row: u32) -> Key {
         Key {
-            sheet: sheet as u32,
+            sheet: self.names[sheet],
             revision: self.revisions[sheet],
             scale: scale.to_bits(),
             column,
@@ -437,9 +503,9 @@ impl SheetLayer {
         let scale = level.pixels_per_unit * level.pixel * linear_scale(&sheet.transform);
         (scale > self.overview_scale(sheet)).then_some(scale)
     }
-    /// What a key covers in its sheet's units, and its image's size.
-    fn extent(&self, key: &Key) -> (WorldRect, u32, u32) {
-        let sheet = &self.sheets[key.sheet as usize];
+    /// What a key of `sheet` covers in its units, and its image's size.
+    fn extent(&self, sheet: usize, key: &Key) -> (WorldRect, u32, u32) {
+        let sheet = &self.sheets[sheet];
         let (scale, min, side) = if key.scale == 0 {
             (self.overview_scale(sheet), DVec2::ZERO, f64::INFINITY)
         } else {
@@ -472,23 +538,23 @@ impl SheetLayer {
     }
     /// The pixels to show for `key`: its own, a draft of them, or those of
     /// the content before; and whether they are final.
-    fn image(&self, key: &Key) -> Option<(&CanvasImage, bool)> {
+    fn image(&self, sheet: usize, key: &Key) -> Option<(&CanvasImage, bool)> {
         let before = Key {
-            revision: self.before[key.sheet as usize],
+            revision: self.before[sheet],
             ..*key
         };
         let own = self.cache.get(key).map(|image| (image, true));
         own.or_else(|| self.drafts.get(key).map(|image| (image, false)))
             .or_else(|| self.cache.get(&before).map(|image| (image, false)))
     }
-    fn tile(&self, key: &Key) -> Option<Arc<Drawing>> {
+    fn tile(&self, sheet: usize, key: &Key) -> Option<Arc<Drawing>> {
         if let Some(found) = self.drawings.borrow().get(key) {
             return Some(found.clone());
         }
-        let (image, last) = self.image(key)?;
+        let (image, last) = self.image(sheet, key)?;
         let mut painter = Painter::new();
-        painter.push_transform(self.sheets[key.sheet as usize].transform);
-        painter.image(self.extent(key).0, image, 1., ImageSampling::Linear);
+        painter.push_transform(self.sheets[sheet].transform);
+        painter.image(self.extent(sheet, key).0, image, 1., ImageSampling::Linear);
         painter.pop_transform();
         let drawing = Arc::new(painter.finish());
         if last {
@@ -498,14 +564,14 @@ impl SheetLayer {
     }
     /// What shows where `key` is still missing: the overview and the tiles
     /// of the scale before, clipped to its place.
-    fn stand_in(&self, key: &Key) -> Option<Arc<Drawing>> {
-        let sheet = &self.sheets[key.sheet as usize];
-        let place = self.extent(key).0;
+    fn stand_in(&self, index: usize, key: &Key) -> Option<Arc<Drawing>> {
+        let sheet = &self.sheets[index];
+        let place = self.extent(index, key).0;
         let mut painter = Painter::new();
         painter.push_transform(sheet.transform);
         painter.push_clip(place);
         let mut shown = Vec::new();
-        shown.push(self.overview(key.sheet as usize));
+        shown.push(self.overview(index));
         let before = self.previous.and_then(|level| self.scale(sheet, level));
         if let Some(scale) = before.filter(|scale| scale.to_bits() != key.scale)
             && let Some(cells) = self.cells(sheet, scale, place)
@@ -513,14 +579,14 @@ impl SheetLayer {
         {
             for row in cells.1..=cells.3 {
                 for column in cells.0..=cells.2 {
-                    shown.push(self.key(key.sheet as usize, scale, column, row));
+                    shown.push(self.key(index, scale, column, row));
                 }
             }
         }
         let mut any = false;
         for key in &shown {
-            if let Some((image, _)) = self.image(key) {
-                painter.image(self.extent(key).0, image, 1., ImageSampling::Linear);
+            if let Some((image, _)) = self.image(index, key) {
+                painter.image(self.extent(index, key).0, image, 1., ImageSampling::Linear);
                 any = true;
             }
         }
@@ -565,10 +631,16 @@ impl SheetLayer {
         self.dirty = Dirty::All;
         cx.wake.wake();
     }
-    fn ask(&self, key: Key, (prefetch, distance): (bool, f64), cancel: Cancel, wake: &Wake) {
-        let (rect, width, height) = self.extent(&key);
+    fn ask(
+        &self,
+        (key, sheet): (Key, usize),
+        (prefetch, distance): (bool, f64),
+        cancel: Cancel,
+        wake: &Wake,
+    ) {
+        let (rect, width, height) = self.extent(sheet, &key);
         let request = SheetRequest {
-            sheet: key.sheet as usize,
+            sheet,
             rect,
             width,
             height,
@@ -580,6 +652,7 @@ impl SheetLayer {
         };
         let reply = SheetReply {
             key,
+            sheet,
             cancel,
             inbox: self.inbox.clone(),
             wake: wake.clone(),
@@ -629,7 +702,7 @@ impl CanvasLayer for SheetLayer {
                     (count(cells) <= MAX_CELLS).then_some((scale, cells))
                 });
             let Some((scale, cells)) = tiles else {
-                drawings.extend(self.tile(&overview));
+                drawings.extend(self.tile(index, &overview));
                 continue;
             };
             for row in cells.1..=cells.3 {
@@ -638,9 +711,9 @@ impl CanvasLayer for SheetLayer {
                     if exact {
                         self.missing(&key, &mut counts);
                     }
-                    let shown = match self.image(&key) {
-                        Some(_) => self.tile(&key),
-                        None => self.stand_in(&key),
+                    let shown = match self.image(index, &key) {
+                        Some(_) => self.tile(index, &key),
+                        None => self.stand_in(index, &key),
                     };
                     drawings.extend(shown);
                 }
@@ -661,7 +734,7 @@ impl CanvasLayer for SheetLayer {
         // As many images as there is room for, and always one; those no
         // longer wanted cost nothing.
         let (mut taken, mut end) = (0, 0);
-        for (key, arrived) in inbox.iter() {
+        for (key, _, arrived) in inbox.iter() {
             let pixels = match arrived {
                 Arrived::Draft(image) | Arrived::Done(Ok(image))
                     if self.cache.status(key) == Some(LoadStatus::Pending) =>
@@ -676,21 +749,28 @@ impl CanvasLayer for SheetLayer {
             (taken, end) = (taken + pixels, end + 1);
         }
         self.room = self.room.map(|room| room.saturating_sub(taken));
-        let arrived: Vec<(Key, Arrived)> = inbox.drain(..end).collect();
+        let arrived: Vec<(Key, usize, Arrived)> = inbox.drain(..end).collect();
         drop(inbox);
-        for (key, arrived) in arrived {
-            let Some(sheet) = self.sheets.get(key.sheet as usize) else {
+        for (key, asked, arrived) in arrived {
+            let Some(index) = self.index(key.sheet) else {
                 continue;
             };
             if self.cache.status(&key) != Some(LoadStatus::Pending) {
+                continue;
+            }
+            let sheet = &self.sheets[index];
+            // The source drew the sheet at the index it was asked for, which a moved sheet left.
+            if asked != index {
+                self.cache.invalidate(&key);
+                self.dirty = self.dirty.merge(Dirty::Region(sheet.bounds()));
                 continue;
             }
             match arrived {
                 Arrived::Draft(image) => _ = self.drafts.insert(key, image),
                 Arrived::Done(result) => {
                     self.drafts.remove(&key);
-                    let current = self.revisions[key.sheet as usize] == key.revision;
-                    self.fresh[key.sheet as usize] |= current && result.is_ok();
+                    let current = self.revisions[index] == key.revision;
+                    self.fresh[index] |= current && result.is_ok();
                     let result = result.map(|image| {
                         let bytes = image.bytes();
                         (image, bytes)
@@ -725,7 +805,7 @@ impl CanvasLayer for SheetLayer {
         let rested = self.rested.unwrap_or(shown);
         // What is in view before the margin around it; of each, overviews
         // first, as they stand in for the rest; then the nearest.
-        let mut wanted: Vec<((bool, bool), f64, Key)> = Vec::new();
+        let mut wanted: Vec<Wanted> = Vec::new();
         for &(region, pixels_per_unit) in &seen {
             let focus = cx.pointer.filter(|at| region.contains(*at));
             let focus = focus.unwrap_or(region.center());
@@ -738,7 +818,7 @@ impl CanvasLayer for SheetLayer {
                 }
                 let distance = sheet.bounds().distance(focus) * pixels_per_unit;
                 let ahead = !sheet.bounds().intersects(&region);
-                wanted.push(((ahead, false), distance, self.overview(index)));
+                wanted.push(((ahead, false), distance, (self.overview(index), index)));
                 let cells = (pixels_per_unit == rested.pixels_per_unit)
                     .then(|| self.scale(sheet, rested))
                     .flatten()
@@ -753,26 +833,29 @@ impl CanvasLayer for SheetLayer {
                 for row in cells.1..=cells.3 {
                     for column in cells.0..=cells.2 {
                         let key = self.key(index, scale, column, row);
-                        let center = self.extent(&key).0.center();
+                        let center = self.extent(index, &key).0.center();
                         let center = sheet.transform.transform_point2(center);
                         let ahead = !shown.is_some_and(|(left, top, right, bottom)| {
                             (left..=right).contains(&column) && (top..=bottom).contains(&row)
                         });
                         let distance = center.distance(focus) * pixels_per_unit;
-                        wanted.push(((ahead, true), distance, key));
+                        wanted.push(((ahead, true), distance, (key, index)));
                     }
                 }
             }
         }
         wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let mut unique = HashSet::new();
-        wanted.retain(|(_, _, key)| unique.insert(*key));
+        wanted.retain(|(_, _, (key, _))| unique.insert(*key));
         cap_wanted(&mut wanted, MAX_WANTED);
-        let keys: Vec<Key> = wanted.iter().map(|(_, _, key)| *key).collect();
-        let distances: HashMap<Key, (bool, f64)> =
-            wanted.iter().map(|w| (w.2, (w.0.0, w.1))).collect();
+        let keys: Vec<Key> = wanted.iter().map(|(_, _, (key, _))| *key).collect();
+        let distances: HashMap<Key, (usize, (bool, f64))> = wanted
+            .iter()
+            .map(|w| (w.2.0, (w.2.1, (w.0.0, w.1))))
+            .collect();
         for load in self.cache.plan(&keys, cx.now) {
-            self.ask(load.key, distances[&load.key], load.cancel, &cx.wake);
+            let (sheet, order) = distances[&load.key];
+            self.ask((load.key, sheet), order, load.cancel, &cx.wake);
         }
         let cache = &self.cache;
         self.drafts
@@ -834,6 +917,12 @@ mod tests {
         scale: f64,
         cx: &LoadCx,
     ) -> (usize, usize) {
+        let drawn = draw(layer, region, scale).len();
+        let pending = layer.loading().pending;
+        assert!(layer.loads(cx).is_empty(), "the source runs the work");
+        (drawn, pending)
+    }
+    fn draw(layer: &mut SheetLayer, region: WorldRect, scale: f64) -> DrawSink {
         layer.take_dirty();
         let lod = LodPolicy::default();
         let mut sink = DrawSink::default();
@@ -846,9 +935,71 @@ mod tests {
             hidden: &[],
         };
         layer.draw(&query, &mut sink);
-        let pending = layer.loading().pending;
-        assert!(layer.loads(cx).is_empty(), "the source runs the work");
-        (sink.len(), pending)
+        sink
+    }
+
+    /// A replaced list asks only for new keys and for moved sheets whose
+    /// pixels were still on their way, as the source drew those by index;
+    /// each sheet then paints its own pixels in its new place.
+    #[test]
+    fn keyed_sheets_keep_their_pixels_where_they_move() {
+        let before: &[u64] = &[1, 2, 3];
+        // (the keys after, answered only after the replace, the keys asked for after)
+        for (after, late, asked) in [
+            (&[9, 1, 2, 3][..], false, &[9][..]),
+            (&[1, 3], false, &[]),
+            (&[3, 1, 2], false, &[]),
+            (&[1, 9, 2, 3], true, &[2, 3, 9]),
+        ] {
+            let keyed = |keys: &[u64]| -> Vec<Sheet> {
+                let sheets = Sheet::grid(keys.iter().map(|_| DVec2::splat(100.)), 4, 10.);
+                sheets
+                    .into_iter()
+                    .zip(keys)
+                    .map(|(s, key)| s.key(*key))
+                    .collect()
+            };
+            let source = Arc::new(Recorder::default());
+            let mut layer = SheetLayer::new(source.clone(), keyed(before));
+            let view = WorldRect::new(DVec2::ZERO, DVec2::new(600., 400.));
+            let mut painted = HashMap::new();
+            let mut answer = |keys: &[u64]| -> Vec<u64> {
+                let mut asked: Vec<u64> = (source.0.lock().unwrap().drain(..))
+                    .map(|(request, reply)| {
+                        let pixels = image(&request);
+                        painted.insert(pixels.id(), keys[request.sheet]);
+                        reply.finish(pixels);
+                        keys[request.sheet]
+                    })
+                    .collect();
+                asked.sort();
+                asked
+            };
+            frame(&mut layer, view, 1., 0.);
+            if !late {
+                answer(before);
+                frame(&mut layer, view, 1., 0.1);
+            }
+            layer.set_sheets(keyed(after));
+            if late {
+                answer(before);
+            }
+            frame(&mut layer, view, 1., 0.2);
+            assert_eq!(answer(after), asked, "{after:?}");
+            let mut shown = HashMap::new();
+            for drawing in &draw(&mut layer, view, 1.).drawings {
+                for op in &drawing.ops {
+                    if let crate::drawing::Op::Image { image, .. } = op {
+                        shown.insert(painted[&image.id()], drawing.bounds());
+                    }
+                }
+            }
+            let places = keyed(after)
+                .iter()
+                .map(|s| (s.key.unwrap(), s.bounds()))
+                .collect();
+            assert_eq!(shown, places, "{after:?}");
+        }
     }
 
     /// Images that arrive together reach the view a frame's pixels at a
