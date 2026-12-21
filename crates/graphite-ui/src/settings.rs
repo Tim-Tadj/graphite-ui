@@ -440,13 +440,12 @@ impl SettingsState {
         let near_focus = self
             .focused
             .as_ref()
-            .and_then(|key| reach(&slots, &stops, key));
+            .map_or_else(Vec::new, |key| reach(&slots, &stops, key));
         let flash = self.flash.clone();
         let spacer = |height: f32| div().flex_none().h(px(height)).into_any_element();
         let (mut children, mut gap, mut entered) = (Vec::new(), 0., false);
         for (at, entry) in entries.into_iter().enumerate() {
-            if !(first..end).contains(&at) && !near_focus.as_ref().is_some_and(|r| r.contains(&at))
-            {
+            if !(first..end).contains(&at) && !near_focus.contains(&at) {
                 gap += heights[at];
                 continue;
             }
@@ -548,24 +547,18 @@ fn aim_at(
     }
 }
 
-/// The entries up to [`TAB_REACH`] stops either side of the row `key`.
-fn reach(slots: &[Slot], stops: &[bool], key: &SharedString) -> Option<Range<usize>> {
-    let at = slots
+/// The row `key` and the [`TAB_REACH`] rows with a stop nearest it on each side;
+/// the rows between them have none, so Tab never needs them laid out.
+fn reach(slots: &[Slot], stops: &[bool], key: &SharedString) -> Vec<usize> {
+    let Some(at) = slots
         .iter()
-        .position(|s| matches!(s, Slot::Row(k) if k == key))?;
-    let span = |order: &mut dyn Iterator<Item = usize>| {
-        let mut found = 0;
-        order
-            .take_while(|&i| {
-                let more = found < TAB_REACH;
-                found += usize::from(stops[i]);
-                more
-            })
-            .count()
+        .position(|s| matches!(s, Slot::Row(k) if k == key))
+    else {
+        return Vec::new();
     };
-    let before = span(&mut (0..at).rev());
-    let after = span(&mut (at + 1..slots.len()));
-    Some(at - before..at + 1 + after)
+    let before = (0..at).rev().filter(|&i| stops[i]).take(TAB_REACH);
+    let after = (at + 1..slots.len()).filter(|&i| stops[i]).take(TAB_REACH);
+    before.chain([at]).chain(after).collect()
 }
 
 /// The settings body: sections on the left with a search box over them, rows
@@ -943,7 +936,8 @@ mod tests {
         }
     }
 
-    struct Host(Entity<SettingsState>, usize);
+    /// `one_stop`: every row but b0 is locked, as an admin policy could leave them.
+    struct Host(Entity<SettingsState>, usize, bool);
     impl gpui_kit::Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let long = (0..self.1).fold(
@@ -952,6 +946,7 @@ mod tests {
                     let row = SettingRow::new(format!("b{i}"), format!("Row {i}"));
                     // A run of rows with no stop, longer than the laid-out window.
                     s.row(match i {
+                        _ if self.2 && i > 0 => row.locked("Policy").control(text::small("locked")),
                         1..=14 => row,
                         15..=30 => row.locked("Fixed").control(text::small("locked")),
                         _ => row.control(crate::Button::new(format!("go{i}"), "Go")),
@@ -971,8 +966,12 @@ mod tests {
     type Win = crate::testing::TestWindow<Host>;
 
     fn open(cx: &mut gpui_kit::TestAppContext, rows: usize) -> Win {
+        open_with(cx, rows, false)
+    }
+
+    fn open_with(cx: &mut gpui_kit::TestAppContext, rows: usize, one_stop: bool) -> Win {
         let mut window = crate::testing::open_view(cx, move |window, cx| {
-            Host(cx.new(|cx| SettingsState::new(window, cx)), rows)
+            Host(cx.new(|cx| SettingsState::new(window, cx)), rows, one_stop)
         });
         settle(&mut window);
         window
@@ -1036,9 +1035,15 @@ mod tests {
             laid.push(laid_out(&mut window).len());
             extents.push(extent(&mut window));
         }
+        // One row has a stop and 999 are locked: holding focus must not lay them out.
+        let mut window = open_with(cx, 1000, true);
+        window.click("go0");
+        settle(&mut window);
+        laid.push(laid_out(&mut window).len());
         assert!(laid[0] < 30, "{laid:?}");
         assert_eq!(laid[0], laid[1], "{laid:?}");
         assert_eq!(laid[0], laid[2], "{laid:?}");
+        assert!(laid[3] <= laid[0] + 2, "{laid:?}");
         // The scroll bar still spans every row: seven times the rows, over six times the range.
         assert!(extents[2] > extents[0] * 6., "{extents:?}");
     }
@@ -1089,8 +1094,7 @@ mod tests {
     fn tab_reaches_rows_that_were_off_screen_and_back(cx: &mut gpui_kit::TestAppContext) {
         let mut window = open(cx, 200);
         window.click("go0");
-        // Going back, only two stops lie before b32, so the reach runs to the list's start.
-        for (forward, steps, expected, most) in [(true, 4, "b34", 30), (false, 2, "b32", 50)] {
+        for (forward, steps, expected) in [(true, 4, "b34"), (false, 2, "b32")] {
             assert!(!forward || !whole(&mut window, expected), "off screen");
             for _ in 0..steps {
                 window.update(|window, cx| match forward {
@@ -1103,10 +1107,7 @@ mod tests {
             let focused = window.update_view(|host, _, cx| host.0.read(cx).focused.clone());
             assert_eq!(focused.as_deref(), Some(expected), "{forward}");
             assert!(whole(&mut window, expected), "{forward}: in view");
-            assert!(
-                laid_out(&mut window).len() < most,
-                "{forward}: rows laid out"
-            );
+            assert!(laid_out(&mut window).len() < 30, "{forward}: rows laid out");
         }
     }
 
