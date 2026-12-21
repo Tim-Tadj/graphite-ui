@@ -18,8 +18,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, point, px,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, point, px,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -190,7 +190,7 @@ enum Target {
 const OVERSCAN: f32 = 160.;
 /// The viewport height until a first layout has measured it.
 const UNKNOWN_VIEWPORT: f32 = 900.;
-/// Rows kept laid out either side of the one holding focus, so that Tab and
+/// Tab stops kept laid out either side of the row holding focus, so that Tab and
 /// Shift-Tab always find the next stop, which an unrendered row has none of.
 const TAB_REACH: usize = 3;
 /// Frames a scroll target is aimed again while the heights around it settle.
@@ -214,6 +214,11 @@ impl Entry {
             Entry::Heading(id, _) => Slot::Heading(id.clone()),
             Entry::Row(row, _) => Slot::Row(row.key.clone()),
         }
+    }
+
+    /// A locked row's control is disabled by the caller, so it has no stop.
+    fn has_stop(&self) -> bool {
+        matches!(self, Entry::Row(row, _) if row.control.is_some() && row.locked.is_none())
     }
 }
 
@@ -343,6 +348,7 @@ impl SettingsState {
     ) -> Vec<AnyElement> {
         let m = theme::metrics();
         let slots: Vec<Slot> = entries.iter().map(Entry::slot).collect();
+        let stops: Vec<bool> = entries.iter().map(Entry::has_stop).collect();
 
         let last = std::mem::take(&mut self.shown);
         let mut grown = Vec::new();
@@ -431,7 +437,10 @@ impl SettingsState {
             .partition_point(|&top| top <= scrolled - OVERSCAN)
             .saturating_sub(1);
         let end = tops.partition_point(|&top| top < scrolled + viewport + OVERSCAN);
-        let near_focus = self.focused.as_ref().and_then(|key| reach(&slots, key));
+        let near_focus = self
+            .focused
+            .as_ref()
+            .and_then(|key| reach(&slots, &stops, key));
         let flash = self.flash.clone();
         let spacer = |height: f32| div().flex_none().h(px(height)).into_any_element();
         let (mut children, mut gap, mut entered) = (Vec::new(), 0., false);
@@ -539,22 +548,23 @@ fn aim_at(
     }
 }
 
-/// The entries within [`TAB_REACH`] rows of the row `key`.
-fn reach(slots: &[Slot], key: &SharedString) -> Option<Range<usize>> {
+/// The entries up to [`TAB_REACH`] stops either side of the row `key`.
+fn reach(slots: &[Slot], stops: &[bool], key: &SharedString) -> Option<Range<usize>> {
     let at = slots
         .iter()
         .position(|s| matches!(s, Slot::Row(k) if k == key))?;
-    let rows = |slots: &mut dyn Iterator<Item = &Slot>| {
-        let mut rows = 0;
-        slots
-            .take_while(|slot| {
-                rows += usize::from(matches!(slot, Slot::Row(_)));
-                rows <= TAB_REACH
+    let span = |order: &mut dyn Iterator<Item = usize>| {
+        let mut found = 0;
+        order
+            .take_while(|&i| {
+                let more = found < TAB_REACH;
+                found += usize::from(stops[i]);
+                more
             })
             .count()
     };
-    let before = rows(&mut slots[..at].iter().rev());
-    let after = rows(&mut slots[at + 1..].iter());
+    let before = span(&mut (0..at).rev());
+    let after = span(&mut (at + 1..slots.len()));
     Some(at - before..at + 1 + after)
 }
 
@@ -728,6 +738,8 @@ fn row_element(row: SettingRow, hit: Hit, flash: Option<u32>, focus: &FocusHandl
     div()
         .id(keyed("setting", &key))
         .track_focus(focus)
+        // The handle is for finding the focused row, not a place to click into.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .relative()
         .flex()
         .items_center()
@@ -937,10 +949,13 @@ mod tests {
             let long = (0..self.1).fold(
                 SettingsSection::new("b", "Long", Glyph::Settings),
                 |s, i| {
-                    s.row(
-                        SettingRow::new(format!("b{i}"), format!("Row {i}"))
-                            .control(crate::Button::new(format!("go{i}"), "Go")),
-                    )
+                    let row = SettingRow::new(format!("b{i}"), format!("Row {i}"));
+                    // A run of rows with no stop, longer than the laid-out window.
+                    s.row(match i {
+                        1..=14 => row,
+                        15..=30 => row.locked("Fixed").control(text::small("locked")),
+                        _ => row.control(crate::Button::new(format!("go{i}"), "Go")),
+                    })
                 },
             );
             let view = SettingsView::new("settings", &self.0)
@@ -1074,7 +1089,8 @@ mod tests {
     fn tab_reaches_rows_that_were_off_screen_and_back(cx: &mut gpui_kit::TestAppContext) {
         let mut window = open(cx, 200);
         window.click("go0");
-        for (forward, steps, expected) in [(true, 24, "b24"), (false, 6, "b18")] {
+        // Going back, only two stops lie before b32, so the reach runs to the list's start.
+        for (forward, steps, expected, most) in [(true, 4, "b34", 30), (false, 2, "b32", 50)] {
             assert!(!forward || !whole(&mut window, expected), "off screen");
             for _ in 0..steps {
                 window.update(|window, cx| match forward {
@@ -1087,8 +1103,30 @@ mod tests {
             let focused = window.update_view(|host, _, cx| host.0.read(cx).focused.clone());
             assert_eq!(focused.as_deref(), Some(expected), "{forward}");
             assert!(whole(&mut window, expected), "{forward}: in view");
-            assert!(laid_out(&mut window).len() < 30, "{forward}: rows laid out");
+            assert!(
+                laid_out(&mut window).len() < most,
+                "{forward}: rows laid out"
+            );
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_row_leaves_focus_where_it_was(cx: &mut gpui_kit::TestAppContext) {
+        let mut window = open(cx, 60);
+        window.click("go0");
+        let focus = |window: &mut Win| window.update(|w, cx| w.focused(cx));
+        let before = focus(&mut window);
+        assert!(before.is_some());
+        let row = window.update_view(|host, _, cx| {
+            let state = host.0.read(cx);
+            let child = (state.shown.iter()).find(|s| s.slot == Slot::Row("b3".into()));
+            let bounds = state
+                .scroll
+                .bounds_for_item(child.expect("b3 is laid out").child);
+            bounds.expect("b3 is painted") + state.scroll.offset()
+        });
+        window.click_at(row.center());
+        assert!(focus(&mut window) == before, "focus moved");
     }
 
     #[gpui_kit::test]
