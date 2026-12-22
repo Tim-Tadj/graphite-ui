@@ -30,6 +30,7 @@ param(
         'more-components'          = '1280x1240'
         'scrollbars'               = '1280x1100'
         'settings-and-shortcuts'   = '1280x1300'
+        'tiles'                    = '1280x1240'
         'player'                   = '960x600'
         'canvas-gesture'           = '720x400'
         'drafting'                 = '960x600'

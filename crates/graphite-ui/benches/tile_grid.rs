@@ -4,14 +4,19 @@
 //! beside the same frames of `ThumbnailGrid` as a reference. The wall clock is
 //! shared with other builds, so rounds of both are interleaved and the quietest
 //! round of each is reported.
+//!
+//! Then a panel of 50 headed sections of 40 tiles: opening it, from no state to
+//! its settled second layout, and scrolling through it, as one sectioned grid
+//! and as 50 grids in a scroll area.
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    Window, div, px,
+    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, TestAppContext, Window, div, point, px,
 };
-use graphite_ui::testing::open_view;
+use graphite_ui::testing::{TestWindow, open_view};
 use graphite_ui::{
-    ThumbnailGrid, ThumbnailGridState, ThumbnailItem, TileGrid, TileGridState, text, theme,
+    PanelHeader, ThumbnailGrid, ThumbnailGridState, ThumbnailItem, TileGrid, TileGridState, text,
+    theme,
 };
 use std::time::{Duration, Instant};
 
@@ -86,6 +91,7 @@ impl Render for Host {
     }
 }
 
+#[derive(Default)]
 struct Frames {
     times: Vec<Duration>,
     tiles: usize,
@@ -95,6 +101,28 @@ struct Frames {
 impl Frames {
     fn at(&self, p: f64) -> f64 {
         self.times[((self.times.len() - 1) as f64 * p).round() as usize].as_secs_f64() * 1e3
+    }
+
+    fn count(&mut self, host: &Entity<Sections>, win: &mut TestWindow<Sections>) {
+        let tiles = host.read_with(win.app(), |host, cx| {
+            host.grids
+                .iter()
+                .map(|grid| grid.read(cx).tiles_built())
+                .sum()
+        });
+        self.tiles = self.tiles.max(tiles);
+        self.quads = self.quads.max(win.painted_quads());
+    }
+
+    fn print(&self, name: &str) {
+        println!(
+            "{name}: p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms; up to {} tiles and {} quads",
+            self.at(0.5),
+            self.at(0.99),
+            self.at(1.),
+            self.tiles,
+            self.quads,
+        );
     }
 }
 
@@ -114,11 +142,7 @@ fn run(variant: Variant) -> Frames {
         win.update(|_, cx| (host.read(cx).tiles.clone(), host.read(cx).thumbs.clone()));
     win.draw();
     win.draw();
-    let mut frames = Frames {
-        times: Vec::with_capacity(FRAMES),
-        tiles: 0,
-        quads: 0,
-    };
+    let mut frames = Frames::default();
     for frame in 0..WARM_UP + FRAMES {
         win.update(|_, cx| {
             if variant.reference {
@@ -140,6 +164,141 @@ fn run(variant: Variant) -> Frames {
     }
     frames.times.sort();
     frames
+}
+
+const SECTIONS: u32 = 50;
+const SECTION_TILES: u32 = 40;
+const OPENS: usize = 40;
+const SECTION_ROUNDS: usize = 3;
+const HEADING: f32 = 28.;
+/// The height of a separate grid's eight rows of five captioned tiles.
+const SECTION_ROWS: f32 = 8. * 72.;
+
+type Key = (u32, u32);
+
+struct Sections {
+    /// One sectioned grid, or one plain grid per section.
+    one: bool,
+    grids: Vec<Entity<TileGridState<Key>>>,
+    scroll: ScrollHandle,
+}
+
+impl Sections {
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let keys = |section| (0..SECTION_TILES).map(|tile| (section, tile)).collect();
+        let mut sections: Vec<Vec<Vec<Key>>> = (0..SECTIONS).map(|s| vec![keys(s)]).collect();
+        if self.one {
+            sections = vec![sections.concat()];
+        }
+        self.grids = sections
+            .into_iter()
+            .map(|sections| {
+                let grid = cx.new(TileGridState::new);
+                grid.update(cx, |state, cx| state.set_sections(sections, cx));
+                grid
+            })
+            .collect();
+        cx.notify();
+    }
+}
+
+fn section_grid(id: impl Into<ElementId>, state: &Entity<TileGridState<Key>>) -> TileGrid<Key> {
+    let p = theme::palette();
+    TileGrid::new(id, state)
+        .tile_size(40.)
+        .multi_select()
+        .tile(move |_, _| {
+            div()
+                .size_full()
+                .border_1()
+                .border_color(p.border)
+                .into_any_element()
+        })
+        .label(|(_, tile)| format!("Symbol {}", tile + 1).into())
+}
+
+fn heading(section: u32) -> PanelHeader {
+    PanelHeader::new(format!("Section {}", section + 1)).count(SECTION_TILES.to_string())
+}
+
+impl Render for Sections {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let panel = div().id("sections").w(px(300.)).h_full();
+        if self.one {
+            return panel
+                .flex()
+                .flex_col()
+                .children(self.grids.first().map(|grid| {
+                    section_grid("tiles", grid).headings(
+                        HEADING,
+                        |section| format!("Section {}", section + 1).into(),
+                        |section, _, _| heading(section as u32),
+                    )
+                }));
+        }
+        panel
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(self.grids.iter().zip(0..).map(|(grid, section)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(HEADING + SECTION_ROWS))
+                    .child(heading(section))
+                    .child(section_grid(("section", section), grid))
+            }))
+    }
+}
+
+/// The times to open the panel, and to draw each frame of a scroll through it.
+fn run_sections(one: bool) -> [Frames; 2] {
+    let mut cx = TestAppContext::single();
+    let mut win = open_view(&mut cx, move |_, _| Sections {
+        one,
+        grids: Vec::new(),
+        scroll: ScrollHandle::new(),
+    });
+    let host = win.view().clone();
+    let mut opening = Frames::default();
+    let mut scrolling = Frames::default();
+    for open in 0..OPENS + 2 {
+        win.update(|_, cx| {
+            host.update(cx, |host, cx| {
+                host.grids.clear();
+                cx.notify();
+            })
+        });
+        win.draw();
+        // A test window draws inside `update` until it settles: first layout, then the measured one.
+        let start = Instant::now();
+        win.update(|_, cx| host.update(cx, |host, cx| host.open(cx)));
+        if open >= 2 {
+            opening.times.push(start.elapsed());
+            opening.count(&host, &mut win);
+        }
+    }
+    for frame in 0..WARM_UP + FRAMES {
+        win.update(|_, cx| {
+            host.update(cx, |host, cx| {
+                if one {
+                    host.grids[0].update(cx, |state, cx| state.scroll_by(STEP, cx));
+                } else {
+                    let y = -STEP * frame as f32 % 20_000.;
+                    host.scroll.set_offset(point(px(0.), px(y)));
+                }
+                cx.notify();
+            })
+        });
+        let start = Instant::now();
+        win.draw();
+        if frame >= WARM_UP {
+            scrolling.times.push(start.elapsed());
+            scrolling.count(&host, &mut win);
+        }
+    }
+    opening.times.sort();
+    scrolling.times.sort();
+    [opening, scrolling]
 }
 
 fn main() {
@@ -196,5 +355,21 @@ fn main() {
             frames.at(1.),
             frames.quads,
         );
+    }
+    println!(
+        "{SECTIONS} sections of {SECTION_TILES} tiles, 300 px panel, T 4.2 ms, \
+         quietest of {SECTION_ROUNDS} rounds"
+    );
+    let rounds: Vec<_> = (0..SECTION_ROUNDS)
+        .map(|_| [false, true].map(run_sections))
+        .collect();
+    for (one, grids) in ["50 grids", "one sectioned grid"].iter().enumerate() {
+        for (part, name) in ["open", "scroll"].iter().enumerate() {
+            let quietest = rounds
+                .iter()
+                .map(|round| &round[one][part])
+                .min_by(|a, b| a.at(0.5).total_cmp(&b.at(0.5)));
+            quietest.unwrap().print(&format!("{name}, {grids}"));
+        }
     }
 }

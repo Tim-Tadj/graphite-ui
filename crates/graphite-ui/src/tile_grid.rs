@@ -1,8 +1,9 @@
 //! A virtualised, wrapping grid of tiles keyed by identity: picks like a list
 //! (Ctrl toggles, Shift extends), moves its cursor through the 2D grid, and
 //! reorders by drag with an insertion marker, edge auto-scroll and Escape to
-//! cancel. Only the rows in view are built; the caller's `tile` closure draws
-//! a placeholder until its picture is ready.
+//! cancel. Its tiles may be cut into headed sections, and run as one row that
+//! scrolls sideways. Only the lines in view are built; the caller's `tile`
+//! closure draws a placeholder until its picture is ready.
 use crate::drop::FileDrop;
 use crate::list::DragPreview;
 use crate::menu::{Menu, context_menu};
@@ -12,28 +13,28 @@ use crate::selection::Selection;
 use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, palette};
+use gpui_kit::base::{VirtualListScrollHandle, h_virtual_list, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, RenderOnce, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, canvas, div, point, px,
-    uniform_list,
+    AnyElement, App, AppContext, Bounds, Context, ElementId, Empty, Entity, EventEmitter,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce, Role,
+    SharedString, Size, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, size,
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_SIZE: f32 = 96.;
-const CAPTION: f32 = 16.;
 const BAR: f32 = 2.;
 /// How far the pointer moves with the button down before a press becomes a drag.
 const DRAG_START: f32 = 4.;
-/// The strip at the top and bottom of the grid where a drag scrolls it.
+/// The band at either end of the grid where a drag scrolls it.
 const EDGE: f32 = 40.;
-/// Scroll speed at the very edge of the strip, in pixels per second.
+/// Scroll speed at the very edge of the band, in pixels per second.
 const TOP_SPEED: f32 = 900.;
 /// Longest step one frame may scroll, so a stalled frame does not leap.
 const LONGEST_STEP: Duration = Duration::from_millis(50);
@@ -65,7 +66,15 @@ pub enum TileEvent<K> {
     Activated(K),
 }
 
-type Reorder<K> = Rc<dyn Fn(&[K], usize, &mut Window, &mut App)>;
+/// A gap between tiles: before the tile at `index` of `section`, or after its
+/// last tile when `index` is the section's length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TilePlace {
+    pub section: usize,
+    pub index: usize,
+}
+
+type Move<K> = Rc<dyn Fn(&[K], TilePlace, &mut Window, &mut App)>;
 
 struct Press<K> {
     key: K,
@@ -79,31 +88,193 @@ struct Drag<K> {
     moved: Vec<K>,
     set: BTreeSet<K>,
     pointer: Point<Pixels>,
-    at: usize,
+    at: TilePlace,
     preview: Entity<DragPreview>,
 }
 
-/// Where the grid sits in the window and how it is cut into cells.
+/// Where the grid sits in the window, and the columns that fit it.
 #[derive(Clone, Copy, Default)]
 struct Metrics {
     origin: Point<Pixels>,
     width: f32,
     height: f32,
+    columns: usize,
+}
+
+/// How tiles are cut into lines, which follow each other down the grid, or
+/// along it in a strip, whose lines hold one tile each.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cut {
+    strip: bool,
+    columns: usize,
     cell_w: f32,
     cell_h: f32,
-    columns: usize,
+    heading: Option<f32>,
+}
+
+impl Cut {
+    /// The length of a line of tiles along the scroll.
+    fn line(&self) -> f32 {
+        if self.strip { self.cell_w } else { self.cell_h }
+    }
+}
+
+/// A heading when `len` is 0, else that many tiles.
+struct Line {
+    section: usize,
+    /// The position of its first tile among all tiles.
+    first: usize,
+    /// The position of its first tile in its section.
+    index: usize,
+    len: usize,
+    start: f32,
+}
+
+#[derive(Default)]
+struct Lines {
+    cut: Cut,
+    lines: Vec<Line>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    count: usize,
+    end: f32,
+}
+
+impl Lines {
+    /// `starts` is the position of each section's first tile among all `count`.
+    fn new(starts: &[usize], count: usize, cut: Cut) -> Self {
+        let columns = cut.columns.max(1);
+        let (mut lines, mut sizes, mut end) = (Vec::new(), Vec::new(), 0.);
+        for (section, &first) in starts.iter().enumerate() {
+            let tiles = starts.get(section + 1).copied().unwrap_or(count) - first;
+            let rows = (0..tiles)
+                .step_by(columns)
+                .map(|index| (index, columns.min(tiles - index), cut.line()));
+            for (index, len, extent) in cut.heading.map(|h| (0, 0, h)).into_iter().chain(rows) {
+                lines.push(Line {
+                    section,
+                    first: first + index,
+                    index,
+                    len,
+                    start: end,
+                });
+                sizes.push(size(px(extent), px(extent)));
+                end += extent;
+            }
+        }
+        Self {
+            cut,
+            lines,
+            sizes: Rc::new(sizes),
+            count,
+            end,
+        }
+    }
+
+    fn of_tile(&self, ix: usize) -> usize {
+        self.lines.partition_point(|line| line.first <= ix).max(1) - 1
+    }
+
+    /// The gap nearest a point in content coordinates, `x` from the first column.
+    fn place_at(&self, x: f32, y: f32) -> TilePlace {
+        let along = if self.cut.strip { x } else { y };
+        let at = self.lines.partition_point(|line| line.start <= along);
+        let Some(line) = self.lines.get(at.max(1) - 1) else {
+            return TilePlace::default();
+        };
+        let x = if self.cut.strip { x - line.start } else { x };
+        let col = ((x / self.cut.cell_w).floor().max(0.) as usize).min(self.cut.columns - 1);
+        let after = x - (col as f32 * self.cut.cell_w) > self.cut.cell_w / 2.;
+        let into = if along >= self.end {
+            line.len
+        } else {
+            (col + usize::from(after)).min(line.len)
+        };
+        TilePlace {
+            section: line.section,
+            index: line.index + into,
+        }
+    }
+
+    /// The line and the column edge a place is marked at; the end of a section
+    /// is the right edge of its last tile, or its heading when it has none.
+    fn marker(&self, place: TilePlace) -> Option<(usize, usize)> {
+        let at = self
+            .lines
+            .partition_point(|line| (line.section, line.index) <= (place.section, place.index))
+            .checked_sub(1)?;
+        Some((at, place.index - self.lines[at].index))
+    }
+
+    /// Where an arrow, Home, End or page key takes the cursor from tile `at`,
+    /// a page being `page` pixels; `None` for any other key. A row's ends wrap
+    /// to the neighbouring row; Up and Down stop at the first and last row;
+    /// with no cursor a movement key lands on the first tile.
+    fn target(&self, key: &str, at: Option<usize>, page: f32) -> Option<usize> {
+        let last = self.count.checked_sub(1)?;
+        let Some(at) = at else {
+            return matches!(
+                key,
+                "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
+            )
+            .then_some(0);
+        };
+        let here = self.of_tile(at);
+        let Line { first, start, .. } = self.lines[here];
+        let on = |line: &Line| line.first + (at - first).min(line.len - 1);
+        let before = || self.lines[..here].iter().rev().filter(|line| line.len > 0);
+        let after = || self.lines[here + 1..].iter().filter(|line| line.len > 0);
+        let row = self.cut.line();
+        Some(match key {
+            "left" => at.saturating_sub(1),
+            "right" => (at + 1).min(last),
+            "up" => before().next().map_or(0, on),
+            "down" => after().next().map_or(at, on),
+            "pageup" if start - page <= self.lines[self.of_tile(0)].start - row => 0,
+            "pageup" => before()
+                .take_while(|line| line.start >= start - page)
+                .last()
+                .or_else(|| before().next())
+                .map_or(0, on),
+            "pagedown" if after().next().is_none() => at,
+            "pagedown" if start + page >= self.lines[self.of_tile(last)].start + row => last,
+            "pagedown" => after()
+                .take_while(|line| line.start <= start + page)
+                .last()
+                .or_else(|| after().next())
+                .map_or(at, on),
+            "home" => 0,
+            "end" => last,
+            _ => return None,
+        })
+    }
+}
+
+/// The view Kit's list calls back through: it updates that view while drawing,
+/// and a heading that reads the grid's state then would panic.
+struct Body;
+
+impl Render for Body {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 pub struct TileGridState<K> {
     keys: Vec<K>,
+    /// The position in `keys` of each section's first tile.
+    starts: Vec<usize>,
+    lines: Rc<Lines>,
     selection: Selection<K>,
-    scroll: UniformListScrollHandle,
+    scroll: VirtualListScrollHandle,
+    body: Entity<Body>,
+    /// The tile to scroll to once the grid is measured.
+    reveal: Option<usize>,
     focus: FocusHandle,
     metrics: Metrics,
     multi: bool,
     press: Option<Press<K>>,
     drag: Option<Drag<K>>,
-    reorder: Option<Reorder<K>>,
+    on_move: Option<Move<K>>,
     tick: Option<Instant>,
     built: Rc<Cell<usize>>,
 }
@@ -114,8 +285,12 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             keys: Vec::new(),
+            starts: Vec::new(),
+            lines: Rc::default(),
             selection: Selection::default(),
-            scroll: UniformListScrollHandle::new(),
+            scroll: VirtualListScrollHandle::new(),
+            body: cx.new(|_| Body),
+            reveal: None,
             focus: cx.focus_handle(),
             metrics: Metrics {
                 columns: 1,
@@ -124,7 +299,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             multi: false,
             press: None,
             drag: None,
-            reorder: None,
+            on_move: None,
             tick: None,
             built: Rc::default(),
         }
@@ -132,11 +307,29 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
 
     /// The tiles in display order. Set it when the data changes, not per frame.
     pub fn set_keys(&mut self, keys: Vec<K>, cx: &mut Context<Self>) {
+        self.set_sections(vec![keys], cx);
+    }
+
+    /// The tiles of each section in display order, for a grid with
+    /// [`TileGrid::headings`]; a collapsed section is given no tiles. A key is
+    /// one tile of the whole grid, so an item shown in two sections needs its
+    /// section in the key, such as `(section, item)`.
+    pub fn set_sections(&mut self, sections: Vec<Vec<K>>, cx: &mut Context<Self>) {
+        let mut count = 0;
+        self.starts = sections
+            .iter()
+            .map(|keys| {
+                count += keys.len();
+                count - keys.len()
+            })
+            .collect();
+        let keys: Vec<K> = sections.into_iter().flatten().collect();
         let live: BTreeSet<&K> = keys.iter().collect();
         let before = self.selection.len();
         self.selection.retain(|key| live.contains(key));
         let shrunk = self.selection.len() != before;
         self.keys = keys;
+        self.lines = Rc::new(Lines::new(&self.starts, self.keys.len(), self.lines.cut));
         self.cancel(cx);
         if shrunk {
             cx.emit(TileEvent::SelectionChanged);
@@ -175,18 +368,18 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         self.built.get()
     }
 
-    /// Scrolls the row of `key` into view.
+    /// Scrolls the line of `key` into view.
     pub fn scroll_to(&mut self, key: &K, cx: &mut Context<Self>) {
         if let Some(ix) = self.keys.iter().position(|known| known == key) {
-            self.scroll
-                .scroll_to_item(ix / self.metrics.columns, ScrollStrategy::Nearest);
+            self.reveal = Some(ix);
             cx.notify();
         }
     }
 
-    /// Scrolls by `dy` pixels, positive downwards, within the content.
-    pub fn scroll_by(&mut self, dy: f32, cx: &mut Context<Self>) {
-        self.shift_offset(dy);
+    /// Scrolls by `delta` pixels, positive downwards, or rightwards in a
+    /// strip, within the content.
+    pub fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.scroll_offset(self.offset() + delta);
         cx.notify();
     }
 
@@ -207,32 +400,66 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         cx.notify();
     }
 
+    fn along(&self, x: f32, y: f32) -> f32 {
+        if self.lines.cut.strip { x } else { y }
+    }
+
     fn offset(&self) -> f32 {
-        -f32::from(self.scroll.0.borrow().base_handle.offset().y)
+        let offset = self.scroll.offset();
+        -self.along(f32::from(offset.x), f32::from(offset.y))
     }
 
-    fn shift_offset(&mut self, dy: f32) {
-        let m = self.metrics;
-        let rows = self.keys.len().div_ceil(m.columns.max(1));
-        let longest = (rows as f32 * m.cell_h - m.height).max(0.);
-        let to = (self.offset() + dy).clamp(0., longest);
-        self.scroll
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.), px(-to)));
+    fn viewport(&self) -> f32 {
+        self.along(self.metrics.width, self.metrics.height)
     }
 
-    fn insertion_at(&self, pointer: Point<Pixels>) -> usize {
-        let m = self.metrics;
-        let x = f32::from(pointer.x - m.origin.x) - theme::metrics().s8;
-        let y = f32::from(pointer.y - m.origin.y) + self.offset();
-        insert_at(x, y, (m.cell_w, m.cell_h), m.columns, self.keys.len())
+    fn scroll_offset(&mut self, to: f32) {
+        let to = px(-to.min(self.lines.end - self.viewport()).max(0.));
+        self.scroll.set_offset(if self.lines.cut.strip {
+            point(to, px(0.))
+        } else {
+            point(px(0.), to)
+        });
     }
 
-    fn page(&self) -> usize {
-        let m = self.metrics;
-        ((m.height / m.cell_h.max(1.)).floor() as usize).max(1) * m.columns
+    /// Takes the grid's bounds; whether they changed what fits, so that it is
+    /// drawn again. Once they hold, a tile waiting to be shown is scrolled to,
+    /// with the heading right above it.
+    fn measure(&mut self, bounds: Bounds<Pixels>, side: f32) -> bool {
+        let (cut, known) = (self.lines.cut, self.metrics);
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let fit = ((width - 2. * side) / cut.cell_w).floor() as usize;
+        self.metrics = Metrics {
+            origin: bounds.origin,
+            width,
+            height,
+            columns: if cut.strip { 1 } else { fit.max(1) },
+        };
+        let changed = (known.width - width).abs() > 0.5
+            || (known.height - height).abs() > 0.5
+            || known.columns != self.metrics.columns;
+        if !changed && let Some(ix) = self.reveal.take().filter(|ix| *ix < self.keys.len()) {
+            let lines = self.lines.clone();
+            let at = lines.of_tile(ix);
+            let heading = at
+                .checked_sub(1)
+                .filter(|above| lines.lines[*above].len == 0);
+            let start = lines.lines[heading.unwrap_or(at)].start;
+            let end = lines.lines[at].start + cut.line();
+            self.scroll_offset(self.offset().min(start).max(end - self.viewport()));
+        }
+        changed
+    }
+
+    fn place_at(&self, pointer: Point<Pixels>) -> TilePlace {
+        let at = pointer - self.metrics.origin;
+        let (x, y) = (f32::from(at.x), f32::from(at.y));
+        if self.lines.cut.strip {
+            self.lines.place_at(x + self.offset(), y)
+        } else {
+            self.lines
+                .place_at(x - theme::metrics().s8, y + self.offset())
+        }
     }
 
     fn press(&mut self, ix: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -272,7 +499,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
                 f32::from(event.position.x - press.from.x),
                 f32::from(event.position.y - press.from.y),
             );
-            if self.reorder.is_none() || dx.hypot(dy) < DRAG_START {
+            if self.on_move.is_none() || dx.hypot(dy) < DRAG_START {
                 return;
             }
             let moved = if self.selection.contains(&press.key) {
@@ -288,11 +515,11 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
                 set: moved.iter().cloned().collect(),
                 moved,
                 pointer: event.position,
-                at: 0,
+                at: TilePlace::default(),
                 preview: cx.new(|_| DragPreview(label)),
             });
         }
-        let at = self.insertion_at(event.position);
+        let at = self.place_at(event.position);
         if let Some(drag) = &mut self.drag {
             drag.pointer = event.position;
             drag.at = at;
@@ -301,8 +528,8 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
     }
 
     /// The button went up: a click that collapses a multi-selection, or the end
-    /// of a drag, whose reorder is returned to be called outside the update.
-    fn release(&mut self, cx: &mut Context<Self>) -> Option<(Reorder<K>, Vec<K>, usize)> {
+    /// of a drag, whose move is returned to be called outside the update.
+    fn release(&mut self, cx: &mut Context<Self>) -> Option<(Move<K>, Vec<K>, TilePlace)> {
         let press = self.press.take()?;
         let Some(drag) = self.drag.take() else {
             if press.collapse {
@@ -319,28 +546,34 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             .filter(|(_, key)| drag.set.contains(*key))
             .map(|(ix, _)| ix)
             .collect();
-        if no_move(&positions, drag.at) {
+        let start = self.starts[drag.at.section];
+        let end = self.starts.get(drag.at.section + 1);
+        let section = start..end.copied().unwrap_or(self.keys.len());
+        if positions.iter().all(|at| section.contains(at))
+            && no_move(&positions, start + drag.at.index)
+        {
             return None;
         }
-        Some((self.reorder.clone()?, drag.moved, drag.at))
+        Some((self.on_move.clone()?, drag.moved, drag.at))
     }
 
-    /// Scrolls while a drag is held near the top or bottom edge; true while
-    /// it should keep scrolling, so the caller asks for another frame.
+    /// Scrolls while a drag is held near either end; true while it should keep
+    /// scrolling, so the caller asks for another frame.
     fn auto_scroll(&mut self, now: Instant) -> bool {
         let last = self.tick.replace(now);
         let Some(pointer) = self.drag.as_ref().map(|drag| drag.pointer) else {
             self.tick = None;
             return false;
         };
+        let at = pointer - self.metrics.origin;
         let speed = edge_speed(
-            f32::from(pointer.y - self.metrics.origin.y),
-            self.metrics.height,
+            self.along(f32::from(at.x), f32::from(at.y)),
+            self.viewport(),
         );
         if let Some(last) = last.filter(|_| speed != 0.) {
             let dt = now.saturating_duration_since(last).min(LONGEST_STEP);
-            self.shift_offset(speed * dt.as_secs_f32());
-            let at = self.insertion_at(pointer);
+            self.scroll_offset(self.offset() + speed * dt.as_secs_f32());
+            let at = self.place_at(pointer);
             if let Some(drag) = &mut self.drag {
                 drag.at = at;
             }
@@ -368,13 +601,8 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             }
             return;
         }
-        let scroll_to = if let Some(dest) = target(
-            key,
-            cursor,
-            self.metrics.columns,
-            self.keys.len(),
-            self.page(),
-        ) {
+        let page = self.viewport();
+        let scroll_to = if let Some(dest) = self.lines.target(key, cursor, page) {
             let to = self.keys[dest].clone();
             match (shift && self.multi, secondary && self.multi) {
                 (true, additive) => {
@@ -395,79 +623,19 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         } else {
             return;
         };
-        if let Some(ix) = scroll_to {
-            self.scroll
-                .scroll_to_item(ix / self.metrics.columns, ScrollStrategy::Nearest);
-        }
+        self.reveal = scroll_to.or(self.reveal);
         self.changed(cx);
         cx.stop_propagation();
     }
 }
 
-/// Where an arrow, Home, End or page key takes the cursor from `at`, over
-/// `count` tiles in rows of `columns`, a page being `page` tiles; `None` for
-/// any other key. A row's ends wrap to the neighbouring row; Up and Down stop
-/// at the first and last row; with no cursor a movement key lands on the first tile.
-fn target(
-    key: &str,
-    at: Option<usize>,
-    columns: usize,
-    count: usize,
-    page: usize,
-) -> Option<usize> {
-    let last = count.checked_sub(1)?;
-    let Some(at) = at else {
-        return matches!(
-            key,
-            "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown"
-        )
-        .then_some(0);
-    };
-    let down = |by: usize| {
-        if at / columns == last / columns {
-            at
-        } else {
-            (at + by).min(last)
-        }
-    };
-    Some(match key {
-        "left" => at.saturating_sub(1),
-        "right" => (at + 1).min(last),
-        "up" => at.saturating_sub(columns),
-        "down" => down(columns),
-        "pageup" => at.saturating_sub(page),
-        "pagedown" => down(page),
-        "home" => 0,
-        "end" => last,
-        _ => return None,
-    })
-}
-
-/// The insertion index, between tiles, nearest `(x, y)` in content coordinates
-/// (`x` from the first column); tiles are `cell` wide and tall, in rows of `columns`.
-fn insert_at(x: f32, y: f32, cell: (f32, f32), columns: usize, count: usize) -> usize {
-    let row = (y / cell.1).floor().max(0.) as usize;
-    let col = ((x / cell.0).floor().max(0.) as usize).min(columns - 1);
-    let after = x - (col as f32 * cell.0) > cell.0 / 2.;
-    (row * columns + col + usize::from(after)).min(count)
-}
-
-/// The row and the column edge an insertion index is drawn at; the end of the
-/// list sits on the right edge of the last tile.
-fn marker_cell(at: usize, count: usize, columns: usize) -> (usize, usize) {
-    match at.checked_sub(1).filter(|_| at >= count) {
-        Some(last) => (last / columns, last % columns + 1),
-        None => (at / columns, at % columns),
-    }
-}
-
-/// Scroll speed in pixels per second, negative upwards, for a pointer `y`
-/// pixels from the top of a viewport `height` tall: zero outside the edge
-/// strips, growing to [`TOP_SPEED`] at and beyond the edge.
-fn edge_speed(y: f32, height: f32) -> f32 {
-    let strip = EDGE.min(height / 3.);
-    let depth = |into: f32| (into / strip).clamp(0., 1.) * TOP_SPEED;
-    depth(y - (height - strip)) - depth(strip - y)
+/// Scroll speed in pixels per second, negative towards the start, for a pointer
+/// `at` pixels into a viewport `length` long: zero outside the edge bands,
+/// growing to [`TOP_SPEED`] at and beyond the edge.
+fn edge_speed(at: f32, length: f32) -> f32 {
+    let band = EDGE.min(length / 3.);
+    let depth = |into: f32| (into / band).clamp(0., 1.) * TOP_SPEED;
+    depth(at - (length - band)) - depth(band - at)
 }
 
 /// Whether dropping the tiles at `positions` (ascending) before index `at`
@@ -504,7 +672,14 @@ type Tile<K> = Rc<dyn Fn(&K, TileState) -> AnyElement>;
 type Label<K> = Rc<dyn Fn(&K) -> SharedString>;
 type BadgeFn<K> = Rc<dyn Fn(&K) -> Option<AnyElement>>;
 type MenuFn<K> = Rc<dyn Fn(&[K], &mut Window, &mut App) -> Menu>;
-type Dropped = Rc<dyn Fn(Vec<PathBuf>, usize, &mut Window, &mut App)>;
+type Dropped = Rc<dyn Fn(Vec<PathBuf>, TilePlace, &mut Window, &mut App)>;
+type Draw = Rc<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
+
+struct Headings {
+    extent: f32,
+    name: Rc<dyn Fn(usize) -> SharedString>,
+    draw: Draw,
+}
 
 /// The tiles of a [`TileGridState`], each drawn by the `tile` closure into a
 /// square of [`Self::tile_size`] pixels; the closure's element fills the square.
@@ -515,10 +690,13 @@ pub struct TileGrid<K: Ord + Clone + 'static> {
     size: f32,
     tile: Option<Tile<K>>,
     label: Option<Label<K>>,
+    caption_lines: usize,
+    headings: Option<Headings>,
+    strip: bool,
     badges: Vec<(Corner, BadgeFn<K>)>,
     current: Option<K>,
     multi: bool,
-    reorder: Option<Reorder<K>>,
+    on_move: Option<Move<K>>,
     menu: Option<MenuFn<K>>,
     files: Option<(FileTypes, Dropped)>,
     scrollbar: ScrollbarStyle,
@@ -538,10 +716,13 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
             size: DEFAULT_SIZE,
             tile: None,
             label: None,
+            caption_lines: 1,
+            headings: None,
+            strip: false,
             badges: Vec::new(),
             current: None,
             multi: false,
-            reorder: None,
+            on_move: None,
             menu: None,
             files: None,
             scrollbar: ScrollbarStyle::default(),
@@ -564,6 +745,36 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
     /// The caption under each tile and its accessible name.
     pub fn label(mut self, label: impl Fn(&K) -> SharedString + 'static) -> Self {
         self.label = Some(Rc::new(label));
+        self
+    }
+
+    /// How many lines a caption may wrap over before it is cut; one unless set.
+    pub fn caption_lines(mut self, lines: usize) -> Self {
+        self.caption_lines = lines.max(1);
+        self
+    }
+
+    /// Draws a heading before each of [`TileGridState::set_sections`], by its
+    /// index, `extent` pixels tall, or wide in a [`Self::strip`]; `name` is its
+    /// accessible name.
+    pub fn headings<E: IntoElement>(
+        mut self,
+        extent: f32,
+        name: impl Fn(usize) -> SharedString + 'static,
+        draw: impl Fn(usize, &mut Window, &mut App) -> E + 'static,
+    ) -> Self {
+        self.headings = Some(Headings {
+            extent,
+            name: Rc::new(name),
+            draw: Rc::new(move |section, window, cx| draw(section, window, cx).into_any_element()),
+        });
+        self
+    }
+
+    /// Lays the tiles in one row that scrolls sideways, each section after its
+    /// heading.
+    pub fn strip(mut self) -> Self {
+        self.strip = true;
         self
     }
 
@@ -592,8 +803,14 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
 
     /// Makes tiles draggable. Called with the moved tiles in display order and
     /// the index they land before in the current order, so [`reorder`] applies it.
-    pub fn on_reorder(mut self, f: impl Fn(&[K], usize, &mut Window, &mut App) + 'static) -> Self {
-        self.reorder = Some(Rc::new(f));
+    pub fn on_reorder(self, f: impl Fn(&[K], usize, &mut Window, &mut App) + 'static) -> Self {
+        self.on_move(move |moved, place, window, cx| f(moved, place.index, window, cx))
+    }
+
+    /// [`Self::on_reorder`] for a grid with sections, where tiles also move
+    /// from one to another; an empty section takes them at index 0.
+    pub fn on_move(mut self, f: impl Fn(&[K], TilePlace, &mut Window, &mut App) + 'static) -> Self {
+        self.on_move = Some(Rc::new(f));
         self
     }
 
@@ -609,9 +826,20 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
 
     /// Takes files dropped from the desktop, with the index they were dropped before.
     pub fn on_drop_files(
-        mut self,
+        self,
         types: FileTypes,
         f: impl Fn(Vec<PathBuf>, usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_drop_files_at(types, move |paths, place, window, cx| {
+            f(paths, place.index, window, cx)
+        })
+    }
+
+    /// [`Self::on_drop_files`] for a grid with sections.
+    pub fn on_drop_files_at(
+        mut self,
+        types: FileTypes,
+        f: impl Fn(Vec<PathBuf>, TilePlace, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.files = Some((types, Rc::new(f)));
         self
@@ -636,39 +864,47 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             size,
             tile,
             label,
+            caption_lines,
+            headings,
+            strip,
             badges,
             current,
             multi,
-            reorder,
+            on_move,
             menu,
             files,
             scrollbar,
         } = self;
         let pad = theme::metrics().s6;
         let side = theme::metrics().s8;
+        let lead = if strip { 0. } else { side };
         let cell_w = size + 2. * pad;
         let cell_h = cell_w
             + if label.is_some() {
-                CAPTION + theme::metrics().s4
+                theme::typography().small_line * caption_lines as f32 + theme::metrics().s4
             } else {
                 0.
             };
-        let (columns, scroll, built) = {
-            let state = state.read(cx);
+        let (lines, scroll, body, built) = state.update(cx, |state, _| {
+            state.multi = multi;
+            state.on_move = on_move;
+            let cut = Cut {
+                strip,
+                columns: if strip { 1 } else { state.metrics.columns },
+                cell_w,
+                cell_h,
+                heading: headings.as_ref().map(|headings| headings.extent),
+            };
+            if state.lines.cut != cut {
+                state.lines = Rc::new(Lines::new(&state.starts, state.keys.len(), cut));
+            }
             (
-                state.metrics.columns,
+                state.lines.clone(),
                 state.scroll.clone(),
+                state.body.clone(),
                 state.built.clone(),
             )
-        };
-        let count = state.update(cx, |state, _| {
-            state.multi = multi;
-            state.reorder = reorder.clone();
-            state.metrics.cell_w = cell_w;
-            state.metrics.cell_h = cell_h;
-            state.keys.len()
         });
-        let rows = count.div_ceil(columns);
 
         let measured = state.clone();
         let ticking = state.clone();
@@ -676,18 +912,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let moving = state.clone();
         let sizer = canvas(
             move |bounds, window, cx| {
-                let width = f32::from(bounds.size.width) - 2. * side;
-                let height = f32::from(bounds.size.height);
-                let moved = measured.update(cx, |state, _| {
-                    state.metrics.origin = bounds.origin;
-                    let m = &mut state.metrics;
-                    let columns = ((width / cell_w).floor() as usize).max(1);
-                    let changed = (m.width - width).abs() > 0.5
-                        || (m.height - height).abs() > 0.5
-                        || m.columns != columns;
-                    (m.width, m.height, m.columns) = (width, height, columns);
-                    changed
-                });
+                let moved = measured.update(cx, |state, _| state.measure(bounds, side));
                 if moved {
                     let state = measured.clone();
                     window.defer(cx, move |_, cx| state.update(cx, |_, cx| cx.notify()));
@@ -704,8 +929,8 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                 let state = release.clone();
                 window.on_mouse_event(move |_: &MouseUpEvent, _, window, cx| {
                     let done = state.update(cx, |state, cx| state.release(cx));
-                    if let Some((reorder, moved, at)) = done {
-                        reorder(&moved, at, window, cx);
+                    if let Some((on_move, moved, at)) = done {
+                        on_move(&moved, at, window, cx);
                     }
                 });
             },
@@ -715,13 +940,50 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
 
         let rows_state = state.clone();
         let menu_state = state.clone();
-        let list = uniform_list((id.clone(), "rows"), rows, move |range, window, cx| {
-            let focused = rows_state.read(cx).focus.is_focused(window);
+        let sizes = lines.sizes.clone();
+        let draw = move |range: Range<usize>, window: &mut Window, cx: &mut App| {
+            let (focused, end, marked) = {
+                let state = rows_state.read(cx);
+                (
+                    state.focus.is_focused(window),
+                    state.offset() + state.viewport(),
+                    state.drag.as_ref().and_then(|drag| lines.marker(drag.at)),
+                )
+            };
             built.set(0);
             range
-                .map(|row| {
-                    let first = row * columns;
-                    let tiles = (first..(first + columns).min(count)).filter_map(|ix| {
+                .take_while(|at| lines.lines[*at].start < end)
+                .map(|at| {
+                    let line = &lines.lines[at];
+                    let marker = marked.filter(|(marked, _)| *marked == at).map(|(_, edge)| {
+                        let bar = div().absolute().rounded_full().bg(p.accent);
+                        if line.len > 0 {
+                            bar.left(px(lead + edge as f32 * cell_w - BAR))
+                                .top(px(pad))
+                                .w(px(2. * BAR))
+                                .h(px(cell_h - 2. * pad))
+                        } else if strip {
+                            bar.right_0().top(px(pad)).bottom(px(pad)).w(px(2. * BAR))
+                        } else {
+                            bar.bottom_0()
+                                .left(px(side))
+                                .right(px(side))
+                                .h(px(2. * BAR))
+                        }
+                    });
+                    if let Some(headings) = headings.as_ref().filter(|_| line.len == 0) {
+                        return div()
+                            .id(("heading", line.section))
+                            .relative()
+                            .size_full()
+                            .role(Role::Heading)
+                            .aria_label((headings.name)(line.section))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child((headings.draw)(line.section, window, cx))
+                            .children(marker)
+                            .into_any_element();
+                    }
+                    let tiles = (line.first..line.first + line.len).filter_map(|ix| {
                         let state = rows_state.read(cx);
                         let key = state.keys.get(ix)?.clone();
                         let selected = state.selection.contains(&key);
@@ -780,7 +1042,12 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                                 cell.child(overlay(size, pad, ts.current, corners))
                             })
                             .when_some(name.filter(|_| label.is_some()), |cell, name| {
-                                cell.child(text::small(name).w(px(size)).truncate().text_center())
+                                let caption = text::small(name).w(px(size)).text_center();
+                                cell.child(if caption_lines > 1 {
+                                    caption.whitespace_normal().line_clamp(caption_lines)
+                                } else {
+                                    caption.truncate()
+                                })
                             })
                             .when(selected, |cell| {
                                 cell.child(
@@ -830,32 +1097,34 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                             None => cell.into_any_element(),
                         })
                     });
-                    let marker = rows_state.read(cx).drag.as_ref().and_then(|drag| {
-                        let (at_row, edge) = marker_cell(drag.at, count, columns);
-                        (at_row == row).then(|| {
-                            div()
-                                .absolute()
-                                .left(px(side + edge as f32 * cell_w - BAR))
-                                .top(px(pad))
-                                .w(px(2. * BAR))
-                                .h(px(cell_h - 2. * pad))
-                                .rounded_full()
-                                .bg(p.accent)
-                        })
-                    });
                     div()
                         .relative()
                         .flex()
                         .h(px(cell_h))
-                        .px(px(side))
+                        .px(px(lead))
                         .children(tiles)
                         .children(marker)
                         .into_any_element()
                 })
                 .collect::<Vec<AnyElement>>()
-        })
+        };
+        let rows = (id.clone(), "rows");
+        let mut list = if strip {
+            h_virtual_list(body, rows, sizes, move |_, range, window, cx| {
+                draw(range, window, cx)
+            })
+            .overflow_y_hidden()
+        } else {
+            v_virtual_list(body, rows, sizes, move |_, range, window, cx| {
+                draw(range, window, cx)
+            })
+        }
         .track_scroll(&scroll)
         .size_full();
+        // Kit locks the wheel to its own axis, so a plain one would not move a strip.
+        list.style().restrict_scroll_to_axis = Some(!strip);
+        let bar = Some(Handle::new(&scroll));
+        let (vertical, horizontal) = if strip { (None, bar) } else { (bar, None) };
 
         let keys = state.clone();
         let clear = state.clone();
@@ -895,7 +1164,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             })
             .when_some(files, |grid, (types, f)| {
                 grid.on_file_drop(types, move |paths, window, cx| {
-                    let at = dropped.read(cx).insertion_at(window.mouse_position());
+                    let at = dropped.read(cx).place_at(window.mouse_position());
                     f(paths, at, window, cx);
                 })
             })
@@ -903,8 +1172,8 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                 "frame",
                 scrollbar,
                 div().relative().size_full().child(sizer).child(list),
-                Some(Handle::new(&scroll)),
-                None,
+                vertical,
+                horizontal,
             ))
             .children(ghost)
     }
@@ -950,8 +1219,23 @@ fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Modifiers, Render, TestAppContext, VisualTestContext};
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
+
+    /// Cells 10 by 20 in sections of `tiles`, under headings 10 tall or 30 wide.
+    fn lines(tiles: &[usize], columns: usize, strip: bool, headed: bool) -> Lines {
+        let starts: Vec<usize> = (0..tiles.len())
+            .map(|section| tiles[..section].iter().sum())
+            .collect();
+        let cut = Cut {
+            strip,
+            columns,
+            cell_w: 10.,
+            cell_h: 20.,
+            heading: headed.then_some(if strip { 30. } else { 10. }),
+        };
+        Lines::new(&starts, tiles.iter().sum(), cut)
+    }
 
     #[test]
     fn keys_move_the_cursor_across_the_grid_and_its_wrap_boundaries() {
@@ -979,9 +1263,34 @@ mod tests {
             ("x", Some(1), None),
             ("x", None, None),
         ] {
-            assert_eq!(target(key, at, 3, 10, 6), expected, "{key} from {at:?}");
+            let plain = lines(&[10], 3, false, false);
+            assert_eq!(plain.target(key, at, 40.), expected, "{key} from {at:?}");
         }
-        assert_eq!(target("down", Some(0), 3, 0, 6), None, "no tiles");
+        let empty = lines(&[0], 3, false, false);
+        assert_eq!(empty.target("down", Some(0), 40.), None, "no tiles");
+        // Headed: [0 1 2] [3], none, [4 5], [6 7 8] [9 10].
+        for (key, at, expected) in [
+            ("right", 3, 4),
+            ("left", 4, 3),
+            ("down", 0, 3),
+            ("down", 3, 4),
+            ("down", 5, 7),
+            ("up", 8, 5),
+            ("up", 4, 3),
+            ("pagedown", 4, 6),
+            ("pageup", 9, 6),
+            ("pageup", 6, 4),
+            ("end", 0, 10),
+        ] {
+            let headed = lines(&[4, 0, 2, 5], 3, false, true);
+            let to = headed.target(key, Some(at), 40.);
+            assert_eq!(to, Some(expected), "headed: {key} from {at}");
+        }
+        // In a strip: 0 1, none, 2.
+        for (key, at, expected) in [("down", 1, 2), ("up", 2, 1), ("pagedown", 0, 1)] {
+            let to = lines(&[2, 0, 1], 1, true, true).target(key, Some(at), 40.);
+            assert_eq!(to, Some(expected), "strip: {key} from {at}");
+        }
     }
 
     #[test]
@@ -998,8 +1307,32 @@ mod tests {
             (5., 500., 9),
             (5., -50., 0),
         ] {
-            assert_eq!(insert_at(x, y, (10., 20.), 4, 9), expected, "({x}, {y})");
+            let place = lines(&[9], 4, false, false).place_at(x, y);
+            assert_eq!((place.section, place.index), (0, expected), "({x}, {y})");
         }
+        // Headed grid: a heading at 0, 50, 60 and 90. Strip: at 0, 50 and 80.
+        for (strip, x, y, expected, marker) in [
+            (false, 25., 5., (0, 0), (1, 0)),
+            (false, 25., 35., (0, 4), (2, 1)),
+            (false, 25., 55., (1, 0), (3, 0)),
+            (false, 6., 75., (2, 1), (5, 1)),
+            (false, 5., 900., (3, 5), (8, 2)),
+            (true, 34., 99., (0, 0), (1, 0)),
+            (true, 47., 5., (0, 2), (2, 1)),
+            (true, 60., 5., (1, 0), (3, 0)),
+            (true, 900., 5., (2, 1), (5, 1)),
+        ] {
+            let lines = if strip {
+                lines(&[2, 0, 1], 1, true, true)
+            } else {
+                lines(&[4, 0, 2, 5], 3, false, true)
+            };
+            let place = lines.place_at(x, y);
+            assert_eq!((place.section, place.index), expected, "({x}, {y})");
+            assert_eq!(lines.marker(place), Some(marker), "({x}, {y})");
+        }
+        let marker =
+            |count, index| lines(&[count], 4, false, false).marker(TilePlace { section: 0, index });
         for (at, expected) in [
             (0, (0, 0)),
             (3, (0, 3)),
@@ -1007,9 +1340,9 @@ mod tests {
             (8, (2, 0)),
             (9, (2, 1)),
         ] {
-            assert_eq!(marker_cell(at, 9, 4), expected, "marker at {at}");
+            assert_eq!(marker(9, at), Some(expected), "marker at {at}");
         }
-        assert_eq!(marker_cell(8, 8, 4), (1, 4), "the end of a full row");
+        assert_eq!(marker(8, 8), Some((1, 4)), "the end of a full row");
     }
 
     #[test]
@@ -1028,7 +1361,7 @@ mod tests {
         assert_eq!(
             edge_speed(10., 60.),
             -TOP_SPEED / 2.,
-            "strips shrink in a short grid"
+            "bands shrink in a short grid"
         );
     }
 
@@ -1087,7 +1420,10 @@ mod tests {
 
     fn cell() -> (f32, f32) {
         let width = SIZE + 2. * theme::metrics().s6;
-        (width, width + CAPTION + theme::metrics().s4)
+        (
+            width,
+            width + theme::typography().small_line + theme::metrics().s4,
+        )
     }
 
     fn rig(cx: &mut TestAppContext, count: u32) -> (Entity<Host>, &mut VisualTestContext) {
@@ -1168,7 +1504,10 @@ mod tests {
     }
 
     fn cx_page(host: &Entity<Host>, cx: &mut VisualTestContext) -> u32 {
-        host.read_with(cx, |host, cx| host.state.read(cx).page() as u32)
+        host.read_with(cx, |host, cx| {
+            let state = host.state.read(cx);
+            (state.viewport() / cell().1) as u32 * state.metrics.columns as u32
+        })
     }
 
     #[gpui_kit::test]
@@ -1228,5 +1567,120 @@ mod tests {
         cx.simulate_click(centre(columns, 2), Modifiers::shift());
         drag(cx, 1, centre(columns, columns + 1), false);
         assert_eq!(reordered.borrow()[1], (vec![0, 1, 2], columns + 1));
+    }
+
+    type Move = (Vec<(usize, usize)>, TilePlace);
+
+    struct Sectioned {
+        state: Entity<TileGridState<(usize, usize)>>,
+        strip: bool,
+        headings: Rc<Cell<usize>>,
+        moves: Rc<RefCell<Vec<Move>>>,
+    }
+
+    const HEADING: f32 = 100.;
+
+    impl Render for Sectioned {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (state, built) = (self.state.clone(), self.headings.clone());
+            built.set(0);
+            let moves = self.moves.clone();
+            let grid = TileGrid::new("tiles", &self.state)
+                .tile_size(SIZE)
+                .label(|(_, item)| format!("Symbol {item}").into())
+                .caption_lines(2)
+                .headings(
+                    HEADING,
+                    |section| format!("Set {section}").into(),
+                    move |section, _, cx| {
+                        built.set(built.get() + 1);
+                        let count = state.read(cx).keys().len();
+                        div().child(format!("Set {section} of {count}"))
+                    },
+                )
+                .on_move(move |moved, place, _, _| moves.borrow_mut().push((moved.to_vec(), place)))
+                .when(self.strip, TileGrid::strip);
+            div().size_full().flex().flex_col().child(grid)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sections_share_one_scroll_selection_and_drag(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for strip in [false, true] {
+            let (host, cx) = cx.add_window_view(|_, cx| {
+                let state = cx.new(TileGridState::new);
+                // The second section is empty.
+                let sections = (0..50).map(|section| {
+                    let tiles = if section == 1 { 0 } else { 2 };
+                    (0..tiles).map(|item| (section, item)).collect()
+                });
+                state.update(cx, |state, cx| state.set_sections(sections.collect(), cx));
+                Sectioned {
+                    state,
+                    strip,
+                    headings: Rc::default(),
+                    moves: Rc::default(),
+                }
+            });
+            draw(cx);
+            draw(cx);
+            let (state, headings, moves) = host.read_with(cx, |host, _| {
+                (
+                    host.state.clone(),
+                    host.headings.clone(),
+                    host.moves.clone(),
+                )
+            });
+            let offset =
+                |cx: &mut VisualTestContext| state.read_with(cx, |state, _| state.offset());
+            assert!(
+                (2..40).contains(&headings.get()),
+                "{} headings",
+                headings.get()
+            );
+
+            let (w, h) = (cell().0, cell().1 + theme::typography().small_line);
+            // From the second tile to the far end of the empty section's heading.
+            let (from, to) = if strip {
+                let (x, y) = (HEADING + 1.5 * w, w / 2.);
+                ((x, y), (2. * (HEADING + w) - 8., y))
+            } else {
+                let x = theme::metrics().s8 + 1.5 * w;
+                ((x, HEADING + w / 2.), (x, 2. * HEADING + h - 8.))
+            };
+            let [from, to] = [from, to].map(|(x, y)| point(px(x), px(y)));
+            let none = Modifiers::default();
+            cx.simulate_mouse_move(from, None, none);
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+            draw(cx);
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+            draw(cx);
+            let place = TilePlace {
+                section: 1,
+                index: 0,
+            };
+            assert_eq!(*moves.borrow(), [(vec![(0, 1)], place)], "strip: {strip}");
+
+            for (keys, expected) in [("right", (2, 0)), ("end", (49, 1))] {
+                cx.simulate_keystrokes(keys);
+                draw(cx);
+                let selected = state.read_with(cx, |state, _| state.selected());
+                assert_eq!(selected, [expected], "{keys}, strip: {strip}");
+            }
+            assert!(offset(cx) > 1000., "the last tile is shown");
+            cx.simulate_keystrokes("home");
+            draw(cx);
+            assert_eq!(offset(cx), 0., "the first tile shows its heading");
+
+            cx.simulate_event(ScrollEvent {
+                position: from,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                ..Default::default()
+            });
+            draw(cx);
+            assert_eq!(offset(cx), 60., "a plain wheel scrolls, strip: {strip}");
+        }
     }
 }

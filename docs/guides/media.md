@@ -113,8 +113,8 @@ TileGrid::new("pages", &state)
     .on_reorder(|moved, at, _, cx| apply(moved, at, cx))
 ```
 
-Tiles are keyed by identity (`state.set_keys`); only the rows in view are built. The `tile`
-closure draws one square, `tile_placeholder()` until its picture loads; badges
-and the current ring sit over it. `reorder(&mut keys, moved, at)` applies
-`on_reorder`. See `on_context_menu` and `on_drop_files` for the menu and
-files dropped from the desktop; labels are the accessible names.
+Tiles are keyed by identity (`state.set_keys`); only the rows in view are built.
+`tile` draws one square, `tile_placeholder()` until its picture loads. `reorder(&mut keys, moved, at)`
+applies `on_reorder`. For sections, `state.set_sections` takes keys like `(set, item)`,
+`headings` draws each header and `on_move` reports a `TilePlace`; `strip()` lays all in
+one sideways row. See also `on_context_menu` and `on_drop_files`; labels are the accessible names.
