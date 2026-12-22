@@ -135,7 +135,6 @@ struct Lines {
     cut: Cut,
     lines: Vec<Line>,
     sizes: Rc<Vec<Size<Pixels>>>,
-    count: usize,
     end: f32,
 }
 
@@ -165,7 +164,6 @@ impl Lines {
             cut,
             lines,
             sizes: Rc::new(sizes),
-            count,
             end,
         }
     }
@@ -210,7 +208,8 @@ impl Lines {
     /// to the neighbouring row; Up and Down stop at the first and last row;
     /// with no cursor a movement key lands on the first tile.
     fn target(&self, key: &str, at: Option<usize>, page: f32) -> Option<usize> {
-        let last = self.count.checked_sub(1)?;
+        let end = self.lines.last()?;
+        let last = (end.first + end.len).checked_sub(1)?;
         let Some(at) = at else {
             return matches!(
                 key,
@@ -268,7 +267,7 @@ pub struct TileGridState<K> {
     scroll: VirtualListScrollHandle,
     body: Entity<Body>,
     /// The tile to scroll to once the grid is measured.
-    reveal: Option<usize>,
+    reveal: Option<K>,
     focus: FocusHandle,
     metrics: Metrics,
     multi: bool,
@@ -325,6 +324,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             .collect();
         let keys: Vec<K> = sections.into_iter().flatten().collect();
         let live: BTreeSet<&K> = keys.iter().collect();
+        debug_assert_eq!(live.len(), keys.len(), "a key is one tile of the grid");
         let before = self.selection.len();
         self.selection.retain(|key| live.contains(key));
         let shrunk = self.selection.len() != before;
@@ -370,10 +370,8 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
 
     /// Scrolls the line of `key` into view.
     pub fn scroll_to(&mut self, key: &K, cx: &mut Context<Self>) {
-        if let Some(ix) = self.keys.iter().position(|known| known == key) {
-            self.reveal = Some(ix);
-            cx.notify();
-        }
+        self.reveal = Some(key.clone());
+        cx.notify();
     }
 
     /// Scrolls by `delta` pixels, positive downwards, or rightwards in a
@@ -390,7 +388,8 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
 
     /// Ends a drag or a press without moving anything.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() || self.press.take().is_some() {
+        let (drag, press) = (self.drag.take(), self.press.take());
+        if drag.is_some() || press.is_some() {
             cx.notify();
         }
     }
@@ -438,7 +437,10 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         let changed = (known.width - width).abs() > 0.5
             || (known.height - height).abs() > 0.5
             || known.columns != self.metrics.columns;
-        if !changed && let Some(ix) = self.reveal.take().filter(|ix| *ix < self.keys.len()) {
+        if !changed
+            && let Some(key) = self.reveal.take()
+            && let Some(ix) = self.keys.iter().position(|known| *known == key)
+        {
             let lines = self.lines.clone();
             let at = lines.of_tile(ix);
             let heading = at
@@ -623,7 +625,9 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         } else {
             return;
         };
-        self.reveal = scroll_to.or(self.reveal);
+        if let Some(ix) = scroll_to {
+            self.reveal = Some(self.keys[ix].clone());
+        }
         self.changed(cx);
         cx.stop_propagation();
     }
@@ -1041,7 +1045,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                             .when(ts.current || !corners.is_empty(), |cell| {
                                 cell.child(overlay(size, pad, ts.current, corners))
                             })
-                            .when_some(name.filter(|_| label.is_some()), |cell, name| {
+                            .when_some(name, |cell, name| {
                                 let caption = text::small(name).w(px(size)).text_center();
                                 cell.child(if caption_lines > 1 {
                                     caption.whitespace_normal().line_clamp(caption_lines)
@@ -1151,7 +1155,11 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             .track_focus(&focus)
             .border_1()
             .border_color(gpui_kit::transparent_black())
-            .on_key_down(move |event, _, cx| keys.update(cx, |state, cx| state.key(event, cx)))
+            .on_key_down(move |event, window, cx| {
+                if keys.read(cx).focus.is_focused(window) {
+                    keys.update(cx, |state, cx| state.key(event, cx));
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let focus = clear.read(cx).focus.clone();
                 window.focus(&focus, cx);
@@ -1219,7 +1227,11 @@ fn overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+    use crate::{Button, InputState, text_field};
+    use gpui_kit::{
+        KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
+        VisualTestContext,
+    };
     use std::cell::RefCell;
 
     /// Cells 10 by 20 in sections of `tiles`, under headings 10 tall or 30 wide.
@@ -1501,6 +1513,11 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let activated = host.read_with(cx, |host, _| host.activated.borrow().clone());
         assert_eq!(activated, [5], "Enter activates the cursor tile");
+        let state = host.read_with(cx, |host, _| host.state.clone());
+        for count in [5, 40] {
+            state.update(cx, |state, cx| state.set_keys((0..count).collect(), cx));
+            assert!(picked(&host, cx).is_empty(), "5 was removed: {count} tiles");
+        }
     }
 
     fn cx_page(host: &Entity<Host>, cx: &mut VisualTestContext) -> u32 {
@@ -1537,7 +1554,14 @@ mod tests {
         let reordered = host.read_with(cx, |host, _| host.reordered.clone());
         let none = Modifiers::default();
         let right_half = |ix: usize| centre(columns, ix) + point(px(cell().0 / 2. - 4.), px(0.));
-        let drag = |cx: &mut VisualTestContext, from: usize, to: Point<Pixels>, cancel: bool| {
+        let state = host.read_with(cx, |host, _| host.state.clone());
+        let release = |_: &mut VisualTestContext| {};
+        let escape = |cx: &mut VisualTestContext| cx.simulate_keystrokes("escape");
+        let new_keys = |cx: &mut VisualTestContext| {
+            state.update(cx, |state, cx| state.set_keys((0..40).collect(), cx));
+        };
+        type End<'a> = &'a dyn Fn(&mut VisualTestContext);
+        let drag = |cx: &mut VisualTestContext, from: usize, to: Point<Pixels>, end: End| {
             let at = centre(columns, from);
             cx.simulate_mouse_move(at, None, none);
             cx.simulate_mouse_down(at, MouseButton::Left, none);
@@ -1546,17 +1570,17 @@ mod tests {
             draw(cx);
             let dragging = host.read_with(cx, |host, cx| host.state.read(cx).is_dragging());
             assert!(dragging, "a drag started");
-            if cancel {
-                cx.simulate_keystrokes("escape");
-            }
+            end(cx);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
             cx.simulate_mouse_up(to, MouseButton::Left, none);
             draw(cx);
         };
-        drag(cx, 0, right_half(3), false);
+        drag(cx, 0, right_half(3), &release);
         assert_eq!(*reordered.borrow(), [(vec![0], 4)]);
-        drag(cx, 1, right_half(3), true);
-        drag(cx, 5, right_half(5), false);
-        drag(cx, 5, right_half(4), false);
+        drag(cx, 1, right_half(3), &escape);
+        drag(cx, 1, right_half(3), &new_keys);
+        drag(cx, 5, right_half(5), &release);
+        drag(cx, 5, right_half(4), &release);
         assert_eq!(
             reordered.borrow().len(),
             1,
@@ -1565,7 +1589,7 @@ mod tests {
         cx.simulate_click(centre(columns, 1), Modifiers::shift());
         cx.simulate_click(centre(columns, 0), none);
         cx.simulate_click(centre(columns, 2), Modifiers::shift());
-        drag(cx, 1, centre(columns, columns + 1), false);
+        drag(cx, 1, centre(columns, columns + 1), &release);
         assert_eq!(reordered.borrow()[1], (vec![0, 1, 2], columns + 1));
     }
 
@@ -1576,6 +1600,8 @@ mod tests {
         strip: bool,
         headings: Rc<Cell<usize>>,
         moves: Rc<RefCell<Vec<Move>>>,
+        field: Entity<InputState>,
+        renames: Rc<Cell<usize>>,
     }
 
     const HEADING: f32 = 100.;
@@ -1584,9 +1610,11 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (state, built) = (self.state.clone(), self.headings.clone());
             built.set(0);
-            let moves = self.moves.clone();
+            let (moves, field) = (self.moves.clone(), self.field.clone());
+            let renames = self.renames.clone();
             let grid = TileGrid::new("tiles", &self.state)
                 .tile_size(SIZE)
+                .multi_select()
                 .label(|(_, item)| format!("Symbol {item}").into())
                 .caption_lines(2)
                 .headings(
@@ -1595,7 +1623,16 @@ mod tests {
                     move |section, _, cx| {
                         built.set(built.get() + 1);
                         let count = state.read(cx).keys().len();
-                        div().child(format!("Set {section} of {count}"))
+                        let renames = renames.clone();
+                        div().child(format!("Set {section} of {count}")).when(
+                            section == 0,
+                            |heading| {
+                                heading.child(text_field(&field)).child(
+                                    Button::new("rename", "Rename")
+                                        .on_click(move |_, _, _| renames.set(renames.get() + 1)),
+                                )
+                            },
+                        )
                     },
                 )
                 .on_move(move |moved, place, _, _| moves.borrow_mut().push((moved.to_vec(), place)))
@@ -1604,27 +1641,46 @@ mod tests {
         }
     }
 
+    /// Fifty sections of two tiles; the second and those `closed` accepts are empty.
+    fn sections(closed: impl Fn(usize) -> bool) -> Vec<Vec<(usize, usize)>> {
+        let tiles = |section| {
+            if section == 1 || closed(section) {
+                0
+            } else {
+                2
+            }
+        };
+        (0..50)
+            .map(|section| (0..tiles(section)).map(|item| (section, item)).collect())
+            .collect()
+    }
+
+    fn sectioned(
+        cx: &mut TestAppContext,
+        strip: bool,
+    ) -> (Entity<Sectioned>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(TileGridState::new);
+            state.update(cx, |state, cx| state.set_sections(sections(|_| false), cx));
+            Sectioned {
+                state,
+                strip,
+                headings: Rc::default(),
+                moves: Rc::default(),
+                field: cx.new(|cx| InputState::new(window, cx)),
+                renames: Rc::default(),
+            }
+        });
+        draw(cx);
+        draw(cx);
+        (host, cx)
+    }
+
     #[gpui_kit::test]
     fn sections_share_one_scroll_selection_and_drag(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
         for strip in [false, true] {
-            let (host, cx) = cx.add_window_view(|_, cx| {
-                let state = cx.new(TileGridState::new);
-                // The second section is empty.
-                let sections = (0..50).map(|section| {
-                    let tiles = if section == 1 { 0 } else { 2 };
-                    (0..tiles).map(|item| (section, item)).collect()
-                });
-                state.update(cx, |state, cx| state.set_sections(sections.collect(), cx));
-                Sectioned {
-                    state,
-                    strip,
-                    headings: Rc::default(),
-                    moves: Rc::default(),
-                }
-            });
-            draw(cx);
-            draw(cx);
+            let (host, cx) = sectioned(cx, strip);
             let (state, headings, moves) = host.read_with(cx, |host, _| {
                 (
                     host.state.clone(),
@@ -1663,6 +1719,28 @@ mod tests {
             };
             assert_eq!(*moves.borrow(), [(vec![(0, 1)], place)], "strip: {strip}");
 
+            let far = if strip {
+                point(px(1.0e4), from.y)
+            } else {
+                point(from.x, px(1.0e4))
+            };
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.simulate_mouse_move(far, Some(MouseButton::Left), none);
+            let step = state.update(cx, |state, _| {
+                let now = Instant::now();
+                state.auto_scroll(now);
+                let before = state.offset();
+                state.auto_scroll(now + LONGEST_STEP);
+                state.offset() - before
+            });
+            let expected = TOP_SPEED * LONGEST_STEP.as_secs_f32();
+            assert!(
+                (step - expected).abs() < 0.1,
+                "scrolled {step}, strip: {strip}"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.simulate_mouse_up(far, MouseButton::Left, none);
+
             for (keys, expected) in [("right", (2, 0)), ("end", (49, 1))] {
                 cx.simulate_keystrokes(keys);
                 draw(cx);
@@ -1681,6 +1759,50 @@ mod tests {
             });
             draw(cx);
             assert_eq!(offset(cx), 60., "a plain wheel scrolls, strip: {strip}");
+
+            state.update(cx, |state, cx| {
+                state.scroll_to(&(40, 1), cx);
+                state.set_sections(sections(|section| section < 30), cx);
+            });
+            draw(cx);
+            draw(cx);
+            let (at, shown) = state.read_with(cx, |state, _| {
+                let ix = state.keys.iter().position(|key| *key == (40, 1)).unwrap();
+                let start = state.lines.lines[state.lines.of_tile(ix)].start;
+                (start, state.offset()..state.offset() + state.viewport())
+            });
+            assert!(shown.contains(&at), "{at} in {shown:?}, strip: {strip}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_keeps_its_own_clicks_and_keys(cx: &mut TestAppContext) {
+        let (host, cx) = sectioned(cx, false);
+        let (state, field, renames) = host.read_with(cx, |host, _| {
+            (host.state.clone(), host.field.clone(), host.renames.clone())
+        });
+        state.update(cx, |state, cx| state.set_selection([(0, 1)].into(), cx));
+        let events = Rc::new(Cell::new(0));
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&state, move |_, _: &TileEvent<_>, _| {
+                seen.set(seen.get() + 1)
+            })
+            .detach();
+        });
+
+        cx.simulate_click(point(px(5.), px(5.)), Modifiers::default());
+        assert_eq!(events.get(), 0, "a click on a heading");
+
+        cx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+        cx.simulate_keystrokes("a b space left x");
+        let typed = field.read_with(cx, |field, _| field.value().to_string());
+        assert_eq!((typed.as_str(), events.get()), ("abx ", 0));
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        let keystroke = Keystroke::parse("enter").unwrap();
+        cx.simulate_event(KeyUpEvent { keystroke });
+        assert_eq!((renames.get(), events.get()), (1, 0), "Enter on a button");
     }
 }
