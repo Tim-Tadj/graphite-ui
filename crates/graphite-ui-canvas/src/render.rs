@@ -235,9 +235,13 @@ impl Translate<'_> {
                 let clip = outline(&clip, &self.job.to_pixels);
                 target.push(Some(&clip), BlendMode::default(), 1.);
             }
-            self.drawings(target, &layer.drawings);
             if let Some(tint) = layer.tint {
-                self.tint(target, tint);
+                self.fill_tint(target, tint);
+                target.push(None, BlendMode::new(Mix::Screen, Compose::SrcIn), 1.);
+            }
+            self.drawings(target, &layer.drawings);
+            if layer.tint.is_some() {
+                target.pop();
             }
             if layer.clip.is_some() {
                 target.pop();
@@ -249,14 +253,14 @@ impl Translate<'_> {
         true
     }
 
-    /// Screens the group drawn so far with `tint`, keeping its alpha.
-    fn tint(&self, target: &mut impl Target, tint: Hsla) {
+    /// Fills the group with what a layer is screened over for `tint`: opaque,
+    /// as a blend counts only as far as its backdrop covers.
+    fn fill_tint(&self, target: &mut impl Target, tint: Hsla) {
         let (width, height) = (f64::from(self.job.width), f64::from(self.job.height));
         let all = kurbo::Rect::new(0., 0., width, height).to_path(0.1);
-        let brush = Brush::Solid(self.paint(&Paint::Color(tint), None, 1.));
-        target.push(None, BlendMode::new(Mix::Screen, Compose::SrcAtop), 1.);
-        target.fill(&all, &brush, false);
-        target.pop();
+        let tint = Rgba::from(tint);
+        let [r, g, b] = [tint.r, tint.g, tint.b].map(|c| c * tint.a);
+        target.fill(&all, &Brush::Solid(Color::new([r, g, b, 1.])), false);
     }
 
     /// Encodes large layers in parallel parts when the target can split.

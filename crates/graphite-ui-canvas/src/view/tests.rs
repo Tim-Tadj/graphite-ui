@@ -101,6 +101,26 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
+/// Settles, then expects frames to load, draw and ask for nothing more. A
+/// canvas that draws without end never settles: the test times out.
+fn assert_idle(canvas: &Entity<CanvasView>, case: &str, cx: &mut VisualTestContext) {
+    settle(cx);
+    let notified = Rc::new(std::cell::Cell::new(false));
+    let seen = notified.clone();
+    let watch = cx.update(|_, cx| cx.observe(canvas, move |_, _| seen.set(true)));
+    let before = canvas.read_with(cx, |c, _| c.stats().tiles_uploaded);
+    settle(cx);
+    let stats = canvas.read_with(cx, |c, _| c.stats());
+    assert_eq!(stats.tiles_uploaded, before, "{case}");
+    assert_eq!(
+        (stats.tiles_pending, stats.source_pending),
+        (0, 0),
+        "{case}"
+    );
+    assert!(!notified.get(), "{case} asked for a frame");
+    drop(watch);
+}
+
 #[gpui::test]
 fn input_selects_zooms_and_pans(cx: &mut TestAppContext) {
     cx.update(graphite_ui::init);
@@ -303,11 +323,15 @@ fn sources_load_off_the_ui_thread_and_hooks_run_while_they_ask(cx: &mut TestAppC
 fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppContext) {
     cx.update(graphite_ui::init);
     let sheets = LayerProps::new("sheets");
-    sheets_draw_again(sheets.clone(), cx);
-    sheets_draw_again(sheets.tint(theme::palette().accent), cx);
+    let tinted = sheets.clone().tint(theme::palette().accent);
+    let away = WorldRect::new(DVec2::splat(-900.), DVec2::splat(-800.));
+    // (props, and those set while requests are under way)
+    sheets_draw_again(sheets.clone(), None, cx);
+    sheets_draw_again(tinted, None, cx);
+    sheets_draw_again(sheets.clone(), Some(sheets.clip(away)), cx);
 }
 
-fn sheets_draw_again(props: LayerProps, cx: &mut TestAppContext) {
+fn sheets_draw_again(props: LayerProps, then: Option<LayerProps>, cx: &mut TestAppContext) {
     use crate::bitmap::CanvasImage;
     use crate::sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
     use std::sync::Mutex;
@@ -319,7 +343,7 @@ fn sheets_draw_again(props: LayerProps, cx: &mut TestAppContext) {
         }
     }
     let asked = Asked::default();
-    let tiled = props.tint.is_some();
+    let tiled = props.styled() || then.is_some();
     let sheets = Sheet::column((0..500).map(|_| DVec2::new(400., 300.)), 20.);
     let layer = SheetLayer::new(Queue(asked.clone()), sheets);
     let (canvas, cx) = cx.add_window_view(|_, cx| {
@@ -337,6 +361,10 @@ fn sheets_draw_again(props: LayerProps, cx: &mut TestAppContext) {
     let waiting: Vec<_> = std::mem::take(&mut *asked.lock().unwrap());
     assert!(pending > 0 && waiting.len() < 40, "only sheets in view");
     assert!(waiting.iter().all(|(_, reply)| !reply.is_cancelled()));
+    if let Some(props) = then {
+        canvas.update(cx, |c, cx| c.set_layer_props(LayerId(0), props, cx));
+        settle(cx);
+    }
     // Answered off the UI thread, the canvas draws again by itself.
     let notified = Rc::new(std::cell::Cell::new(false));
     let seen = notified.clone();
@@ -350,7 +378,7 @@ fn sheets_draw_again(props: LayerProps, cx: &mut TestAppContext) {
     answers.detach();
     cx.run_until_parked();
     assert!(notified.get(), "it asked for a frame");
-    settle(cx);
+    assert_idle(&canvas, "all answered", cx);
     canvas.update(cx, |c, _| {
         assert_eq!(c.stats().source_pending, 0);
         let mut quality = c.quality();
@@ -466,32 +494,20 @@ fn tiles_at(c: &CanvasView, world: DVec2, mut shown: [f32; 3]) -> [f32; 3] {
     shown
 }
 
-/// A sheet of black ink on white paper over a brown one that ends before it.
+/// A sheet of black ink on white paper over a brown one that ends before it,
+/// and half-clear white beside them.
 fn overlaid(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext) {
     cx.update(graphite_ui::init);
-    let color = |[r, g, b]: [f32; 3]| {
-        let rgba = [r, g, b].map(|c| c / 255.);
-        let (r, g, b) = (rgba[0], rgba[1], rgba[2]);
-        Paint::Color(Rgba { r, g, b, a: 1. }.into())
-    };
-    let sheet = |rects: &[(f64, f64, [f32; 3])]| {
-        let mut layer = ItemLayer::new();
-        for (id, &(from, to, fill)) in rects.iter().enumerate() {
-            let rect = WorldRect::new(DVec2::new(from, 0.), DVec2::new(to, 60.));
-            let style = ShapeStyle::filled(color(fill));
-            layer.insert(ItemId(id as u64), Rect::new(rect, style));
-        }
-        layer
-    };
-    let below = sheet(&[(0., 100., BROWN)]);
-    let above = sheet(&[
-        (20., 160., [255.; 3]),
-        (30., 50., [0.; 3]),
-        (130., 150., [0.; 3]),
+    let below = strips(&[(0., 100., color(BROWN, 1.))]);
+    let above = strips(&[
+        (20., 160., color(WHITE, 1.)),
+        (30., 50., color(BLACK, 1.)),
+        (130., 150., color(BLACK, 1.)),
+        (170., 190., color(WHITE, 0.5)),
     ]);
     let (canvas, cx) = cx.add_window_view(|_, cx| {
         let options = CanvasOptions {
-            background: color([255.; 3]),
+            background: color(WHITE, 1.),
             rest_ms: 0.,
             ..CanvasOptions::default()
         };
@@ -506,14 +522,30 @@ fn overlaid(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestCont
     (canvas, cx)
 }
 
+const WHITE: [f32; 3] = [255.; 3];
+const BLACK: [f32; 3] = [0.; 3];
 const BROWN: [f32; 3] = [204., 153., 102.];
+const TINT: [f32; 3] = [51., 102., 204.];
+
+fn color(rgb: [f32; 3], a: f32) -> Paint {
+    let [r, g, b] = rgb.map(|c| c / 255.);
+    Paint::Color(Rgba { r, g, b, a }.into())
+}
+
+/// Rectangles from one x to another, 60 high.
+fn strips(rects: &[(f64, f64, Paint)]) -> ItemLayer {
+    let mut layer = ItemLayer::new();
+    for (id, (from, to, fill)) in rects.iter().enumerate() {
+        let rect = WorldRect::new(DVec2::new(*from, 0.), DVec2::new(*to, 60.));
+        let style = ShapeStyle::filled(*fill);
+        layer.insert(ItemId(id as u64), Rect::new(rect, style));
+    }
+    layer
+}
 
 #[gpui::test]
 fn layers_draw_with_their_tint_blend_and_clip(cx: &mut TestAppContext) {
     let (canvas, cx) = overlaid(cx);
-    const WHITE: [f32; 3] = [255.; 3];
-    const BLACK: [f32; 3] = [0.; 3];
-    const TINT: [f32; 3] = [51., 102., 204.];
     let tint: Hsla = Rgba {
         r: 0.2,
         g: 0.4,
@@ -529,15 +561,22 @@ fn layers_draw_with_their_tint_blend_and_clip(cx: &mut TestAppContext) {
     let left = WorldRect::new(DVec2::ZERO, DVec2::new(60., 60.));
     let multiplied = plain.clone().tint(tint).blend(LayerBlend::Multiply);
     let difference = plain.clone().blend(LayerBlend::Difference);
-    // (props, then ink and paper over the sheet below, paper and ink past it)
+    // (props, then ink and paper over the sheet below, paper and ink past it,
+    // half-clear white)
     let cases = [
-        (plain.clone(), [BLACK, WHITE, WHITE, BLACK]),
-        (plain.clone().tint(tint), [TINT, WHITE, WHITE, TINT]),
+        (plain.clone(), [BLACK, WHITE, WHITE, BLACK, WHITE]),
+        (plain.clone().tint(tint), [TINT, WHITE, WHITE, TINT, WHITE]),
         (
             plain.clone().tint(tint.opacity(0.5)),
-            [TINT.map(|c| c / 2.), WHITE, WHITE, TINT.map(|c| c / 2.)],
+            [
+                TINT.map(|c| c / 2.),
+                WHITE,
+                WHITE,
+                TINT.map(|c| c / 2.),
+                WHITE,
+            ],
         ),
-        (multiplied.clone(), [product, BROWN, WHITE, TINT]),
+        (multiplied.clone(), [product, BROWN, WHITE, TINT, WHITE]),
         (
             multiplied.clone().opacity(0.5),
             [
@@ -545,21 +584,31 @@ fn layers_draw_with_their_tint_blend_and_clip(cx: &mut TestAppContext) {
                 BROWN,
                 WHITE,
                 mix(TINT, WHITE, |a, b| (a + b) / 2.),
+                WHITE,
             ],
         ),
         (
             difference,
-            [BROWN, mix(WHITE, BROWN, |a, b| a - b), BLACK, WHITE],
+            [
+                BROWN,
+                mix(WHITE, BROWN, |a, b| a - b),
+                BLACK,
+                WHITE,
+                WHITE.map(|c| c / 2.),
+            ],
         ),
-        (plain.clone().clip(left), [BLACK, BROWN, WHITE, WHITE]),
-        (multiplied.clip(left), [product, BROWN, WHITE, WHITE]),
+        (
+            plain.clone().clip(left),
+            [BLACK, BROWN, WHITE, WHITE, WHITE],
+        ),
+        (multiplied.clip(left), [product, BROWN, WHITE, WHITE, WHITE]),
         (
             plain.clone().clip(WorldRect::EMPTY),
-            [BROWN, BROWN, WHITE, WHITE],
+            [BROWN, BROWN, WHITE, WHITE, WHITE],
         ),
-        (plain.clone(), [BLACK, WHITE, WHITE, BLACK]),
+        (plain.clone(), [BLACK, WHITE, WHITE, BLACK, WHITE]),
     ];
-    let points = [40., 80., 120., 140.].map(|x| DVec2::new(x, 30.));
+    let points = [40., 80., 120., 140., 180.].map(|x| DVec2::new(x, 30.));
     let decoy = plain.tint(tint.opacity(0.2));
     for (rotation, cache) in [(0., LayerCache::Raster), (0.4, LayerCache::Native)] {
         canvas.update(cx, |c, cx| {
@@ -607,11 +656,89 @@ fn layers_draw_with_their_tint_blend_and_clip(cx: &mut TestAppContext) {
                         );
                     }
                 }
+                // White on white leaves no line, along its edges either.
+                for x in (0..90).map(|i| 153. + 0.5 * f64::from(i)) {
+                    let screen = c.world_to_screen(DVec2::new(x, 30.)) * image.width() as f64
+                        / c.state.size.x;
+                    let pixel = image.get_pixel(screen.x as u32, screen.y as u32).0;
+                    let white = pixel.iter().all(|c| *c >= 254);
+                    assert!(white || props.tint.is_none(), "{props:?} at {x}: {pixel:?}");
+                }
             });
             frames.push(image);
         }
         assert_eq!(frames.first(), frames.last(), "default props again");
     }
+}
+
+/// Tiles that hold a native layer are drawn again when it changes, and only
+/// then, also where the layer cannot say what changed.
+#[gpui::test]
+fn native_layers_in_tiles_draw_again_only_when_they_change(cx: &mut TestAppContext) {
+    use crate::layer::ImmediateLayer;
+    let (canvas, cx) = overlaid(cx);
+    let ink = Rc::new(std::cell::Cell::new(WHITE));
+    let inked = ink.clone();
+    let live = ImmediateLayer::new(move |painter, _| {
+        let rect = WorldRect::new(DVec2::new(110., 0.), DVec2::new(130., 60.));
+        painter.rect(rect, &ShapeStyle::filled(color(inked.get(), 1.)));
+    });
+    let mixed = strips(&[(0., 160., color(WHITE, 1.))]);
+    let Paint::Color(tint) = color(TINT, 1.) else {
+        unreachable!()
+    };
+    let (plain, top) = (LayerProps::new("live"), LayerProps::new("top"));
+    let (off, blended) = (
+        top.clone().visible(false),
+        top.clone().blend(LayerBlend::Multiply),
+    );
+    let (live, top) = canvas.update(cx, |c, cx| {
+        let center = DVec2::new(80., 30.);
+        c.set_view(
+            View2d {
+                center,
+                ..View2d::default()
+            },
+            cx,
+        );
+        (
+            c.add_layer(plain.clone(), live, cx),
+            c.add_layer(top, mixed, cx),
+        )
+    });
+    // (the live layer, the one above, black ink of the live layer as shown)
+    for (props, above, black) in [
+        (plain.clone().tint(tint), off, TINT),
+        (plain.clone(), blended.clone(), BLACK),
+        (plain.visible(false), blended, WHITE),
+    ] {
+        let case = format!("{props:?} below {above:?}");
+        canvas.update(cx, |c, cx| {
+            c.set_layer_props(live, props, cx);
+            c.set_layer_props(top, above, cx);
+        });
+        for (color, shown) in [(WHITE, WHITE), (BLACK, black)] {
+            ink.set(color);
+            canvas.update(cx, |_, cx| cx.notify());
+            assert_idle(&canvas, &case, cx);
+            let at = DVec2::new(120., 30.);
+            let taken = canvas.read_with(cx, |c, _| tiles_at(c, at, WHITE));
+            assert_eq!(taken, shown, "{case}");
+        }
+    }
+    canvas.update(cx, |c, cx| {
+        let native = LayerProps::new("below").cache(LayerCache::Native);
+        c.set_layer_props(LayerId(0), native, cx);
+    });
+    assert_idle(&canvas, "native items below a blend", cx);
+    canvas.update(cx, |c, cx| {
+        c.update_layer::<ItemLayer, _>(LayerId(0), cx, |layer| {
+            *layer = strips(&[(0., 100., color(BLACK, 1.))]);
+        });
+    });
+    assert_idle(&canvas, "changed items below a blend", cx);
+    let taken = canvas.read_with(cx, |c, _| tiles_at(c, DVec2::new(10., 30.), WHITE));
+    assert_eq!(taken, BLACK, "changed items below a blend");
 }
 
 /// A layer with a style has tiles of its own, and a change of props draws

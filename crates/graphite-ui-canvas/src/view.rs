@@ -378,6 +378,8 @@ pub struct CanvasView {
     /// scale's tiles until those are all drawn.
     shown: HashMap<u32, (TileGrid, Vec<TileKey>)>,
     bridges: Vec<Bridge>,
+    /// What layers in tiles that cannot say what changed last drew.
+    drawn: HashMap<LayerId, Vec<Arc<Drawing>>>,
     patches: Vec<Patch>,
     sprites: HashMap<SpriteKey, Sprite>,
     lift_sprite: Option<LiftSprite>,
@@ -545,6 +547,7 @@ impl CanvasView {
             previewing: HashSet::new(),
             shown: HashMap::new(),
             bridges: Vec::new(),
+            drawn: HashMap::new(),
             patches: Vec::new(),
             gather_rate: 0.,
             upload_rate: 0.,

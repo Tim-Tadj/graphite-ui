@@ -113,13 +113,44 @@ impl CanvasView {
         let mut changed = Vec::new();
         let blended = (self.state.layers.iter())
             .rposition(|e| e.props.shown() && e.props.blend != LayerBlend::Normal);
+        let mut seen = self.state.visible();
+        if let Some(overview) = &self.overview {
+            let frame = Frame {
+                view: overview.view,
+                size: overview.size,
+                pixel: self.pixel,
+            };
+            seen = seen.union(frame.visible());
+        }
+        let mut last_drawn = std::mem::take(&mut self.drawn);
         for (index, entry) in self.state.layers.iter_mut().enumerate() {
             let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
             let raster = entry.cache() == LayerCache::Raster;
             // Bridges and patches are painted plain, so a styled layer waits for its tiles.
-            let plain = raster && entry.props.visible && !entry.props.styled();
-            let tiled = raster || blended.is_some_and(|blended| index < blended);
+            let plain = raster && entry.props.shown() && !entry.props.styled();
+            let tiled =
+                entry.props.shown() && (raster || blended.is_some_and(|blended| index < blended));
+            // A layer that says `All` again at once cannot say what changed: its
+            // drawings tell, or its tiles would be drawn again after every frame.
+            let mut all = dirty == crate::layer::Dirty::All && tiled;
+            if all && entry.in_parts() && entry.layer.take_dirty() == crate::layer::Dirty::All {
+                let mut sink = DrawSink::default();
+                if let Some(region) = entry.props.clipped(seen) {
+                    let query = DrawQuery {
+                        region,
+                        pixels_per_unit: self.state.view.scale,
+                        lod: &self.options.lod,
+                        texts_only: false,
+                        max_texts: usize::MAX,
+                        hidden: self.state.hidden.get(&entry.id).map_or(&[], Vec::as_slice),
+                        part: true,
+                    };
+                    entry.layer.draw(&query, &mut sink);
+                }
+                all = last_drawn.remove(&entry.id).as_ref() != Some(&sink.drawings);
+                self.drawn.insert(entry.id, sink.drawings);
+            }
             let cx = crate::item::PaintCx::default();
             let mut bridged = WorldRect::EMPTY;
             for id in fresh.into_iter().filter(|_| plain) {
@@ -175,7 +206,7 @@ impl CanvasView {
                     }
                 }
                 crate::layer::Dirty::Region(_) => {}
-                crate::layer::Dirty::All if tiled => self.revisions.all(),
+                crate::layer::Dirty::All if all => self.revisions.all(),
                 crate::layer::Dirty::All => {}
             }
             if dirty != crate::layer::Dirty::None {
@@ -627,7 +658,10 @@ impl CanvasView {
             stats.raster_ms = self.stats.raster_ms;
             let mut quality = made.quality.clone();
             let mut retry_at: Option<f64> = None;
-            for entry in self.state.layers.iter().filter(|e| e.props.visible) {
+            // A layer that was not drawn holds the count of when it last was.
+            let visible = self.state.visible();
+            let shown = |e: &&LayerEntry| e.props.shown() && e.props.clipped(visible).is_some();
+            for entry in self.state.layers.iter().filter(shown) {
                 let loading = entry.layer.loading();
                 retry_at = retry_at
                     .into_iter()
