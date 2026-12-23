@@ -58,7 +58,7 @@ the examples are [`canvas.rs`](../../crates/graphite-ui-canvas/examples/canvas.r
 | `LayerLoad`, `LoadCx`, `Loading`, `Wake` | Work a layer runs off the UI thread, such as a tile load, what its last draw lacked, and a handle that draws the canvas again from any thread. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ItemLayer`, `Placement`, `Change`, `ItemOp` | Retained items with ids, transforms and z in a spatial index and a kept draw order; transactions report the dirty area and return their inverse. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `ImmediateLayer` | A closure painting every frame, for live data. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
-| `LayerId`, `LayerProps`, `LayerCache` | A layer's id and settings: name, visibility, opacity, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
+| `LayerId`, `LayerProps`, `LayerBlend`, `LayerCache` | A layer's id and settings: name, visibility, opacity, tint, blend mode, clip, pickable, locked, raster or native. | [`layer.rs`](../../crates/graphite-ui-canvas/src/layer.rs) |
 | `GridLayer`, `GridStyle`, `GridKind` | Lines or dots at nice steps, major lines distinct. | [`grid.rs`](../../crates/graphite-ui-canvas/src/grid.rs) |
 | `Item`, `ItemId`, `Part`, `Hit`, `PaintCx` | Anything shown: bounds, painting and hits; ids, parts and the level of detail. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |
 | `Rect`, `Ellipse`, `Polyline`, `PathShape`, `Label` | Built-in items with a style each. | [`item.rs`](../../crates/graphite-ui-canvas/src/item.rs) |

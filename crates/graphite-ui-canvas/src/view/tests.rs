@@ -5,7 +5,7 @@ use crate::geom::WorldRect;
 use crate::item::Rect;
 use crate::item::{HandleCursor, ItemId, Part};
 use crate::layer::ItemLayer;
-use crate::layer::{ItemOp, LayerId, LayerProps};
+use crate::layer::{ItemOp, LayerBlend, LayerCache, LayerId, LayerProps};
 use crate::paint::{ShapeStyle, Stroke, Token};
 use crate::plan::Band;
 use crate::raster::{RasterLayer, TilePixels};
@@ -19,7 +19,7 @@ use graphite_ui::gpui_kit::{
     canvas, div, point, px, size,
 };
 use graphite_ui::gpui_kit::{
-    Modifiers, MouseButton, ScrollDelta, TestAppContext, VisualTestContext,
+    Hsla, Modifiers, MouseButton, Rgba, ScrollDelta, TestAppContext, VisualTestContext,
 };
 use graphite_ui::theme::{self};
 use graphite_ui::{Commands, UndoStack};
@@ -39,10 +39,7 @@ fn live_frames_defer_the_smallest_and_previews_follow_the_view() {
         painter.rect(rect, &ShapeStyle::filled(Token::Accent));
         Arc::new(painter.finish())
     };
-    let layer = |sides: &[f64]| RasterLayer {
-        opacity: 1.,
-        drawings: sides.iter().map(|s| square(*s)).collect(),
-    };
+    let layer = |sides: &[f64]| RasterLayer::new(sides.iter().map(|s| square(*s)).collect());
     let sides = |layers: &[RasterLayer]| -> Vec<Vec<f64>> {
         let side = |d: &Arc<Drawing>| d.bounds().size().x;
         layers
@@ -304,6 +301,13 @@ fn sources_load_off_the_ui_thread_and_hooks_run_while_they_ask(cx: &mut TestAppC
 
 #[gpui::test]
 fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppContext) {
+    cx.update(graphite_ui::init);
+    let sheets = LayerProps::new("sheets");
+    sheets_draw_again(sheets.clone(), cx);
+    sheets_draw_again(sheets.tint(theme::palette().accent), cx);
+}
+
+fn sheets_draw_again(props: LayerProps, cx: &mut TestAppContext) {
     use crate::bitmap::CanvasImage;
     use crate::sheets::{Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource};
     use std::sync::Mutex;
@@ -314,8 +318,8 @@ fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppConte
             self.0.lock().unwrap().push((request, reply));
         }
     }
-    cx.update(graphite_ui::init);
     let asked = Asked::default();
+    let tiled = props.tint.is_some();
     let sheets = Sheet::column((0..500).map(|_| DVec2::new(400., 300.)), 20.);
     let layer = SheetLayer::new(Queue(asked.clone()), sheets);
     let (canvas, cx) = cx.add_window_view(|_, cx| {
@@ -324,13 +328,15 @@ fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppConte
             ..View2d::default()
         };
         CanvasView::new(cx)
-            .with_layer(LayerProps::new("sheets"), layer)
+            .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
+            .with_layer(props, layer)
             .with_view(view)
     });
     settle(cx);
     let pending = canvas.update(cx, |c, _| c.stats().source_pending);
     let waiting: Vec<_> = std::mem::take(&mut *asked.lock().unwrap());
     assert!(pending > 0 && waiting.len() < 40, "only sheets in view");
+    assert!(waiting.iter().all(|(_, reply)| !reply.is_cancelled()));
     // Answered off the UI thread, the canvas draws again by itself.
     let notified = Rc::new(std::cell::Cell::new(false));
     let seen = notified.clone();
@@ -347,7 +353,11 @@ fn sheets_are_asked_of_their_source_and_answers_draw_again(cx: &mut TestAppConte
     settle(cx);
     canvas.update(cx, |c, _| {
         assert_eq!(c.stats().source_pending, 0);
-        assert!(c.quality().is_full(), "{:?}", c.quality());
+        let mut quality = c.quality();
+        quality
+            .0
+            .retain(|d| !tiled || d.cause != graphite_ui_view::Cause::CpuBackend);
+        assert!(quality.is_full(), "{quality:?}");
     });
 }
 
@@ -416,6 +426,243 @@ fn scene(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext
     (canvas, cx)
 }
 
+fn snapshot(
+    canvas: &Entity<CanvasView>,
+    options: &SnapshotOptions,
+    cx: &mut VisualTestContext,
+) -> image::RgbaImage {
+    let job = cx.update(|_, cx| canvas.read(cx).snapshot(options, cx));
+    let taken = Rc::new(std::cell::RefCell::new(None));
+    let into = taken.clone();
+    cx.update(|_, cx| {
+        cx.spawn(async move |_| *into.borrow_mut() = job.await)
+            .detach()
+    });
+    cx.run_until_parked();
+    taken.borrow_mut().take().expect("a snapshot")
+}
+
+/// The colour at `world` of the canvas's tiles over `shown`.
+fn tiles_at(c: &CanvasView, world: DVec2, mut shown: [f32; 3]) -> [f32; 3] {
+    let plan = c.plan.as_ref().expect("a plan");
+    let size = f64::from(plan.grid.size);
+    let at = (plan.grid.device(world) / size).floor().as_ivec2();
+    for band in &plan.bands {
+        let Band::Tiles { keys, .. } = band else {
+            continue;
+        };
+        let key = keys.iter().find(|key| key.at == at).expect("a tile");
+        let Some(image) = &c.tiles.get(key).expect("a drawn tile").image else {
+            continue;
+        };
+        let pixel = plan.grid.tile_transform(at).transform_point2(world);
+        let from = (pixel.y as usize * plan.grid.size as usize + pixel.x as usize) * 4;
+        let bgra = &image.as_bytes(0).expect("pixels")[from..from + 4];
+        let alpha = f32::from(bgra[3]) / 255.;
+        for (shown, channel) in shown.iter_mut().zip([bgra[2], bgra[1], bgra[0]]) {
+            *shown = f32::from(channel) * alpha + *shown * (1. - alpha);
+        }
+    }
+    shown
+}
+
+/// A sheet of black ink on white paper over a brown one that ends before it.
+fn overlaid(cx: &mut TestAppContext) -> (Entity<CanvasView>, &mut VisualTestContext) {
+    cx.update(graphite_ui::init);
+    let color = |[r, g, b]: [f32; 3]| {
+        let rgba = [r, g, b].map(|c| c / 255.);
+        let (r, g, b) = (rgba[0], rgba[1], rgba[2]);
+        Paint::Color(Rgba { r, g, b, a: 1. }.into())
+    };
+    let sheet = |rects: &[(f64, f64, [f32; 3])]| {
+        let mut layer = ItemLayer::new();
+        for (id, &(from, to, fill)) in rects.iter().enumerate() {
+            let rect = WorldRect::new(DVec2::new(from, 0.), DVec2::new(to, 60.));
+            let style = ShapeStyle::filled(color(fill));
+            layer.insert(ItemId(id as u64), Rect::new(rect, style));
+        }
+        layer
+    };
+    let below = sheet(&[(0., 100., BROWN)]);
+    let above = sheet(&[
+        (20., 160., [255.; 3]),
+        (30., 50., [0.; 3]),
+        (130., 150., [0.; 3]),
+    ]);
+    let (canvas, cx) = cx.add_window_view(|_, cx| {
+        let options = CanvasOptions {
+            background: color([255.; 3]),
+            rest_ms: 0.,
+            ..CanvasOptions::default()
+        };
+        CanvasView::new(cx)
+            .with_rasterizer(Arc::new(crate::raster::VelloCpu::default()))
+            .with_options(options)
+            .with_layer(LayerProps::new("below"), below)
+            .with_layer(LayerProps::new("above"), above)
+    });
+    cx.simulate_resize(size(px(240.), px(160.)));
+    settle(cx);
+    (canvas, cx)
+}
+
+const BROWN: [f32; 3] = [204., 153., 102.];
+
+#[gpui::test]
+fn layers_draw_with_their_tint_blend_and_clip(cx: &mut TestAppContext) {
+    let (canvas, cx) = overlaid(cx);
+    const WHITE: [f32; 3] = [255.; 3];
+    const BLACK: [f32; 3] = [0.; 3];
+    const TINT: [f32; 3] = [51., 102., 204.];
+    let tint: Hsla = Rgba {
+        r: 0.2,
+        g: 0.4,
+        b: 0.8,
+        a: 1.,
+    }
+    .into();
+    let mix = |a: [f32; 3], b: [f32; 3], f: fn(f32, f32) -> f32| {
+        std::array::from_fn(|i| f(a[i] / 255., b[i] / 255.) * 255.)
+    };
+    let product = mix(TINT, BROWN, |a, b| a * b);
+    let plain = LayerProps::new("above");
+    let left = WorldRect::new(DVec2::ZERO, DVec2::new(60., 60.));
+    let multiplied = plain.clone().tint(tint).blend(LayerBlend::Multiply);
+    let difference = plain.clone().blend(LayerBlend::Difference);
+    // (props, then ink and paper over the sheet below, paper and ink past it)
+    let cases = [
+        (plain.clone(), [BLACK, WHITE, WHITE, BLACK]),
+        (plain.clone().tint(tint), [TINT, WHITE, WHITE, TINT]),
+        (
+            plain.clone().tint(tint.opacity(0.5)),
+            [TINT.map(|c| c / 2.), WHITE, WHITE, TINT.map(|c| c / 2.)],
+        ),
+        (multiplied.clone(), [product, BROWN, WHITE, TINT]),
+        (
+            multiplied.clone().opacity(0.5),
+            [
+                mix(product, BROWN, |a, b| (a + b) / 2.),
+                BROWN,
+                WHITE,
+                mix(TINT, WHITE, |a, b| (a + b) / 2.),
+            ],
+        ),
+        (
+            difference,
+            [BROWN, mix(WHITE, BROWN, |a, b| a - b), BLACK, WHITE],
+        ),
+        (plain.clone().clip(left), [BLACK, BROWN, WHITE, WHITE]),
+        (multiplied.clip(left), [product, BROWN, WHITE, WHITE]),
+        (
+            plain.clone().clip(WorldRect::EMPTY),
+            [BROWN, BROWN, WHITE, WHITE],
+        ),
+        (plain.clone(), [BLACK, WHITE, WHITE, BLACK]),
+    ];
+    let points = [40., 80., 120., 140.].map(|x| DVec2::new(x, 30.));
+    let decoy = plain.tint(tint.opacity(0.2));
+    for (rotation, cache) in [(0., LayerCache::Raster), (0.4, LayerCache::Native)] {
+        canvas.update(cx, |c, cx| {
+            let view = View2d {
+                center: DVec2::new(80., 30.),
+                rotation,
+                ..View2d::default()
+            };
+            c.set_view(view, cx);
+            c.set_layer_props(LayerId(0), LayerProps::new("below").cache(cache), cx);
+        });
+        let mut frames = Vec::new();
+        for (props, expected) in &cases {
+            let props = props.clone().cache(cache);
+            // Tiles of other props are under way as these are set.
+            canvas.update(cx, |c, cx| c.set_layer_props(LayerId(1), decoy.clone(), cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            canvas.update(cx, |c, cx| c.set_layer_props(LayerId(1), props.clone(), cx));
+            settle(cx);
+            let image = snapshot(&canvas, &SnapshotOptions::default(), cx);
+            canvas.read_with(cx, |c, _| {
+                for (world, expected) in points.iter().zip(expected) {
+                    // A native layer is not in tiles.
+                    let native = cache == LayerCache::Native && world.x < 100.;
+                    let under = if native { BROWN } else { WHITE };
+                    let screen = c.world_to_screen(*world) * image.width() as f64 / c.state.size.x;
+                    let pixel = image.get_pixel(screen.x as u32, screen.y as u32).0;
+                    let taken = [pixel[0], pixel[1], pixel[2]].map(f32::from);
+                    let tiles = if props.styled() || cache == LayerCache::Raster {
+                        tiles_at(c, *world, under)
+                    } else {
+                        taken
+                    };
+                    let outside = props.clip.is_some_and(|clip| !clip.contains(*world));
+                    if outside && cache == LayerCache::Native {
+                        assert_eq!(tiles_at(c, *world, TINT), TINT, "clear outside the clip");
+                    }
+                    for shown in [taken, tiles] {
+                        assert!(
+                            shown
+                                .iter()
+                                .zip(expected)
+                                .all(|(a, b)| (a - b).abs() <= 1.5),
+                            "{props:?} turned {rotation} at {world}: {shown:?}, not {expected:?}"
+                        );
+                    }
+                }
+            });
+            frames.push(image);
+        }
+        assert_eq!(frames.first(), frames.last(), "default props again");
+    }
+}
+
+/// A layer with a style has tiles of its own, and a change of props draws
+/// again only the tiles that show it.
+#[gpui::test]
+fn a_change_of_props_draws_that_layer_again(cx: &mut TestAppContext) {
+    let (canvas, cx) = overlaid(cx);
+    let tinted = |name: &'static str| LayerProps::new(name).tint(theme::palette().accent);
+    let all = [
+        LayerProps::new("below"),
+        LayerProps::new("above"),
+        tinted("tinted"),
+        LayerProps::new("mixed").blend(LayerBlend::Multiply),
+        tinted("top"),
+    ];
+    canvas.update(cx, |c, cx| {
+        for props in &all[2..] {
+            let mut layer = ItemLayer::new();
+            let rect = WorldRect::new(DVec2::ZERO, DVec2::splat(60.));
+            let style = ShapeStyle::filled(Token::Accent);
+            layer.insert(ItemId(0), Rect::new(rect, style));
+            c.add_layer(props.clone(), layer, cx);
+        }
+    });
+    settle(cx);
+    let sets = |cx: &mut VisualTestContext| -> Vec<(u32, Vec<TileKey>)> {
+        canvas.read_with(cx, |c, _| {
+            let bands = &c.plan.as_ref().expect("a plan").bands;
+            let tiles = bands.iter().filter_map(|band| match band {
+                Band::Tiles { set, keys, .. } => Some((*set, keys.clone())),
+                Band::Native { .. } => None,
+            });
+            tiles.collect()
+        })
+    };
+    let ids = |sets: &[(u32, Vec<TileKey>)]| sets.iter().map(|set| set.0).collect::<Vec<_>>();
+    assert_eq!(ids(&sets(cx)), [0, 2, 3, 4], "plain neighbours share");
+    // (the layer changed, the tile sets drawn again)
+    for (index, redrawn) in [(0, vec![0, 3]), (2, vec![2, 3]), (3, vec![3]), (4, vec![4])] {
+        let before = sets(cx);
+        let props = all[index].clone().opacity(0.5);
+        canvas.update(cx, |c, cx| {
+            c.set_layer_props(LayerId(index as u32), props, cx)
+        });
+        settle(cx);
+        let mut after = sets(cx);
+        after.retain(|set| !before.contains(set));
+        assert_eq!(ids(&after), redrawn, "layer {index}");
+    }
+}
+
 #[gpui::test]
 fn snapshots_draw_a_region_at_any_size(cx: &mut TestAppContext) {
     let (canvas, cx) = scene(cx);
@@ -426,15 +673,7 @@ fn snapshots_draw_a_region_at_any_size(cx: &mut TestAppContext) {
         let mut options = SnapshotOptions::default();
         options.region = Some([origin.x, origin.y, 140., 40.]);
         (options.size, options.scale, options.transparent) = (Some((70, 20)), 4., transparent);
-        let job = cx.update(|_, cx| canvas.read(cx).snapshot(&options, cx));
-        let taken = Rc::new(std::cell::RefCell::new(None));
-        let into = taken.clone();
-        cx.update(|_, cx| {
-            cx.spawn(async move |_| *into.borrow_mut() = job.await)
-                .detach()
-        });
-        cx.run_until_parked();
-        let image = taken.borrow_mut().take().expect("a snapshot");
+        let image = snapshot(&canvas, &options, cx);
         assert_eq!(image.dimensions(), (280, 80));
         // World (20, 20) is inside the first item; (70, 20) is between them.
         let item = image.get_pixel(40, 40).0;

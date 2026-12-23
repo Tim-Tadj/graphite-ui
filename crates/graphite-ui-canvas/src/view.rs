@@ -6,9 +6,11 @@ use crate::drawing::{Drawing, Painter};
 use crate::edit::Decorations;
 use crate::geom::WorldRect;
 use crate::item::HandleCursor;
-use crate::layer::{CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerId, LayerProps, Wake};
+use crate::layer::{
+    CanvasLayer, DrawQuery, DrawSink, ItemOp, LayerBlend, LayerId, LayerProps, Wake,
+};
 use crate::paint::{Paint, Token};
-use crate::plan::{CanvasStats, LayerEntry, Plan, RasterPose};
+use crate::plan::{CanvasStats, LayerEntry, Plan, RasterPose, groups};
 use crate::raster::{RasterJob, RasterLayer, Rasterizer, TilePixels};
 use crate::ruler::RulerAxis;
 use crate::state::{CanvasEvent, CanvasState, ItemKey, Pick, Space2d, ViewConstraint, ViewLimits};
@@ -660,10 +662,20 @@ impl CanvasView {
         self.state.layer(id).map(|l| &l.props)
     }
     pub fn set_layer_props(&mut self, id: LayerId, props: LayerProps, cx: &mut Context<Self>) {
-        if let Some(entry) = self.state.layers.iter_mut().find(|l| l.id == id) {
-            entry.props = props;
-            self.invalidate(cx);
+        let Some(index) = self.state.layers.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let before = groups(&self.state.layers);
+        self.state.layers[index].props = props;
+        for group in groups(&self.state.layers) {
+            let first = &self.state.layers[group[0]];
+            // A blended layer's tiles hold how it mixes with the layers below.
+            let over = group[0] > index && first.props.blend != LayerBlend::Normal;
+            if over || group.contains(&index) || !before.contains(&group) {
+                self.revisions.set(first.id.0);
+            }
         }
+        self.replan(cx);
     }
     /// Runs `hook` before each plan; the canvas repaints on its own only
     /// while a hook asks for another frame.
@@ -791,12 +803,12 @@ impl CanvasView {
             let mut painter = Painter::new();
             let fill = crate::paint::ShapeStyle::filled(self.options.background);
             painter.polygon(&corners, &fill);
-            layers.push(RasterLayer {
-                opacity: 1.,
-                drawings: vec![Arc::new(painter.finish())],
-            });
+            layers.push(RasterLayer::new(vec![Arc::new(painter.finish())]));
         }
         for entry in self.state.layers.iter().filter(|e| e.props.visible) {
+            let Some(region) = entry.props.clipped(region) else {
+                continue;
+            };
             let mut sink = DrawSink::default();
             let query = DrawQuery {
                 region,
@@ -805,12 +817,10 @@ impl CanvasView {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             entry.layer.draw(&query, &mut sink);
-            layers.push(RasterLayer {
-                opacity: entry.props.opacity,
-                drawings: sink.drawings,
-            });
+            layers.push(RasterLayer::styled(&entry.props, sink.drawings));
         }
         let job = RasterJob {
             width: device.x as u32,

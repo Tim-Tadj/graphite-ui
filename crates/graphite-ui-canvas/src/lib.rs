@@ -60,8 +60,8 @@ pub use item::{
 };
 pub use labels::{LabelPlacement, LabelRequest, LabelTarget, place_labels};
 pub use layer::{
-    CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerCache,
-    LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
+    CanvasLayer, Change, Dirty, DrawQuery, DrawSink, ImmediateLayer, ItemLayer, ItemOp, LayerBlend,
+    LayerCache, LayerHit, LayerId, LayerLoad, LayerProps, LoadCx, Loading, Placement, Wake,
 };
 pub use measure::{
     Calibration, DecimalUnits, MeasureKind, MeasureTool, Measurement, Progress, Readout,

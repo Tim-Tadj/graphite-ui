@@ -21,11 +21,34 @@ impl LayerEntry {
     pub fn layer(&self) -> &dyn CanvasLayer {
         self.layer.as_ref()
     }
+    /// A layer with a tint, a blend mode or a clip is always rasterised.
     pub fn cache(&self) -> LayerCache {
+        if self.props.styled() {
+            return LayerCache::Raster;
+        }
         self.props
             .cache
             .unwrap_or_else(|| self.layer.default_cache())
     }
+    /// Whether tiles draw a layer that asks for its content as it paints.
+    pub(crate) fn in_parts(&self) -> bool {
+        self.layer.default_cache() == LayerCache::Native
+    }
+}
+
+/// The shown layers in paint order, neighbours that share tiles together.
+pub(crate) fn groups(layers: &[LayerEntry]) -> Vec<Vec<usize>> {
+    let shares = |i: &usize| {
+        let entry = &layers[*i];
+        entry.cache() == LayerCache::Raster && !entry.props.styled()
+    };
+    let shown: Vec<usize> = (0..layers.len())
+        .filter(|&i| layers[i].props.shown())
+        .collect();
+    shown
+        .chunk_by(|a, b| shares(a) && shares(b))
+        .map(<[usize]>::to_vec)
+        .collect()
 }
 
 /// What the last plan and paint did.
@@ -249,41 +272,45 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
     } else {
         wanted_tiles(&grid, stretch, offset, frame, input.pointer)
     };
-    let shown: Vec<usize> = (0..input.layers.len())
-        .filter(|&i| input.layers[i].props.visible && input.layers[i].props.opacity > 0.)
-        .collect();
-    let mut i = 0;
-    while i < shown.len() {
-        let entry = &input.layers[shown[i]];
+    let whole = |layer: usize| {
+        let mut sink = DrawSink::default();
+        let Some(region) = input.layers[layer].props.clipped(visible) else {
+            return sink.drawings;
+        };
+        let query = DrawQuery {
+            region,
+            pixels_per_unit: ppu,
+            lod: input.lod,
+            texts_only: false,
+            max_texts: usize::MAX,
+            hidden: input.hidden(input.layers[layer].id),
+            part: false,
+        };
+        input.layers[layer].layer.draw(&query, &mut sink);
+        sink.drawings
+    };
+    for layers in groups(input.layers) {
+        let entry = &input.layers[layers[0]];
         if entry.cache() == LayerCache::Native {
-            let mut sink = DrawSink::default();
-            let query = DrawQuery {
-                region: visible,
-                pixels_per_unit: ppu,
-                lod: input.lod,
-                texts_only: false,
-                max_texts: usize::MAX,
-                hidden: input.hidden(entry.id),
-            };
-            entry.layer.draw(&query, &mut sink);
             bands.push(Band::Native {
-                layer: shown[i],
-                drawings: sink.drawings,
+                layer: layers[0],
+                drawings: whole(layers[0]),
             });
-            i += 1;
             continue;
         }
-        let start = i;
-        while i < shown.len() && input.layers[shown[i]].cache() == LayerCache::Raster {
-            i += 1;
+        for &layer in layers.iter().filter(|l| input.layers[**l].in_parts()) {
+            whole(layer);
         }
-        let layers: Vec<usize> = shown[start..i].to_vec();
-        let set = input.layers[layers[0]].id.0;
+        let set = entry.id.0;
         let keys = wanted
             .iter()
-            .map(|at| TileKey::new(set, &grid, *at, input.revisions.of(&grid.tile_bounds(*at))))
+            .map(|at| {
+                let revision = input.revisions.of(set, &grid.tile_bounds(*at));
+                TileKey::new(set, &grid, *at, revision)
+            })
             .collect();
-        let labelled = input.label_min_scale < f64::INFINITY;
+        // A styled layer's text is in its tiles, to be styled with the rest.
+        let labelled = input.label_min_scale < f64::INFINITY && !entry.props.styled();
         for &layer in layers.iter().filter(|_| labelled) {
             let mut sink = DrawSink::default();
             let query = DrawQuery {
@@ -293,6 +320,7 @@ pub(crate) fn plan(input: &PlanInput) -> Plan {
                 texts_only: true,
                 max_texts: input.lod.max_labels.saturating_mul(4),
                 hidden: input.hidden(input.layers[layer].id),
+                part: false,
             };
             input.layers[layer].layer.draw(&query, &mut sink);
             stats.labels_culled += sink.over_limit;

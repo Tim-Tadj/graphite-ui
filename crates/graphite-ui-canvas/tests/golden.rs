@@ -362,10 +362,7 @@ fn job(draw: &Draw, to_pixels: DAffine2, turn: f64) -> RasterJob {
         to_pixels,
         pixel: 1.,
         turn,
-        layers: vec![RasterLayer {
-            opacity: 1.,
-            drawings: vec![Arc::new(painter.finish())],
-        }],
+        layers: vec![RasterLayer::new(vec![Arc::new(painter.finish())])],
         palette: graphite_ui::theme::palette(),
         family: FONT.into(),
         native_text: false,
@@ -380,7 +377,7 @@ fn shown(rgba: &[u8]) -> Vec<u8> {
     for p in out.chunks_exact_mut(4) {
         let alpha = u16::from(p[3]);
         for c in &mut p[..3] {
-            *c = (u16::from(*c) * alpha / 255) as u8;
+            *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
         }
     }
     out
@@ -446,6 +443,53 @@ fn golden_drawings_match() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Layers with a tint, a blend mode and a clip, on pixel edges so that only
+/// the colours count, which are to agree within one level.
+#[cfg(feature = "raster-gpu")]
+fn styled_layers_differ(gpu: &dyn Rasterizer) -> Vec<String> {
+    use graphite_ui_canvas::LayerBlend;
+    let cpu = VelloCpu::default();
+    let square = |from: f64, to: f64| WorldRect::new(DVec2::splat(from), DVec2::splat(to));
+    let below: Draw = Box::new(move |p| {
+        p.rect(square(0., 60.), &ShapeStyle::filled(Token::Warning));
+    });
+    let above: Draw = Box::new(move |p| {
+        p.rect(square(10., 90.), &ShapeStyle::filled(Token::Surface));
+        p.rect(square(20., 50.), &ShapeStyle::filled(Token::Text));
+        let faint = Paint::Faded(Token::Accent, 0.4);
+        p.rect(square(40., 94.), &ShapeStyle::filled(faint));
+    });
+    let tint = Token::Danger.resolve(&graphite_ui::theme::palette());
+    let mut failures = Vec::new();
+    for blend in [
+        LayerBlend::Normal,
+        LayerBlend::Multiply,
+        LayerBlend::Difference,
+    ] {
+        for (tint, clip, opacity, alone) in [
+            (None, None, 1., false),
+            (Some(tint), None, 1., true),
+            (Some(tint.opacity(0.5)), Some(square(16., 70.)), 0.6, false),
+            (Some(tint), Some(square(16., 70.)), 0.6, true),
+        ] {
+            let mut both = job(&below, DAffine2::IDENTITY, 0.);
+            let mut styled = job(&above, DAffine2::IDENTITY, 0.).layers.remove(0);
+            (styled.tint, styled.clip, styled.blend) = (tint, clip, blend);
+            (styled.opacity, styled.alone) = (opacity, alone);
+            both.layers.push(styled);
+            let [a, b] = [&cpu as &dyn Rasterizer, gpu].map(|rasterizer| {
+                let pixels = rasterizer.rasterize(&both, &Cancel::default());
+                shown(&rgba(&pixels.expect("not cancelled").bgra))
+            });
+            let most = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max();
+            if most > Some(1) {
+                failures.push(format!("{blend:?} {tint:?} {clip:?} {alone}: {most:?}"));
+            }
+        }
+    }
+    failures
+}
+
 /// The same table through `VelloGpu`, against the same images. Without a
 /// hardware adapter it is reported as skipped, and fails with
 /// `GRAPHITE_REQUIRE_GPU=1`; a device that fails part way hands tiles to the
@@ -475,7 +519,8 @@ fn gpu_matches_the_golden_table() {
             return;
         }
     }
-    let failures = compare(&rasterizer, false);
+    let mut failures = compare(&rasterizer, false);
+    failures.extend(styled_layers_differ(&rasterizer));
     let backend = rasterizer.backend();
     assert!(
         matches!(backend, RenderBackend::Gpu { .. }),

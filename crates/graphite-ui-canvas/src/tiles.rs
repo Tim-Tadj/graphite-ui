@@ -1,7 +1,7 @@
 use crate::geom::WorldRect;
 use glam::{DAffine2, DMat2, DVec2, IVec2};
 use graphite_ui_view::{CacheKey, View2d};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// The square tiles of one scale and rotation: whole device pixels in
 /// screen-aligned space, anchored at the world origin so a pan reuses them.
@@ -146,6 +146,7 @@ pub(crate) struct Revisions {
     base: u64,
     latest: u64,
     log: VecDeque<(u64, WorldRect)>,
+    sets: HashMap<u32, u64>,
 }
 
 impl Revisions {
@@ -167,17 +168,24 @@ impl Revisions {
         self.latest += 1;
         self.log.push_back((self.latest, rect));
     }
+    /// Everything in one tile set changed.
+    pub fn set(&mut self, set: u32) {
+        self.latest += 1;
+        self.sets.insert(set, self.latest);
+    }
     /// The newest change.
     pub fn latest(&self) -> u64 {
         self.latest
     }
-    /// The revision a tile covering `bounds` must be drawn at.
-    pub fn of(&self, bounds: &WorldRect) -> u64 {
-        self.log
+    /// The revision a tile of `set` covering `bounds` must be drawn at.
+    pub fn of(&self, set: u32, bounds: &WorldRect) -> u64 {
+        let changed = self
+            .log
             .iter()
             .rev()
             .find(|(_, rect)| rect.intersects(bounds))
-            .map_or(self.base, |(revision, _)| *revision)
+            .map_or(self.base, |(revision, _)| *revision);
+        changed.max(self.sets.get(&set).copied().unwrap_or(0))
     }
 }
 
@@ -254,15 +262,21 @@ mod tests {
         revisions.region(WorldRect::EMPTY);
         // (tile, revision drawn at)
         for (x, expected) in [(0., 1), (10., 0), (20., 2), (30., 0)] {
-            assert_eq!(revisions.of(&tile(x)), expected, "tile at {x}");
+            assert_eq!(revisions.of(0, &tile(x)), expected, "tile at {x}");
         }
+        revisions.set(7);
+        assert_eq!(
+            [0, 7].map(|set| revisions.of(set, &tile(30.))),
+            [0, 3],
+            "one set is redrawn"
+        );
         revisions.all();
-        assert_eq!(revisions.of(&tile(30.)), 3, "everything is redrawn");
+        assert_eq!(revisions.of(0, &tile(30.)), 4, "everything is redrawn");
         for i in 0..Revisions::KEPT + 1 {
             revisions.region(tile(1000. + i as f64));
         }
         assert_eq!(
-            revisions.of(&tile(30.)),
+            revisions.of(0, &tile(30.)),
             revisions.latest,
             "an overflowing log redraws all"
         );

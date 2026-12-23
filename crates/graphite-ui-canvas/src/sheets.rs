@@ -681,9 +681,11 @@ impl CanvasLayer for SheetLayer {
         }
         let first = self.seen.borrow().is_empty();
         let mut counts = if first { (0, 0) } else { self.loading.get() };
-        self.seen
-            .borrow_mut()
-            .push((query.region, query.pixels_per_unit));
+        if !query.part {
+            self.seen
+                .borrow_mut()
+                .push((query.region, query.pixels_per_unit));
+        }
         let rested = self.rested;
         let exact = rested.is_some_and(|level| level.pixels_per_unit == query.pixels_per_unit);
         let mut papers = Painter::new();
@@ -732,7 +734,9 @@ impl CanvasLayer for SheetLayer {
         for drawing in drawings {
             out.push(drawing);
         }
-        self.loading.set(counts);
+        if !query.part {
+            self.loading.set(counts);
+        }
     }
     fn take_dirty(&mut self) -> Dirty {
         let inbox = self.inbox.clone();
@@ -939,6 +943,7 @@ mod tests {
             texts_only: false,
             max_texts: usize::MAX,
             hidden: &[],
+            part: false,
         };
         layer.draw(&query, &mut sink);
         sink

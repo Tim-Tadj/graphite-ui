@@ -58,7 +58,10 @@ let canvas = cx.new(|cx| CanvasView::new(cx)
 Change a layer with `update_layer::<ItemLayer, _>(id, cx, |layer| ...)`.
 `LayerProps` hold the name, visibility, opacity, `pickable`, `locked` and a
 `LayerCache`: `Raster` (tiles; the default of `ItemLayer`) or `Native` (GPUI
-every frame; the default of `ImmediateLayer` and `GridLayer`).
+every frame; the default of `ImmediateLayer` and `GridLayer`). To compare two
+drawings as coloured overlays, give the upper layer a `tint` (dark ink takes
+the colour, white paper stays), `LayerBlend::Multiply` or `Difference`, and a
+`clip` in world units; such a layer always has tiles of its own.
 
 ## Paint, strokes and text
 

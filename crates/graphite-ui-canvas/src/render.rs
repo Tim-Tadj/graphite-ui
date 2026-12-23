@@ -11,13 +11,13 @@ use crate::raster::{RasterJob, text_origin};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
 use crate::text::{FontBytes, GlyphRun, TextEngine};
 use glam::{DAffine2, DVec2};
-use graphite_ui::gpui_kit::Rgba;
+use graphite_ui::gpui_kit::{Hsla, Rgba};
 use graphite_ui::theme::Palette;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{self, Affine, BezPath};
-use vello_cpu::peniko::{self, BlendMode, Blob, FontData, Mix};
+use vello_cpu::kurbo::{self, Affine, BezPath, Shape as _};
+use vello_cpu::peniko::{self, BlendMode, Blob, Compose, FontData, Mix};
 
 pub(crate) type Color = AlphaColor<Srgb>;
 
@@ -216,16 +216,47 @@ impl Translate<'_> {
             if cancelled() {
                 return false;
             }
-            let faded = layer.opacity < 1.;
-            if faded {
-                target.push(None, BlendMode::default(), layer.opacity);
+            let compose = if layer.alone {
+                Compose::Copy
+            } else {
+                Compose::SrcOver
+            };
+            let blend = BlendMode::new(blend_mode(layer.blend.into()).mix, compose);
+            let grouped =
+                layer.opacity < 1. || layer.tint.is_some() || blend != BlendMode::default();
+            if grouped {
+                target.push(None, blend, layer.opacity);
+            }
+            if let Some(clip) = layer.clip {
+                let clip = Shape::Rect {
+                    rect: clip,
+                    radius: 0.,
+                };
+                let clip = outline(&clip, &self.job.to_pixels);
+                target.push(Some(&clip), BlendMode::default(), 1.);
             }
             self.drawings(target, &layer.drawings);
-            if faded {
+            if let Some(tint) = layer.tint {
+                self.tint(target, tint);
+            }
+            if layer.clip.is_some() {
+                target.pop();
+            }
+            if grouped {
                 target.pop();
             }
         }
         true
+    }
+
+    /// Screens the group drawn so far with `tint`, keeping its alpha.
+    fn tint(&self, target: &mut impl Target, tint: Hsla) {
+        let (width, height) = (f64::from(self.job.width), f64::from(self.job.height));
+        let all = kurbo::Rect::new(0., 0., width, height).to_path(0.1);
+        let brush = Brush::Solid(self.paint(&Paint::Color(tint), None, 1.));
+        target.push(None, BlendMode::new(Mix::Screen, Compose::SrcAtop), 1.);
+        target.fill(&all, &brush, false);
+        target.pop();
     }
 
     /// Encodes large layers in parallel parts when the target can split.

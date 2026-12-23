@@ -65,6 +65,7 @@ fn bulk_replace() {
             texts_only: false,
             max_texts: usize::MAX,
             hidden: &[],
+            part: false,
         };
         layer.draw(&query, &mut DrawSink::default());
         let start = Instant::now();
@@ -184,6 +185,7 @@ fn run(pixel_labels: bool) {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             state.layers[0].layer.draw(&query, &mut sink);
             RasterJob {
@@ -192,10 +194,7 @@ fn run(pixel_labels: bool) {
                 to_pixels: grid.tile_transform(key.at),
                 pixel: 1.,
                 turn: 0.,
-                layers: vec![RasterLayer {
-                    opacity: 1.,
-                    drawings: sink.drawings,
-                }],
+                layers: vec![RasterLayer::new(sink.drawings)],
                 palette: graphite_ui::theme::palette(),
                 family: "".into(),
                 native_text: true,
@@ -374,6 +373,7 @@ fn native_painter_at_overview(cx: &mut gpui::TestAppContext) {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             },
             &mut sink,
         );
@@ -422,6 +422,7 @@ fn ten_million_samples() {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             },
             &mut sink,
         );
@@ -600,6 +601,7 @@ fn phase_six_targets(cx: &mut gpui::TestAppContext) {
                     texts_only: false,
                     max_texts: usize::MAX,
                     hidden: &[],
+                    part: false,
                 },
                 &mut sink,
             );
@@ -609,10 +611,7 @@ fn phase_six_targets(cx: &mut gpui::TestAppContext) {
                 to_pixels: view_transform(&view, size),
                 pixel: 1.,
                 turn: 0.,
-                layers: vec![RasterLayer {
-                    opacity: 1.,
-                    drawings: sink.drawings,
-                }],
+                layers: vec![RasterLayer::new(sink.drawings)],
                 palette: graphite_ui::theme::palette(),
                 family: graphite_ui::theme::ui_family(),
                 native_text: true,
