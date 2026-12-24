@@ -1,16 +1,16 @@
 //! Tiles: a reorderable grid of drawing sheets with badges and a context menu,
 //! a ten-thousand-tile grid that builds only the rows in view, and sets of
-//! symbols under headings, as a grid and as a strip.
+//! symbols under headings, as a grid and as a strip, and pages boxed by file.
 use super::{GalleryPage, sample, sample_group};
 use crate::theme::{self, Tone, palette};
 use crate::{
-    self as ui, Badge, Corner, FileTypes, Glyph, IconButton, Menu, MenuItem, PanelHeader, TileGrid,
-    TileGridState, TilePlace, reorder, text, tile_placeholder,
+    self as ui, Badge, Corner, FileTypes, Glyph, IconButton, Menu, MenuItem, PanelHeader,
+    TileBacking, TileDrop, TileGrid, TileGridState, TilePlace, reorder, text, tile_placeholder,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div,
-    px,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+    div, px,
 };
 use std::collections::BTreeSet;
 
@@ -44,6 +44,8 @@ const SYMBOLS: [&str; 12] = [
     "Fire extinguisher cabinet",
     "Exit sign",
 ];
+/// The pages of each file; the second file is chosen, the third has no box.
+const FILES: [usize; 4] = [5, 9, 4, 8];
 const STRIP_HEADING: f32 = 96.;
 
 /// A symbol in a set, so that one symbol in two sets is two tiles.
@@ -55,6 +57,9 @@ pub struct Tiles {
     sets: Vec<Vec<usize>>,
     closed: BTreeSet<usize>,
     symbols: [Entity<TileGridState<Symbol>>; 2],
+    pages: Entity<TileGridState<u32>>,
+    /// The file each page is in.
+    files: Vec<usize>,
 }
 
 impl Tiles {
@@ -67,12 +72,21 @@ impl Tiles {
         let huge = cx.new(TileGridState::new);
         huge.update(cx, |state, cx| state.set_keys((0..HUGE).collect(), cx));
         cx.observe(&sheets, |_, _, cx| cx.notify()).detach();
+        let files: Vec<usize> = (0..FILES.len())
+            .flat_map(|file| vec![file; FILES[file]])
+            .collect();
+        let pages = cx.new(TileGridState::new);
+        pages.update(cx, |state, cx| {
+            state.set_keys((0..files.len() as u32).collect(), cx)
+        });
         let tiles = Self {
             sheets,
             huge,
             sets: SETS.iter().map(|(_, symbols)| symbols.to_vec()).collect(),
             closed: BTreeSet::from([4]),
             symbols: [(); 2].map(|()| cx.new(TileGridState::new)),
+            pages,
+            files,
         };
         tiles.show_sets(cx);
         tiles
@@ -87,6 +101,21 @@ impl Tiles {
         let sections: Vec<Vec<Symbol>> = self.sets.iter().enumerate().map(shown).collect();
         for state in &self.symbols {
             state.update(cx, |state, cx| state.set_sections(sections.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    /// The pages join the file on the side they land on.
+    fn drop_pages(&mut self, moved: &[u32], at: TileDrop, cx: &mut Context<GalleryPage>) {
+        let pages = self.pages.read(cx);
+        let Some(beside) = pages.tile_beside(at) else {
+            return;
+        };
+        let file = self.files[pages.keys()[beside] as usize];
+        for page in land(&self.pages, moved, at, cx) {
+            self.files
+                .resize(self.files.len().max(page as usize + 1), file);
+            self.files[page as usize] = file;
         }
         cx.notify();
     }
@@ -107,6 +136,24 @@ impl Tiles {
         set.extend(&symbols);
         set.extend(rest.iter().filter(|known| !symbols.contains(known)));
     }
+}
+
+/// Moves or copies the tiles, selects them and returns their keys.
+fn land(tiles: &Entity<TileGridState<u32>>, moved: &[u32], at: TileDrop, cx: &mut App) -> Vec<u32> {
+    tiles.update(cx, |state, cx| {
+        let mut keys = state.keys().to_vec();
+        let landed = if at.copy {
+            let new: Vec<u32> = (keys.len() as u32..).take(moved.len()).collect();
+            keys.extend(&new);
+            new
+        } else {
+            moved.to_vec()
+        };
+        reorder(&mut keys, &landed, at.place.index);
+        state.set_keys(keys, cx);
+        state.set_selection(landed.iter().copied().collect(), cx);
+        landed
+    })
 }
 
 /// A sheet outline with a few drawn lines and, when it is `numbered`, a title block.
@@ -249,19 +296,7 @@ impl GalleryPage {
                 None => SharedString::default(),
             })
             .on_drop(move |moved, at, _, cx| {
-                order.update(cx, |state, cx| {
-                    let mut keys = state.keys().to_vec();
-                    let landed = if at.copy {
-                        let new: Vec<u32> = (keys.len() as u32..).take(moved.len()).collect();
-                        keys.extend(&new);
-                        new
-                    } else {
-                        moved.to_vec()
-                    };
-                    reorder(&mut keys, &landed, at.place.index);
-                    state.set_keys(keys, cx);
-                    state.set_selection(landed.into_iter().collect(), cx);
-                })
+                land(&order, moved, at, cx);
             })
             .on_context_menu(|keys, _, _| {
                 Menu::new().item(MenuItem::new(format!("Delete {} sheets", keys.len())))
@@ -271,6 +306,24 @@ impl GalleryPage {
             .tile_size(40.)
             .tile(|key, _| tile(*key, false))
             .label(|key| format!("{:03}", key + 1).into());
+        let (files, page) = (tiles.files.clone(), cx.entity());
+        let boxed = TileGrid::new("boxed", &tiles.pages)
+            .tile_size(48.)
+            .tile(|key, _| tile(*key, false))
+            .label(|key| format!("Page {}", key + 1).into())
+            .multi_select()
+            .box_select()
+            .runs(
+                move |key| files[*key as usize],
+                |file| match file {
+                    1 => Some(TileBacking::Accent),
+                    2 => None,
+                    _ => Some(TileBacking::Plain),
+                },
+            )
+            .on_drop(move |moved, at, _, cx| {
+                page.update(cx, |page, cx| page.tiles.drop_pages(moved, at, cx))
+            });
         let hint = "Drag to move, Ctrl+drag to copy, Ctrl and Shift click, arrow keys";
         let first = sample_group(hint)
             .child(
@@ -288,6 +341,8 @@ impl GalleryPage {
             .child(ui::panel().h(px(420.)).child(self.symbols(false, cx)));
         let strip = sample_group("The same sections in one row that scrolls sideways")
             .child(ui::panel().h(px(100.)).child(self.symbols(true, cx)));
+        let boxes = sample_group("One box per file; drag from beside the tiles to select")
+            .child(self.trigger("tile-box", ui::panel().h(px(300.)).child(boxed)));
         (
             vec![
                 sample("TileGrid", first),
@@ -296,6 +351,7 @@ impl GalleryPage {
             vec![
                 sample("TileGrid at 10,000 tiles", second),
                 sample("TileGrid as a strip", strip),
+                sample("TileGrid with boxes", boxes),
             ],
         )
     }

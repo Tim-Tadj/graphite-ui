@@ -195,8 +195,8 @@ pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
 pub use theme::Tone;
 pub use tile_grid::{
-    Corner, TileDrag, TileDrop, TileEvent, TileGrid, TileGridState, TilePlace, TileSide, TileState,
-    reorder, tile_placeholder,
+    Corner, TileBacking, TileDrag, TileDrop, TileEvent, TileGrid, TileGridState, TilePlace,
+    TileSide, TileState, reorder, tile_placeholder,
 };
 pub use timeline::{Timeline, TimelineEvent};
 pub use title_bar::{AppMenuButton, CommandBox, Fold, KeyTips, MenuBar, QuickAccess, TitleBar};

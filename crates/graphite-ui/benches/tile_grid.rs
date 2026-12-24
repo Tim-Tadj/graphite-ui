@@ -10,7 +10,8 @@
 //! and as 50 grids in a scroll area.
 //!
 //! Last a held drag: picking the tiles up, and each move over another gap with
-//! the frame it draws, for a few tiles and for 15,000.
+//! the frame it draws, for a few tiles and for 15,000; then with a box behind
+//! every run of tiles, and a box pulled over the tiles.
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -18,8 +19,8 @@ use gpui_kit::{
 };
 use graphite_ui::testing::{TestWindow, open_view};
 use graphite_ui::{
-    PanelHeader, ThumbnailGrid, ThumbnailGridState, ThumbnailItem, TileGrid, TileGridState, text,
-    theme,
+    PanelHeader, ThumbnailGrid, ThumbnailGridState, ThumbnailItem, TileBacking, TileGrid,
+    TileGridState, text, theme,
 };
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,7 @@ struct Host {
     tiles: Entity<TileGridState<u32>>,
     thumbs: Entity<ThumbnailGridState>,
     variant: Variant,
+    boxed: bool,
 }
 
 impl Render for Host {
@@ -68,6 +70,10 @@ impl Render for Host {
                 .tile_size(72.)
                 .multi_select()
                 .on_reorder(|_, _, _, _| {})
+                .when(self.boxed, |grid| {
+                    grid.box_select()
+                        .runs(|key| *key as usize / 7, |_| Some(TileBacking::Plain))
+                })
                 .tile(move |key, _| {
                     div()
                         .size_full()
@@ -139,6 +145,7 @@ fn run(variant: Variant) -> Frames {
             tiles,
             thumbs: cx.new(ThumbnailGridState::new),
             variant,
+            boxed: false,
         }
     });
     let host = win.view().clone();
@@ -305,30 +312,44 @@ fn run_sections(one: bool) -> [Frames; 2] {
     [opening, scrolling]
 }
 
-/// The time to pick up the first `moved` tiles, and to follow each move of the pointer.
-fn run_drag(variant: Variant, count: u32, moved: u32) -> (Duration, Frames) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    One,
+    All,
+    OneOfRuns,
+    Box,
+}
+
+/// The time the first move of a drag takes, and each move after it.
+fn run_drag(variant: Variant, count: u32, held: Held) -> (Duration, Frames) {
     let mut cx = TestAppContext::single();
     let mut win = open_view(&mut cx, move |_, cx| {
         let tiles = cx.new(TileGridState::new);
         tiles.update(cx, |state, cx| {
             state.set_keys((0..count).collect(), cx);
-            state.set_selection((0..moved).collect(), cx);
+            if held == Held::All {
+                state.set_selection((0..count).collect(), cx);
+            }
         });
         Host {
             tiles,
             thumbs: cx.new(ThumbnailGridState::new),
             variant,
+            boxed: matches!(held, Held::OneOfRuns | Held::Box),
         }
     });
     let host = win.view().clone();
     let tiles = host.read_with(win.app(), |host, _| host.tiles.clone());
     win.draw();
     let gap = |at: usize| point(px(60. + 84. * (at % 12) as f32), px(300.));
-    win.pointer_down(point(px(50.), px(50.)));
+    // Left of the first tile, or on it.
+    let from = if held == Held::Box { 2. } else { 50. };
+    win.pointer_down(point(px(from), px(50.)));
     let start = Instant::now();
     win.pointer_move_held(point(px(60.), px(50.)));
     let picked_up = start.elapsed();
-    assert!(win.dragging(), "the drag started");
+    let selected = tiles.read_with(win.app(), |state, _| state.selected().len());
+    assert_eq!((win.dragging(), selected > 0), (held != Held::Box, true));
     let mut frames = Frames::default();
     for frame in 0..WARM_UP + FRAMES {
         let start = Instant::now();
@@ -415,18 +436,26 @@ fn main() {
         }
     }
     println!("a drag held over the full window, quietest of {ROUNDS} rounds");
-    let drags = [(300, 1), (15_000, 1), (15_000, 15_000)];
+    let drags = [
+        (300, Held::One),
+        (15_000, Held::One),
+        (15_000, Held::All),
+        (300, Held::OneOfRuns),
+        (15_000, Held::OneOfRuns),
+        (300, Held::Box),
+        (15_000, Held::Box),
+    ];
     let rounds: Vec<_> = (0..ROUNDS)
-        .map(|_| drags.map(|(count, moved)| run_drag(variants[3], count, moved)))
+        .map(|_| drags.map(|(count, held)| run_drag(variants[3], count, held)))
         .collect();
-    for (at, (count, moved)) in drags.iter().enumerate() {
+    for (at, (count, held)) in drags.iter().enumerate() {
         let rounds = rounds.iter().map(|round| &round[at]);
         let picked_up = rounds.clone().map(|(time, _)| time).min().unwrap();
         let (_, frames) = rounds
             .min_by(|a, b| a.1.at(0.5).total_cmp(&b.1.at(0.5)))
             .unwrap();
         frames.print(&format!(
-            "{moved} of {count} tiles: picked up in {:.2} ms, each move",
+            "{held:?} of {count} tiles: picked up in {:.2} ms, each move",
             picked_up.as_secs_f64() * 1e3
         ));
     }
