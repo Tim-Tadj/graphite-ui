@@ -4,8 +4,9 @@
 //! cancel. Its tiles may be cut into headed sections, and run as one row that
 //! scrolls sideways. Only the lines in view are built; the caller's `tile`
 //! closure draws a placeholder until its picture is ready.
+mod drag;
+
 use crate::drop::FileDrop;
-use crate::list::DragPreview;
 use crate::menu::{Menu, context_menu};
 use crate::paths::FileTypes;
 use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
@@ -13,15 +14,18 @@ use crate::selection::Selection;
 use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, palette};
+use drag::{Caption, TilePreview};
+pub use drag::{TileDrag, TileDrop, TileSide};
 use gpui_kit::base::{VirtualListScrollHandle, h_virtual_list, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, ElementId, Empty, Entity, EventEmitter,
-    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce, Role,
-    SharedString, Size, StatefulInteractiveElement, Styled, Window, canvas, div, point, px, size,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderOnce,
+    Role, SharedString, Size, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
+    size,
 };
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -30,8 +34,6 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_SIZE: f32 = 96.;
 const BAR: f32 = 2.;
-/// How far the pointer moves with the button down before a press becomes a drag.
-const DRAG_START: f32 = 4.;
 /// The band at either end of the grid where a drag scrolls it.
 const EDGE: f32 = 40.;
 /// Scroll speed at the very edge of the band, in pixels per second.
@@ -74,22 +76,30 @@ pub struct TilePlace {
     pub index: usize,
 }
 
-type Move<K> = Rc<dyn Fn(&[K], TilePlace, &mut Window, &mut App)>;
+type DropFn<K> = Rc<dyn Fn(&[K], TileDrop, &mut Window, &mut App)>;
+
+/// What a click on a selected tile does once the button is released without a
+/// drag, so that a drag still takes the whole selection.
+#[derive(Clone, Copy)]
+enum Click {
+    Done,
+    Collapse,
+    Toggle,
+}
 
 struct Press<K> {
     key: K,
-    from: Point<Pixels>,
-    /// A click that lands on a selected tile keeps the selection until the
-    /// button is released without a drag.
-    collapse: bool,
+    click: Click,
 }
 
 struct Drag<K> {
-    moved: Vec<K>,
+    moved: Rc<[K]>,
     set: BTreeSet<K>,
+    /// Where the moved tiles are, ascending.
+    positions: Vec<usize>,
     pointer: Point<Pixels>,
-    at: TilePlace,
-    preview: Entity<DragPreview>,
+    copy: bool,
+    at: Option<TileDrop>,
 }
 
 /// Where the grid sits in the window, and the columns that fit it.
@@ -173,11 +183,11 @@ impl Lines {
     }
 
     /// The gap nearest a point in content coordinates, `x` from the first column.
-    fn place_at(&self, x: f32, y: f32) -> TilePlace {
+    fn place_at(&self, x: f32, y: f32) -> TileDrop {
         let along = if self.cut.strip { x } else { y };
         let at = self.lines.partition_point(|line| line.start <= along);
         let Some(line) = self.lines.get(at.max(1) - 1) else {
-            return TilePlace::default();
+            return TileDrop::default();
         };
         let x = if self.cut.strip { x - line.start } else { x };
         let col = ((x / self.cut.cell_w).floor().max(0.) as usize).min(self.cut.columns - 1);
@@ -187,18 +197,28 @@ impl Lines {
         } else {
             (col + usize::from(after)).min(line.len)
         };
-        TilePlace {
-            section: line.section,
-            index: line.index + into,
+        TileDrop {
+            place: TilePlace {
+                section: line.section,
+                index: line.index + into,
+            },
+            side: if into > col.min(line.len.saturating_sub(1)) {
+                TileSide::Previous
+            } else {
+                TileSide::Next
+            },
+            copy: false,
         }
     }
 
-    /// The line and the column edge a place is marked at; the end of a section
-    /// is the right edge of its last tile, or its heading when it has none.
-    fn marker(&self, place: TilePlace) -> Option<(usize, usize)> {
+    /// The line and the column edge a place is marked at: the edge of the tile
+    /// on its side, or the heading of a section without tiles.
+    fn marker(&self, TileDrop { place, side, .. }: TileDrop) -> Option<(usize, usize)> {
+        let back = usize::from(side == TileSide::Previous && place.index > 0);
+        let tile = (place.section, place.index - back);
         let at = self
             .lines
-            .partition_point(|line| (line.section, line.index) <= (place.section, place.index))
+            .partition_point(|line| (line.section, line.index) <= tile)
             .checked_sub(1)?;
         Some((at, place.index - self.lines[at].index))
     }
@@ -273,7 +293,10 @@ pub struct TileGridState<K> {
     multi: bool,
     press: Option<Press<K>>,
     drag: Option<Drag<K>>,
-    on_move: Option<Move<K>>,
+    marker: Option<TileDrop>,
+    on_drop: Option<DropFn<K>>,
+    /// Whether [`TileGrid::on_drop`] takes the drop, not an older callback.
+    copies: bool,
     tick: Option<Instant>,
     built: Rc<Cell<usize>>,
 }
@@ -298,7 +321,9 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             multi: false,
             press: None,
             drag: None,
-            on_move: None,
+            marker: None,
+            on_drop: None,
+            copies: false,
             tick: None,
             built: Rc::default(),
         }
@@ -386,12 +411,51 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         self.drag.is_some()
     }
 
-    /// Ends a drag or a press without moving anything.
-    pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        let (drag, press) = (self.drag.take(), self.press.take());
-        if drag.is_some() || press.is_some() {
+    /// Where a release would land the dragged tiles; none when it would change
+    /// nothing. Observe the state to follow it.
+    pub fn drop_target(&self) -> Option<TileDrop> {
+        let drag = self.drag.as_ref()?;
+        drag.at.filter(|at| at.copy || !self.stays(drag, *at))
+    }
+
+    /// The place under a pointer in window coordinates, such as that of a drag
+    /// from outside the grid.
+    pub fn place_at(&self, pointer: Point<Pixels>) -> TileDrop {
+        let at = self.content(pointer);
+        self.lines.place_at(at.x, at.y)
+    }
+
+    /// Marks where a drag from outside the grid would land.
+    pub fn set_marker(&mut self, marker: Option<TileDrop>, cx: &mut Context<Self>) {
+        if self.marker != marker {
+            self.marker = marker;
             cx.notify();
         }
+    }
+
+    /// Ends a drag or a press without moving anything.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.is_held() {
+            (self.drag, self.press) = (None, None);
+            cx.notify();
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.drag.is_some() || self.press.is_some()
+    }
+
+    fn section(&self, section: usize) -> Range<usize> {
+        let at = |section: usize| self.starts.get(section).copied();
+        at(section).unwrap_or(self.keys.len())..at(section + 1).unwrap_or(self.keys.len())
+    }
+
+    /// Whether a move would leave the order as it is.
+    fn stays(&self, drag: &Drag<K>, at: TileDrop) -> bool {
+        let section = self.section(at.place.section);
+        let ends = [drag.positions.first(), drag.positions.last()];
+        ends.into_iter().flatten().all(|at| section.contains(at))
+            && no_move(&drag.positions, section.start + at.place.index)
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -453,14 +517,13 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         changed
     }
 
-    fn place_at(&self, pointer: Point<Pixels>) -> TilePlace {
-        let at = pointer - self.metrics.origin;
-        let (x, y) = (f32::from(at.x), f32::from(at.y));
+    /// A pointer in content coordinates, `x` from the first column.
+    fn content(&self, pointer: Point<Pixels>) -> Point<f32> {
+        let at = (pointer - self.metrics.origin).map(f32::from);
         if self.lines.cut.strip {
-            self.lines.place_at(x + self.offset(), y)
+            point(at.x + self.offset(), at.y)
         } else {
-            self.lines
-                .place_at(x - theme::metrics().s8, y + self.offset())
+            point(at.x - theme::metrics().s8, at.y + self.offset())
         }
     }
 
@@ -471,99 +534,130 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         let modifiers = event.modifiers;
         let (shift, secondary) = (modifiers.shift, modifiers.secondary(cx));
         let plain = !shift && !secondary;
-        let selected = self.selection.contains(&key);
-        if !(plain && selected) {
-            let (shift, secondary) = (shift && self.multi, secondary && self.multi);
-            self.selection
-                .select(key.clone(), shift, secondary, &self.keys);
-            self.changed(cx);
-        }
+        let click = match self.selection.contains(&key) {
+            true if plain && self.selection.len() > 1 => Click::Collapse,
+            true if plain => Click::Done,
+            true if secondary && !shift && self.multi => Click::Toggle,
+            _ => {
+                let (shift, secondary) = (shift && self.multi, secondary && self.multi);
+                self.selection
+                    .select(key.clone(), shift, secondary, &self.keys);
+                self.changed(cx);
+                Click::Done
+            }
+        };
         self.press = Some(Press {
             key: key.clone(),
-            from: event.position,
-            collapse: plain && selected && self.selection.len() > 1,
+            click,
         });
         if event.click_count == 2 && plain {
             cx.emit(TileEvent::Activated(key));
         }
     }
 
-    /// Follows the pointer: starts a drag once it has moved far enough.
+    /// A press on no tile clears the selection.
+    fn press_empty(&mut self, cx: &mut Context<Self>) {
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            self.changed(cx);
+        }
+    }
+
+    /// Starts a drag of the pressed tile, with the selection it belongs to.
+    fn begin(
+        &mut self,
+        pointer: Point<Pixels>,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Rc<[K]>> {
+        let press = self.press.take()?;
+        let block = self.selection.contains(&press.key);
+        let positions: Vec<usize> = (0..self.keys.len())
+            .filter(|ix| {
+                let key = &self.keys[*ix];
+                *key == press.key || block && self.selection.contains(key)
+            })
+            .collect();
+        let moved: Rc<[K]> = positions.iter().map(|ix| self.keys[*ix].clone()).collect();
+        self.drag = Some(Drag {
+            set: moved.iter().cloned().collect(),
+            moved: moved.clone(),
+            positions,
+            pointer,
+            copy,
+            at: None,
+        });
+        self.aim(pointer, copy);
+        cx.notify();
+        Some(moved)
+    }
+
+    /// Points the drag at the gap under `pointer`; whether its target changed.
+    fn aim(&mut self, pointer: Point<Pixels>, copy: bool) -> bool {
+        let before = self.drop_target();
+        let known = self.metrics;
+        let grid = Bounds::new(known.origin, size(px(known.width), px(known.height)));
+        let at = (!self.copies || grid.contains(&pointer)).then(|| TileDrop {
+            copy: copy && self.copies,
+            ..self.place_at(pointer)
+        });
+        if let Some(drag) = &mut self.drag {
+            (drag.pointer, drag.copy, drag.at) = (pointer, copy, at);
+        }
+        self.drop_target() != before
+    }
+
     fn track(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(press) = &self.press else {
+        if !self.is_held() {
             return;
-        };
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             return self.cancel(cx);
         }
-        if self.drag.is_none() {
-            let (dx, dy) = (
-                f32::from(event.position.x - press.from.x),
-                f32::from(event.position.y - press.from.y),
-            );
-            if self.on_move.is_none() || dx.hypot(dy) < DRAG_START {
-                return;
-            }
-            let moved = if self.selection.contains(&press.key) {
-                self.selected()
-            } else {
-                vec![press.key.clone()]
-            };
-            let label: SharedString = match moved.as_slice() {
-                [_] => SharedString::default(),
-                _ => Text::TileItems.fill(&[("count", &moved.len())]),
-            };
-            self.drag = Some(Drag {
-                set: moved.iter().cloned().collect(),
-                moved,
-                pointer: event.position,
-                at: TilePlace::default(),
-                preview: cx.new(|_| DragPreview(label)),
-            });
+        if self.aim(event.position, event.modifiers.secondary(cx)) {
+            cx.notify();
         }
-        let at = self.place_at(event.position);
-        if let Some(drag) = &mut self.drag {
-            drag.pointer = event.position;
-            drag.at = at;
-        }
-        cx.notify();
     }
 
-    /// The button went up: a click that collapses a multi-selection, or the end
-    /// of a drag, whose move is returned to be called outside the update.
-    fn release(&mut self, cx: &mut Context<Self>) -> Option<(Move<K>, Vec<K>, TilePlace)> {
-        let press = self.press.take()?;
-        let Some(drag) = self.drag.take() else {
-            if press.collapse {
-                self.selection.select_only(press.key);
-                self.changed(cx);
-            }
-            return None;
-        };
-        cx.notify();
-        let positions: Vec<usize> = self
-            .keys
-            .iter()
-            .enumerate()
-            .filter(|(_, key)| drag.set.contains(*key))
-            .map(|(ix, _)| ix)
-            .collect();
-        let start = self.starts[drag.at.section];
-        let end = self.starts.get(drag.at.section + 1);
-        let section = start..end.copied().unwrap_or(self.keys.len());
-        if positions.iter().all(|at| section.contains(at))
-            && no_move(&positions, start + drag.at.index)
+    /// Ctrl went down or up, maybe while the pointer rests.
+    fn modify(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
+        if let Some(pointer) = self.drag.as_ref().map(|drag| drag.pointer)
+            && self.aim(pointer, modifiers.secondary(cx))
         {
-            return None;
+            cx.notify();
         }
-        Some((self.on_move.clone()?, drag.moved, drag.at))
+    }
+
+    /// The button went up: the end of a click or a drag, whose drop is
+    /// returned to be called outside the update.
+    fn release(
+        &mut self,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> Option<(DropFn<K>, Rc<[K]>, TileDrop)> {
+        self.modify(modifiers, cx);
+        let target = self.drop_target();
+        let (press, drag) = (self.press.take(), self.drag.take());
+        if drag.is_some() {
+            cx.notify();
+        }
+        if let Some(Press { key, click }) = press {
+            match click {
+                Click::Done => return None,
+                Click::Collapse => self.selection.select_only(key),
+                Click::Toggle => self.selection.select(key, false, true, &self.keys),
+            }
+            self.changed(cx);
+        }
+        Some((self.on_drop.clone()?, drag?.moved, target?))
     }
 
     /// Scrolls while a drag is held near either end; true while it should keep
     /// scrolling, so the caller asks for another frame.
     fn auto_scroll(&mut self, now: Instant) -> bool {
         let last = self.tick.replace(now);
-        let Some(pointer) = self.drag.as_ref().map(|drag| drag.pointer) else {
+        let held = self.drag.as_ref().filter(|drag| drag.at.is_some());
+        let Some((pointer, copy)) = held.map(|drag| (drag.pointer, drag.copy)) else {
             self.tick = None;
             return false;
         };
@@ -575,10 +669,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         if let Some(last) = last.filter(|_| speed != 0.) {
             let dt = now.saturating_duration_since(last).min(LONGEST_STEP);
             self.scroll_offset(self.offset() + speed * dt.as_secs_f32());
-            let at = self.place_at(pointer);
-            if let Some(drag) = &mut self.drag {
-                drag.at = at;
-            }
+            self.aim(pointer, copy);
         }
         speed != 0.
     }
@@ -586,7 +677,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
         let (shift, secondary) = (modifiers.shift, modifiers.secondary(cx));
-        if key == "escape" && (self.drag.is_some() || self.press.is_some()) {
+        if key == "escape" && self.is_held() {
             self.cancel(cx);
             cx.stop_propagation();
             return;
@@ -700,7 +791,9 @@ pub struct TileGrid<K: Ord + Clone + 'static> {
     badges: Vec<(Corner, BadgeFn<K>)>,
     current: Option<K>,
     multi: bool,
-    on_move: Option<Move<K>>,
+    on_drop: Option<DropFn<K>>,
+    copies: bool,
+    drop_caption: Option<Caption<K>>,
     menu: Option<MenuFn<K>>,
     files: Option<(FileTypes, Dropped)>,
     scrollbar: ScrollbarStyle,
@@ -726,7 +819,9 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
             badges: Vec::new(),
             current: None,
             multi: false,
-            on_move: None,
+            on_drop: None,
+            copies: false,
+            drop_caption: None,
             menu: None,
             files: None,
             scrollbar: ScrollbarStyle::default(),
@@ -814,7 +909,29 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
     /// [`Self::on_reorder`] for a grid with sections, where tiles also move
     /// from one to another; an empty section takes them at index 0.
     pub fn on_move(mut self, f: impl Fn(&[K], TilePlace, &mut Window, &mut App) + 'static) -> Self {
-        self.on_move = Some(Rc::new(f));
+        self.on_drop = Some(Rc::new(move |moved, at, window, cx| {
+            f(moved, at.place, window, cx)
+        }));
+        self.copies = false;
+        self
+    }
+
+    /// [`Self::on_move`] with the side of the gap and whether Ctrl asks for a
+    /// copy. A release outside the grid drops nothing here, so that another
+    /// element can take the [`TileDrag`].
+    pub fn on_drop(mut self, f: impl Fn(&[K], TileDrop, &mut Window, &mut App) + 'static) -> Self {
+        self.on_drop = Some(Rc::new(f));
+        self.copies = true;
+        self
+    }
+
+    /// A line under the dragged pictures that says what a release would do;
+    /// there is no [`TileDrop`] when it would change nothing here.
+    pub fn drop_caption(
+        mut self,
+        f: impl Fn(&[K], Option<TileDrop>, &App) -> SharedString + 'static,
+    ) -> Self {
+        self.drop_caption = Some(Rc::new(f));
         self
     }
 
@@ -874,7 +991,9 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             badges,
             current,
             multi,
-            on_move,
+            on_drop,
+            copies,
+            drop_caption,
             menu,
             files,
             scrollbar,
@@ -889,9 +1008,10 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             } else {
                 0.
             };
+        let draggable = on_drop.is_some();
         let (lines, scroll, body, built) = state.update(cx, |state, _| {
-            state.multi = multi;
-            state.on_move = on_move;
+            (state.multi, state.copies) = (multi, copies);
+            state.on_drop = on_drop;
             let cut = Cut {
                 strip,
                 columns: if strip { 1 } else { state.metrics.columns },
@@ -917,24 +1037,31 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let sizer = canvas(
             move |bounds, window, cx| {
                 let moved = measured.update(cx, |state, _| state.measure(bounds, side));
-                if moved {
+                let (scrolls, aimed) = ticking.update(cx, |state, _| {
+                    let before = state.drop_target();
+                    let scrolls = state.auto_scroll(Instant::now());
+                    (scrolls, state.drop_target() != before)
+                });
+                if scrolls {
+                    window.request_animation_frame();
+                }
+                if moved || aimed {
                     let state = measured.clone();
                     window.defer(cx, move |_, cx| state.update(cx, |_, cx| cx.notify()));
-                }
-                if ticking.update(cx, |state, _| state.auto_scroll(Instant::now())) {
-                    window.request_animation_frame();
                 }
             },
             move |_, (), window, _| {
                 let state = moving.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                    state.update(cx, |state, cx| state.track(event, cx));
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() {
+                        state.update(cx, |state, cx| state.track(event, cx));
+                    }
                 });
                 let state = release.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, _, window, cx| {
-                    let done = state.update(cx, |state, cx| state.release(cx));
-                    if let Some((on_move, moved, at)) = done {
-                        on_move(&moved, at, window, cx);
+                window.on_mouse_event(move |event: &MouseUpEvent, _, window, cx| {
+                    let done = state.update(cx, |state, cx| state.release(event.modifiers, cx));
+                    if let Some((on_drop, moved, at)) = done {
+                        on_drop(&moved, at, window, cx);
                     }
                 });
             },
@@ -948,10 +1075,11 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let draw = move |range: Range<usize>, window: &mut Window, cx: &mut App| {
             let (focused, end, marked) = {
                 let state = rows_state.read(cx);
+                let target = state.drop_target().or(state.marker);
                 (
                     state.focus.is_focused(window),
                     state.offset() + state.viewport(),
-                    state.drag.as_ref().and_then(|drag| lines.marker(drag.at)),
+                    target.and_then(|at| lines.marker(at)),
                 )
             };
             built.set(0);
@@ -1017,8 +1145,39 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                         };
                         let select = rows_state.clone();
                         let secondary = rows_state.clone();
+                        let preview = (tile.clone(), drop_caption.clone());
+                        let dragged = rows_state.clone();
                         let cell = div()
                             .id(("tile", ix))
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&focus, cx);
+                                select.update(cx, |state, cx| state.press(ix, event, cx));
+                            })
+                            .when(draggable, |cell| {
+                                let value = TileDrag(OnceCell::new());
+                                cell.on_drag(value, move |drag, grip, window, cx| {
+                                    let copy = window.modifiers().secondary(cx);
+                                    let pointer = window.mouse_position();
+                                    let keys = dragged
+                                        .update(cx, |state, cx| state.begin(pointer, copy, cx));
+                                    if keys.is_none() {
+                                        window.defer(cx, |window, cx| {
+                                            cx.stop_active_drag(window);
+                                        });
+                                    }
+                                    let keys = keys.unwrap_or_default();
+                                    let (tile, caption) = preview.clone();
+                                    cx.new(|_| TilePreview {
+                                        state: dragged.clone(),
+                                        keys: drag.0.get_or_init(|| keys).clone(),
+                                        grip,
+                                        size,
+                                        tile,
+                                        caption,
+                                    })
+                                })
+                            })
                             .relative()
                             .flex()
                             .flex_col()
@@ -1074,11 +1233,6 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                                         .border_color(p.accent),
                                 )
                             })
-                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                                cx.stop_propagation();
-                                window.focus(&focus, cx);
-                                select.update(cx, |state, cx| state.press(ix, event, cx));
-                            })
                             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                 secondary.update(cx, |state, cx| {
                                     if let Some(key) = state.keys.get(ix).cloned()
@@ -1133,18 +1287,9 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let keys = state.clone();
         let clear = state.clone();
         let dropped = state.clone();
-        let (focus, ghost) = {
-            let read = state.read(cx);
-            let ghost = read.drag.as_ref().map(|drag| {
-                let at = drag.pointer - read.metrics.origin;
-                div()
-                    .absolute()
-                    .left(at.x + px(12.))
-                    .top(at.y + px(12.))
-                    .child(drag.preview.clone())
-            });
-            (read.focus.clone(), ghost)
-        };
+        let modified = state.clone();
+        let read = state.read(cx);
+        let focus = read.focus.clone();
         div()
             .id(id)
             .relative()
@@ -1157,22 +1302,24 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
             .border_color(gpui_kit::transparent_black())
             .on_key_down(move |event, window, cx| {
                 if keys.read(cx).focus.is_focused(window) {
+                    let dragging = keys.read(cx).is_dragging();
                     keys.update(cx, |state, cx| state.key(event, cx));
+                    if dragging && !keys.read(cx).is_dragging() {
+                        cx.stop_active_drag(window);
+                    }
                 }
+            })
+            .on_modifiers_changed(move |event, _, cx| {
+                modified.update(cx, |state, cx| state.modify(event.modifiers, cx));
             })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let focus = clear.read(cx).focus.clone();
                 window.focus(&focus, cx);
-                clear.update(cx, |state, cx| {
-                    if !state.selection.is_empty() {
-                        state.selection.clear();
-                        state.changed(cx);
-                    }
-                })
+                clear.update(cx, |state, cx| state.press_empty(cx));
             })
             .when_some(files, |grid, (types, f)| {
                 grid.on_file_drop(types, move |paths, window, cx| {
-                    let at = dropped.read(cx).place_at(window.mouse_position());
+                    let at = dropped.read(cx).place_at(window.mouse_position()).place;
                     f(paths, at, window, cx);
                 })
             })
@@ -1183,7 +1330,6 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                 vertical,
                 horizontal,
             ))
-            .children(ghost)
     }
 }
 
@@ -1229,8 +1375,7 @@ mod tests {
     use super::*;
     use crate::{Button, InputState, text_field};
     use gpui_kit::{
-        KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, TestAppContext,
-        VisualTestContext,
+        KeyUpEvent, Keystroke, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
     };
     use std::cell::RefCell;
 
@@ -1308,19 +1453,26 @@ mod tests {
     #[test]
     fn the_pointer_picks_the_gap_between_tiles() {
         // Cells 10 by 20, four to a row, nine tiles.
-        for (x, y, expected) in [
-            (2., 5., 0),
-            (7., 5., 1),
-            (14., 5., 1),
-            (16., 25., 6),
-            (-30., 5., 0),
-            (99., 5., 4),
-            (99., 45., 9),
-            (5., 500., 9),
-            (5., -50., 0),
+        use TileSide::{Next, Previous};
+        let drop = |section, index, side| TileDrop {
+            place: TilePlace { section, index },
+            side,
+            copy: false,
+        };
+        for (x, y, expected, side) in [
+            (2., 5., 0, Next),
+            (7., 5., 1, Previous),
+            (14., 5., 1, Next),
+            (16., 25., 6, Previous),
+            (-30., 5., 0, Next),
+            (38., 5., 4, Previous),
+            (99., 5., 4, Previous),
+            (99., 45., 9, Previous),
+            (5., 500., 9, Previous),
+            (5., -50., 0, Next),
         ] {
-            let place = lines(&[9], 4, false, false).place_at(x, y);
-            assert_eq!((place.section, place.index), (0, expected), "({x}, {y})");
+            let at = lines(&[9], 4, false, false).place_at(x, y);
+            assert_eq!(at, drop(0, expected, side), "({x}, {y})");
         }
         // Headed grid: a heading at 0, 50, 60 and 90. Strip: at 0, 50 and 80.
         for (strip, x, y, expected, marker) in [
@@ -1339,22 +1491,22 @@ mod tests {
             } else {
                 lines(&[4, 0, 2, 5], 3, false, true)
             };
-            let place = lines.place_at(x, y);
-            assert_eq!((place.section, place.index), expected, "({x}, {y})");
-            assert_eq!(lines.marker(place), Some(marker), "({x}, {y})");
+            let at = lines.place_at(x, y);
+            assert_eq!((at.place.section, at.place.index), expected, "({x}, {y})");
+            assert_eq!(lines.marker(at), Some(marker), "({x}, {y})");
         }
-        let marker =
-            |count, index| lines(&[count], 4, false, false).marker(TilePlace { section: 0, index });
-        for (at, expected) in [
-            (0, (0, 0)),
-            (3, (0, 3)),
-            (4, (1, 0)),
-            (8, (2, 0)),
-            (9, (2, 1)),
+        for (count, at, side, expected) in [
+            (9, 0, Next, (0, 0)),
+            (9, 3, Next, (0, 3)),
+            (9, 4, Next, (1, 0)),
+            (9, 4, Previous, (0, 4)),
+            (9, 8, Next, (2, 0)),
+            (9, 9, Next, (2, 1)),
+            (8, 8, Next, (1, 4)),
         ] {
-            assert_eq!(marker(9, at), Some(expected), "marker at {at}");
+            let marker = lines(&[count], 4, false, false).marker(drop(0, at, side));
+            assert_eq!(marker, Some(expected), "{side:?} of {at} in {count}");
         }
-        assert_eq!(marker(8, 8), Some((1, 4)), "the end of a full row");
     }
 
     #[test]
@@ -1408,6 +1560,7 @@ mod tests {
 
     struct Host {
         state: Entity<TileGridState<u32>>,
+        drawn: Rc<RefCell<Vec<(u32, TileState)>>>,
         reordered: Rc<RefCell<Vec<Moved>>>,
         activated: Rc<RefCell<Vec<u32>>>,
     }
@@ -1416,10 +1569,13 @@ mod tests {
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let reordered = self.reordered.clone();
+            let (reordered, drawn) = (self.reordered.clone(), self.drawn.clone());
             let grid = TileGrid::new("tiles", &self.state)
                 .tile_size(SIZE)
-                .tile(|_, _| tile_placeholder())
+                .tile(move |key, ts| {
+                    drawn.borrow_mut().push((*key, ts));
+                    tile_placeholder()
+                })
                 .label(|key| format!("Sheet {key}").into())
                 .current(Some(2))
                 .multi_select()
@@ -1445,6 +1601,7 @@ mod tests {
             state.update(cx, |state, cx| state.set_keys((0..count).collect(), cx));
             Host {
                 state,
+                drawn: Rc::default(),
                 reordered: Rc::default(),
                 activated: Rc::default(),
             }
@@ -1570,17 +1727,20 @@ mod tests {
             draw(cx);
             let dragging = host.read_with(cx, |host, cx| host.state.read(cx).is_dragging());
             assert!(dragging, "a drag started");
+            let marked = state.read_with(cx, |state, _| state.drop_target().is_some());
             end(cx);
             cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
             cx.simulate_mouse_up(to, MouseButton::Left, none);
             draw(cx);
+            marked
         };
-        drag(cx, 0, right_half(3), &release);
+        assert!(drag(cx, 0, right_half(3), &release));
         assert_eq!(*reordered.borrow(), [(vec![0], 4)]);
         drag(cx, 1, right_half(3), &escape);
         drag(cx, 1, right_half(3), &new_keys);
-        drag(cx, 5, right_half(5), &release);
-        drag(cx, 5, right_half(4), &release);
+        for at in [right_half(5), right_half(4)] {
+            assert!(!drag(cx, 5, at, &release), "no marker where nothing moves");
+        }
         assert_eq!(
             reordered.borrow().len(),
             1,
@@ -1591,6 +1751,146 @@ mod tests {
         cx.simulate_click(centre(columns, 2), Modifiers::shift());
         drag(cx, 1, centre(columns, columns + 1), &release);
         assert_eq!(reordered.borrow()[1], (vec![0, 1, 2], columns + 1));
+    }
+
+    #[gpui_kit::test]
+    fn a_press_becomes_a_drag_after_two_pixels_and_a_click_selects(cx: &mut TestAppContext) {
+        let (host, cx) = rig(cx, 40);
+        let (state, drawn) = host.read_with(cx, |host, _| (host.state.clone(), host.drawn.clone()));
+        let columns = state.read_with(cx, |state, _| state.metrics.columns);
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let none = Modifiers::default();
+        // With 0 and 1 selected: how many pictures follow the pointer, and what is
+        // selected while the button is down and once it is up.
+        for (at, held, moved, pictures, during, after) in [
+            (1, none, 2., 0, vec![0, 1], vec![1]),
+            (1, none, 3., 2, vec![0, 1], vec![0, 1]),
+            (1, ctrl, 2., 0, vec![0, 1], vec![0]),
+            (1, ctrl, 3., 2, vec![0, 1], vec![0, 1]),
+            (2, none, 3., 1, vec![2], vec![2]),
+            (2, ctrl, 0., 0, vec![0, 1, 2], vec![0, 1, 2]),
+            (2, ctrl, 3., 3, vec![0, 1, 2], vec![0, 1, 2]),
+        ] {
+            state.update(cx, |state, cx| state.set_selection([0, 1].into(), cx));
+            let (from, to) = (
+                centre(columns, at),
+                centre(columns, at) + point(px(moved), px(0.)),
+            );
+            cx.simulate_mouse_move(from, None, held);
+            cx.simulate_mouse_down(from, MouseButton::Left, held);
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), held);
+            drawn.borrow_mut().clear();
+            draw(cx);
+            // The grid draws these tiles as selected, the preview does not.
+            let followed = drawn
+                .borrow()
+                .iter()
+                .filter(|(key, ts)| during.contains(key) && !ts.selected)
+                .count();
+            let dragging = state.read_with(cx, |state, _| state.is_dragging());
+            let row = format!("tile {at}, {held:?}, {moved} px");
+            assert_eq!((followed, dragging), (pictures, pictures > 0), "{row}");
+            assert_eq!(picked(&host, cx), during, "during: {row}");
+            cx.simulate_mouse_up(to, MouseButton::Left, held);
+            draw(cx);
+            assert_eq!(picked(&host, cx), after, "after: {row}");
+        }
+    }
+
+    type Drops = Rc<RefCell<Vec<(Vec<u32>, TileDrop)>>>;
+
+    struct Combined {
+        state: Entity<TileGridState<u32>>,
+        drops: Drops,
+        taken: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl Render for Combined {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (drops, taken) = (self.drops.clone(), self.taken.clone());
+            let grid = TileGrid::new("tiles", &self.state)
+                .tile_size(SIZE)
+                .tile(|_, _| tile_placeholder())
+                .multi_select()
+                .drop_caption(|keys, _, _| format!("{} pages", keys.len()).into())
+                .on_drop(move |moved, at, _, _| drops.borrow_mut().push((moved.to_vec(), at)));
+            let bin = div()
+                .id("bin")
+                .h(px(40.))
+                .on_drop::<TileDrag<u32>>(move |drag, _, _| taken.borrow_mut().extend(drag.keys()));
+            div().size_full().flex().flex_col().child(grid).child(bin)
+        }
+    }
+
+    fn combined(cx: &mut TestAppContext) -> (Entity<Combined>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(TileGridState::new);
+            state.update(cx, |state, cx| state.set_keys((0..9).collect(), cx));
+            Combined {
+                state,
+                drops: Rc::default(),
+                taken: Rc::default(),
+            }
+        });
+        draw(cx);
+        draw(cx);
+        (host, cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_drop_names_its_side_and_ctrl_makes_it_a_copy(cx: &mut TestAppContext) {
+        use TileSide::{Next as N, Previous as P};
+        let (host, cx) = combined(cx);
+        let (state, drops, taken) = host.read_with(cx, |host, _| {
+            (host.state.clone(), host.drops.clone(), host.taken.clone())
+        });
+        let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let off = Modifiers::default();
+        let bottom = cx.update(|window, _| window.viewport_size().height) - px(10.);
+        let half = |ix: usize, side| {
+            let by = if side == P { 20. } else { -20. };
+            centre(9, ix) + point(px(by), px(0.))
+        };
+        let bin = point(centre(9, 0).x, bottom);
+        let to = |index, side, copy| {
+            let place = TilePlace { section: 0, index };
+            Some(TileDrop { place, side, copy })
+        };
+        // `held` is at the press, `then` at the release.
+        for (picked, from, at, held, then, expected) in [
+            (vec![0], 0, half(4, P), off, off, to(5, P, false)),
+            (vec![2], 2, half(2, P), off, off, None),
+            (vec![2], 2, half(1, P), off, off, None),
+            (vec![2], 2, half(3, N), off, off, None),
+            (vec![2], 2, half(2, P), ctrl, ctrl, to(3, P, true)),
+            (vec![0], 0, half(4, P), off, ctrl, to(5, P, true)),
+            (vec![0], 0, half(4, P), ctrl, off, to(5, P, false)),
+            (vec![1, 2, 7], 2, half(5, N), ctrl, ctrl, to(5, N, true)),
+            (vec![1, 2, 7], 2, half(5, N), off, off, to(5, N, false)),
+            (vec![1, 2], 1, bin, off, off, None),
+        ] {
+            state.update(cx, |state, cx| {
+                state.set_selection(picked.iter().copied().collect(), cx)
+            });
+            let start = centre(9, from);
+            cx.simulate_mouse_move(start, None, held);
+            cx.simulate_mouse_down(start, MouseButton::Left, held);
+            for at in [start + point(px(5.), px(0.)), at] {
+                cx.simulate_mouse_move(at, Some(MouseButton::Left), held);
+                draw(cx);
+            }
+            cx.simulate_modifiers_change(then);
+            draw(cx);
+            let target = state.read_with(cx, |state, _| state.drop_target());
+            cx.simulate_mouse_up(at, MouseButton::Left, then);
+            draw(cx);
+            assert_eq!(target, expected, "{picked:?} to {at:?}");
+            let dropped: Vec<_> = drops.borrow_mut().drain(..).collect();
+            let expected: Vec<_> = expected.map(|drop| (picked, drop)).into_iter().collect();
+            assert_eq!(dropped, expected, "to {at:?}");
+        }
+        assert_eq!(*taken.borrow(), [1, 2], "only the bin takes a drop on it");
     }
 
     type Move = (Vec<(usize, usize)>, TilePlace);

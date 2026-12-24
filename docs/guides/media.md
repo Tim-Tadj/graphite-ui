@@ -115,6 +115,6 @@ TileGrid::new("pages", &state)
 
 Tiles are keyed by identity (`state.set_keys`); only the rows in view are built.
 `tile` draws one square, `tile_placeholder()` until its picture loads. `reorder(&mut keys, moved, at)`
-applies `on_reorder`. For sections, `state.set_sections` takes keys like `(set, item)`,
-`headings` draws each header and `on_move` reports a `TilePlace`; `strip()` lays all in
-one sideways row. See also `on_context_menu` and `on_drop_files`; labels are the accessible names.
+applies `on_reorder`. For sections, `state.set_sections` takes keys like `(set, item)`, `headings`
+draws each header and `on_move` reports a `TilePlace`; `strip()` lays all in one sideways row.
+`on_drop` adds the side of the gap and Ctrl to copy, with a `drop_caption`; labels are the accessible names.
