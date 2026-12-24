@@ -154,7 +154,7 @@ const SETTINGS: usize = 29;
 const BACKSTAGE: usize = 30;
 const PAGES: usize = 31;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 31] = [
+pub const OVERLAYS: [(&str, usize); 32] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -186,6 +186,7 @@ pub const OVERLAYS: [(&str, usize); 31] = [
     ("hover-card", MORE),
     ("classic-select", SCROLLBARS),
     ("tile-drag", TILES),
+    ("tile-box", TILES),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -545,7 +546,7 @@ impl GalleryPage {
                     opening.set(None);
                     let (at, right) = (bounds.center(), name == "context-menu");
                     let from = bounds.origin;
-                    if matches!(name, "hover-card" | "tile-drag") {
+                    if matches!(name, "hover-card" | "tile-drag" | "tile-box") {
                         window
                             .spawn(cx, async move |cx| {
                                 // After the capture script has parked the window, whose move
@@ -554,7 +555,12 @@ impl GalleryPage {
                                     .timer(Duration::from_millis(600))
                                     .await;
                                 cx.update(|window, cx| match name {
-                                    "tile-drag" => drag_tiles(from, window, cx),
+                                    "tile-drag" => {
+                                        hold(from, (218., 42.), (330., 150.), window, cx)
+                                    }
+                                    "tile-box" => {
+                                        hold(from, (440., 285.), (160., 130.), window, cx)
+                                    }
                                     _ => hover(at, None, window, cx),
                                 })
                                 .ok();
@@ -574,17 +580,17 @@ pub fn overlay_page(name: &str) -> Option<usize> {
     known.map(|(_, page)| *page)
 }
 
-/// The third tile of the grid at `grid`, held over a gap in its second row.
-fn drag_tiles(grid: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let from = grid + point(px(218.), px(42.));
+/// A press at `from` in the grid at `grid`, held and moved to `to`.
+fn hold(grid: Point<Pixels>, from: (f32, f32), to: (f32, f32), window: &mut Window, cx: &mut App) {
+    let from = grid + point(px(from.0), px(from.1));
     let down = MouseDownEvent {
         position: from,
         click_count: 1,
         ..MouseDownEvent::default()
     };
     window.dispatch_event(PlatformInput::MouseDown(down), cx);
-    let gap = grid + point(px(330.), px(150.));
-    for to in [from + point(px(8.), px(0.)), gap] {
+    let to = grid + point(px(to.0), px(to.1));
+    for to in [from + point(px(8.), px(0.)), to] {
         hover(to, Some(MouseButton::Left), window, cx);
     }
 }
