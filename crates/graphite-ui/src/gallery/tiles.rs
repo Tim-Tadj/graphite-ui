@@ -9,7 +9,8 @@ use crate::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Styled, div, px,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div,
+    px,
 };
 use std::collections::BTreeSet;
 
@@ -242,13 +243,24 @@ impl GalleryPage {
             })
             .current(2)
             .multi_select()
-            .on_reorder(move |moved, at, _, cx| {
+            .drop_caption(|keys, at, _| match at {
+                Some(at) if at.copy => format!("Copy {} sheets", keys.len()).into(),
+                Some(_) => format!("Move {} sheets", keys.len()).into(),
+                None => SharedString::default(),
+            })
+            .on_drop(move |moved, at, _, cx| {
                 order.update(cx, |state, cx| {
                     let mut keys = state.keys().to_vec();
-                    reorder(&mut keys, moved, at);
-                    let picked = moved.iter().copied().collect();
+                    let landed = if at.copy {
+                        let new: Vec<u32> = (keys.len() as u32..).take(moved.len()).collect();
+                        keys.extend(&new);
+                        new
+                    } else {
+                        moved.to_vec()
+                    };
+                    reorder(&mut keys, &landed, at.place.index);
                     state.set_keys(keys, cx);
-                    state.set_selection(picked, cx);
+                    state.set_selection(landed.into_iter().collect(), cx);
                 })
             })
             .on_context_menu(|keys, _, _| {
@@ -259,7 +271,8 @@ impl GalleryPage {
             .tile_size(40.)
             .tile(|key, _| tile(*key, false))
             .label(|key| format!("{:03}", key + 1).into());
-        let first = sample_group("Drag to reorder, Ctrl and Shift click, arrow keys, right-click")
+        let hint = "Drag to move, Ctrl+drag to copy, Ctrl and Shift click, arrow keys";
+        let first = sample_group(hint)
             .child(
                 text::row()
                     .child(text::small(format!(
@@ -268,7 +281,7 @@ impl GalleryPage {
                     .child(text::spacer())
                     .child(text::small("Drop .dwg or .pdf files to insert")),
             )
-            .child(ui::panel().h(px(420.)).child(sheets));
+            .child(self.trigger("tile-drag", ui::panel().h(px(420.)).child(sheets)));
         let second = sample_group("10,000 tiles, only the rows in view are built")
             .child(ui::panel().h(px(420.)).child(huge));
         let sections = sample_group("Headed sections in one scroll; tiles drag between them")

@@ -422,19 +422,23 @@ pub(crate) struct DragPreview(pub SharedString);
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
-        div()
-            .px(px(theme::metrics().s8))
-            .py(px(theme::metrics().s4))
-            .rounded(px(theme::metrics().radius))
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.surface)
-            .shadow_md()
-            .text_size(px(theme::typography().body))
-            .text_color(p.text)
-            .child(self.0.clone())
+        drag_chip(self.0.clone())
     }
+}
+
+pub(crate) fn drag_chip(label: SharedString) -> Div {
+    let p = palette();
+    div()
+        .px(px(theme::metrics().s8))
+        .py(px(theme::metrics().s4))
+        .rounded(px(theme::metrics().radius))
+        .border_1()
+        .border_color(p.border_strong)
+        .bg(p.surface)
+        .shadow_md()
+        .text_size(px(theme::typography().body))
+        .text_color(p.text)
+        .child(label)
 }
 
 /// Trailing content that is always visible: badges, toggles or actions.

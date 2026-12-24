@@ -8,6 +8,9 @@
 //! Then a panel of 50 headed sections of 40 tiles: opening it, from no state to
 //! its settled second layout, and scrolling through it, as one sectioned grid
 //! and as 50 grids in a scroll area.
+//!
+//! Last a held drag: picking the tiles up, and each move over another gap with
+//! the frame it draws, for a few tiles and for 15,000.
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -64,6 +67,7 @@ impl Render for Host {
             let grid = TileGrid::new("tiles", &self.tiles)
                 .tile_size(72.)
                 .multi_select()
+                .on_reorder(|_, _, _, _| {})
                 .tile(move |key, _| {
                     div()
                         .size_full()
@@ -301,6 +305,44 @@ fn run_sections(one: bool) -> [Frames; 2] {
     [opening, scrolling]
 }
 
+/// The time to pick up the first `moved` tiles, and to follow each move of the pointer.
+fn run_drag(variant: Variant, count: u32, moved: u32) -> (Duration, Frames) {
+    let mut cx = TestAppContext::single();
+    let mut win = open_view(&mut cx, move |_, cx| {
+        let tiles = cx.new(TileGridState::new);
+        tiles.update(cx, |state, cx| {
+            state.set_keys((0..count).collect(), cx);
+            state.set_selection((0..moved).collect(), cx);
+        });
+        Host {
+            tiles,
+            thumbs: cx.new(ThumbnailGridState::new),
+            variant,
+        }
+    });
+    let host = win.view().clone();
+    let tiles = host.read_with(win.app(), |host, _| host.tiles.clone());
+    win.draw();
+    let gap = |at: usize| point(px(60. + 84. * (at % 12) as f32), px(300.));
+    win.pointer_down(point(px(50.), px(50.)));
+    let start = Instant::now();
+    win.pointer_move_held(point(px(60.), px(50.)));
+    let picked_up = start.elapsed();
+    assert!(win.dragging(), "the drag started");
+    let mut frames = Frames::default();
+    for frame in 0..WARM_UP + FRAMES {
+        let start = Instant::now();
+        win.pointer_move_held(gap(frame));
+        if frame >= WARM_UP {
+            frames.times.push(start.elapsed());
+        }
+    }
+    frames.tiles = tiles.read_with(win.app(), |state, _| state.tiles_built());
+    frames.quads = win.painted_quads();
+    frames.times.sort();
+    (picked_up, frames)
+}
+
 fn main() {
     let variants = [
         Variant {
@@ -371,5 +413,21 @@ fn main() {
                 .min_by(|a, b| a.at(0.5).total_cmp(&b.at(0.5)));
             quietest.unwrap().print(&format!("{name}, {grids}"));
         }
+    }
+    println!("a drag held over the full window, quietest of {ROUNDS} rounds");
+    let drags = [(300, 1), (15_000, 1), (15_000, 15_000)];
+    let rounds: Vec<_> = (0..ROUNDS)
+        .map(|_| drags.map(|(count, moved)| run_drag(variants[3], count, moved)))
+        .collect();
+    for (at, (count, moved)) in drags.iter().enumerate() {
+        let rounds = rounds.iter().map(|round| &round[at]);
+        let picked_up = rounds.clone().map(|(time, _)| time).min().unwrap();
+        let (_, frames) = rounds
+            .min_by(|a, b| a.1.at(0.5).total_cmp(&b.1.at(0.5)))
+            .unwrap();
+        frames.print(&format!(
+            "{moved} of {count} tiles: picked up in {:.2} ms, each move",
+            picked_up.as_secs_f64() * 1e3
+        ));
     }
 }

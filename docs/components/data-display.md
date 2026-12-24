@@ -65,9 +65,12 @@ Example: [`gallery/tiles.rs`](../../crates/graphite-ui/src/gallery/tiles.rs).
 
 | Component | For | Module |
 | --- | --- | --- |
-| `TileGrid`, `TileState`, `Corner` | A virtualised, wrapping grid of keyed tiles, or one sideways strip: headed sections, Ctrl and Shift select, 2D keyboard, drag to reorder, corner badges, context menu, file drop. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+| `TileGrid`, `TileState`, `Corner` | A virtualised, wrapping grid of keyed tiles, or one sideways strip: headed sections, Ctrl and Shift select, 2D keyboard, drag to reorder or, with Ctrl, to copy, corner badges, context menu, file drop. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
 | `TileGridState`, `TileEvent`, `TilePlace` | The entity holding keys, selection and scroll; reports selection changes and activation. A section and index tiles are dropped at. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+| `TileDrag`, `TileDrop`, `TileSide` | The value of a tile drag, which any element can take; the place, the side of the gap and whether it is a copy. | [`tile_grid/drag.rs`](../../crates/graphite-ui/src/tile_grid/drag.rs) |
 | `reorder`, `tile_placeholder` | Applies a reorder to a key list; the square a tile shows until its picture is ready. | [`tile_grid.rs`](../../crates/graphite-ui/src/tile_grid.rs) |
+
+A held drag: ![Tile drag](../images/gallery/overlay-tile-drag-light.png)
 
 ## Facts and placeholders
 

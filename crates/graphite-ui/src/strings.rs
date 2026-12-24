@@ -152,6 +152,7 @@ texts! {
     Previous, "carousel.previous", "Previous";
     Carousel, "carousel.label", "Carousel";
     TileGrid, "tile_grid.label", "Tiles";
+    TileItem, "tile_grid.item", "1 item";
     TileItems, "tile_grid.items", "{count} items";
     SettingsSearch, "settings.search", "Search settings";
     SettingsSections, "settings.sections", "Settings sections";

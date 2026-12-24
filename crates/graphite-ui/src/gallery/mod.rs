@@ -47,7 +47,7 @@ use crate::{
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-    Render, Styled, Window, div, px,
+    Render, Styled, Window, div, point, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -154,7 +154,7 @@ const SETTINGS: usize = 29;
 const BACKSTAGE: usize = 30;
 const PAGES: usize = 31;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 30] = [
+pub const OVERLAYS: [(&str, usize); 31] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -185,6 +185,7 @@ pub const OVERLAYS: [(&str, usize); 30] = [
     ("ribbon-collapsed", CHROME),
     ("hover-card", MORE),
     ("classic-select", SCROLLBARS),
+    ("tile-drag", TILES),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -543,15 +544,20 @@ impl GalleryPage {
                 {
                     opening.set(None);
                     let (at, right) = (bounds.center(), name == "context-menu");
-                    if name == "hover-card" {
+                    let from = bounds.origin;
+                    if matches!(name, "hover-card" | "tile-drag") {
                         window
                             .spawn(cx, async move |cx| {
                                 // After the capture script has parked the window, whose move
-                                // would otherwise end the hover before the shot.
+                                // would otherwise end the hover or the drag before the shot.
                                 cx.background_executor()
                                     .timer(Duration::from_millis(600))
                                     .await;
-                                cx.update(|window, cx| hover(at, window, cx)).ok();
+                                cx.update(|window, cx| match name {
+                                    "tile-drag" => drag_tiles(from, window, cx),
+                                    _ => hover(at, None, window, cx),
+                                })
+                                .ok();
                             })
                             .detach();
                     } else {
@@ -568,11 +574,31 @@ pub fn overlay_page(name: &str) -> Option<usize> {
     known.map(|(_, page)| *page)
 }
 
+/// The third tile of the grid at `grid`, held over a gap in its second row.
+fn drag_tiles(grid: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let from = grid + point(px(218.), px(42.));
+    let down = MouseDownEvent {
+        position: from,
+        click_count: 1,
+        ..MouseDownEvent::default()
+    };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    let gap = grid + point(px(330.), px(150.));
+    for to in [from + point(px(8.), px(0.)), gap] {
+        hover(to, Some(MouseButton::Left), window, cx);
+    }
+}
+
 /// The pointer moved onto `at`, which is all a hover card waits for.
-fn hover(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+fn hover(
+    at: Point<Pixels>,
+    pressed_button: Option<MouseButton>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let moved = MouseMoveEvent {
         position: at,
-        pressed_button: None,
+        pressed_button,
         modifiers: Modifiers::default(),
     };
     window.dispatch_event(PlatformInput::MouseMove(moved), cx);
