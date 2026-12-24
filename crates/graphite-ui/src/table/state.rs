@@ -1,6 +1,7 @@
 //! What a table keeps between renders: selection, sort, column widths, scroll
 //! positions, and the one cell being edited through a shared input.
 use super::column::{CellValue, Column, Sort, Step, column_widths, resized_width, step_cell};
+use super::drag::Dragging;
 use super::group::{self, Group, Item, Layout};
 use crate::clipboard::{self, COPY};
 use crate::commands::{CommandState, Commands};
@@ -106,12 +107,12 @@ pub struct TableState<K> {
     viewport: f32,
     host: Option<EntityId>,
     columns: Rc<[Column]>,
-    keys: Rc<[K]>,
+    pub(super) keys: Rc<[K]>,
     pub(super) widths: Rc<[f32]>,
     requested: Option<(K, SharedString)>,
     /// A row to scroll into view once this frame's rows are known.
     reveal: Option<K>,
-    groups: Option<Rc<[Group]>>,
+    pub(super) groups: Option<Rc<[Group]>>,
     levels: Option<Rc<[u8]>>,
     collapsed: HashSet<SharedString>,
     expanded: BTreeSet<K>,
@@ -125,6 +126,7 @@ pub struct TableState<K> {
     pub(crate) header_cursor: Option<usize>,
     drafts: Vec<Draft<K>>,
     resize: Option<(Pixels, f32)>,
+    pub(super) drag: Dragging<K>,
     /// The cells of the rows at the given positions, as text, for `edit.copy`.
     pub(crate) copy: Option<CopyRows>,
     _input: Subscription,
@@ -192,6 +194,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
             header_cursor: None,
             drafts: Vec::new(),
             resize: None,
+            drag: Dragging::default(),
             copy: None,
             _input,
             _copy,
@@ -262,7 +265,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     }
 
     /// Re-renders the view that hosts the table along with any observer.
-    fn changed(&self, cx: &mut Context<Self>) {
+    pub(super) fn changed(&self, cx: &mut Context<Self>) {
         cx.notify();
         if let Some(host) = self.host {
             let app: &mut App = cx;
@@ -270,7 +273,7 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         }
     }
 
-    fn selected(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn selected(&mut self, cx: &mut Context<Self>) {
         cx.emit(TableEvent::SelectionChanged);
         self.changed(cx);
     }
@@ -725,6 +728,11 @@ impl<K: Ord + Clone + 'static> TableState<K> {
     /// Left/Right between editable columns, Enter, F2, Space and typing to
     /// start on the keyboard's cell.
     pub(super) fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.is_dragging() && event.keystroke.key == "escape" {
+            self.cancel_drag(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.editing.is_some() || self.menu.is_some() {
             return;
         }

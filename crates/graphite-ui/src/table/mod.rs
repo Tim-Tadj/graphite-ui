@@ -2,6 +2,7 @@
 //! language, with selection, sorting, column resizing and in-place cell editors.
 mod cell;
 mod column;
+mod drag;
 mod group;
 mod group_header;
 mod header;
@@ -9,6 +10,7 @@ mod state;
 
 pub use cell::{Cell, TableRow};
 pub use column::{Align, CellValue, Column, Sort};
+pub use drag::{RowDrag, RowDrop};
 pub use group::Group;
 pub use state::{TableEvent, TableState};
 
@@ -21,11 +23,12 @@ use crate::clipboard::{is_copy_command, is_copy_key};
 use crate::row::{RowFrame, RowState};
 use crate::scroll::{self, Handle, Markers, ScrollbarExt, ScrollbarStyle};
 use crate::theme::{self, Tone};
+use drag::{DropFn, RunOf};
 use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    Role, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Role, Stateful, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
 };
 use group::{Item, Layout};
 use group_header::GroupHeader;
@@ -52,6 +55,8 @@ pub struct Table<K: Ord + Clone + 'static> {
     levels: Option<Rc<[u8]>>,
     markers: Option<scroll::MarkerSource>,
     scrollbar: ScrollbarStyle,
+    on_drop: Option<DropFn<K>>,
+    runs: Option<RunOf<K>>,
 }
 
 impl<K: Ord + Clone + 'static> ScrollbarExt for Table<K> {
@@ -76,6 +81,8 @@ impl<K: Ord + Clone + 'static> Table<K> {
             levels: None,
             markers: None,
             scrollbar: ScrollbarStyle::default(),
+            on_drop: None,
+            runs: None,
         }
     }
     pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
@@ -132,6 +139,21 @@ impl<K: Ord + Clone + 'static> Table<K> {
         self.empty = Some(empty.into_any_element());
         self
     }
+    /// Makes the rows draggable, the selected ones together, and reports where
+    /// they are dropped. The application moves them, or copies them. Pass
+    /// [`Table::rows`] the same `Rc` of keys until they change: a drag compares
+    /// a new one key by key.
+    pub fn on_drop(mut self, f: impl Fn(&[K], RowDrop, &mut Window, &mut App) + 'static) -> Self {
+        self.on_drop = Some(Rc::new(f));
+        self
+    }
+    /// The application's block of each row, neighbours of one block having the
+    /// same number. A row beside the seam of two blocks can then be dropped just
+    /// across it, which changes its block and not the order.
+    pub fn runs(mut self, run: impl Fn(&K) -> usize + 'static) -> Self {
+        self.runs = Some(Rc::new(run));
+        self
+    }
 }
 
 /// What every row of one frame is drawn with.
@@ -146,6 +168,7 @@ struct Rows<K> {
     striped: bool,
     grid: bool,
     separators: bool,
+    draggable: bool,
 }
 
 impl<K: Ord + Clone + 'static> Rows<K> {
@@ -217,7 +240,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
         let (table, clicked) = (self.table.clone(), key.clone());
         let height = crate::theme::components().table.row;
         let disclosure = nests.then(|| self.disclosure(index, level.unwrap_or(0), open));
-        RowFrame::new(("row", index), height, Role::Row)
+        let frame = RowFrame::new(("row", index), height, Role::Row)
             .state(RowState {
                 selected: state.selected,
                 cursor: state.row_cursor(),
@@ -235,7 +258,21 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                 table.update(cx, |table, cx| table.click_row(clicked.clone(), event, cx))
             })))
             .children(cells)
-            .children(disclosure)
+            .children(disclosure);
+        if !self.draggable {
+            return frame.into_any_element();
+        }
+        let table = self.table.read(cx);
+        let (dragged, editing) = (table.is_dragged(key), table.editing.as_ref());
+        let fixed = disabled || editing.is_some_and(|editing| editing.row == *key);
+        div()
+            .id(("drag", index))
+            .w_full()
+            .when(dragged, |this| this.opacity(0.4))
+            .child(frame)
+            .when(!fixed, |this| {
+                drag::draggable(this, &self.table, key.clone())
+            })
             .into_any_element()
     }
 
@@ -267,7 +304,9 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         let host = window.current_view();
         let (columns, keys) = (self.columns.clone(), self.keys.clone());
         let (groups, levels) = (self.groups.clone(), self.levels.clone());
-        let widths = self.state.update(cx, |state, _| {
+        let widths = self.state.update(cx, |state, cx| {
+            state.follow_drag(&keys, cx);
+            state.drag.run = self.runs;
             state.set_structure(groups, levels);
             state.sync(columns, keys, host)
         });
@@ -301,6 +340,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             striped: self.striped,
             grid: self.grid,
             separators: self.separators,
+            draggable: self.on_drop.is_some(),
         };
         let render = self.render;
         let copy = render.clone().map(|render| -> CopyRows {
@@ -367,8 +407,11 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         body.interactivity()
             .on_click(move |_, _, cx| cleared.update(cx, |table, cx| table.click_empty(cx)));
         let nested = layout.structured();
-        let body = match pinned {
-            Some(pinned) => div()
+        let overlay = self
+            .on_drop
+            .map(|on_drop| drag::overlay(&self.state, on_drop));
+        let body = if pinned.is_some() || overlay.is_some() {
+            div()
                 .relative()
                 .flex()
                 .flex_col()
@@ -376,10 +419,13 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
                 .min_h_0()
                 .overflow_hidden()
                 .child(body)
-                .child(pinned)
-                .into_any_element(),
-            None => body.into_any_element(),
+                .children(overlay)
+                .children(pinned)
+                .into_any_element()
+        } else {
+            body.into_any_element()
         };
+        let modified = self.state.clone();
         Shell {
             id: self.id,
             state: self.state,
@@ -395,6 +441,9 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             scrollbar: self.scrollbar,
         }
         .render(cx)
+        .on_modifiers_changed(move |event, _, cx| {
+            modified.update(cx, |table, cx| table.modify(event.modifiers, cx));
+        })
     }
 }
 
@@ -415,7 +464,7 @@ pub(crate) struct Shell<K> {
 }
 
 impl<K: Ord + Clone + 'static> Shell<K> {
-    pub fn render(self, cx: &App) -> impl IntoElement + use<K> {
+    pub fn render(self, cx: &App) -> Stateful<Div> {
         let state = self.state.read(cx);
         let (focus, scroll, h_scroll) = (
             state.focus.clone(),
@@ -525,6 +574,8 @@ impl<K: Ord + Clone + 'static> Shell<K> {
     }
 }
 
+#[cfg(test)]
+mod drag_tests;
 #[cfg(test)]
 mod grouped_tests;
 
