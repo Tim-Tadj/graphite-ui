@@ -63,6 +63,7 @@ icon_set! {
             Print => "printer",
             Image => "image",
             Table => "table",
+            Columns => "columns",
             Chart => "chart-bar",
             Code => "code",
             Terminal => "terminal-window",

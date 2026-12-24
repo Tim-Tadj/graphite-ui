@@ -1,6 +1,7 @@
-//! Rows dragged on a window, and things dropped on them. Points are given in
+//! Rows dragged on a window, things dropped on them, and menus. Points are given in
 //! lines from the top of the first row.
 use super::*;
+use crate::MenuItem;
 use crate::tile_grid::{LONGEST_STEP, TileSide};
 use TileSide::{Next, Previous};
 use gpui_kit::{
@@ -19,6 +20,8 @@ impl Render for Stock {
 }
 
 type Moves = Rc<RefCell<Vec<(Vec<usize>, RowDrop)>>>;
+/// The row clicked and those selected, or none for the header's menu.
+type Menus = Rc<RefCell<Vec<Option<(usize, Vec<usize>)>>>>;
 type Dropped = Rc<RefCell<Vec<(&'static str, RowTarget<usize>)>>>;
 
 struct Host {
@@ -35,6 +38,7 @@ struct Host {
     moves: Moves,
     binned: Rc<RefCell<Vec<usize>>>,
     dropped: Dropped,
+    menus: Menus,
 }
 
 const STRIP: f32 = 40.;
@@ -44,6 +48,7 @@ impl Render for Host {
         let (moves, binned) = (self.moves.clone(), self.binned.clone());
         let (stock, files) = (self.dropped.clone(), self.dropped.clone());
         let (keys, block) = (self.keys.clone(), self.block);
+        let (row_menus, header_menus) = (self.menus.clone(), self.menus.clone());
         let table = Table::new("pages", &self.table)
             .columns([Column::new("name", "Page").text().flex()])
             .rows(self.keys.clone(), move |range, _, _| {
@@ -76,7 +81,15 @@ impl Render for Host {
                     RowTarget::On(_) => None,
                 },
                 move |_, target, _, _| files.borrow_mut().push(("files", target.clone())),
-            );
+            )
+            .on_context_menu(move |row, rows, _, _| {
+                row_menus.borrow_mut().push(Some((*row, rows.to_vec())));
+                Menu::new().item(MenuItem::new("Remove"))
+            })
+            .header_menu(move |_, _| {
+                header_menus.borrow_mut().push(None);
+                Menu::new().item(MenuItem::new("Page"))
+            });
         let table = match self.lens.is_empty() {
             true => table,
             false => table.group_by(
@@ -143,6 +156,7 @@ fn open<'a>(
         moves: Rc::default(),
         binned: Rc::default(),
         dropped: Rc::default(),
+        menus: Rc::default(),
     });
     let table = host.read_with(cx, |host, _| host.table.clone());
     cx.update(|window, cx| table.focus_handle(cx).focus(window, cx));
@@ -515,5 +529,95 @@ fn a_held_drag_scrolls_at_the_edge_and_keeps_its_target_under_the_pointer(cx: &m
             "files" => files(cx, FileDropEvent::Submit { position: edge }),
             _ => release(cx, edge, Modifiers::default()),
         }
+    }
+}
+
+#[gpui_kit::test]
+fn menus_open_for_the_rows_selected_and_for_the_header(cx: &mut TestAppContext) {
+    use MouseButton::{Left, Right};
+    // Selected before, the press, the menu built and the rows selected after.
+    for (select, button, at, menu, after) in [
+        (
+            vec![0, 1],
+            Right,
+            1.5,
+            Some(Some((1, vec![0, 1]))),
+            vec![0, 1],
+        ),
+        (vec![0, 1], Right, 3.5, Some(Some((3, vec![3]))), vec![3]),
+        (vec![0, 1], Right, 2.5, None, vec![0, 1]),
+        (vec![0, 1], Right, -0.5, Some(None), vec![0, 1]),
+        (vec![0, 1], Left, -0.5, Some(None), vec![0, 1]),
+    ] {
+        let row = format!("{button:?} on line {at}");
+        let (host, table, cx) = open([0, 1, 99, 3], &[], cx);
+        table.update(cx, |table, cx| {
+            table.select(|to| to.set(select.iter().copied().collect()), cx);
+        });
+        draw(cx);
+        let mut press = line(at);
+        if button == Left {
+            press.x = cx.update(|window, _| window.viewport_size().width) - px(row_height() / 2.);
+        }
+        cx.simulate_mouse_move(press, None, Modifiers::default());
+        cx.simulate_mouse_down(press, button, Modifiers::default());
+        cx.simulate_mouse_up(press, button, Modifiers::default());
+        draw(cx);
+        let mut menus = host.read_with(cx, |host, _| host.menus.take());
+        menus.dedup();
+        assert_eq!(menus, Vec::from_iter(menu), "{row}");
+        assert_eq!(picked(&table, cx), after, "{row}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_right_click_on_another_row_commits_the_open_editor(cx: &mut TestAppContext) {
+    let (host, table, cx) = open(0..4, &[], cx);
+    let commits = Rc::new(RefCell::new(Vec::new()));
+    let seen = commits.clone();
+    let _events = cx.update(|_, cx| {
+        cx.subscribe(&table, move |_, event, _| {
+            if let TableEvent::Commit { row, value, .. } = event {
+                seen.borrow_mut().push((*row, value.clone()));
+            }
+        })
+    });
+    // Only the active window reports a loss of focus.
+    cx.update(|window, _| window.activate_window());
+    table.update(cx, |table, cx| table.edit(0, "name", cx));
+    draw(cx);
+    cx.simulate_input("Cover");
+    let press = line(2.5);
+    cx.simulate_mouse_move(press, None, Modifiers::default());
+    cx.simulate_mouse_down(press, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(press, MouseButton::Right, Modifiers::default());
+    draw(cx);
+    assert!(!table.read_with(cx, |table, _| table.is_editing()));
+    assert_eq!(commits.take(), [(0, CellValue::Text("Cover".into()))]);
+    assert_eq!(picked(&table, cx), [2]);
+    let mut menus = host.read_with(cx, |host, _| host.menus.take());
+    menus.dedup();
+    assert_eq!(menus, [Some((2, vec![2]))]);
+}
+
+#[gpui_kit::test]
+fn the_last_column_resizes_beside_the_header_button(cx: &mut TestAppContext) {
+    let (_, table, cx) = open(0..4, &[], cx);
+    let view = cx.update(|window, _| window.viewport_size().width);
+    let divider = point(view - px(1.), px(row_height() / 2.));
+    // The column fits first, then is too wide and scrolled to its end.
+    for by in [200., -100.] {
+        cx.simulate_event(ScrollEvent {
+            position: line(0.5),
+            delta: ScrollDelta::Pixels(point(px(-1.0e4), px(0.))),
+            ..Default::default()
+        });
+        draw(cx);
+        let width = |cx: &mut VisualTestContext| table.read_with(cx, |table, _| table.widths[0]);
+        let before = width(cx);
+        let to = divider + point(px(by), px(0.));
+        hold(cx, divider, to, Modifiers::default());
+        release(cx, to, Modifiers::default());
+        assert_eq!(width(cx), before + by, "by {by}");
     }
 }

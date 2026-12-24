@@ -45,7 +45,7 @@ pub(crate) enum Editor {
 #[derive(Clone)]
 pub struct Column {
     pub(crate) id: SharedString,
-    pub(super) label: SharedString,
+    pub(crate) label: SharedString,
     pub(super) width: f32,
     pub(super) flex: bool,
     pub(super) min: f32,

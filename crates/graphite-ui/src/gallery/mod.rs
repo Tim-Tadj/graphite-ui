@@ -154,7 +154,7 @@ const SETTINGS: usize = 29;
 const BACKSTAGE: usize = 30;
 const PAGES: usize = 31;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 34] = [
+pub const OVERLAYS: [(&str, usize); 35] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -189,6 +189,7 @@ pub const OVERLAYS: [(&str, usize); 34] = [
     ("tile-box", TILES),
     ("table-drag", TABLES),
     ("table-drop", TABLES),
+    ("table-columns", TABLES),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -546,7 +547,10 @@ impl GalleryPage {
                     && let Some(bounds) = bounds.first()
                 {
                     opening.set(None);
-                    let (at, right) = (bounds.center(), name == "context-menu");
+                    let (mut at, right) = (bounds.center(), name == "context-menu");
+                    if name == "table-columns" {
+                        at = bounds.top_right() + point(px(-14.), px(42.));
+                    }
                     let from = bounds.origin;
                     if matches!(
                         name,

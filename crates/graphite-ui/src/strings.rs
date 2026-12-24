@@ -57,6 +57,7 @@ texts! {
     NoActivity, "log.empty", "No activity yet";
     MoreOptions, "menu.more_options", "More {label} options";
     NoMatches, "menu.no_matches", "No matches";
+    Columns, "table.columns", "Columns";
     SelectGroup, "table.select_group", "Select {group}";
     GroupSummary, "table.group_summary", "{group}, {count} rows";
     RemoveFilter, "filter.remove", "Remove filter {filter}";
