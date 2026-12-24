@@ -3,14 +3,14 @@
 //! Prints the p50, p99 and max of the CPU time of a frame (no GPU) that
 //! re-renders the host: unchanged, after one row's cells change, after 1,000
 //! rows are selected, and unchanged with them selected. Judged against T.
-//! Then 15,000 draggable rows: a frame that scrolls, the pick-up of a drag and
-//! each move of the pointer with it.
+//! Then 15,000 draggable rows with menus: a frame that scrolls, the pick-up of
+//! a drag and each move of the pointer with it.
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
     Window, div, point, px,
 };
 use graphite_ui::testing::open_view;
-use graphite_ui::{Column, Group, Table, TableRow, TableState, Tone};
+use graphite_ui::{Column, Group, Menu, Table, TableRow, TableState, Tone};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,9 @@ impl Render for Pages {
                     .collect()
             })
             .drop_caption(|_, at, _| format!("{at:?}").into())
-            .on_drop(|_, _, _, _| {});
+            .on_drop(|_, _, _, _| {})
+            .on_context_menu(|_, _, _, _| Menu::new())
+            .header_menu(|_, _| Menu::new());
         div().size_full().flex().flex_col().child(table)
     }
 }

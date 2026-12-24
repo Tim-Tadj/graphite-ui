@@ -400,6 +400,23 @@ impl<K: Ord + Clone + 'static> TableState<K> {
         }
     }
 
+    /// A right-click takes the row's selection, or else the row alone.
+    pub(super) fn select_for_menu(&mut self, row: &K, cx: &mut Context<Self>) {
+        if !self.selection.contains(row) {
+            self.header_cursor = None;
+            self.active_column = None;
+            self.selection.select_only(row.clone());
+            self.selected(cx);
+        }
+    }
+
+    pub(super) fn selected_rows(&self) -> Vec<K> {
+        let rows = self.keys.iter();
+        rows.filter(|row| self.selection.contains(*row))
+            .cloned()
+            .collect()
+    }
+
     /// A click below the last row.
     pub(super) fn click_empty(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {

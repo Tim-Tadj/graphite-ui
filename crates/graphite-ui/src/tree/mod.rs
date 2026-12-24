@@ -233,6 +233,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Tree<K> {
                 widths: &frame.widths,
                 sort: table.sort(),
                 grid: self.grid,
+                end: 0.,
             }
             .render()
         });

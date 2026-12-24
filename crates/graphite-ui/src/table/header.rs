@@ -23,6 +23,8 @@ pub(crate) struct Header<'a, K> {
     pub widths: &'a [f32],
     pub sort: Option<&'a Sort>,
     pub grid: bool,
+    /// Kept clear at the end of the last column, for a button over it.
+    pub end: f32,
 }
 
 impl<K: Ord + Clone + 'static> Header<'_, K> {
@@ -40,6 +42,9 @@ impl<K: Ord + Clone + 'static> Header<'_, K> {
             .w(px(self.widths[index]))
             .h_full()
             .px(px(inset()))
+            .when(index + 1 == self.columns.len(), |this| {
+                this.pr(px(inset() + self.end))
+            })
             .map(|this| match column.align {
                 Align::Start => this,
                 Align::Center => this.justify_center(),

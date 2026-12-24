@@ -3,14 +3,15 @@
 use super::GalleryPage;
 use crate::theme;
 use crate::{
-    self as ui, Align, Badge, Cell, CellValue, Column, EmptyState, Glyph, IconButton, PanelHeader,
-    Sort, Table, TableEvent, TableRow, TableState, Tone, reorder, text,
+    self as ui, Align, Badge, Cell, CellValue, Column, EmptyState, Glyph, IconButton, Menu,
+    MenuItem, PanelHeader, Sort, Table, TableEvent, TableRow, TableState, Tone, reorder, text,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, ExternalPaths, IntoElement, ParentElement,
     SharedString, Styled, Window, div, px,
 };
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 const SIDE: f32 = 320.;
@@ -274,6 +275,7 @@ fn kilobytes(size: u32) -> String {
 pub(super) struct Tables {
     sheets: Entity<TableState<usize>>,
     order: Rc<[usize]>,
+    hidden: BTreeSet<SharedString>,
     /// The sheet last opened with a double-click, Enter or its row action.
     opened: Option<usize>,
     layers: Entity<TableState<usize>>,
@@ -331,6 +333,7 @@ impl Tables {
         Self {
             sheets,
             order,
+            hidden: BTreeSet::new(),
             opened: None,
             layers,
             rows: Rc::new(layer_rows()),
@@ -375,7 +378,10 @@ impl GalleryPage {
             .child(self.page_setups())
             .child(self.xrefs());
         let register = self
-            .trigger("table-drop", self.trigger("table-drag", self.sheets(cx)))
+            .trigger(
+                "table-columns",
+                self.trigger("table-drop", self.trigger("table-drag", self.sheets(cx))),
+            )
             .when(!compact, |this| this.flex_1().min_w_0());
         text::column()
             .gap(px(theme::metrics().s8))
@@ -401,6 +407,39 @@ impl GalleryPage {
             Some(sheet) => format!("Drawing register · opened {}", SHEETS[sheet].0),
             None => "Drawing register · double-click or Enter opens".into(),
         };
+        let columns = [
+            Column::new("number", "Sheet").width(84.).sortable(),
+            Column::new("title", "Title")
+                .flex()
+                .min_width(180.)
+                .sortable(),
+            Column::new("discipline", "Discipline")
+                .width(120.)
+                .sortable(),
+            Column::new("revision", "Rev")
+                .width(56.)
+                .align(Align::Center)
+                .resizable(false),
+            Column::new("layers", "Layers")
+                .width(84.)
+                .numeric()
+                .sortable(),
+            Column::new("size", "Size").width(100.).numeric().sortable(),
+            Column::new("status", "Status").width(120.),
+            Column::new("modified", "Modified").width(116.),
+            Column::new("open", "").width(48.).resizable(false),
+        ];
+        let shown = columns
+            .each_ref()
+            .map(|column| !self.tables.hidden.contains(&column.id));
+        let choices: Vec<_> = columns
+            .iter()
+            .zip(shown)
+            .filter(|(column, _)| column.id != "open")
+            .map(|(column, shown)| (column.id.clone(), column.label.clone(), shown))
+            .collect();
+        let columns = columns.into_iter().zip(shown).filter(|(_, shown)| *shown);
+        let picking = cx.entity();
         panel(SETUPS_HEIGHT + theme::metrics().s8 + EMPTY_HEIGHT)
             .child(
                 PanelHeader::new(title)
@@ -413,28 +452,33 @@ impl GalleryPage {
             )
             .child(
                 Table::new("sheets", table)
-                    .columns([
-                        Column::new("number", "Sheet").width(84.).sortable(),
-                        Column::new("title", "Title")
-                            .flex()
-                            .min_width(180.)
-                            .sortable(),
-                        Column::new("discipline", "Discipline")
-                            .width(120.)
-                            .sortable(),
-                        Column::new("revision", "Rev")
-                            .width(56.)
-                            .align(Align::Center)
-                            .resizable(false),
-                        Column::new("layers", "Layers")
-                            .width(84.)
-                            .numeric()
-                            .sortable(),
-                        Column::new("size", "Size").width(100.).numeric().sortable(),
-                        Column::new("status", "Status").width(120.),
-                        Column::new("modified", "Modified").width(116.),
-                        Column::new("open", "").width(48.).resizable(false),
-                    ])
+                    .columns(columns.map(|(column, _)| column))
+                    .header_menu(move |_, _| {
+                        let menu = Menu::new().label("Columns");
+                        choices.iter().fold(menu, |menu, (id, label, shown)| {
+                            let (page, id, shown) = (picking.clone(), id.clone(), *shown);
+                            let item = MenuItem::new(label.clone())
+                                .checked(shown)
+                                .disabled(id == "title");
+                            menu.item(item.on_click(move |_, _, cx| {
+                                page.update(cx, |page, cx| {
+                                    let hidden = &mut page.tables.hidden;
+                                    if shown {
+                                        hidden.insert(id.clone());
+                                    } else {
+                                        hidden.remove(&id);
+                                    }
+                                    cx.notify();
+                                })
+                            }))
+                        })
+                    })
+                    .on_context_menu(|_, sheets, _, _| {
+                        let noun = if sheets.len() == 1 { "sheet" } else { "sheets" };
+                        Menu::new()
+                            .item(MenuItem::new(format!("Plot {} {noun}", sheets.len())))
+                            .item(MenuItem::new("Copy number"))
+                    })
                     .drag_label(|sheets, _| match sheets {
                         [sheet] => SHEETS[*sheet].0.into(),
                         _ => format!("{} sheets", sheets.len()).into(),
@@ -473,19 +517,16 @@ impl GalleryPage {
                                 ) = SHEETS[order[row]];
                                 let (page, sheet) = (page.clone(), order[row]);
                                 let above = row.checked_sub(1).map(|above| SHEETS[order[above]].2);
-                                TableRow::new()
-                                    .strong_line(above.is_some_and(|above| above != discipline))
-                                    .cell(
-                                        Cell::text(number).tooltip(format!("{number} {title}.dwg")),
-                                    )
-                                    .cell(title)
-                                    .cell(discipline)
-                                    .cell(revision)
-                                    .cell(layers.to_string())
-                                    .cell(kilobytes(size))
-                                    .cell(Cell::element(Badge::new(status.1, status.0)))
-                                    .cell(Cell::text(modified).read_only())
-                                    .cell(Cell::action(
+                                let cells = [
+                                    Cell::text(number).tooltip(format!("{number} {title}.dwg")),
+                                    title.into(),
+                                    discipline.into(),
+                                    revision.into(),
+                                    layers.to_string().into(),
+                                    kilobytes(size).into(),
+                                    Cell::element(Badge::new(status.1, status.0)),
+                                    Cell::text(modified).read_only(),
+                                    Cell::action(
                                         IconButton::new("open", Glyph::External, "Open")
                                             .small()
                                             .on_click(move |_, _, cx| {
@@ -494,7 +535,14 @@ impl GalleryPage {
                                                     cx.notify();
                                                 })
                                             }),
-                                    ))
+                                    ),
+                                ];
+                                let row = TableRow::new()
+                                    .strong_line(above.is_some_and(|above| above != discipline));
+                                let cells = cells.into_iter().zip(shown);
+                                cells
+                                    .filter(|(_, shown)| *shown)
+                                    .fold(row, |row, (cell, _)| row.cell(cell))
                             })
                             .collect()
                     }),

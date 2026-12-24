@@ -20,16 +20,19 @@ pub(crate) use state::{CopyRows, Target};
 
 use crate::RunCommand;
 use crate::clipboard::{is_copy_command, is_copy_key};
+use crate::icons::Glyph;
+use crate::menu::{Menu, MenuButton, context_menu};
 use crate::row::{RowFrame, RowState};
 use crate::scroll::{self, Handle, Markers, ScrollbarExt, ScrollbarStyle};
+use crate::strings::Text;
 use crate::theme::{self, Tone};
 use drag::{DropFn, Preview, RunOf, Wire};
 use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
-    uniform_list,
+    AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, px, uniform_list,
 };
 use group::{Item, Layout};
 use group_header::GroupHeader;
@@ -37,6 +40,8 @@ use header::ResizeColumn;
 use std::ops::Range;
 use std::rc::Rc;
 
+type HeaderMenu = Rc<dyn Fn(&mut Window, &mut App) -> Menu>;
+type RowMenu<K> = Rc<dyn Fn(&K, &[K], &mut Window, &mut App) -> Menu>;
 type RenderRows = Rc<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<TableRow>>;
 
 /// A table over the application's rows. `K` identifies a row across sorting
@@ -60,6 +65,8 @@ pub struct Table<K: Ord + Clone + 'static> {
     runs: Option<RunOf<K>>,
     preview: Preview<K>,
     wires: Vec<Wire<K>>,
+    row_menu: Option<RowMenu<K>>,
+    header_menu: Option<HeaderMenu>,
 }
 
 impl<K: Ord + Clone + 'static> ScrollbarExt for Table<K> {
@@ -91,6 +98,8 @@ impl<K: Ord + Clone + 'static> Table<K> {
                 caption: None,
             },
             wires: Vec::new(),
+            row_menu: None,
+            header_menu: None,
         }
     }
     pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
@@ -191,6 +200,21 @@ impl<K: Ord + Clone + 'static> Table<K> {
         self.wires.push(drag::wire(aim, on_drop));
         self
     }
+    /// The menu a right-click on a row opens, built for that row and the rows
+    /// selected; a click on an unselected row selects it alone first.
+    pub fn on_context_menu(
+        mut self,
+        f: impl Fn(&K, &[K], &mut Window, &mut App) -> Menu + 'static,
+    ) -> Self {
+        self.row_menu = Some(Rc::new(f));
+        self
+    }
+    /// The menu of the header, such as the columns to show: a right-click on
+    /// it opens the menu, and so does a button at its end.
+    pub fn header_menu(mut self, f: impl Fn(&mut Window, &mut App) -> Menu + 'static) -> Self {
+        self.header_menu = Some(Rc::new(f));
+        self
+    }
 }
 
 /// What every row of one frame is drawn with.
@@ -207,6 +231,7 @@ struct Rows<K> {
     separators: bool,
     /// Set while the rows can be dragged.
     preview: Option<Preview<K>>,
+    menu: Option<RowMenu<K>>,
 }
 
 impl<K: Ord + Clone + 'static> Rows<K> {
@@ -308,21 +333,35 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                         .bg(theme::palette().border_strong),
                 )
             });
-        let Some(preview) = self.preview.clone() else {
+        let menu = self.menu.clone().filter(|_| !disabled);
+        if self.preview.is_none() && menu.is_none() {
             return frame.into_any_element();
-        };
+        }
         let table = self.table.read(cx);
         let (dragged, editing) = (table.is_dragged(key), table.editing.as_ref());
         let fixed = disabled || editing.is_some_and(|editing| editing.row == *key);
-        div()
-            .id(("drag", index))
+        let preview = self.preview.clone().filter(|_| !fixed);
+        let line = div()
+            .id(("line", index))
             .w_full()
             .when(dragged, |this| this.opacity(0.4))
             .child(frame)
-            .when(!fixed, |this| {
+            .when_some(preview, |this, preview| {
                 drag::draggable(this, &self.table, key.clone(), preview)
-            })
-            .into_any_element()
+            });
+        let Some(menu) = menu else {
+            return line.into_any_element();
+        };
+        let (pressed, table) = (self.table.clone(), self.table.clone());
+        let (pressed_key, key) = (key.clone(), key.clone());
+        let line = line.on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            pressed.update(cx, |table, cx| table.select_for_menu(&pressed_key, cx));
+        });
+        context_menu(line, move |window, cx| {
+            let rows = table.read(cx).selected_rows();
+            menu(&key, &rows, window, cx)
+        })
+        .into_any_element()
     }
 
     /// The chevron in the gutter before a parent row's first cell.
@@ -363,14 +402,35 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         let layout = state.layout.clone();
         let markers = self.markers.map(|(at, tone)| Markers::new(at(cx), tone));
         let scroll = state.scroll.clone();
+        let row_height = theme::components().table.row;
         let header = Header {
             table: &self.state,
             columns: &self.columns,
             widths: &widths,
             sort: state.sort.as_ref(),
             grid: self.grid,
+            end: self
+                .header_menu
+                .as_ref()
+                .map_or(0., |_| row_height + theme::metrics().resize_handle / 2.),
         }
         .render();
+        let menu = self.header_menu.map(|menu| {
+            let built = menu.clone();
+            let button = MenuButton::icon_only("header-menu", Glyph::Columns, Text::Columns.get())
+                .small()
+                .align_end()
+                .menu(move |window, cx| built(window, cx));
+            (menu, header_corner(button))
+        });
+        let (header, corner) = match menu {
+            Some((menu, corner)) => {
+                let header = div().id("header-line").flex_none().w_full().child(header);
+                let header = context_menu(header, move |window, cx| menu(window, cx));
+                (header.into_any_element(), Some(corner))
+            }
+            None => (header, None),
+        };
         let total = widths.iter().sum::<f32>();
         let count = layout.len();
         let shown = self.columns.len();
@@ -390,6 +450,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             grid: self.grid,
             separators: self.separators,
             preview: self.on_drop.is_some().then_some(self.preview),
+            menu: self.row_menu,
         };
         let render = self.render;
         let copy = render.clone().map(|render| -> CopyRows {
@@ -497,7 +558,27 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         .on_modifiers_changed(move |event, _, cx| {
             modified.update(cx, |table, cx| table.modify(event.modifiers, cx));
         })
+        .children(corner)
     }
+}
+
+/// Holds `button` at the end of the header, over the columns scrolled there
+/// but beside the divider of the last one.
+fn header_corner(button: MenuButton) -> Div {
+    let (p, row) = (theme::palette(), theme::components().table.row);
+    div()
+        .absolute()
+        .top_0()
+        .right(px(theme::metrics().resize_handle / 2.))
+        .size(px(row))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(p.sunken)
+        .border_b_1()
+        .border_color(p.border)
+        .occlude()
+        .child(button)
 }
 
 /// The frame a table and a tree share around their rows: focus, keys, the
