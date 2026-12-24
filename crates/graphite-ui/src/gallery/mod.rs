@@ -45,9 +45,9 @@ use crate::{
     text,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, Entity, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-    Render, Styled, Window, div, point, px,
+    AnyElement, App, AppContext, Context, Div, Entity, ExternalPaths, FileDropEvent, IntoElement,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    PlatformInput, Point, Render, Styled, Window, div, point, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -154,7 +154,7 @@ const SETTINGS: usize = 29;
 const BACKSTAGE: usize = 30;
 const PAGES: usize = 31;
 /// The overlays [`GalleryPage::open`] shows, each with the page it is on.
-pub const OVERLAYS: [(&str, usize); 33] = [
+pub const OVERLAYS: [(&str, usize); 34] = [
     ("select", 0),
     ("dialog", 3),
     ("toast", 3),
@@ -188,6 +188,7 @@ pub const OVERLAYS: [(&str, usize); 33] = [
     ("tile-drag", TILES),
     ("tile-box", TILES),
     ("table-drag", TABLES),
+    ("table-drop", TABLES),
 ];
 /// Tree keys from here up are categories; below are page numbers.
 const CATEGORY: usize = 1000;
@@ -547,7 +548,10 @@ impl GalleryPage {
                     opening.set(None);
                     let (at, right) = (bounds.center(), name == "context-menu");
                     let from = bounds.origin;
-                    if matches!(name, "hover-card" | "tile-drag" | "tile-box" | "table-drag") {
+                    if matches!(
+                        name,
+                        "hover-card" | "tile-drag" | "tile-box" | "table-drag" | "table-drop"
+                    ) {
                         window
                             .spawn(cx, async move |cx| {
                                 // After the capture script has parked the window, whose move
@@ -566,6 +570,7 @@ impl GalleryPage {
                                     "table-drag" => {
                                         drag(from, (40., 104.), (40., 288.), window, cx);
                                     }
+                                    "table-drop" => drop_files(at, window, cx),
                                     _ => hover(at, None, window, cx),
                                 })
                                 .ok();
@@ -583,6 +588,13 @@ impl GalleryPage {
 pub fn overlay_page(name: &str) -> Option<usize> {
     let known = OVERLAYS.iter().find(|(known, _)| *known == name);
     known.map(|(_, page)| *page)
+}
+
+/// Files from the desktop held over `position`.
+fn drop_files(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let paths = ExternalPaths::default();
+    let entered = FileDropEvent::Entered { position, paths };
+    window.dispatch_event(PlatformInput::FileDrop(entered), cx);
 }
 
 /// What is at `from` held over `to`, both from the corner of its container.

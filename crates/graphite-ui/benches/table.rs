@@ -3,9 +3,11 @@
 //! Prints the p50, p99 and max of the CPU time of a frame (no GPU) that
 //! re-renders the host: unchanged, after one row's cells change, after 1,000
 //! rows are selected, and unchanged with them selected. Judged against T.
+//! Then 15,000 draggable rows: a frame that scrolls, the pick-up of a drag and
+//! each move of the pointer with it.
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    Window, div,
+    Window, div, point, px,
 };
 use graphite_ui::testing::open_view;
 use graphite_ui::{Column, Group, Table, TableRow, TableState, Tone};
@@ -50,6 +52,67 @@ impl Render for Host {
             });
         div().size_full().flex().flex_col().child(table)
     }
+}
+
+struct Pages {
+    table: Entity<TableState<u64>>,
+    keys: Rc<[u64]>,
+}
+
+impl Render for Pages {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let table = Table::new("pages", &self.table)
+            .columns([Column::new("title", "Title").flex()])
+            .rows(self.keys.clone(), |range, _, _| {
+                range
+                    .map(|row| TableRow::new().cell(format!("Page {row}")))
+                    .collect()
+            })
+            .drop_caption(|_, at, _| format!("{at:?}").into())
+            .on_drop(|_, _, _, _| {});
+        div().size_full().flex().flex_col().child(table)
+    }
+}
+
+fn drag(rows: u64, moved: u64) {
+    let mut cx = TestAppContext::single();
+    let mut win = open_view(&mut cx, move |window, cx| Pages {
+        table: cx.new(|cx| TableState::new(window, cx)),
+        keys: (0..rows).collect(),
+    });
+    let host = win.view().clone();
+    let table = win.update(|_, cx| host.read(cx).table.clone());
+    win.update(|_, cx| {
+        table.update(cx, |table, cx| {
+            table.select(|s| s.set((0..moved).collect()), cx)
+        });
+    });
+    win.draw();
+    let scrolls = (0..WARM_UP + FRAMES).map(|frame| {
+        let start = Instant::now();
+        let row = (frame * 61) % rows as usize;
+        win.update(|_, cx| table.update(cx, |table, cx| table.scroll_to(row as u64, cx)));
+        win.draw();
+        start.elapsed()
+    });
+    let scrolls = scrolls.skip(WARM_UP).collect();
+    win.update(|_, cx| table.update(cx, |table, cx| table.scroll_to(0, cx)));
+    win.draw();
+
+    win.pointer_down(point(px(50.), px(40.)));
+    let start = Instant::now();
+    win.pointer_move_held(point(px(60.), px(40.)));
+    let picked_up = start.elapsed();
+    assert!(win.dragging(), "the drag started");
+    let moves = (0..WARM_UP + FRAMES).map(|frame| {
+        let start = Instant::now();
+        win.pointer_move_held(point(px(60.), px(200. + 28. * (frame % 8) as f32)));
+        start.elapsed()
+    });
+    let moves = moves.skip(WARM_UP).collect();
+    println!("{rows} rows, {moved} dragged: picked up in {picked_up:.2?}");
+    report("scroll and its frame", scrolls);
+    report("move the pointer with the rows", moves);
 }
 
 fn report(name: &str, mut times: Vec<Duration>) {
@@ -121,4 +184,7 @@ fn main() {
     report("frame after one row's cells change", edited);
     report("select 1,000 rows and its frame", selected);
     report("frame, 1,000 selected, nothing changed", held);
+    for (rows, moved) in [(300, 1), (15_000, 1), (15_000, 15_000)] {
+        drag(rows, moved);
+    }
 }

@@ -8,8 +8,8 @@ use crate::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px,
+    AnyElement, AppContext, Context, Div, Entity, ExternalPaths, IntoElement, ParentElement,
+    SharedString, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -375,7 +375,7 @@ impl GalleryPage {
             .child(self.page_setups())
             .child(self.xrefs());
         let register = self
-            .trigger("table-drag", self.sheets(cx))
+            .trigger("table-drop", self.trigger("table-drag", self.sheets(cx)))
             .when(!compact, |this| this.flex_1().min_w_0());
         text::column()
             .gap(px(theme::metrics().s8))
@@ -435,6 +435,15 @@ impl GalleryPage {
                         Column::new("modified", "Modified").width(116.),
                         Column::new("open", "").width(48.).resizable(false),
                     ])
+                    .drag_label(|sheets, _| match sheets {
+                        [sheet] => SHEETS[*sheet].0.into(),
+                        _ => format!("{} sheets", sheets.len()).into(),
+                    })
+                    .drop_caption(move |_, at, _| match at {
+                        Some(at) if at.copy => "Sheets are not copied".into(),
+                        Some(at) => format!("\u{2192} place {}", at.place + 1).into(),
+                        None => SharedString::default(),
+                    })
                     .on_drop(move |sheets, at, _, cx| {
                         moving.update(cx, |page, cx| {
                             if !at.copy {
@@ -448,6 +457,7 @@ impl GalleryPage {
                             cx.notify();
                         })
                     })
+                    .drop_target::<ExternalPaths>(|_, at, _| Some(at.clone()), |_, _, _, _| {})
                     .rows(order.clone(), move |range, _, _| {
                         range
                             .map(|row| {
@@ -462,7 +472,9 @@ impl GalleryPage {
                                     modified,
                                 ) = SHEETS[order[row]];
                                 let (page, sheet) = (page.clone(), order[row]);
+                                let above = row.checked_sub(1).map(|above| SHEETS[order[above]].2);
                                 TableRow::new()
+                                    .strong_line(above.is_some_and(|above| above != discipline))
                                     .cell(
                                         Cell::text(number).tooltip(format!("{number} {title}.dwg")),
                                     )

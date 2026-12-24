@@ -1,15 +1,25 @@
-//! Rows dragged on a window. Points are given in lines from the top of the first
-//! row.
+//! Rows dragged on a window, and things dropped on them. Points are given in
+//! lines from the top of the first row.
 use super::*;
-use crate::tile_grid::TileSide;
+use crate::tile_grid::{LONGEST_STEP, TileSide};
 use TileSide::{Next, Previous};
 use gpui_kit::{
-    AppContext, Context, Focusable, Modifiers, MouseButton, Pixels, Point, Render, TestAppContext,
-    VisualTestContext, point,
+    AppContext, Context, ExternalPaths, FileDropEvent, Focusable, Modifiers, MouseButton, Pixels,
+    PlatformInput, Point, Render, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+    point,
 };
 use std::cell::RefCell;
+use std::time::Instant;
+
+struct Stock;
+impl Render for Stock {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 type Moves = Rc<RefCell<Vec<(Vec<usize>, RowDrop)>>>;
+type Dropped = Rc<RefCell<Vec<(&'static str, RowTarget<usize>)>>>;
 
 struct Host {
     table: Entity<TableState<usize>>,
@@ -19,9 +29,12 @@ struct Host {
     levels: Vec<u8>,
     /// The block of each key, if any.
     blocks: Rc<[usize]>,
+    /// Files land only before each row of this many.
+    block: usize,
     draggable: bool,
     moves: Moves,
     binned: Rc<RefCell<Vec<usize>>>,
+    dropped: Dropped,
 }
 
 const STRIP: f32 = 40.;
@@ -29,7 +42,8 @@ const STRIP: f32 = 40.;
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (moves, binned) = (self.moves.clone(), self.binned.clone());
-        let keys = self.keys.clone();
+        let (stock, files) = (self.dropped.clone(), self.dropped.clone());
+        let (keys, block) = (self.keys.clone(), self.block);
         let table = Table::new("pages", &self.table)
             .columns([Column::new("name", "Page").text().flex()])
             .rows(self.keys.clone(), move |range, _, _| {
@@ -38,9 +52,31 @@ impl Render for Host {
                         TableRow::new()
                             .cell(format!("Page {}", keys[row]))
                             .disabled(keys[row] == 99)
+                            .strong_line(row == 1)
                     })
                     .collect()
-            });
+            })
+            // Stock goes on odd rows and in any gap but the first.
+            .drop_target::<Stock>(
+                |_, target, _| {
+                    let free = match target {
+                        RowTarget::On(row) => row % 2 == 1,
+                        RowTarget::Between(at) => at.place > 0,
+                    };
+                    free.then(|| target.clone())
+                },
+                move |_, target, _, _| stock.borrow_mut().push(("stock", target.clone())),
+            )
+            .drop_target::<ExternalPaths>(
+                move |_, target, _| match target {
+                    RowTarget::Between(at) => Some(RowTarget::Between(RowDrop {
+                        place: (at.place + block / 2) / block * block,
+                        ..*at
+                    })),
+                    RowTarget::On(_) => None,
+                },
+                move |_, target, _, _| files.borrow_mut().push(("files", target.clone())),
+            );
         let table = match self.lens.is_empty() {
             true => table,
             false => table.group_by(
@@ -69,7 +105,12 @@ impl Render for Host {
             div()
                 .h(px(STRIP))
                 .flex()
-                .child(div().size(px(STRIP)))
+                .child(
+                    div()
+                        .id("stock")
+                        .size(px(STRIP))
+                        .on_drag(Stock, |_, _, _, cx| cx.new(|_| Stock)),
+                )
                 .child(div().id("bin").flex_1().h_full().on_drop::<RowDrag<usize>>(
                     move |rows, _, _| binned.borrow_mut().extend(rows.keys()),
                 )),
@@ -97,9 +138,11 @@ fn open<'a>(
         lens,
         levels: vec![],
         blocks: [].into(),
+        block: 1,
         draggable: true,
         moves: Rc::default(),
         binned: Rc::default(),
+        dropped: Rc::default(),
     });
     let table = host.read_with(cx, |host, _| host.table.clone());
     cx.update(|window, cx| table.focus_handle(cx).focus(window, cx));
@@ -138,6 +181,17 @@ fn hold(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>, keys
 fn release(cx: &mut VisualTestContext, at: Point<Pixels>, keys: Modifiers) {
     cx.simulate_mouse_up(at, MouseButton::Left, keys);
     draw(cx);
+}
+
+fn files(cx: &mut VisualTestContext, event: FileDropEvent) {
+    cx.update(|window, cx| window.dispatch_event(PlatformInput::FileDrop(event), cx));
+    draw(cx);
+}
+
+fn hold_files(cx: &mut VisualTestContext, position: Point<Pixels>) {
+    let paths = ExternalPaths(Default::default());
+    files(cx, FileDropEvent::Entered { position, paths });
+    files(cx, FileDropEvent::Pending { position });
 }
 
 fn picked(table: &Entity<TableState<usize>>, cx: &mut VisualTestContext) -> Vec<usize> {
@@ -228,7 +282,7 @@ fn a_drop_names_its_rows_place_group_and_side(cx: &mut TestAppContext) {
             cx.simulate_modifiers_change(then);
             draw(cx);
             let target = table.read_with(cx, |table, _| table.drop_target());
-            assert_eq!(target, expected, "{row}");
+            assert_eq!(target, expected.map(RowTarget::Between), "{row}");
             release(cx, line(over), then);
             assert!(
                 !table.read_with(cx, |table, _| table.is_dragging()),
@@ -316,6 +370,150 @@ fn a_drag_ends_without_a_move(cx: &mut TestAppContext) {
         assert_eq!(state, (false, None), "{way}");
         if way == "escape" {
             assert_eq!(picked(&table, cx), [0], "the release is no click");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn other_values_land_on_and_between_rows(cx: &mut TestAppContext) {
+    let ctrl = cx.update(|cx| Modifiers::secondary_key(cx));
+    let off = Modifiers::default();
+    let gap = |place, side, copy| {
+        RowTarget::Between(RowDrop {
+            group: None,
+            place,
+            side,
+            copy,
+        })
+    };
+    // Where the target is while held, then Ctrl at the release and the drop.
+    let rows = [
+        ("stock", 1.5, Some(RowTarget::On(1)), off, false),
+        ("stock", 1.1, Some(gap(1, Next, false)), off, false),
+        ("stock", 1.1, Some(gap(1, Next, false)), ctrl, true),
+        ("stock", 2.6, Some(gap(3, Previous, false)), off, false),
+        ("stock", 9.0, Some(gap(4, Previous, false)), off, false),
+        ("stock", -0.5, None, off, false),
+        ("stock", 0.1, None, off, false),
+        ("files", 1.4, Some(gap(1, Next, false)), off, false),
+        ("files", 1.9, Some(gap(2, Previous, false)), off, false),
+        ("files", -0.5, None, off, false),
+    ];
+    for (kind, over, expected, then, copy) in rows {
+        let (host, table, cx) = open(0..4, &[], cx);
+        let row = format!("{kind} at {over}, copy: {copy}");
+        let position = line(over);
+        if kind == "stock" {
+            let stock = strip(10., cx);
+            hold(cx, stock, position, off);
+        } else {
+            hold_files(cx, position);
+        }
+        let target = table.read_with(cx, |table, _| table.drop_target());
+        assert_eq!(target, expected, "{row}");
+        if kind == "stock" {
+            cx.simulate_modifiers_change(then);
+            release(cx, position, then);
+        } else {
+            files(cx, FileDropEvent::Submit { position });
+        }
+        let dropped = host.read_with(cx, |host, _| host.dropped.take());
+        let expected = expected.map(|at| match at {
+            RowTarget::Between(at) => RowTarget::Between(RowDrop { copy, ..at }),
+            on => on,
+        });
+        let expected: Vec<_> = expected.map(|at| (kind, at)).into_iter().collect();
+        assert_eq!(dropped, expected, "{row}");
+        let target = table.read_with(cx, |table, _| table.drop_target());
+        assert_eq!(target, None, "{row}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_scroll_under_a_refused_value_finds_a_target(cx: &mut TestAppContext) {
+    let (host, table, cx) = open(0..15_000, &[], cx);
+    let (stock, at) = (strip(10., cx), line(0.1));
+    hold(cx, stock, at, Modifiers::default());
+    assert_eq!(table.read_with(cx, |table, _| table.drop_target()), None);
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-100. * row_height()))),
+        ..Default::default()
+    });
+    draw(cx);
+    draw(cx);
+    let target = table.read_with(cx, |table, _| table.drop_target());
+    assert!(target.is_some());
+    release(cx, at, Modifiers::default());
+    let dropped = host.read_with(cx, |host, _| host.dropped.take());
+    assert_eq!(dropped, [("stock", target.unwrap())]);
+}
+
+#[gpui_kit::test]
+fn a_held_drag_scrolls_at_the_edge_and_keeps_its_target_under_the_pointer(cx: &mut TestAppContext) {
+    for kind in ["rows", "stock", "files"] {
+        let (host, table, cx) = open(0..15_000, &[], cx);
+        host.update(cx, |host, cx| {
+            host.block = 1_000;
+            cx.notify();
+        });
+        draw(cx);
+        let edge = strip(100., cx) - point(px(0.), px(STRIP / 2. + 2.));
+        let stock = strip(10., cx);
+        match kind {
+            "rows" => hold(cx, line(1.5), edge, Modifiers::default()),
+            "stock" => hold(cx, stock, edge, Modifiers::default()),
+            _ => hold_files(cx, edge),
+        }
+        let place = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                let under = table.place_at(edge).place;
+                match table.drop_target() {
+                    Some(RowTarget::Between(at)) if kind == "files" => {
+                        assert_eq!(at.place, (under + 500) / 1_000 * 1_000);
+                    }
+                    Some(RowTarget::Between(at)) => assert_eq!(at.place, under, "{kind}"),
+                    Some(RowTarget::On(row)) => assert!([row, row + 1].contains(&under)),
+                    None => panic!("no target for {kind}"),
+                }
+                under
+            })
+        };
+        let before = place(cx);
+        let now = Instant::now();
+        table.update(cx, |table, cx| {
+            table.step(now, cx);
+            table.step(now + LONGEST_STEP, cx);
+        });
+        draw(cx);
+        draw(cx);
+        assert!(place(cx) > before, "{kind}");
+
+        let before = place(cx);
+        cx.simulate_event(ScrollEvent {
+            position: edge,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100. * row_height()))),
+            ..Default::default()
+        });
+        draw(cx);
+        draw(cx);
+        assert!(place(cx) >= before + 100, "{kind}");
+        let speed = table.read_with(cx, |table, _| table.edge_speed());
+        assert!(speed > 0., "{kind}");
+
+        cx.simulate_event(ScrollEvent {
+            position: edge,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1.0e7))),
+            ..Default::default()
+        });
+        draw(cx);
+        draw(cx);
+        assert_eq!(place(cx), 15_000, "{kind}");
+        let speed = table.read_with(cx, |table, _| table.edge_speed());
+        assert_eq!(speed, 0., "{kind}: no more frames at the end");
+        match kind {
+            "files" => files(cx, FileDropEvent::Submit { position: edge }),
+            _ => release(cx, edge, Modifiers::default()),
         }
     }
 }
