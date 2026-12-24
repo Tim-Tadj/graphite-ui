@@ -96,7 +96,7 @@ toast_job("audit", "Auditing drawings", job, |n| format!("{n} checked").into(), 
 ```
 
 `toast_job` shows a spinner under the key, then a success or danger toast.
-`dismiss_toast(key, ..)` removes one early.
+`dismiss_toast(key, ..)` removes one early. A closing toast gives back the focus.
 
 ## Notification centre
 
