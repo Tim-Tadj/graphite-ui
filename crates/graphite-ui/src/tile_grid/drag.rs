@@ -46,6 +46,13 @@ impl<K> TileDrag<K> {
     }
 }
 
+fn announced(count: usize) -> SharedString {
+    match count {
+        1 => Text::TileItem.get(),
+        _ => Text::TileItems.fill(&[("count", &count)]),
+    }
+}
+
 pub(super) type Caption<K> = Rc<dyn Fn(&[K], Option<TileDrop>, &App) -> SharedString>;
 
 /// The first dragged tiles as a stack that follows the pointer.
@@ -116,7 +123,7 @@ impl<K: Ord + Clone + 'static> Render for TilePreview<K> {
         div()
             .id("tile-drag")
             .role(Role::Image)
-            .aria_label(Text::TileItems.fill(&[("count", &count)]))
+            .aria_label(announced(count))
             .pl(self.grip.x + px(theme::metrics().s12))
             .pt(self.grip.y + px(theme::metrics().s12))
             .flex()
@@ -133,4 +140,9 @@ impl<K: Ord + Clone + 'static> Render for TilePreview<K> {
             .children(caption.map(drag_chip))
             .into_any_element()
     }
+}
+
+#[test]
+fn one_dragged_tile_is_one_item() {
+    assert_eq!(announced(1), "1 item");
 }

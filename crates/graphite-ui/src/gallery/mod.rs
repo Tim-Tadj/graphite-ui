@@ -578,17 +578,13 @@ pub fn overlay_page(name: &str) -> Option<usize> {
 fn drag_tiles(grid: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let from = grid + point(px(218.), px(42.));
     let down = MouseDownEvent {
-        button: MouseButton::Left,
         position: from,
-        modifiers: Modifiers::default(),
         click_count: 1,
-        first_mouse: false,
+        ..MouseDownEvent::default()
     };
     window.dispatch_event(PlatformInput::MouseDown(down), cx);
-    for to in [
-        from + point(px(8.), px(0.)),
-        grid + point(px(330.), px(150.)),
-    ] {
+    let gap = grid + point(px(330.), px(150.));
+    for to in [from + point(px(8.), px(0.)), gap] {
         hover(to, Some(MouseButton::Left), window, cx);
     }
 }

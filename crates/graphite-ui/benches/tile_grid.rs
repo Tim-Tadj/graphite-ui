@@ -305,16 +305,14 @@ fn run_sections(one: bool) -> [Frames; 2] {
     [opening, scrolling]
 }
 
-/// The time to pick up one tile or `all`, and to follow each move of the pointer.
-fn run_drag(variant: Variant, count: u32, all: bool) -> (Duration, Frames) {
+/// The time to pick up the first `moved` tiles, and to follow each move of the pointer.
+fn run_drag(variant: Variant, count: u32, moved: u32) -> (Duration, Frames) {
     let mut cx = TestAppContext::single();
     let mut win = open_view(&mut cx, move |_, cx| {
         let tiles = cx.new(TileGridState::new);
         tiles.update(cx, |state, cx| {
             state.set_keys((0..count).collect(), cx);
-            if all {
-                state.set_selection((0..count).collect(), cx);
-            }
+            state.set_selection((0..moved).collect(), cx);
         });
         Host {
             tiles,
@@ -417,17 +415,16 @@ fn main() {
         }
     }
     println!("a drag held over the full window, quietest of {ROUNDS} rounds");
-    let drags = [(300, false), (15_000, false), (15_000, true)];
+    let drags = [(300, 1), (15_000, 1), (15_000, 15_000)];
     let rounds: Vec<_> = (0..ROUNDS)
-        .map(|_| drags.map(|(count, all)| run_drag(variants[3], count, all)))
+        .map(|_| drags.map(|(count, moved)| run_drag(variants[3], count, moved)))
         .collect();
-    for (at, (count, all)) in drags.iter().enumerate() {
+    for (at, (count, moved)) in drags.iter().enumerate() {
         let rounds = rounds.iter().map(|round| &round[at]);
         let picked_up = rounds.clone().map(|(time, _)| time).min().unwrap();
         let (_, frames) = rounds
             .min_by(|a, b| a.1.at(0.5).total_cmp(&b.1.at(0.5)))
             .unwrap();
-        let moved = if *all { "all" } else { "one" };
         frames.print(&format!(
             "{moved} of {count} tiles: picked up in {:.2} ms, each move",
             picked_up.as_secs_f64() * 1e3

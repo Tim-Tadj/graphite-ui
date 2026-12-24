@@ -271,17 +271,17 @@ impl GalleryPage {
             .tile_size(40.)
             .tile(|key, _| tile(*key, false))
             .label(|key| format!("{:03}", key + 1).into());
-        let first =
-            sample_group("Drag to move, Ctrl+drag to copy, Ctrl and Shift click, arrow keys")
-                .child(
-                    text::row()
-                        .child(text::small(format!(
-                            "{selected} selected, sheet 003 is open"
-                        )))
-                        .child(text::spacer())
-                        .child(text::small("Drop .dwg or .pdf files to insert")),
-                )
-                .child(self.trigger("tile-drag", ui::panel().h(px(420.)).child(sheets)));
+        let hint = "Drag to move, Ctrl+drag to copy, Ctrl and Shift click, arrow keys";
+        let first = sample_group(hint)
+            .child(
+                text::row()
+                    .child(text::small(format!(
+                        "{selected} selected, sheet 003 is open"
+                    )))
+                    .child(text::spacer())
+                    .child(text::small("Drop .dwg or .pdf files to insert")),
+            )
+            .child(self.trigger("tile-drag", ui::panel().h(px(420.)).child(sheets)));
         let second = sample_group("10,000 tiles, only the rows in view are built")
             .child(ui::panel().h(px(420.)).child(huge));
         let sections = sample_group("Headed sections in one scroll; tiles drag between them")
