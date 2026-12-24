@@ -187,6 +187,19 @@ impl Layout {
         }
     }
 
+    /// The line below a gap before `place`, which is in `group` or, without
+    /// one, in the group of that row.
+    pub fn gap(&self, place: usize, group: Option<usize>) -> usize {
+        let Some(items) = &self.items else {
+            return place.min(self.rows);
+        };
+        let group = group.or_else(|| self.group_of(place));
+        items.partition_point(|item| match item {
+            Item::Row(row) => *row < place,
+            Item::Header(at) => group.is_none_or(|group| *at <= group),
+        })
+    }
+
     /// The flat rows on show, in order.
     pub fn visible_rows(&self) -> Vec<usize> {
         (0..self.len())
@@ -304,6 +317,24 @@ mod tests {
                 |_| true,
             );
             assert_eq!(lines(&layout).join(" "), expected, "{collapsed:?}");
+        }
+    }
+
+    #[test]
+    fn a_gap_is_below_the_rows_before_it_and_the_header_of_its_group() {
+        let groups = groups(&[2, 0, 2]);
+        for (collapsed, place, group, expected) in [
+            ("", 2, Some(0), 3),
+            ("", 2, Some(1), 4),
+            ("", 2, Some(2), 5),
+            ("", 2, None, 5),
+            ("", 4, Some(2), 7),
+            ("g0", 1, Some(0), 1),
+            ("g2", 4, Some(2), 5),
+        ] {
+            let layout = Layout::build(4, Some(&groups), None, |id| id == collapsed, |_| true);
+            let row = format!("{place} in {group:?}, {collapsed:?} closed");
+            assert_eq!(layout.gap(place, group), expected, "{row}");
         }
     }
 

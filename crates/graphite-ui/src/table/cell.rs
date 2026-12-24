@@ -130,6 +130,7 @@ impl From<bool> for Cell {
 pub struct TableRow {
     pub(super) cells: Vec<Cell>,
     pub(super) disabled: bool,
+    pub(super) strong_line: bool,
 }
 
 impl TableRow {
@@ -143,6 +144,12 @@ impl TableRow {
     /// Dimmed, with every cell inert.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+    /// A heavier line above the row, where the application's own kind of block
+    /// begins.
+    pub fn strong_line(mut self, strong_line: bool) -> Self {
+        self.strong_line = strong_line;
         self
     }
 }

@@ -42,7 +42,7 @@ const EDGE: f32 = 40.;
 /// Scroll speed at the very edge of the band, in pixels per second.
 const TOP_SPEED: f32 = 900.;
 /// Longest step one frame may scroll, so a stalled frame does not leap.
-const LONGEST_STEP: Duration = Duration::from_millis(50);
+pub(crate) const LONGEST_STEP: Duration = Duration::from_millis(50);
 
 /// Which corner of a tile a badge sits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -892,7 +892,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
 /// Scroll speed in pixels per second, negative towards the start, for a pointer
 /// `at` pixels into a viewport `length` long: zero outside the edge bands,
 /// growing to [`TOP_SPEED`] at and beyond the edge.
-fn edge_speed(at: f32, length: f32) -> f32 {
+pub(crate) fn edge_speed(at: f32, length: f32) -> f32 {
     let band = EDGE.min(length / 3.);
     let depth = |into: f32| (into / band).clamp(0., 1.) * TOP_SPEED;
     depth(at - (length - band)) - depth(band - at)

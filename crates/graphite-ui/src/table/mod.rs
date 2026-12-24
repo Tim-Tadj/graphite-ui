@@ -10,7 +10,7 @@ mod state;
 
 pub use cell::{Cell, TableRow};
 pub use column::{Align, CellValue, Column, Sort};
-pub use drag::{RowDrag, RowDrop};
+pub use drag::{RowDrag, RowDrop, RowTarget};
 pub use group::Group;
 pub use state::{TableEvent, TableState};
 
@@ -23,12 +23,13 @@ use crate::clipboard::{is_copy_command, is_copy_key};
 use crate::row::{RowFrame, RowState};
 use crate::scroll::{self, Handle, Markers, ScrollbarExt, ScrollbarStyle};
 use crate::theme::{self, Tone};
-use drag::{DropFn, RunOf};
+use drag::{DropFn, Preview, RunOf, Wire};
 use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, Role, Stateful, StatefulInteractiveElement, Styled, Window, div, px, uniform_list,
+    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
+    uniform_list,
 };
 use group::{Item, Layout};
 use group_header::GroupHeader;
@@ -57,6 +58,8 @@ pub struct Table<K: Ord + Clone + 'static> {
     scrollbar: ScrollbarStyle,
     on_drop: Option<DropFn<K>>,
     runs: Option<RunOf<K>>,
+    preview: Preview<K>,
+    wires: Vec<Wire<K>>,
 }
 
 impl<K: Ord + Clone + 'static> ScrollbarExt for Table<K> {
@@ -83,6 +86,11 @@ impl<K: Ord + Clone + 'static> Table<K> {
             scrollbar: ScrollbarStyle::default(),
             on_drop: None,
             runs: None,
+            preview: Preview {
+                label: None,
+                caption: None,
+            },
+            wires: Vec::new(),
         }
     }
     pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
@@ -154,6 +162,35 @@ impl<K: Ord + Clone + 'static> Table<K> {
         self.runs = Some(Rc::new(run));
         self
     }
+    /// What follows the pointer for the dragged rows; by default their number.
+    pub fn drag_label(mut self, f: impl Fn(&[K], &App) -> SharedString + 'static) -> Self {
+        self.preview.label = Some(Rc::new(f));
+        self
+    }
+    /// The words under the dragged rows, such as the place they would land. No
+    /// place means a release would change nothing.
+    pub fn drop_caption(
+        mut self,
+        f: impl Fn(&[K], Option<RowDrop>, &App) -> SharedString + 'static,
+    ) -> Self {
+        self.preview.caption = Some(Rc::new(f));
+        self
+    }
+    /// Takes values of type `T` dragged from elsewhere, such as
+    /// `ExternalPaths` for files from the desktop, whose `copy` means nothing.
+    ///
+    /// `aim` is given the row or the gap under the pointer, the nearer first,
+    /// and returns where the value would land: there, at another place such as
+    /// the next boundary between two blocks, or nowhere. A value no place takes
+    /// is refused, and its drop does not reach the elements around the table.
+    pub fn drop_target<T: 'static>(
+        mut self,
+        aim: impl Fn(&T, &RowTarget<K>, &App) -> Option<RowTarget<K>> + 'static,
+        on_drop: impl Fn(&T, &RowTarget<K>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.wires.push(drag::wire(aim, on_drop));
+        self
+    }
 }
 
 /// What every row of one frame is drawn with.
@@ -168,7 +205,8 @@ struct Rows<K> {
     striped: bool,
     grid: bool,
     separators: bool,
-    draggable: bool,
+    /// Set while the rows can be dragged.
+    preview: Option<Preview<K>>,
 }
 
 impl<K: Ord + Clone + 'static> Rows<K> {
@@ -210,7 +248,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             cx,
         );
         let label = row.cells.iter().find_map(Cell::label);
-        let disabled = row.disabled;
+        let (disabled, strong_line) = (row.disabled, row.strong_line);
         let mut cells = row.cells.into_iter();
         let level = self
             .levels
@@ -258,10 +296,21 @@ impl<K: Ord + Clone + 'static> Rows<K> {
                 table.update(cx, |table, cx| table.click_row(clicked.clone(), event, cx))
             })))
             .children(cells)
-            .children(disclosure);
-        if !self.draggable {
+            .children(disclosure)
+            .when(strong_line, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(theme::palette().border_strong),
+                )
+            });
+        let Some(preview) = self.preview.clone() else {
             return frame.into_any_element();
-        }
+        };
         let table = self.table.read(cx);
         let (dragged, editing) = (table.is_dragged(key), table.editing.as_ref());
         let fixed = disabled || editing.is_some_and(|editing| editing.row == *key);
@@ -271,7 +320,7 @@ impl<K: Ord + Clone + 'static> Rows<K> {
             .when(dragged, |this| this.opacity(0.4))
             .child(frame)
             .when(!fixed, |this| {
-                drag::draggable(this, &self.table, key.clone())
+                drag::draggable(this, &self.table, key.clone(), preview)
             })
             .into_any_element()
     }
@@ -340,7 +389,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
             striped: self.striped,
             grid: self.grid,
             separators: self.separators,
-            draggable: self.on_drop.is_some(),
+            preview: self.on_drop.is_some().then_some(self.preview),
         };
         let render = self.render;
         let copy = render.clone().map(|render| -> CopyRows {
@@ -407,11 +456,11 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
         body.interactivity()
             .on_click(move |_, _, cx| cleared.update(cx, |table, cx| table.click_empty(cx)));
         let nested = layout.structured();
-        let overlay = self
-            .on_drop
-            .map(|on_drop| drag::overlay(&self.state, on_drop));
-        let body = if pinned.is_some() || overlay.is_some() {
-            div()
+        let drags = self.on_drop.is_some() || !self.wires.is_empty();
+        let overlay = drags.then(|| drag::overlay(&self.state, self.on_drop));
+        let body = if pinned.is_some() || drags {
+            let over = self.state.clone();
+            let body = div()
                 .relative()
                 .flex()
                 .flex_col()
@@ -421,6 +470,10 @@ impl<K: Ord + Clone + 'static> RenderOnce for Table<K> {
                 .child(body)
                 .children(overlay)
                 .children(pinned)
+                .can_drop(move |_, _, cx| over.read(cx).drop_target().is_some());
+            let wired = self.wires.iter();
+            wired
+                .fold(body, |body, wire| wire(body, &self.state))
                 .into_any_element()
         } else {
             body.into_any_element()
