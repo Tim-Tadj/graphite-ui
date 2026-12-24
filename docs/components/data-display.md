@@ -32,6 +32,8 @@ Example: [`gallery/markups.rs`](../../crates/graphite-ui/src/gallery/markups.rs)
 
 ![Tables](../images/gallery/tables-light.png)
 
+A held drag: ![Table drag](../images/gallery/overlay-table-drag-light.png)
+
 Example: [`gallery/tables.rs`](../../crates/graphite-ui/src/gallery/tables.rs).
 
 | Component | For | Module |
@@ -40,6 +42,7 @@ Example: [`gallery/tables.rs`](../../crates/graphite-ui/src/gallery/tables.rs).
 | `Column`, `Align`, `Sort`, `CellValue` | A column's width, alignment, sortability and editor: text, number, path, choice, checkbox or switch, with validation. | [`table/column.rs`](../../crates/graphite-ui/src/table/column.rs) |
 | `TableState`, `TableEvent` | The entity holding selection, sort, widths and the cell being edited; it reports commits, sorts, selection and activation, and `scroll_to` shows a row. | [`table/state.rs`](../../crates/graphite-ui/src/table/state.rs) |
 | `Group`, `Table::group_by`, `Table::levels` | Rows under sticky group headers with a tri-state checkbox, count (`Group::count` overrides it) and summary; collapsing renders no offscreen rows. Arrows walk headers and rows, Left and Right fold. `Table::markers` ticks the scrollbar. | [`table/group.rs`](../../crates/graphite-ui/src/table/group.rs) |
+| `Table::on_drop`, `RowDrop`, `RowDrag`, `Table::runs` | Rows dragged alone or as the selection, with Ctrl for a copy; `runs` names the application's blocks, so a row can cross a seam. The application orders the rows. | [`table/drag.rs`](../../crates/graphite-ui/src/table/drag.rs) |
 | `FilterBar` | A search field, removable chips (Backspace on a focused chip), an add menu and a count. | [`filter_bar.rs`](../../crates/graphite-ui/src/filter_bar.rs) |
 | `Check`, `CheckState` | A label-less tri-state checkbox for a cell or tree row, from a `bool` or Kit's `CheckboxState`. | [`row.rs`](../../crates/graphite-ui/src/row.rs) |
 

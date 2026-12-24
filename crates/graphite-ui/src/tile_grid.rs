@@ -14,6 +14,7 @@ use crate::selection::Selection;
 use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, palette};
+pub(crate) use drag::announced;
 use drag::{Caption, RunOf, Runs, TilePreview};
 pub use drag::{TileBacking, TileDrag, TileDrop, TileSide};
 use gpui_kit::base::{VirtualListScrollHandle, h_virtual_list, v_virtual_list};
@@ -899,7 +900,7 @@ fn edge_speed(at: f32, length: f32) -> f32 {
 
 /// Whether dropping the tiles at `positions` (ascending) before index `at`
 /// leaves the order as it was: one run of neighbours dropped on or beside itself.
-fn no_move(positions: &[usize], at: usize) -> bool {
+pub(crate) fn no_move(positions: &[usize], at: usize) -> bool {
     match (positions.first(), positions.last()) {
         (Some(first), Some(last)) => {
             last - first + 1 == positions.len() && (*first..=last + 1).contains(&at)

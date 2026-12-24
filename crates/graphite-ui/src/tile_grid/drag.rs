@@ -48,7 +48,7 @@ impl<K> TileDrag<K> {
     }
 }
 
-fn announced(count: usize) -> SharedString {
+pub(crate) fn announced(count: usize) -> SharedString {
     match count {
         1 => Text::TileItem.get(),
         _ => Text::TileItems.fill(&[("count", &count)]),

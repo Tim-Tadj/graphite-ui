@@ -4,7 +4,7 @@ use super::GalleryPage;
 use crate::theme;
 use crate::{
     self as ui, Align, Badge, Cell, CellValue, Column, EmptyState, Glyph, IconButton, PanelHeader,
-    Sort, Table, TableEvent, TableRow, TableState, Tone, text,
+    Sort, Table, TableEvent, TableRow, TableState, Tone, reorder, text,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -375,7 +375,7 @@ impl GalleryPage {
             .child(self.page_setups())
             .child(self.xrefs());
         let register = self
-            .sheets(cx)
+            .trigger("table-drag", self.sheets(cx))
             .when(!compact, |this| this.flex_1().min_w_0());
         text::column()
             .gap(px(theme::metrics().s8))
@@ -396,7 +396,7 @@ impl GalleryPage {
         let table = &self.tables.sheets;
         let order = self.tables.order.clone();
         let selected = table.read(cx).selection().len();
-        let page = cx.entity();
+        let (page, moving, held) = (cx.entity(), cx.entity(), order.clone());
         let title = match self.tables.opened {
             Some(sheet) => format!("Drawing register · opened {}", SHEETS[sheet].0),
             None => "Drawing register · double-click or Enter opens".into(),
@@ -435,6 +435,19 @@ impl GalleryPage {
                         Column::new("modified", "Modified").width(116.),
                         Column::new("open", "").width(48.).resizable(false),
                     ])
+                    .on_drop(move |sheets, at, _, cx| {
+                        moving.update(cx, |page, cx| {
+                            if !at.copy {
+                                let mut order = held.to_vec();
+                                reorder(&mut order, sheets, at.place);
+                                page.tables.order = order.into();
+                                page.tables
+                                    .sheets
+                                    .update(cx, |table, cx| table.set_sort(None, cx));
+                            }
+                            cx.notify();
+                        })
+                    })
                     .rows(order.clone(), move |range, _, _| {
                         range
                             .map(|row| {

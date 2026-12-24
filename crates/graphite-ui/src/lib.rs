@@ -189,7 +189,8 @@ pub use split::{Pane, PaneGroup, SplitSizes, split};
 pub use status::{Badge, Banner, count_badge, progress_bar, spinner, tag, tone_glyph, tone_icon};
 pub use swatch::{Swatch, SwatchGrid};
 pub use table::{
-    Align, Cell, CellValue, Column, Group, Sort, Table, TableEvent, TableRow, TableState,
+    Align, Cell, CellValue, Column, Group, RowDrag, RowDrop, Sort, Table, TableEvent, TableRow,
+    TableState,
 };
 pub use tags::{TagInput, TagInputState, TagsChanged, tag_input_state};
 pub use text::{TextExt, divider, dot, spacer, v_divider};
