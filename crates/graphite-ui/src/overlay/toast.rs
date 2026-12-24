@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, Global, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Task, Window, deferred, div, px, relative,
+    StatefulInteractiveElement, Styled, Task, WeakFocusHandle, Window, deferred, div, px, relative,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -423,6 +423,8 @@ impl Queue {
 pub struct ToastLayer {
     queue: Queue,
     focus: HashMap<u64, FocusHandle>,
+    /// What last had the focus outside the stack.
+    outside: Option<WeakFocusHandle>,
     hovered: bool,
     history: Vec<ToastRecord>,
     unread: usize,
@@ -436,6 +438,7 @@ impl ToastLayer {
         Self {
             queue: Queue::default(),
             focus: HashMap::new(),
+            outside: None,
             hovered: false,
             history: Vec::new(),
             unread: 0,
@@ -478,14 +481,39 @@ impl ToastLayer {
     fn push(&mut self, toast: Toast, window: &mut Window, cx: &mut Context<Self>) {
         let settings = ToastSettings::get(cx);
         self.queue.push(toast, &settings);
+        self.return_focus(window, cx);
         self.run_clock(window, cx);
         cx.notify();
     }
 
     fn dismiss(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.queue.dismiss(id) {
+            self.return_focus(window, cx);
             self.run_clock(window, cx);
             cx.notify();
+        }
+    }
+
+    fn focused_toast(&self, window: &Window, cx: &App) -> Option<u64> {
+        let mut toasts = self.focus.iter();
+        let (id, _) = toasts.find(|(_, focus)| focus.contains_focused(window, cx))?;
+        Some(*id)
+    }
+
+    /// Give the focus back when the toast that holds it has closed or folded:
+    /// a focus nothing draws takes no keys, so shortcuts would be dead.
+    fn return_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.focused_toast(window, cx) else {
+            return;
+        };
+        let max = ToastSettings::get(cx).max_visible;
+        let (shown, _) = self.queue.visible(max, self.hovered);
+        if shown.iter().any(|e| e.id == id && e.leaving.is_none()) {
+            return;
+        }
+        match self.outside.as_ref().and_then(WeakFocusHandle::upgrade) {
+            Some(outside) => outside.focus(window, cx),
+            None => window.blur(cx),
         }
     }
 
@@ -524,7 +552,9 @@ impl ToastLayer {
     fn advance(&mut self, dt: Duration, at: Instant, window: &mut Window, cx: &mut Context<Self>) {
         let paused = self.paused(window);
         let exit = motion::exit_step(cx).duration;
-        for entry in self.queue.tick(dt, paused, exit) {
+        let gone = self.queue.tick(dt, paused, exit);
+        self.return_focus(window, cx);
+        for entry in gone {
             self.focus.remove(&entry.id);
             if entry.toast.progress.is_none() {
                 self.history.insert(
@@ -616,6 +646,7 @@ impl ToastLayer {
                 this.aria_description(toast.message.clone())
             })
             .track_focus(&focus)
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     this.dismiss(id, window, cx);
@@ -724,10 +755,13 @@ impl ToastLayer {
 }
 
 impl Render for ToastLayer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.queue.entries.is_empty() {
             self.hovered = false;
             return div().into_any_element();
+        }
+        if self.focused_toast(window, cx).is_none() {
+            self.outside = window.focused(cx).map(|focus| focus.downgrade());
         }
         let settings = ToastSettings::get(cx);
         let (shown, hidden) = self.queue.visible(settings.max_visible, self.hovered);
@@ -757,8 +791,9 @@ impl Render for ToastLayer {
             .absolute()
             .w(px(settings.width))
             .gap(px(theme::metrics().s8))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 this.hovered = *hovered;
+                this.return_focus(window, cx);
                 cx.notify();
             }))
             .map(|this| {
@@ -790,6 +825,10 @@ impl Render for ToastLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::{Menu, MenuItem, context_menu};
+    use crate::testing::{self, By, TestWindow};
+    use gpui_kit::{TestAppContext, TestSupportExt};
+    use std::cell::RefCell;
 
     const EXIT: Duration = Duration::from_millis(120);
 
@@ -856,6 +895,210 @@ mod tests {
             let (shown, folded) = queue.visible(s.max_visible, expanded);
             assert_eq!((shown.len(), folded), (count, hidden));
             assert_eq!(shown[0].id, ids[4], "newest first");
+        }
+    }
+
+    /// Two places for the focus; each writes the keys it is sent.
+    struct Host {
+        page: Option<FocusHandle>,
+        other: FocusHandle,
+        keys: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let places = [
+                ("page", self.page.clone()),
+                ("other", Some(self.other.clone())),
+            ];
+            let row = text::row().id("places");
+            let row = context_menu(row, |_, _| Menu::new().item(MenuItem::new("Copy")));
+            row.children(places.into_iter().filter_map(|(name, focus)| {
+                let keys = self.keys.clone();
+                let place = div()
+                    .id(name)
+                    .size(px(40.))
+                    .track_focus(&focus?)
+                    .test_support();
+                Some(place.on_key_down(move |_, _, _| keys.borrow_mut().push(name)))
+            }))
+        }
+    }
+
+    type Win = TestWindow<Host>;
+    /// Its name, what closes the toast, and the place that gets the keys then.
+    type Closing = (&'static str, fn(&mut Win), Option<&'static str>);
+
+    fn show(win: &mut Win, title: &'static str) {
+        let other = win.update_view(|host, _, _| host.other.clone());
+        win.update(|window, cx| {
+            Toast::new(Tone::Info, title, "")
+                .key(title)
+                .action("Undo", |_, _| {})
+                .action("Go", move |window, cx| other.focus(window, cx))
+                .show(window, cx)
+        });
+        win.settle();
+    }
+
+    fn show_three(win: &mut Win) {
+        for title in ["two", "three", "four"] {
+            show(win, title);
+        }
+    }
+
+    fn focus(win: &mut Win, title: &'static str) {
+        win.update(|window, cx| {
+            let layer = toast_layer(window, cx).expect("a layer").read(cx);
+            let id = layer.queue.find(title).expect("a toast");
+            layer.focus[&id].clone().focus(window, cx);
+        });
+        win.settle();
+    }
+
+    fn dismiss(win: &mut Win, title: &'static str) {
+        win.update(|window, cx| dismiss_toast(title, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_toast_returns_the_focus(cx: &mut TestAppContext) {
+        let page = Some("page");
+        let other = Some("other");
+        let cases: [Closing; 14] = [
+            ("dismiss", |win| win.click(By::name("Dismiss")), page),
+            (
+                "dismiss with a menu open",
+                |win| {
+                    win.right_click("page");
+                    win.click(By::name("Dismiss"));
+                },
+                page,
+            ),
+            ("action", |win| win.click(By::name("Undo")), page),
+            (
+                "action that moves the focus",
+                |win| win.click(By::name("Go")),
+                other,
+            ),
+            (
+                "escape",
+                |win| {
+                    focus(win, "one");
+                    win.press("escape");
+                },
+                page,
+            ),
+            (
+                "dismiss_toast",
+                |win| {
+                    focus(win, "one");
+                    dismiss(win, "one");
+                },
+                page,
+            ),
+            (
+                "timeout",
+                |win| {
+                    // The timer runs while a button of the toast has the focus.
+                    win.press("tab tab");
+                    win.advance(ToastSettings::default().short + TICK);
+                },
+                page,
+            ),
+            (
+                "pushed out by newer ones",
+                |win| {
+                    focus(win, "one");
+                    win.hover("page");
+                    show_three(win);
+                },
+                page,
+            ),
+            (
+                "folded when the pointer leaves",
+                |win| {
+                    show_three(win);
+                    // A card hides the stack from the pointer; the gap does not.
+                    let [upper, lower] = [3_usize, 4].map(|id| {
+                        let button = win.find(By::id(("toast-close", id)));
+                        button.expect("a toast").bounds().center()
+                    });
+                    win.click_at(upper + (lower - upper) / 2.);
+                    focus(win, "one");
+                    win.hover("page");
+                },
+                page,
+            ),
+            (
+                "opened after a move of the focus",
+                |win| {
+                    win.click("other");
+                    focus(win, "one");
+                    win.press("escape");
+                },
+                other,
+            ),
+            (
+                "the focus is elsewhere",
+                |win| {
+                    focus(win, "one");
+                    win.click("other");
+                    dismiss(win, "one");
+                },
+                other,
+            ),
+            (
+                "one after the other",
+                |win| {
+                    show(win, "two");
+                    focus(win, "one");
+                    focus(win, "two");
+                    dismiss(win, "one");
+                    win.press("escape");
+                },
+                page,
+            ),
+            (
+                "the focus is in another toast",
+                |win| {
+                    show(win, "two");
+                    focus(win, "two");
+                    dismiss(win, "one");
+                },
+                None,
+            ),
+            (
+                "its place is gone",
+                |win| {
+                    focus(win, "one");
+                    win.update_view(|host, _, cx| {
+                        host.page = None;
+                        cx.notify();
+                    });
+                    win.press("escape");
+                    let focused = win.update(|window, cx| window.focused(cx));
+                    assert!(focused.is_none(), "the closing toast keeps the focus");
+                },
+                None,
+            ),
+        ];
+        for (case, close, after) in cases {
+            let mut win = testing::open_view(cx, |_, cx| Host {
+                page: Some(cx.focus_handle()),
+                other: cx.focus_handle(),
+                keys: Rc::default(),
+            });
+            win.update(|window, _| window.activate_window());
+            win.click("page");
+            show(&mut win, "one");
+            close(&mut win);
+            for when in ["at once", "once it is gone"] {
+                let keys = win.update_view(|host, _, _| host.keys.clone());
+                keys.take();
+                win.press("a");
+                assert_eq!(keys.take().last().copied(), after, "{case}, {when}");
+                win.advance(EXIT * 2);
+            }
         }
     }
 }
