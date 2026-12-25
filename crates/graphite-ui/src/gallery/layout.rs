@@ -178,12 +178,13 @@ impl GalleryPage {
         (
             vec![
                 form.into_any_element(),
+                self.forms.narrow(),
                 self.forms.model(compact, cx),
-                sample("Typography", typography),
+                bands.into_any_element(),
             ],
             vec![
                 panel.into_any_element(),
-                bands.into_any_element(),
+                sample("Typography", typography),
                 split.into_any_element(),
                 forms::Forms::loads(),
             ],

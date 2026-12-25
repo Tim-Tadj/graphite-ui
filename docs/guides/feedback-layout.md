@@ -74,12 +74,12 @@ page()
 ## Forms and typography
 
 `FormSection::new("Output")` is a titled, optionally `collapsible(open)` group of
-`FormRow::new(label).hint(..).error(..).child(control)`; rows stack when compact.
-`text::title`, `heading`, `label`, `body`, `small`, `mono`, `paragraph` and
-`hint` return elements at token sizes; `TextExt` adds `.muted()`, `.faint()`
-and `.tabular()` numbers. Use `divider`, `v_divider` and `spacer` for hairlines and the
-flexible gap of a row. Never set a raw colour, font size, radius or control
-height: take it from [`theme`](theming.md).
+`FormRow::new(label).hint(..).error(..).child(control)`; rows stack when compact, and
+`label_width(112.)` on the section narrows the label column of all its rows. `text::title`,
+`heading`, `label`, `body`, `small`, `mono`, `paragraph` and `hint` return elements at
+token sizes; `TextExt` adds `.muted()`, `.faint()` and `.tabular()` numbers. Use `divider`,
+`v_divider` and `spacer` for hairlines and the flexible gap of a row. Never set a raw
+colour, font size, radius or control height: take it from [`theme`](theming.md).
 
 ## Collapsible groups
 

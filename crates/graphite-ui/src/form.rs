@@ -55,6 +55,7 @@ pub fn validated(control: impl IntoElement, error: Option<SharedString>) -> Div 
 #[derive(IntoElement)]
 pub struct FormSection {
     section: Section,
+    label_width: Option<f32>,
     rows: Vec<AnyElement>,
 }
 
@@ -63,11 +64,18 @@ impl FormSection {
         let title = title.into();
         Self {
             section: Section::new(title.clone(), title).heading().fixed(),
+            label_width: None,
             rows: Vec::new(),
         }
     }
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.section = self.section.description(Some(description.into()));
+        self
+    }
+    /// The label column of every row, in place of the theme's `form_label`
+    /// metric and scaled with the interface as that is.
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = Some(width);
         self
     }
     /// Collapses on a click of its header and keeps that state itself.
@@ -98,12 +106,17 @@ impl RenderOnce for FormSection {
         panel()
             .flex_none()
             .child(self.section.when(!rows.is_empty(), |this| {
-                this.child(
-                    text::column()
-                        .p(px(theme::metrics().s12))
-                        .gap(px(theme::metrics().s12))
-                        .children(rows),
-                )
+                let rows = text::column()
+                    .p(px(theme::metrics().s12))
+                    .gap(px(theme::metrics().s12))
+                    .children(rows);
+                match self.label_width {
+                    Some(width) => this.child(theme::scope(
+                        |spec| spec.metrics.form_label = width,
+                        || rows,
+                    )),
+                    None => this.child(rows),
+                }
             }))
     }
 }
@@ -203,5 +216,80 @@ impl RenderOnce for FormRow {
             })
             .child(label)
             .child(controls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{By, open_view};
+    use crate::{
+        InputState, NumberField, NumberRange, Segmented, SelectModel, checkbox, select,
+        select_state,
+    };
+    use gpui_kit::{AppContext, Context, Entity, Render, Role, TestAppContext};
+
+    const PANE: f32 = 400.;
+
+    struct Pane {
+        printer: Entity<SelectModel>,
+        copies: Entity<InputState>,
+        label_width: Option<f32>,
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let range = NumberRange {
+                min: None,
+                max: None,
+                step: 1.,
+            };
+            let section = FormSection::new("Print")
+                .when_some(self.label_width, FormSection::label_width)
+                .child(FormRow::new("Printer").child(select(&self.printer, "Printer", PANE)))
+                .child(
+                    FormRow::new("Pages").child(
+                        Segmented::new("pages", "Pages", 0)
+                            .option("All")
+                            .option("Current")
+                            .option("Range"),
+                    ),
+                )
+                .child(
+                    FormRow::new("Copies")
+                        .child(NumberField::new(&self.copies, range, "Copies").fill()),
+                )
+                .child(FormRow::new("Collate").child(checkbox("collate", "Collate", true)));
+            div().w(px(PANE)).child(section)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rows_share_the_label_width_of_their_section(cx: &mut TestAppContext) {
+        for (label_width, label) in [(None, 200.), (Some(112.), 112.)] {
+            let mut window = open_view(cx, move |window, cx| Pane {
+                printer: select_state(&["Office", "Plotter"], 0, window, cx),
+                copies: cx.new(|cx| InputState::new(window, cx)),
+                label_width,
+            });
+            let metrics = theme::metrics();
+            let edge = 1. + metrics.s12;
+            let (left, right) = (edge + label + metrics.s16, PANE - edge);
+            let mut bounds = |by: By| window.find(by).expect("a control").bounds();
+
+            let border = 1.;
+            let printer = bounds(By::name("Printer"));
+            let copies = bounds(By::role(Role::SpinButton, "Copies"));
+            let first = bounds(By::name("All"));
+            assert_eq!(printer.left(), px(left), "{label_width:?}");
+            assert_eq!(printer.right(), px(right), "{label_width:?}");
+            assert_eq!(copies.left(), px(left + border), "{label_width:?}");
+            assert_eq!(copies.right(), px(right - border), "{label_width:?}");
+            assert_eq!(first.left(), px(left + border + metrics.segment_inset));
+            assert_eq!(bounds(By::id("collate")).left(), px(left));
+            if label_width.is_some() {
+                assert!(bounds(By::name("Range")).right() < px(right));
+            }
+        }
     }
 }
