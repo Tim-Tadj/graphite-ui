@@ -1,5 +1,6 @@
 //! Five hundred generated drawing sheets in one canvas, drawn by the
-//! example's own renderer threads at the scale the view rests at.
+//! example's own renderer threads at the scale the view rests at. A later
+//! revision of the first sheet lies over its right part, tinted and multiplied.
 //! `GRAPHITE_SHEETS_COUNT=1000` sets how many, `GRAPHITE_SHEETS_COLUMNS=5`
 //! lays them out in rows instead of one column, `GRAPHITE_SHEETS_SCALE=0.3`
 //! sets the zoom, `GRAPHITE_SHEETS_DELAY=40` makes each tile take that many
@@ -15,12 +16,13 @@ use graphite_ui::gpui_kit::{
     Styled, Window, WindowBounds, WindowOptions, application, div, open_window, px, size,
 };
 use graphite_ui::prelude::*;
+use graphite_ui::theme::{Palette, PaletteSource};
 use graphite_ui::{Assets, Commands};
 use graphite_ui_canvas::glam::{DAffine2, DVec2};
 use graphite_ui_canvas::{
-    Align, CanvasImage, CanvasPane, CanvasView, Drawing, LayerProps, Length, Painter, RasterJob,
-    RasterLayer, Rasterizer, ShapeStyle, Sheet, SheetLayer, SheetReply, SheetRequest, SheetSource,
-    Stroke, TextStyle, Token, VelloCpu, WorldRect, commands,
+    Align, CanvasImage, CanvasPane, CanvasView, Drawing, LayerBlend, LayerProps, Length, Painter,
+    RasterJob, RasterLayer, Rasterizer, ShapeStyle, Sheet, SheetLayer, SheetReply, SheetRequest,
+    SheetSource, Stroke, TextStyle, Token, VelloCpu, WorldRect, commands,
 };
 use graphite_ui_view::View2d;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,8 +41,9 @@ fn sheet_size(index: usize) -> DVec2 {
     }
 }
 
-/// A sheet's content: a frame, a title block, a plan of rooms and notes.
-fn sheet_drawing(index: usize) -> Drawing {
+/// A sheet's content: a frame, a title block, a plan of rooms and notes. The
+/// plan is narrower when `revised`.
+fn sheet_drawing(index: usize, revised: bool) -> Drawing {
     let size = sheet_size(index);
     let mut painter = Painter::new();
     let line = |width| Stroke::new(Token::Text, Length::World(width));
@@ -63,7 +66,10 @@ fn sheet_drawing(index: usize) -> Drawing {
     let rooms = 3 + index % 4;
     let plan = WorldRect::new(
         frame.min + 60.,
-        DVec2::new(frame.max.x - 60., title.min.y - 40.),
+        DVec2::new(
+            frame.max.x - if revised { 100. } else { 60. },
+            title.min.y - 40.,
+        ),
     );
     let step = plan.size() / rooms as f64;
     let tones = [Token::Accent, Token::Info, Token::Success, Token::Warning];
@@ -88,10 +94,16 @@ fn sheet_drawing(index: usize) -> Drawing {
     painter.finish()
 }
 
+struct Job {
+    request: SheetRequest,
+    reply: SheetReply,
+    revised: bool,
+}
+
 /// What waits to be drawn, shared by the canvas and the renderer threads.
 #[derive(Default)]
 struct Queue {
-    waiting: Mutex<Vec<(SheetRequest, SheetReply)>>,
+    waiting: Mutex<Vec<Job>>,
     ready: Condvar,
     drawn: AtomicU64,
     micros: AtomicU64,
@@ -100,16 +112,16 @@ struct Queue {
 impl Queue {
     /// The next request: overviews first, then the newest scale, then the
     /// nearest; requests no longer wanted are dropped.
-    fn next(&self) -> (SheetRequest, SheetReply) {
+    fn next(&self) -> Job {
         let mut waiting = self.waiting.lock().unwrap();
         loop {
-            waiting.retain(|(_, reply)| !reply.is_cancelled());
+            waiting.retain(|job| !job.reply.is_cancelled());
             let rank = |request: &SheetRequest| {
                 let order = (!request.overview, u64::MAX - request.generation);
                 (order, request.distance)
             };
             let best = (0..waiting.len()).min_by(|a, b| {
-                let (a, b) = (rank(&waiting[*a].0), rank(&waiting[*b].0));
+                let (a, b) = (rank(&waiting[*a].request), rank(&waiting[*b].request));
                 a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
             });
             match best {
@@ -121,18 +133,30 @@ impl Queue {
 }
 
 /// The application's renderer: the canvas only queues requests here.
-struct Renderer(Arc<Queue>);
+struct Renderer {
+    queue: Arc<Queue>,
+    revised: bool,
+}
 
 impl SheetSource for Renderer {
     fn request(&self, request: SheetRequest, reply: SheetReply) {
-        self.0.waiting.lock().unwrap().push((request, reply));
-        self.0.ready.notify_one();
+        let job = Job {
+            request,
+            reply,
+            revised: self.revised,
+        };
+        self.queue.waiting.lock().unwrap().push(job);
+        self.queue.ready.notify_one();
     }
 }
 
 fn render_loop(queue: Arc<Queue>, rasterizer: Arc<VelloCpu>, job: RasterJob, delay: u64) {
     loop {
-        let (request, reply) = queue.next();
+        let Job {
+            request,
+            reply,
+            revised,
+        } = queue.next();
         let start = Instant::now();
         let to_pixels = DAffine2::from_scale(DVec2::splat(request.scale))
             * DAffine2::from_translation(-request.rect.min);
@@ -140,10 +164,10 @@ fn render_loop(queue: Arc<Queue>, rasterizer: Arc<VelloCpu>, job: RasterJob, del
             width: request.width,
             height: request.height,
             to_pixels,
-            layers: vec![RasterLayer {
-                opacity: 1.,
-                drawings: vec![Arc::new(sheet_drawing(request.sheet))],
-            }],
+            layers: vec![RasterLayer::new(vec![Arc::new(sheet_drawing(
+                request.sheet,
+                revised,
+            ))])],
             ..job.clone()
         };
         let Some(pixels) = rasterizer.rasterize(&job, reply.cancel()) else {
@@ -170,6 +194,8 @@ impl Demo {
         let columns: usize = env("GRAPHITE_SHEETS_COLUMNS").unwrap_or(1);
         let sheets = Sheet::grid((0..count).map(sheet_size), columns, 40.);
         let queue = Arc::new(Queue::default());
+        // Paper stays white in the dark theme, as documents do.
+        let light = Palette::new(&PaletteSource::LIGHT);
         let job = RasterJob {
             width: 1,
             height: 1,
@@ -177,7 +203,7 @@ impl Demo {
             pixel: 1.,
             turn: 0.,
             layers: Vec::new(),
-            palette: palette(),
+            palette: light,
             family: theme::ui_family(),
             native_text: false,
             legibility: 3.,
@@ -190,13 +216,25 @@ impl Demo {
             let (queue, rasterizer, job) = (queue.clone(), rasterizer.clone(), job.clone());
             std::thread::spawn(move || render_loop(queue, rasterizer, job, delay));
         }
-        let paper = ShapeStyle::filled(Token::Surface);
-        let layer = SheetLayer::new(Renderer(queue.clone()), sheets).paper(paper);
+        let paper = ShapeStyle::filled(Token::Surface.resolve(&light));
+        let source = |revised| Renderer {
+            queue: queue.clone(),
+            revised,
+        };
+        let layer = SheetLayer::new(source(false), sheets).paper(paper);
+        let sheet = sheet_size(0);
+        let revision = SheetLayer::new(source(true), Sheet::grid([sheet], 1, 40.));
+        let revised = LayerProps::new("Revision")
+            .pickable(false)
+            .tint(Token::Danger.resolve(&light))
+            .blend(LayerBlend::Multiply)
+            .clip(WorldRect::new(DVec2::new(sheet.x * 0.4, 0.), sheet));
         let scale = env("GRAPHITE_SHEETS_SCALE").unwrap_or(0.9);
         let width = columns as f64 * 1229. - 40.;
         let canvas = cx.new(|cx| {
             CanvasView::new(cx)
                 .with_layer(LayerProps::new("Sheets").pickable(false), layer)
+                .with_layer(revised, revision)
                 .with_view(View2d {
                     center: DVec2::new(width / 2., 380. / scale),
                     scale,

@@ -1,10 +1,12 @@
 use crate::bitmap::CanvasImage;
 use crate::drawing::Drawing;
+use crate::geom::WorldRect;
+use crate::layer::{LayerBlend, LayerProps};
 use crate::paint::{Align, Baseline};
 use crate::render::{Brush, Color, Fonts, Target, Translate};
 use crate::text::{SystemText, TextEngine};
 use glam::{DAffine2, DVec2};
-use graphite_ui::gpui_kit::SharedString;
+use graphite_ui::gpui_kit::{Hsla, SharedString};
 use graphite_ui::theme::Palette;
 use graphite_ui_view::{Cancel, Capabilities, CpuReason, RenderBackend, Support};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,11 +14,38 @@ use vello_cpu::kurbo::{self, Affine, BezPath};
 use vello_cpu::peniko::{self, BlendMode, FontData, ImageQuality, ImageSampler};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
-/// Drawings of one layer, drawn at its opacity.
+/// Drawings of one layer, drawn as its [`LayerProps`](crate::LayerProps) say.
 #[derive(Clone, Debug)]
 pub struct RasterLayer {
     pub opacity: f32,
+    pub tint: Option<Hsla>,
+    pub blend: LayerBlend,
+    pub clip: Option<WorldRect>,
+    /// Keeps only this layer in the image: those below are there to blend with.
+    pub alone: bool,
     pub drawings: Vec<Arc<Drawing>>,
+}
+
+impl RasterLayer {
+    pub fn new(drawings: Vec<Arc<Drawing>>) -> Self {
+        Self {
+            opacity: 1.,
+            tint: None,
+            blend: LayerBlend::Normal,
+            clip: None,
+            alone: false,
+            drawings,
+        }
+    }
+    pub(crate) fn styled(props: &LayerProps, drawings: Vec<Arc<Drawing>>) -> Self {
+        Self {
+            opacity: props.opacity,
+            tint: props.tint,
+            blend: props.blend,
+            clip: props.clip,
+            ..Self::new(drawings)
+        }
+    }
 }
 
 /// One tile, or any image, to rasterise.
@@ -296,10 +325,7 @@ mod tests {
             to_pixels,
             pixel: 1.,
             turn: 0.,
-            layers: vec![RasterLayer {
-                opacity: 1.,
-                drawings: vec![Arc::new(drawing)],
-            }],
+            layers: vec![RasterLayer::new(vec![Arc::new(drawing)])],
             palette: graphite_ui::theme::palette(),
             family: "".into(),
             native_text: true,

@@ -1,10 +1,10 @@
 use crate::drawing::{Drawing, Painter};
 use crate::geom::{WorldRect, linear_scale, rect_meets_polygon};
 use crate::item::{Hit, Item, ItemId, PaintCx};
-use crate::paint::{Length, ShapeStyle};
+use crate::paint::{Blend, Length, ShapeStyle};
 use crate::region::{Cover, SelectRegion};
 use glam::{DAffine2, DVec2};
-use graphite_ui::gpui_kit::SharedString;
+use graphite_ui::gpui_kit::{Hsla, SharedString};
 use graphite_ui_view::{Containment, LodPolicy};
 use rstar::{AABB, RTree, RTreeObject};
 use std::any::Any;
@@ -43,6 +43,30 @@ pub struct LayerProps {
     pub locked: bool,
     /// `None` takes the layer's own default.
     pub cache: Option<LayerCache>,
+    pub tint: Option<Hsla>,
+    pub blend: LayerBlend,
+    /// In world units; the rest of the layer is not drawn.
+    pub clip: Option<WorldRect>,
+}
+
+/// How a layer mixes with the background and the layers below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LayerBlend {
+    #[default]
+    Normal,
+    Multiply,
+    Difference,
+}
+
+impl From<LayerBlend> for Blend {
+    fn from(blend: LayerBlend) -> Self {
+        match blend {
+            LayerBlend::Normal => Self::Normal,
+            LayerBlend::Multiply => Self::Multiply,
+            LayerBlend::Difference => Self::Difference,
+        }
+    }
 }
 
 impl LayerProps {
@@ -54,6 +78,9 @@ impl LayerProps {
             pickable: true,
             locked: false,
             cache: None,
+            tint: None,
+            blend: LayerBlend::Normal,
+            clip: None,
         }
     }
     pub fn visible(mut self, visible: bool) -> Self {
@@ -76,6 +103,35 @@ impl LayerProps {
         self.cache = Some(cache);
         self
     }
+    /// Turns black into `tint`, leaves white, and shades what lies between,
+    /// images too: dark ink on white paper becomes `tint` on white paper.
+    pub fn tint(mut self, tint: impl Into<Option<Hsla>>) -> Self {
+        self.tint = tint.into();
+        self
+    }
+    pub fn blend(mut self, blend: LayerBlend) -> Self {
+        self.blend = blend;
+        self
+    }
+    pub fn clip(mut self, clip: impl Into<Option<WorldRect>>) -> Self {
+        self.clip = clip.into();
+        self
+    }
+    pub(crate) fn shown(&self) -> bool {
+        self.visible && self.opacity > 0.
+    }
+    /// The part of `region` the layer may draw in, if any.
+    pub(crate) fn clipped(&self, region: WorldRect) -> Option<WorldRect> {
+        let Some(clip) = self.clip else {
+            return Some(region);
+        };
+        let clipped = clip.intersect(region);
+        (!clipped.is_empty()).then_some(clipped)
+    }
+    /// Whether the layer needs tiles of its own.
+    pub(crate) fn styled(&self) -> bool {
+        self.tint.is_some() || self.blend != LayerBlend::Normal || self.clip.is_some()
+    }
 }
 
 /// What a layer is asked to draw.
@@ -91,6 +147,9 @@ pub struct DrawQuery<'a> {
     pub max_texts: usize,
     /// Items left out, sorted: they are lifted out while a gesture edits them.
     pub hidden: &'a [ItemId],
+    /// A part of a view the layer is asked for whole as well: a layer that
+    /// loads shows what it has and does not take this for all that is wanted.
+    pub part: bool,
 }
 
 impl DrawQuery<'_> {
@@ -1276,6 +1335,7 @@ mod tests {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             layer.draw(&query, &mut sink);
             let (mut picked, mut inside) = (Vec::new(), Vec::new());
@@ -1373,6 +1433,7 @@ mod tests {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             layer.draw(&query, &mut sink);
             let got = (sink.len(), sink.simplified, sink.dropped);
@@ -1400,6 +1461,7 @@ mod tests {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             layer.draw(&query, &mut sink);
             let kept = sink.drawings.iter().filter(|d| d.has_text()).count();

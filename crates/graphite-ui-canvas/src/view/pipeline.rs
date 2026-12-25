@@ -1,10 +1,11 @@
 use super::*;
 use crate::commands::ids;
-use crate::drawing::Drawing;
+use crate::drawing::{Drawing, Painter};
 use crate::edit::EditKind;
 use crate::geom::WorldRect;
-use crate::layer::{DrawQuery, DrawSink, LayerCache, LoadCx};
+use crate::layer::{DrawQuery, DrawSink, LayerBlend, LayerCache, LoadCx};
 use crate::native::{Batch, Painting};
+use crate::paint::ShapeStyle;
 use crate::plan::{Band, Frame, PlanInput, RasterPose, plan, raster_view};
 use crate::raster::{RasterJob, RasterLayer, TilePixels};
 use crate::state::{CanvasEvent, Pick};
@@ -76,6 +77,9 @@ impl CanvasView {
     }
     pub(super) fn invalidate(&mut self, cx: &mut Context<Self>) {
         self.revisions.all();
+        self.replan(cx);
+    }
+    pub(super) fn replan(&mut self, cx: &mut Context<Self>) {
         self.state.snap_epoch += 1;
         self.plan = None;
         cx.notify();
@@ -107,17 +111,49 @@ impl CanvasView {
     pub(super) fn collect_changes(&mut self) {
         let mut deselected = false;
         let mut changed = Vec::new();
+        let blended = (self.state.layers.iter())
+            .rposition(|e| e.props.shown() && e.props.blend != LayerBlend::Normal);
+        let mut seen = self.state.visible();
+        if let Some(overview) = &self.overview {
+            let frame = Frame {
+                view: overview.view,
+                size: overview.size,
+                pixel: self.pixel,
+            };
+            seen = seen.union(frame.visible());
+        }
+        let mut last_drawn = std::mem::take(&mut self.drawn);
         for (index, entry) in self.state.layers.iter_mut().enumerate() {
             let fresh = entry.layer.fresh_items();
             let dirty = entry.layer.take_dirty();
-            let raster = entry
-                .props
-                .cache
-                .unwrap_or_else(|| entry.layer.default_cache())
-                == LayerCache::Raster;
+            let raster = entry.cache() == LayerCache::Raster;
+            // Bridges and patches are painted plain, so a styled layer waits for its tiles.
+            let plain = raster && entry.props.shown() && !entry.props.styled();
+            let tiled =
+                entry.props.shown() && (raster || blended.is_some_and(|blended| index < blended));
+            // A layer that says `All` again at once cannot say what changed: its
+            // drawings tell, or its tiles would be drawn again after every frame.
+            let mut all = dirty == crate::layer::Dirty::All && tiled;
+            if all && entry.in_parts() && entry.layer.take_dirty() == crate::layer::Dirty::All {
+                let mut sink = DrawSink::default();
+                if let Some(region) = entry.props.clipped(seen) {
+                    let query = DrawQuery {
+                        region,
+                        pixels_per_unit: self.state.view.scale,
+                        lod: &self.options.lod,
+                        texts_only: false,
+                        max_texts: usize::MAX,
+                        hidden: self.state.hidden.get(&entry.id).map_or(&[], Vec::as_slice),
+                        part: true,
+                    };
+                    entry.layer.draw(&query, &mut sink);
+                }
+                all = last_drawn.remove(&entry.id).as_ref() != Some(&sink.drawings);
+                self.drawn.insert(entry.id, sink.drawings);
+            }
             let cx = crate::item::PaintCx::default();
             let mut bridged = WorldRect::EMPTY;
-            for id in fresh.into_iter().filter(|_| raster && entry.props.visible) {
+            for id in fresh.into_iter().filter(|_| plain) {
                 let key = (entry.id, id);
                 self.bridges.retain(|bridge| bridge.key != key);
                 let drawn = entry.layer.item_drawing(id, &cx);
@@ -158,10 +194,10 @@ impl CanvasView {
             }
             match dirty {
                 crate::layer::Dirty::None => {}
-                crate::layer::Dirty::Region(rect) if raster => {
+                crate::layer::Dirty::Region(rect) if tiled => {
                     self.revisions.region(rect);
                     // Beyond what was added lies what was removed or moved away.
-                    if entry.props.visible && rect != bridged {
+                    if plain && rect != bridged {
                         self.patches.push(Patch {
                             layer: Some(entry.id),
                             area: rect,
@@ -170,7 +206,7 @@ impl CanvasView {
                     }
                 }
                 crate::layer::Dirty::Region(_) => {}
-                crate::layer::Dirty::All if raster => self.revisions.all(),
+                crate::layer::Dirty::All if all => self.revisions.all(),
                 crate::layer::Dirty::All => {}
             }
             if dirty != crate::layer::Dirty::None {
@@ -622,7 +658,10 @@ impl CanvasView {
             stats.raster_ms = self.stats.raster_ms;
             let mut quality = made.quality.clone();
             let mut retry_at: Option<f64> = None;
-            for entry in self.state.layers.iter().filter(|e| e.props.visible) {
+            // A layer that was not drawn holds the count of when it last was.
+            let visible = self.state.visible();
+            let shown = |e: &&LayerEntry| e.props.shown() && e.props.clipped(visible).is_some();
+            for entry in self.state.layers.iter().filter(shown) {
                 let loading = entry.layer.loading();
                 retry_at = retry_at
                     .into_iter()
@@ -796,7 +835,7 @@ impl CanvasView {
             layers: raster_layers,
             palette: self.palette,
             family: theme::ui_family(),
-            native_text: true,
+            native_text: !self.styled(&layers),
             legibility: self.options.lod.legibility_pixels,
             min_dash: self.options.lod.min_dash_pixels,
         };
@@ -820,9 +859,46 @@ impl CanvasView {
         .detach();
     }
 
+    /// Whether the layers of a tile set are one drawn with a style of its own.
+    pub(super) fn styled(&self, layers: &[usize]) -> bool {
+        layers
+            .iter()
+            .any(|&index| self.state.layers[index].props.styled())
+    }
+
     /// The drawings of a tile set's layers over `region`, as the rasteriser
-    /// takes them; with `most`, the layers may stop once they pass that many.
+    /// takes them, a blended one over what it blends with; with `most`, the
+    /// layers may stop once they pass that many.
     pub(super) fn raster_layers(
+        &self,
+        layers: &[usize],
+        region: WorldRect,
+        ppu: f64,
+        most: Option<usize>,
+    ) -> (Vec<RasterLayer>, Counts) {
+        let (mut own, mut counts) = self.gather(layers, region, ppu, most);
+        let [layer] = own.as_mut_slice() else {
+            return (own, counts);
+        };
+        if layer.blend == LayerBlend::Normal {
+            return (own, counts);
+        }
+        layer.alone = true;
+        let below: Vec<usize> = (0..layers[0])
+            .filter(|&index| self.state.layers[index].props.shown())
+            .collect();
+        let mut painter = Painter::new();
+        painter.rect(region, &ShapeStyle::filled(self.options.background));
+        let mut all = vec![RasterLayer::new(vec![Arc::new(painter.finish())])];
+        counts.drawn += 1;
+        let (below, more) = self.gather(&below, region, ppu, most);
+        counts += more;
+        all.extend(below);
+        all.append(&mut own);
+        (all, counts)
+    }
+
+    fn gather(
         &self,
         layers: &[usize],
         region: WorldRect,
@@ -832,6 +908,9 @@ impl CanvasView {
         let (mut raster_layers, mut counts) = (Vec::new(), Counts::default());
         for &index in layers {
             let entry = &self.state.layers[index];
+            let Some(region) = entry.props.clipped(region) else {
+                continue;
+            };
             let mut sink = DrawSink {
                 most: most.map(|most| most.saturating_sub(counts.drawn)),
                 ..DrawSink::default()
@@ -843,6 +922,7 @@ impl CanvasView {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: self.state.hidden.get(&entry.id).map_or(&[], Vec::as_slice),
+                part: entry.in_parts(),
             };
             entry.layer.draw(&query, &mut sink);
             counts += Counts {
@@ -852,10 +932,7 @@ impl CanvasView {
                 thinned: sink.over_limit,
             };
             if !sink.is_empty() {
-                raster_layers.push(RasterLayer {
-                    opacity: entry.props.opacity,
-                    drawings: sink.drawings,
-                });
+                raster_layers.push(RasterLayer::styled(&entry.props, sink.drawings));
             }
         }
         (raster_layers, counts)
@@ -934,6 +1011,7 @@ impl CanvasView {
             let mut job = self.job(pixels.x as u32, pixels.y as u32, to_pixels, q);
             let mut counts;
             (job.layers, counts) = self.raster_layers(&layers, visible, view.scale, None);
+            job.native_text = !self.styled(&layers);
             let items = counts.drawn;
             let deferred = defer_smallest(&mut job.layers, budget, &view_transform(&view, size));
             self.view_items = (items, deferred);
@@ -1027,7 +1105,7 @@ impl CanvasView {
             job.native_text = false;
             job.layers = vec![RasterLayer {
                 opacity: painting.opacity,
-                drawings: vec![drawing.clone()],
+                ..RasterLayer::new(vec![drawing.clone()])
             }];
             let Some(image) = self
                 .rasterizer
@@ -1188,7 +1266,7 @@ impl CanvasView {
             job.native_text = false;
             job.layers = vec![RasterLayer {
                 opacity: painting.opacity,
-                drawings: drawings.to_vec(),
+                ..RasterLayer::new(drawings.to_vec())
             }];
             let Some(image) = self
                 .rasterizer

@@ -3,12 +3,13 @@
 use crate::bitmap::ImageSampling;
 use crate::drawing::{Drawing, Op, Shape};
 use crate::geom::{WorldRect, linear_scale};
-use crate::layer::{DrawQuery, DrawSink};
-use crate::paint::{Align, Baseline, Fill, Halo, Paint, Path, Seg, Stops, Stroke};
+use crate::layer::{DrawQuery, DrawSink, LayerBlend, LayerProps};
+use crate::paint::{Align, Baseline, Blend, Fill, Halo, Paint, Path, Seg, Stops, Stroke};
 use crate::plan::LayerEntry;
 use crate::render::{output_outline, stroke_width};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
 use glam::{DAffine2, DVec2};
+use graphite_ui::gpui_kit::Rgba;
 use graphite_ui::theme::{self, Palette};
 use graphite_ui_view::LodPolicy;
 use std::fmt::Write;
@@ -69,6 +70,9 @@ pub fn export_svg(layers: &[LayerEntry], options: &SvgOptions) -> String {
         );
     }
     for entry in shown() {
+        let Some(region) = entry.props.clipped(region) else {
+            continue;
+        };
         let mut sink = DrawSink::default();
         entry.layer.draw(
             &DrawQuery {
@@ -78,10 +82,11 @@ pub fn export_svg(layers: &[LayerEntry], options: &SvgOptions) -> String {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             },
             &mut sink,
         );
-        let _ = write!(out.body, r#"<g opacity="{}">"#, entry.props.opacity);
+        out.layer(&entry.props, &to_svg);
         for drawing in &sink.drawings {
             out.drawing(drawing, &to_svg, None);
         }
@@ -147,6 +152,46 @@ fn matrix(t: &DAffine2) -> String {
 }
 
 impl Svg {
+    /// Opens the group of a layer.
+    fn layer(&mut self, props: &LayerProps, to_svg: &DAffine2) {
+        let mut style = String::new();
+        if let Some(tint) = props.tint {
+            let id = self.id("tint");
+            let c = Rgba::from(tint);
+            let _ = write!(
+                self.body,
+                r#"<filter id="{id}" color-interpolation-filters="sRGB"><feComponentTransfer>"#
+            );
+            for (name, channel) in [("R", c.r), ("G", c.g), ("B", c.b)] {
+                let least = channel * c.a;
+                let _ = write!(
+                    self.body,
+                    r#"<feFunc{name} type="linear" slope="{}" intercept="{least}"/>"#,
+                    1. - least
+                );
+            }
+            self.body.push_str("</feComponentTransfer></filter>");
+            let _ = write!(style, r#" filter="url(#{id})""#);
+        }
+        if let Some(clip) = props.clip {
+            let id = self.id("clip");
+            let rect = Shape::Rect {
+                rect: clip,
+                radius: 0.,
+            };
+            let d = path_data(&rect.to_path(), to_svg);
+            let _ = write!(
+                self.body,
+                r#"<clipPath id="{id}"><path d="{d}"/></clipPath>"#
+            );
+            let _ = write!(style, r#" clip-path="url(#{id})""#);
+        }
+        if props.blend != LayerBlend::Normal {
+            let blend = Blend::from(props.blend).name();
+            let _ = write!(style, r#" style="mix-blend-mode:{blend}""#);
+        }
+        let _ = write!(self.body, r#"<g opacity="{}"{style}>"#, props.opacity);
+    }
     fn id(&mut self, kind: &str) -> String {
         self.next += 1;
         format!("{kind}{}", self.next)
@@ -447,6 +492,7 @@ mod tests {
     use crate::layer::{ItemLayer, LayerProps};
     use crate::paint::{Dash, Length, ShapeStyle, TextStyle, Token};
     use crate::{CanvasImage, ImmediateLayer, ItemId, LayerId};
+    use graphite_ui::gpui_kit::Hsla;
 
     #[test]
     fn layers_export_as_paths_text_and_images() {
@@ -470,9 +516,26 @@ mod tests {
             props: LayerProps::new(name),
             layer,
         };
+        let mut styled = entry(2, "styled", Box::new(ItemLayer::new()));
+        let blue = Hsla::from(Rgba {
+            r: 0.2,
+            g: 0.4,
+            b: 0.8,
+            a: 0.5,
+        });
+        styled.props = styled
+            .props
+            .tint(blue)
+            .blend(LayerBlend::Multiply)
+            .clip(rect);
+        let picture = ImmediateLayer::new(move |p, _| p.rect(rect, &ShapeStyle::default()));
+        let mut clipped_away = entry(3, "clipped away", Box::new(picture));
+        clipped_away.props = clipped_away.props.clip(WorldRect::EMPTY);
         let entries = [
             entry(0, "shapes", Box::new(layer)),
             entry(1, "image", Box::new(pictured)),
+            styled,
+            clipped_away,
         ];
         let options = SvgOptions {
             region: Some(WorldRect::new(DVec2::ZERO, DVec2::splat(40.))),
@@ -491,8 +554,22 @@ mod tests {
                 r#"stroke-width="3" stroke-linejoin="round" paint-order="stroke""#,
                 "a halo stroked under its text",
             ),
+            (r#"<g opacity="1"><path"#, "a plain layer without a style"),
+            (
+                r#"filter="url(#tint1)" clip-path="url(#clip2)" style="mix-blend-mode:multiply""#,
+                "a tint, a clip and a blend mode",
+            ),
+            (
+                r#"<feFuncB type="linear" slope="0.6" intercept="0.4"/>"#,
+                "black to the tint at half strength, white to white",
+            ),
+            (
+                r#"<clipPath id="clip2"><path d="M0 0L80 0"#,
+                "the clip in output units",
+            ),
         ] {
             assert!(svg.contains(part), "{why}: {svg}");
         }
+        assert_eq!(svg.matches("<g opacity").count(), 3, "none clipped away");
     }
 }

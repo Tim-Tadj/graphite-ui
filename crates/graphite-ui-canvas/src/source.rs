@@ -335,6 +335,9 @@ impl CanvasLayer for TileLayer {
                 out.push(drawing);
             }
         }
+        if query.part {
+            return;
+        }
         self.loading.set((pending, failed));
         self.wanted
             .borrow_mut()
@@ -526,6 +529,7 @@ mod tests {
                 texts_only: false,
                 max_texts: usize::MAX,
                 hidden: &[],
+                part: false,
             };
             layer.draw(&query, &mut sink);
             let loading = layer.loading();

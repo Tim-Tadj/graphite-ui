@@ -1457,10 +1457,7 @@ mod tests {
             to_pixels: DAffine2::IDENTITY,
             pixel: 1.,
             turn: 0.,
-            layers: vec![RasterLayer {
-                opacity: 1.,
-                drawings: vec![Arc::new(drawing.clone())],
-            }],
+            layers: vec![RasterLayer::new(vec![Arc::new(drawing.clone())])],
             palette,
             family: theme::ui_family(),
             native_text: false,

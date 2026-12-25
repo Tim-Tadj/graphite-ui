@@ -539,6 +539,9 @@ impl CanvasView {
         let Band::Tiles { layers, .. } = &plan.bands[index] else {
             return;
         };
+        if self.styled(layers) {
+            return;
+        }
         let reach = TILE_OVERHANG / plan.grid.scale;
         let fill = self.options.background.resolve(&self.palette);
         let mut at = 0;
