@@ -4,8 +4,8 @@ use super::{FIELD_WIDTH, GalleryPage, SAMPLE_HEIGHT, sample, wrap};
 use crate::strings::Text;
 use crate::theme;
 use crate::{
-    self as ui, Button, EmptyState, Form, FormEvent, FormRow, Glyph, InputState, Loadable,
-    NumberField, NumberRange, ValidateOn, Validator, text,
+    self as ui, Button, EmptyState, Form, FormEvent, FormRow, FormSection, Glyph, InputState,
+    Loadable, NumberField, NumberRange, Segmented, SelectModel, ValidateOn, Validator, text,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -19,6 +19,12 @@ const LINEWEIGHT: NumberRange = NumberRange {
     max: Some(2.11),
     step: 0.05,
 };
+const COPIES: NumberRange = NumberRange {
+    min: Some(1.),
+    max: Some(99.),
+    step: 1.,
+};
+const NARROW_PANE: f32 = 400.;
 const REVISION_TAKEN: &str = "B";
 const SAVE_TIME: Duration = Duration::from_millis(900);
 const CHECK_TIME: Duration = Duration::from_millis(500);
@@ -29,6 +35,8 @@ pub struct Forms {
     code: Entity<InputState>,
     lineweight: Entity<InputState>,
     revision: Entity<InputState>,
+    device: Entity<SelectModel>,
+    copies: Entity<InputState>,
     saved: bool,
 }
 
@@ -68,6 +76,7 @@ impl Forms {
             state
         };
         let code = input(code, window, cx);
+        let copies = input("2", window, cx);
         let revision = input(revision, window, cx);
         let lineweight = ui::number_state(lineweight, LINEWEIGHT, window, cx);
         for (name, state) in [
@@ -107,8 +116,38 @@ impl Forms {
             code,
             lineweight,
             revision,
+            device: ui::select_state(&["Office A3 colour", "Large-format plotter"], 0, window, cx),
+            copies,
             saved: false,
         }
+    }
+
+    pub fn narrow(&self) -> AnyElement {
+        let form = FormSection::new("Form in a narrow pane")
+            .label_width(112.)
+            .child(FormRow::new("Plot device").child(ui::select(
+                &self.device,
+                "Plot device",
+                NARROW_PANE,
+            )))
+            .child(
+                FormRow::new("Sheets").child(
+                    Segmented::new("narrow-sheets", "Sheets", 0)
+                        .option("All")
+                        .option("Current")
+                        .option("Range"),
+                ),
+            )
+            .child(
+                FormRow::new("Copies")
+                    .child(NumberField::new(&self.copies, COPIES, "Copies").fill()),
+            )
+            .child(FormRow::new("Collate").child(ui::checkbox(
+                "narrow-collate",
+                "Collate copies",
+                true,
+            )));
+        div().w(px(NARROW_PANE)).child(form).into_any_element()
     }
 
     /// The form model: errors beside their fields, and the buttons it gates.
