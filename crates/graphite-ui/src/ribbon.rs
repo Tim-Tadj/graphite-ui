@@ -568,8 +568,9 @@ struct FitLook {
     metrics: theme::Metrics,
     typography: theme::Typography,
     components: theme::ComponentTokens<f32>,
-    /// The font in force; `typography` only lists the preferred ones.
-    family: SharedString,
+    /// The interface and mono fonts in force; `typography` only lists the
+    /// preferred ones.
+    families: [SharedString; 2],
     /// Layout rounds to whole device pixels.
     scale: f32,
 }
@@ -1320,7 +1321,7 @@ impl Render for RibbonBody {
                     metrics: theme::metrics(),
                     typography: theme::typography(),
                     components: theme::components(),
-                    family: theme::ui_family(),
+                    families: [theme::ui_family(), theme::mono_family()],
                     scale: window.scale_factor(),
                 },
                 groups: (groups.iter().zip(&shown_faces))
