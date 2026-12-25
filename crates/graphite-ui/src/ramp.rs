@@ -4,6 +4,7 @@
 use crate::ids::part_id;
 use crate::strings::Text;
 use crate::theme::{self, palette};
+use crate::typing::ContainerKeys;
 use crate::{Glyph, IconButton, color_field, color_state};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::{
@@ -437,7 +438,7 @@ impl gpui_kit::RenderOnce for RampEditor {
             .role(Role::Group)
             .aria_label(Text::RampBar.get())
             .track_focus(&focus)
-            .on_key_down(move |event, window, cx| {
+            .on_container_key(move |event, window, cx| {
                 key_state.update(cx, |state, cx| state.key(event, window, cx));
             })
             .flex()
@@ -473,7 +474,41 @@ impl gpui_kit::RenderOnce for RampEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::hsla;
+    use crate::testing::open_view;
+    use gpui_kit::{Context, Render, TestAppContext, hsla};
+
+    struct Editor(Entity<RampState>);
+
+    impl Render for Editor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            RampEditor::new("ramp", &self.0)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn backspace_removes_the_stop_but_not_from_the_colour_field(cx: &mut TestAppContext) {
+        let mut window = open_view(cx, |window, cx| {
+            let ramp = ColorRamp::new([(0., grey(0.)), (0.5, grey(0.5)), (1., grey(1.))]);
+            Editor(ramp_state(ramp, window, cx))
+        });
+        let ramp = window.update_view(|editor, _, _| editor.0.clone());
+        for (in_field, left) in [(true, 3), (false, 2)] {
+            let (picker, bar) =
+                ramp.read_with(window.app(), |s, _| (s.picker.clone(), s.focus.clone()));
+            window.update(|_, cx| picker.update(cx, |picker, cx| picker.set_open(in_field, cx)));
+            window.settle();
+            window.update(|window, cx| match in_field {
+                true => {
+                    let hex = picker.read(cx).hex_input().clone();
+                    hex.focus_handle(cx).focus(window, cx);
+                }
+                false => bar.focus(window, cx),
+            });
+            window.press("ctrl-a backspace backspace");
+            let stops = ramp.read_with(window.app(), |state, _| state.ramp().stops().len());
+            assert_eq!(stops, left, "in the colour field: {in_field}");
+        }
+    }
 
     fn grey(l: f32) -> Hsla {
         hsla(0., 0., l, 1.)

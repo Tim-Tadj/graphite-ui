@@ -7,6 +7,7 @@ use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle};
 use crate::selection::RowSelection;
 use crate::text;
 use crate::theme::{self, palette};
+use crate::typing::ContainerKeys;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
@@ -444,7 +445,7 @@ impl RenderOnce for ThumbnailGrid {
             .flex_1()
             .min_h_0()
             .track_focus(&focus)
-            .on_key_down(move |event, _, cx| keys.update(cx, |state, cx| state.key(event, cx)))
+            .on_container_key(move |event, _, cx| keys.update(cx, |state, cx| state.key(event, cx)))
             .on_click(move |_, _, cx| {
                 clear.update(cx, |state, cx| {
                     if !state.selection.is_empty() {
