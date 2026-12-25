@@ -567,6 +567,9 @@ struct FitLook {
     tab: SharedString,
     metrics: theme::Metrics,
     typography: theme::Typography,
+    components: theme::ComponentTokens<f32>,
+    /// The font in force; `typography` only lists the preferred ones.
+    family: SharedString,
     /// Layout rounds to whole device pixels.
     scale: f32,
 }
@@ -1316,6 +1319,8 @@ impl Render for RibbonBody {
                     tab: tab.clone(),
                     metrics: theme::metrics(),
                     typography: theme::typography(),
+                    components: theme::components(),
+                    family: theme::ui_family(),
                     scale: window.scale_factor(),
                 },
                 groups: (groups.iter().zip(&shown_faces))
@@ -2699,6 +2704,7 @@ mod tests {
             Hide,
             TextSize,
             Density,
+            ButtonPadding,
             Scale,
             Tab,
         }
@@ -2745,7 +2751,8 @@ mod tests {
                         let group = RibbonGroup::new("Keyed")
                             .collapse_order(2)
                             .content_key(move |_, _| version.get().to_bits().into())
-                            .small("two");
+                            .small("two")
+                            .control(|_, _| crate::Button::new("go", "Go").into_any_element());
                         control(group, width)
                     };
                     let shown = inputs.shown.clone();
@@ -2803,6 +2810,7 @@ mod tests {
             (Hide, 1),
             (TextSize, 4),
             (Density, 4),
+            (ButtonPadding, 4),
             (Scale, 4),
             (Tab, 1),
         ] {
@@ -2829,6 +2837,8 @@ mod tests {
                 TextSize => window.update(|_, cx| theme::update(cx, |t| t.typography.body = 16.)),
                 Density => window
                     .update(|_, cx| theme::update(cx, |t| t.density = theme::Density::Compact)),
+                ButtonPadding => window
+                    .update(|_, cx| theme::update(cx, |t| t.components.button.padding = Some(60.))),
                 Scale => scale = 1.25,
                 Tab => tab = "view",
             }
