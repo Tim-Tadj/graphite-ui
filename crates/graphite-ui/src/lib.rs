@@ -84,6 +84,7 @@ mod timeline;
 mod title_bar;
 mod toolbar;
 mod tree;
+mod typing;
 mod undo;
 mod virtual_list;
 

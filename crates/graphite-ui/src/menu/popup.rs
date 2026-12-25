@@ -10,6 +10,7 @@ use crate::strings::Text;
 use crate::swatch::{self, Step};
 use crate::text::{self, TextExt};
 use crate::theme::{self, palette};
+use crate::typing::ContainerKeys;
 use gpui_kit::base::actions::{
     Cancel, Confirm, SelectDown, SelectFirst, SelectLast, SelectLeft, SelectRight, SelectUp,
 };
@@ -865,7 +866,7 @@ impl Render for MenuPopup {
                 menu.activate(&ClickEvent::default(), window, cx)
             }))
             .on_action(cx.listener(|menu, _: &Cancel, window, cx| menu.dismiss(window, cx)))
-            .on_key_down(
+            .on_container_key(
                 cx.listener(|menu, event: &KeyDownEvent, window, cx| menu.hint(event, window, cx)),
             )
             .on_mouse_down_out(cx.listener(Self::mouse_down_out))
@@ -1354,6 +1355,36 @@ mod tests {
             }
             assert_eq!(*log.borrow(), picked, "{name}");
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_menu_bar_search_takes_spaces_and_hinted_letters(cx: &mut TestAppContext) {
+        use crate::testing::open_view;
+        use crate::{MenuBar, Swatch};
+        use std::cell::RefCell;
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let log = picked.clone();
+        let mut window = open_view(cx, move |window, cx| {
+            MenuBar::new(window, cx).menu("View", move |_, _| {
+                let entry = |name: &'static str| {
+                    let log = log.clone();
+                    MenuItem::new(name).on_click(move |_, _, _| log.borrow_mut().push(name))
+                };
+                let hinted = Swatch::new(gpui_kit::hsla(0., 0.6, 0.5, 1.)).key_hint("p");
+                let log = log.clone();
+                Menu::new()
+                    .filterable()
+                    .item(entry("Page up"))
+                    .item(entry("Page 2 up"))
+                    .swatches([hinted], move |_, _, _| log.borrow_mut().push("swatch"))
+            })
+        });
+        window.update_view(|bar, window, cx| bar.open_menu(0, window, cx));
+        window.settle();
+        window.press("p a g e space 2");
+        assert!(picked.borrow().is_empty(), "typing ran {picked:?}");
+        window.press("enter");
+        assert_eq!(*picked.borrow(), ["Page 2 up"]);
     }
 
     #[gpui_kit::test]

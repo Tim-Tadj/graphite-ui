@@ -26,6 +26,7 @@ use crate::row::{RowFrame, RowState};
 use crate::scroll::{self, Handle, Markers, ScrollbarExt, ScrollbarStyle};
 use crate::strings::Text;
 use crate::theme::{self, Tone};
+use crate::typing::ContainerKeys;
 use drag::{DropFn, Preview, RunOf, Wire};
 use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
@@ -618,8 +619,8 @@ impl<K: Ord + Clone + 'static> Shell<K> {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .on_key_down(self.on_key)
-            .on_key_down(move |event, window, cx| {
+            .on_container_key(self.on_key)
+            .on_container_key(move |event, window, cx| {
                 if is_copy_key(event, cx) && TableState::copy_selection(&copied_by_key, window, cx)
                 {
                     cx.stop_propagation();

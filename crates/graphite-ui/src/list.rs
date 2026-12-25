@@ -9,6 +9,7 @@ use crate::clipboard::{self, is_copy_command, is_copy_key};
 use crate::icons::{icon, icon_at};
 use crate::scroll::{self, Handle, ScrollbarExt, ScrollbarStyle, scroll_area};
 use crate::theme::{self, palette};
+use crate::typing::ContainerKeys;
 use gpui_kit::component::IconNamed;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, FocusHandle,
@@ -184,7 +185,7 @@ impl RenderOnce for List {
         let attach = move |element: Div| {
             let mut element =
                 element
-                    .on_key_down(keys)
+                    .on_container_key(keys)
                     .on_action(move |action: &RunCommand, window, cx| {
                         let copied = is_copy_command(action)
                             && copy_command

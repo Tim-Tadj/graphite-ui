@@ -22,6 +22,7 @@ pub(crate) const BAR_SQUARE: f32 = 28.;
 use super::commands::{FocusMenuBar, Rank, alt_away, on_window_action, on_window_action_at};
 use super::menu::{Build, Menu, MenuPopup};
 use super::text;
+use crate::TEXT_INPUT;
 use crate::theme::{self, palette};
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectLeft, SelectRight};
 use gpui_kit::prelude::FluentBuilder;
@@ -36,13 +37,14 @@ use std::rc::Rc;
 const CONTEXT: &str = "GraphiteMenuBar";
 
 pub(crate) fn init(cx: &mut App) {
+    let not_typing = format!("{CONTEXT} && !{TEXT_INPUT}");
     cx.bind_keys([
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),
         KeyBinding::new("left", SelectLeft, Some(CONTEXT)),
         KeyBinding::new("right", SelectRight, Some(CONTEXT)),
         KeyBinding::new("down", SelectDown, Some(CONTEXT)),
         KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
-        KeyBinding::new("space", Confirm { secondary: false }, Some(CONTEXT)),
+        KeyBinding::new("space", Confirm { secondary: false }, Some(&not_typing)),
     ]);
 }
 
@@ -173,8 +175,9 @@ impl MenuBar {
                     }
                 }),
             );
-        let handle = popup.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
+        if !popup.read(cx).searching() {
+            popup.focus_handle(cx).focus(window, cx);
+        }
         self.select_first = keyboard;
         self.popup = Some(popup);
         self.open = Some(index);
