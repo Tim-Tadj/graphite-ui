@@ -507,10 +507,16 @@ struct GroupKey {
     theme: (theme::Palette, theme::Metrics, theme::Typography),
 }
 
-/// The faces of a group's buttons, in order; `None` for a group with a
-/// control, which only drawing can read.
-fn faces(group: &RibbonGroup, window: &Window, cx: &App) -> Option<Vec<ButtonFace>> {
-    fn walk(items: &[Item], out: &mut Vec<ButtonFace>, window: &Window, cx: &App) -> bool {
+#[derive(Default)]
+struct Faces {
+    buttons: Vec<ButtonFace>,
+    /// The group has a control too, which only drawing can read.
+    control: bool,
+}
+
+/// The faces of a group's buttons, in order.
+fn faces(group: &RibbonGroup, window: &Window, cx: &App) -> Faces {
+    fn walk(items: &[Item], out: &mut Faces, window: &Window, cx: &App) {
         let face = |id: &SharedString, swatch: Option<&Face>| {
             let command = crate::Commands::get(id, window, cx);
             ButtonFace {
@@ -534,40 +540,52 @@ fn faces(group: &RibbonGroup, window: &Window, cx: &App) -> Option<Vec<ButtonFac
                 | Item::Small(id)
                 | Item::Check(id)
                 | Item::SmallMenu(id, _)
-                | Item::LargeSplit(id, _) => out.push(face(id, None)),
-                Item::Split(id, _, swatch) => out.push(face(id, swatch.as_ref())),
-                Item::Icons(ids) => out.extend(ids.iter().map(|id| face(id, None))),
-                Item::Rows(rows) => {
-                    if !rows.iter().all(|row| walk(row, out, window, cx)) {
-                        return false;
-                    }
-                }
-                Item::Control(_) => return false,
+                | Item::LargeSplit(id, _) => out.buttons.push(face(id, None)),
+                Item::Split(id, _, swatch) => out.buttons.push(face(id, swatch.as_ref())),
+                Item::Icons(ids) => out.buttons.extend(ids.iter().map(|id| face(id, None))),
+                Item::Rows(rows) => rows.iter().for_each(|row| walk(row, out, window, cx)),
+                Item::Control(_) => out.control = true,
             }
         }
-        true
     }
-    let mut out = Vec::new();
-    walk(&group.items, &mut out, window, cx).then_some(out)
+    let mut out = Faces::default();
+    walk(&group.items, &mut out, window, cx);
+    out
 }
 
 /// What the widths of a tab's groups were measured for.
 #[derive(Clone, PartialEq)]
 struct FitKey {
-    tab: SharedString,
-    /// The indices of the groups on show.
-    shown: Vec<usize>,
-    /// The labels they show, so that a longer label measures again.
-    labels: Vec<Vec<SharedString>>,
-    /// Their content keys, so a control group that draws wider measures again.
-    contents: Vec<u64>,
-    metrics: theme::Metrics,
-    typography: theme::Typography,
+    look: FitLook,
+    /// The groups on show.
+    groups: Vec<FitGroup>,
 }
 
-/// How the groups of the tab on show step down to the body's width. Widths are
-/// measured once per tab, theme or set of groups on show; a change of width
-/// only walks the levels.
+/// What every group's width depends on.
+#[derive(Clone, PartialEq)]
+struct FitLook {
+    tab: SharedString,
+    metrics: theme::Metrics,
+    typography: theme::Typography,
+    /// Layout rounds to whole device pixels.
+    scale: f32,
+}
+
+/// What one group's width depends on.
+#[derive(Clone, PartialEq)]
+struct FitGroup {
+    index: usize,
+    /// The labels it shows, so that a longer label measures again.
+    labels: Vec<SharedString>,
+    /// Its content key, so a control group that draws wider measures again.
+    content: Option<u64>,
+    /// It has a control and no content key: nothing says when its width changes.
+    unkeyed: bool,
+}
+
+/// How the groups of the tab on show step down to the body's width. A group is
+/// measured when it first shows and when what its width depends on changes; a
+/// change of the body's width only walks the levels.
 struct Fit {
     key: Option<FitKey>,
     /// Each group's width at each [`Stage`].
@@ -620,6 +638,13 @@ impl Fit {
         }
     }
 
+    /// The widths `group` was last measured at, if they still hold.
+    fn known(&self, look: &FitLook, group: &FitGroup) -> Option<[f32; 3]> {
+        let old = self.key.as_ref().filter(|old| old.look == *look)?;
+        let at = old.groups.iter().position(|was| was == group)?;
+        (!group.unkeyed).then(|| self.widths[at])
+    }
+
     /// A dropdown no narrower than the group's icons would save nothing, so
     /// such a group stays as icons.
     fn stage(&self, group: usize, level: usize) -> Stage {
@@ -664,9 +689,10 @@ mod counts {
         Body,
         Trailing,
         Group,
+        Measure,
     }
 
-    thread_local!(static BUILDS: Cell<[usize; 3]> = const { Cell::new([0; 3]) });
+    thread_local!(static BUILDS: Cell<[usize; 4]> = const { Cell::new([0; 4]) });
 
     pub fn bump(part: Part) {
         BUILDS.with(|builds| {
@@ -676,8 +702,9 @@ mod counts {
         });
     }
 
-    /// How often the body, the trailing element and any group have been built.
-    pub fn builds() -> [usize; 3] {
+    /// How often the body, the trailing element and any group have been built,
+    /// and any group measured.
+    pub fn builds() -> [usize; 4] {
         BUILDS.with(Cell::get)
     }
 }
@@ -1285,22 +1312,30 @@ impl Render for RibbonBody {
         let collapses = groups.iter().any(|(_, g)| g.collapse_order.is_some());
         if collapses {
             let key = FitKey {
-                tab: tab.clone(),
-                shown: groups.iter().map(|(index, _)| *index).collect(),
-                labels: (shown_faces.iter())
-                    .map(|faces| faces.iter().flatten().map(|f| f.label.clone()).collect())
+                look: FitLook {
+                    tab: tab.clone(),
+                    metrics: theme::metrics(),
+                    typography: theme::typography(),
+                    scale: window.scale_factor(),
+                },
+                groups: (groups.iter().zip(&shown_faces))
+                    .map(|((index, group), faces)| FitGroup {
+                        index: *index,
+                        labels: faces.buttons.iter().map(|f| f.label.clone()).collect(),
+                        content: group.content.as_ref().map(|f| f(window, cx)),
+                        unkeyed: faces.control && group.content.is_none(),
+                    })
                     .collect(),
-                contents: groups
-                    .iter()
-                    .map(|(_, group)| group.content.as_ref().map_or(0, |f| f(window, cx)))
-                    .collect(),
-                metrics: theme::metrics(),
-                typography: theme::typography(),
             };
             let mut fit = self.fit.borrow_mut();
             if fit.key.as_ref() != Some(&key) {
                 let m = theme::metrics();
-                let widths = measure(&groups, &ribbon, window, cx);
+                let widths = (groups.iter().zip(&key.groups))
+                    .map(|((index, group), now)| {
+                        fit.known(&key.look, now)
+                            .unwrap_or_else(|| measure(*index, group, &ribbon, window, cx))
+                    })
+                    .collect();
                 let orders: Vec<_> = groups.iter().map(|(_, g)| g.collapse_order).collect();
                 let fixed = 2. * m.s4 + count.saturating_sub(1) as f32;
                 let width = fit.width;
@@ -1339,12 +1374,12 @@ impl Render for RibbonBody {
         let mut children = Vec::with_capacity(2 * count);
         for (shown, ((index, group), faces)) in groups.into_iter().zip(shown_faces).enumerate() {
             let stage = level.map_or(Stage::Full, |level| fit.borrow().stage(shown, level));
-            let key = faces.map(|faces| GroupKey {
+            let key = (!faces.control).then(|| GroupKey {
                 tab: tab.clone(),
                 stage,
                 open: (extras.open.as_ref())
                     .is_some_and(|open| group.items.iter().any(|item| item.mentions(open))),
-                faces,
+                faces: faces.buttons,
                 tips: (extras.tips.clone(), extras.arrows.clone()),
                 quick: extras.quick.is_some(),
                 theme,
@@ -1405,25 +1440,23 @@ impl Render for RibbonBody {
     }
 }
 
-/// Each group's width at each stage, laid out apart from the frame.
+/// A group's width at each stage, laid out apart from the frame.
 fn measure(
-    groups: &[(usize, RibbonGroup)],
+    index: usize,
+    group: &RibbonGroup,
     ribbon: &WeakEntity<Ribbon>,
     window: &mut Window,
     cx: &mut App,
-) -> Vec<[f32; 3]> {
+) -> [f32; 3] {
+    #[cfg(test)]
+    counts::bump(counts::Part::Measure);
     let space = size(AvailableSpace::MinContent, AvailableSpace::MinContent);
     window.with_id("ribbon-measure", |window| {
-        groups
-            .iter()
-            .map(|(index, group)| {
-                STAGES.map(|stage| {
-                    let mut element =
-                        render_group(*index, group, stage, ribbon, &Extras::default(), window, cx);
-                    f32::from(element.layout_as_root(space, window, cx).width)
-                })
-            })
-            .collect()
+        STAGES.map(|stage| {
+            let extras = Extras::default();
+            let mut element = render_group(index, group, stage, ribbon, &extras, window, cx);
+            f32::from(element.layout_as_root(space, window, cx).width)
+        })
     })
 }
 
@@ -2649,6 +2682,175 @@ mod tests {
             "the widened control was measured: {}",
             stage.1
         );
+    }
+
+    /// After each change only the groups it can have resized are measured, and
+    /// the ribbon folds as one built fresh with the same inputs does.
+    #[gpui_kit::test]
+    fn a_change_measures_only_the_groups_it_can_resize(cx: &mut TestAppContext) {
+        testing::init(cx);
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Notify,
+            Relabel,
+            RelabelBesideControl,
+            Bump,
+            Unkeyed,
+            Hide,
+            TextSize,
+            Density,
+            Scale,
+            Tab,
+        }
+        use Act::*;
+        #[derive(Clone)]
+        struct Inputs {
+            label: Rc<Cell<&'static str>>,
+            beside: Rc<Cell<&'static str>>,
+            keyed: Rc<Cell<f32>>,
+            unkeyed: Rc<Cell<f32>>,
+            shown: Rc<Cell<bool>>,
+        }
+        let inputs = Inputs {
+            label: Rc::new(Cell::new("One")),
+            beside: Rc::new(Cell::new("Two")),
+            keyed: Rc::new(Cell::new(60.)),
+            unkeyed: Rc::new(Cell::new(60.)),
+            shown: Rc::new(Cell::new(true)),
+        };
+        cx.update(|cx| {
+            let (label, beside) = (inputs.label.clone(), inputs.beside.clone());
+            let commands = [
+                crate::Command::new("one", "One").label_when(move |_, _| label.get().into()),
+                crate::Command::new("two", "Two").label_when(move |_, _| beside.get().into()),
+                crate::Command::new("three", "Three"),
+            ];
+            crate::Commands::register(commands, cx).detach();
+        });
+        fn control(group: RibbonGroup, width: &Rc<Cell<f32>>) -> RibbonGroup {
+            let width = width.clone();
+            group.control(move |_, _| div().w(px(width.get())).h(px(24.)).into_any_element())
+        }
+        fn open(
+            inputs: &Inputs,
+            tab: &'static str,
+            scale: f32,
+            cx: &mut TestAppContext,
+        ) -> testing::TestWindow<Sized> {
+            let inputs = inputs.clone();
+            let mut window = testing::open_view(cx, move |window, cx| Sized {
+                ribbon: cx.new(|cx| {
+                    let keyed = |width: &Rc<Cell<f32>>| {
+                        let version = width.clone();
+                        let group = RibbonGroup::new("Keyed")
+                            .collapse_order(2)
+                            .content_key(move |_, _| version.get().to_bits().into())
+                            .small("two");
+                        control(group, width)
+                    };
+                    let shown = inputs.shown.clone();
+                    let mut ribbon = Ribbon::new(window, cx)
+                        .tab(
+                            RibbonTab::new("home", "Home")
+                                .group(keyed(&inputs.keyed))
+                                .group(RibbonGroup::new("Labels").collapse_order(1).small("one"))
+                                .group(control(RibbonGroup::new("Unkeyed"), &inputs.unkeyed))
+                                .group(
+                                    RibbonGroup::new("Shown")
+                                        .visible_when(move |_, _| shown.get())
+                                        .small("three"),
+                                ),
+                        )
+                        // Alike in every key but the tab, and wider.
+                        .tab(RibbonTab::new("view", "View").group({
+                            let group = RibbonGroup::new("Keyed")
+                                .collapse_order(2)
+                                .content_key(|_, _| 60f32.to_bits().into())
+                                .small("two");
+                            control(group, &Rc::new(Cell::new(200.)))
+                        }));
+                    ribbon.active = tab.into();
+                    ribbon
+                }),
+                width: 330.,
+            });
+            rescale(&mut window, scale);
+            (0..3).for_each(|_| window.draw());
+            window
+        }
+        fn rescale(window: &mut testing::TestWindow<Sized>, scale: f32) {
+            let handle = window.update(|window, _| window.window_handle());
+            window
+                .app()
+                .simulate_window_scale_factor_change(handle, scale);
+        }
+        let folded = |window: &mut testing::TestWindow<Sized>| {
+            let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
+            window.update(|_, cx| {
+                let fit = ribbon.read(cx).body.read(cx).fit.clone();
+                let fit = fit.borrow();
+                (fit.widths.clone(), fit.level)
+            })
+        };
+        let theme = cx.update(|_| theme::spec());
+        // The unkeyed group is measured whenever any group is. (act, groups measured)
+        for (act, measured) in [
+            (Notify, 0),
+            (Relabel, 2),
+            (RelabelBesideControl, 2),
+            (Bump, 2),
+            (Unkeyed, 2),
+            (Hide, 1),
+            (TextSize, 4),
+            (Density, 4),
+            (Scale, 4),
+            (Tab, 1),
+        ] {
+            inputs.label.set("One");
+            inputs.beside.set("Two");
+            inputs.keyed.set(60.);
+            inputs.unkeyed.set(60.);
+            inputs.shown.set(true);
+            cx.update(|cx| theme::set(theme, cx));
+            let mut window = open(&inputs, "home", 2., cx);
+            let was = folded(&mut window);
+            let before = counts::builds()[3];
+            let (mut tab, mut scale) = ("home", 2.);
+            match act {
+                Notify => {}
+                Relabel => inputs.label.set("A much longer label"),
+                RelabelBesideControl => inputs.beside.set("A much longer label"),
+                Bump => inputs.keyed.set(160.),
+                Unkeyed => {
+                    inputs.unkeyed.set(90.);
+                    inputs.label.set("Another label");
+                }
+                Hide => inputs.shown.set(false),
+                TextSize => window.update(|_, cx| theme::update(cx, |t| t.typography.body = 16.)),
+                Density => window
+                    .update(|_, cx| theme::update(cx, |t| t.density = theme::Density::Compact)),
+                Scale => scale = 1.25,
+                Tab => tab = "view",
+            }
+            rescale(&mut window, scale);
+            let ribbon = window.update_view(|host, _, _| host.ribbon.clone());
+            window.update(|_, cx| {
+                ribbon.update(cx, |ribbon, cx| {
+                    ribbon.select(tab, cx);
+                    cx.notify()
+                })
+            });
+            (0..3).for_each(|_| window.draw());
+            let now = folded(&mut window);
+            assert_eq!(counts::builds()[3] - before, measured, "{act:?}");
+            assert_eq!(now != was, !matches!(act, Notify), "{act:?}");
+            let mut fresh = open(&inputs, tab, scale, cx);
+            assert_eq!(now, folded(&mut fresh), "{act:?}");
+            // An open window would measure again under the next row's theme.
+            for window in [&mut window, &mut fresh] {
+                window.update(|window, _| window.remove_window());
+            }
+        }
     }
 
     /// The pinned group is left of every tab's groups, contextual tabs
