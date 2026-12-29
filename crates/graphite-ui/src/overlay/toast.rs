@@ -15,6 +15,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Task, WeakFocusHandle, Window, deferred, div, px, relative,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -430,6 +431,8 @@ pub struct ToastLayer {
     /// Its element wraps the whole window content (see `decorate`), which
     /// also makes it the ancestor every drawn check walks up to.
     root_focus: FocusHandle,
+    /// Who held the focus before the current press, for `decorate`.
+    before_press: Rc<RefCell<Option<FocusHandle>>>,
     hovered: bool,
     history: Vec<ToastRecord>,
     unread: usize,
@@ -444,9 +447,27 @@ impl RootPlugin for ToastLayer {
         _: &mut Window,
         _: &mut App,
     ) -> impl IntoElement {
+        let before_press = self.before_press.clone();
+        let recorded = self.before_press.clone();
+        let root = self.root_focus.clone();
         div()
             .id("toast-root")
             .track_focus(&self.root_focus)
+            // The wrapper is an ancestor of every press: remember who held
+            // the focus before it, and give it back if the wrapper took it.
+            .capture_any_mouse_down(move |_, window, cx| {
+                *recorded.borrow_mut() = window.focused(cx);
+            })
+            .on_mouse_up(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                if window.focused(cx).is_some_and(|f| f == root)
+                    && let Some(prev) = before_press
+                        .borrow()
+                        .clone()
+                        .filter(|prev| root.contains(prev, window))
+                {
+                    prev.focus(window, cx);
+                }
+            })
             .size_full()
             .child(surface)
             .into_any_element()
@@ -460,6 +481,7 @@ impl ToastLayer {
             focus: HashMap::new(),
             outside: None,
             root_focus: cx.focus_handle(),
+            before_press: Rc::new(RefCell::new(None)),
             hovered: false,
             history: Vec::new(),
             unread: 0,
@@ -555,8 +577,9 @@ impl ToastLayer {
                         return;
                     }
                 }
-                None if self.drawn(&focused, window) => return,
-                None => {}
+                // An element outside the stack holds the focus, drawn or
+                // not yet drawn (focused this update): never take it away.
+                None => return,
             }
         } else if !closed {
             return;
@@ -572,15 +595,33 @@ impl ToastLayer {
         self.root_focus.contains(handle, window)
     }
 
-    /// Hand the focus to the last real holder, or to the root fallback when
-    /// that holder is gone or no longer drawn.
+    /// Hand the focus to the last real holder when it is still drawn, else
+    /// walk the tab stops to the first drawn element outside the stack,
+    /// else to the root fallback. A stop inside the app's own scope runs
+    /// its shortcuts; the root wrapper, outside every scope, is last.
     fn restore(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.outside.as_ref().and_then(WeakFocusHandle::upgrade) {
-            Some(candidate) if self.drawn(&candidate, window) => {
-                candidate.focus(window, cx);
-            }
-            _ => self.root_focus.focus(window, cx),
+        if let Some(candidate) = self.outside.as_ref().and_then(WeakFocusHandle::upgrade)
+            && self.drawn(&candidate, window)
+        {
+            candidate.focus(window, cx);
+            return;
         }
+        let mut first: Option<WeakFocusHandle> = None;
+        loop {
+            window.focus_next(cx);
+            let Some(focused) = window.focused(cx) else {
+                break;
+            };
+            if focused != self.root_focus && self.focused_toast(window, cx).is_none() {
+                return;
+            }
+            let held = focused.downgrade();
+            if first == Some(held.clone()) {
+                break;
+            }
+            first = first.or(Some(held));
+        }
+        self.root_focus.focus(window, cx);
     }
 
     fn paused(&self, window: &Window) -> bool {
@@ -899,6 +940,7 @@ impl Render for ToastLayer {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::menu::{Menu, MenuItem, context_menu};
@@ -989,7 +1031,7 @@ mod tests {
                 ("page", self.page.clone().filter(|_| self.page_shown)),
                 ("other", Some(self.other.clone())),
             ];
-            let row = text::row().id("places");
+            let row = text::row().id("places").key_context("command_scope");
             let row = context_menu(row, |_, _| Menu::new().item(MenuItem::new("Copy")));
             row.children(places.into_iter().filter_map(|(name, focus)| {
                 let keys = self.keys.clone();
@@ -1045,11 +1087,35 @@ mod tests {
         })
     }
 
+    fn run_cases(cx: &mut TestAppContext, cases: &[Closing]) {
+        for &(case, close, after) in cases {
+            let mut win = testing::open_view(cx, |_, cx| Host {
+                page: Some(cx.focus_handle()),
+                page_shown: true,
+                other: cx.focus_handle(),
+                keys: Rc::default(),
+            });
+            win.update(|window, _| window.activate_window());
+            win.click("page");
+            show(&mut win, "one");
+            close(&mut win);
+            for when in ["at once", "once it is gone"] {
+                let held = win.update(|window, cx| window.focused(cx));
+                assert!(held.is_some(), "{case}, {when}: the focus is held");
+                let keys = win.update_view(|host, _, _| host.keys.clone());
+                keys.take();
+                win.press("a");
+                assert_eq!(keys.take().last().copied(), after, "{case}, {when}");
+                win.advance(EXIT * 2);
+            }
+        }
+    }
+
     #[gpui_kit::test]
     fn a_closed_toast_returns_the_focus(cx: &mut TestAppContext) {
         let page = Some("page");
         let other = Some("other");
-        let cases: [Closing; 20] = [
+        let cases: [Closing; 13] = [
             ("dismiss", |win| win.click(By::name("Dismiss")), page),
             (
                 "dismiss with a menu open",
@@ -1152,6 +1218,15 @@ mod tests {
                 },
                 None,
             ),
+        ];
+        run_cases(cx, &cases);
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_toast_keeps_a_live_focus(cx: &mut TestAppContext) {
+        let page = Some("page");
+        let other = Some("other");
+        let cases: [Closing; 8] = [
             (
                 "blurred while it is up",
                 |win| {
@@ -1169,13 +1244,12 @@ mod tests {
                     focus(win, "one");
                     win.update_view(|host, _, cx| {
                         host.page = None;
+                        host.other = host.other.clone().tab_stop(true);
                         cx.notify();
                     });
                     win.press("escape");
-                    win.settle();
-                    assert!(on_root(win), "the root holds the focus");
                 },
-                None,
+                other,
             ),
             (
                 "blurred then Dismiss",
@@ -1209,14 +1283,13 @@ mod tests {
                 |win| {
                     win.update_view(|host, _, cx| {
                         host.page = None;
+                        host.other = host.other.clone().tab_stop(true);
                         cx.notify();
                     });
                     win.settle();
                     win.click(By::name("Dismiss"));
-                    win.settle();
-                    assert!(on_root(win), "the root holds the focus");
                 },
-                None,
+                other,
             ),
             (
                 "holder undrawn but kept",
@@ -1224,36 +1297,27 @@ mod tests {
                     focus(win, "one");
                     win.update_view(|host, _, cx| {
                         host.page_shown = false;
+                        host.other = host.other.clone().tab_stop(true);
                         cx.notify();
                     });
                     win.press("escape");
-                    win.settle();
-                    assert!(on_root(win), "the root holds the focus");
                 },
-                None,
+                other,
+            ),
+            (
+                "a press on a blank area",
+                |win| {
+                    let at = win
+                        .find(By::id("page"))
+                        .expect("the page")
+                        .bounds()
+                        .bottom_left();
+                    win.click_at(at + gpui_kit::point(px(0.), px(40.)));
+                },
+                page,
             ),
         ];
-        for (case, close, after) in cases {
-            let mut win = testing::open_view(cx, |_, cx| Host {
-                page: Some(cx.focus_handle()),
-                page_shown: true,
-                other: cx.focus_handle(),
-                keys: Rc::default(),
-            });
-            win.update(|window, _| window.activate_window());
-            win.click("page");
-            show(&mut win, "one");
-            close(&mut win);
-            for when in ["at once", "once it is gone"] {
-                let held = win.update(|window, cx| window.focused(cx));
-                assert!(held.is_some(), "{case}, {when}: the focus is held");
-                let keys = win.update_view(|host, _, _| host.keys.clone());
-                keys.take();
-                win.press("a");
-                assert_eq!(keys.take().last().copied(), after, "{case}, {when}");
-                win.advance(EXIT * 2);
-            }
-        }
+        run_cases(cx, &cases);
     }
 
     #[gpui_kit::test]
@@ -1269,5 +1333,49 @@ mod tests {
         win.click(By::name("Dismiss"));
         win.settle();
         assert!(on_root(&mut win), "the root holds the focus");
+    }
+
+    #[gpui_kit::test]
+    fn a_toast_shown_in_the_update_that_focuses_keeps_that_focus(cx: &mut TestAppContext) {
+        let mut win = testing::open_view(cx, |_, cx| Host {
+            page: Some(cx.focus_handle()),
+            page_shown: true,
+            other: cx.focus_handle(),
+            keys: Rc::default(),
+        });
+        win.update(|window, _| window.activate_window());
+        win.click("page");
+        win.update_view(|host, window, cx| {
+            window.focus(&host.other, cx);
+            Toast::new(Tone::Info, "one", "").show(window, cx);
+        });
+        win.settle();
+        win.advance(TICK);
+        let keys = win.update_view(|host, _, _| host.keys.clone());
+        keys.take();
+        win.press("a");
+        assert_eq!(keys.take().last().copied(), Some("other"));
+    }
+
+    #[gpui_kit::test]
+    fn a_toast_closed_in_the_update_that_focuses_keeps_that_focus(cx: &mut TestAppContext) {
+        let mut win = testing::open_view(cx, |_, cx| Host {
+            page: Some(cx.focus_handle()),
+            page_shown: true,
+            other: cx.focus_handle(),
+            keys: Rc::default(),
+        });
+        win.update(|window, _| window.activate_window());
+        win.click("page");
+        show(&mut win, "one");
+        win.update_view(|host, window, cx| {
+            window.focus(&host.other, cx);
+            dismiss_toast("one", window, cx);
+        });
+        win.settle();
+        let keys = win.update_view(|host, _, _| host.keys.clone());
+        keys.take();
+        win.press("a");
+        assert_eq!(keys.take().last().copied(), Some("other"));
     }
 }

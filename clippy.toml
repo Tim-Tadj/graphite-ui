@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "gpui::Window::blur", reason = "closing a toast must land the focus on a drawn element, never on nothing; ToastLayer::restore owns this" },
+]

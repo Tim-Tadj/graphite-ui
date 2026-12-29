@@ -378,6 +378,7 @@ fn pinned<K: Ord + Clone + 'static>(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::menu::MenuItem;
