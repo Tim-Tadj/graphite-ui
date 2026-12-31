@@ -10,7 +10,7 @@ mod host;
 mod key_tips;
 mod quick_access;
 pub use app_menu::AppMenuButton;
-pub use bar::{Fold, TitleBar};
+pub use bar::{Fold, TitleBar, ask_before_close};
 pub use command_box::CommandBox;
 pub use key_tips::KeyTips;
 pub(crate) use key_tips::{KeyTip, Place, TipMap, badge, tip_for, tip_room};
@@ -37,6 +37,8 @@ use std::rc::Rc;
 const CONTEXT: &str = "GraphiteMenuBar";
 
 pub(crate) fn init(cx: &mut App) {
+    cx.on_window_closed(|cx, id| bar::forget_close(id, cx))
+        .detach();
     let not_typing = format!("{CONTEXT} && !{TEXT_INPUT}");
     cx.bind_keys([
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),

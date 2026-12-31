@@ -17,6 +17,7 @@ application's job. Example:
 | Copy selected rows | `edit.copy`, `List::copy_text`, `tsv` |
 | macOS menu bar from the commands | `set_native_menus` |
 | Recent documents in the dock or jump list | `add_recent_document` |
+| Ask before a window closes | `ask_before_close` |
 
 ## Path dialogs
 
@@ -107,3 +108,9 @@ platform but only runs on a Mac.
 `add_recent_document(path, cx)` adds a document the application opened or saved
 to the platform's list, the dock menu or the jump list. The application keeps
 any list of its own that it shows in an "Open recent" menu.
+
+## Closing a window
+
+`ask_before_close(window, cx, ask)` runs `ask` when the window is asked to
+close, by the desktop and by a drawn `TitleBar` Close button alike; false
+keeps it open. Register it once per window; again replaces the handler.

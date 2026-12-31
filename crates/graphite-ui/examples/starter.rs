@@ -8,7 +8,7 @@ use graphite_ui::gpui_kit::{
 use graphite_ui::prelude::*;
 use graphite_ui::{
     AppState, Assets, Command, Commands, DockPlacement, Menu, MenuBar, MenuItem, Shell, ShellPanel,
-    TitleBar, command_scope, notify, page,
+    TitleBar, ask_before_close, command_scope, notify, page,
 };
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -106,7 +106,7 @@ impl Starter {
         ];
         commands.extend(Shell::commands(&shell));
         let commands = Commands::register_in(window, commands, cx);
-        window.on_window_should_close(cx, move |window, cx| {
+        ask_before_close(window, cx, move |window, cx| {
             save(&close_path, &closing, window, cx).ok();
             true
         });
