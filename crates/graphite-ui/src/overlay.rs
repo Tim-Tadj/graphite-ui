@@ -467,7 +467,9 @@ pub fn code_editor(state: &Entity<EditorState>) -> Editor {
 mod tests {
     use super::*;
     use crate::theme::Tone;
-    use gpui_kit::{FocusHandle, InteractiveElement, Render, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        FocusHandle, Focusable, InteractiveElement, Render, TestAppContext, VisualTestContext,
+    };
     use std::cell::RefCell;
     use std::time::Duration;
 
@@ -628,5 +630,194 @@ mod tests {
                 cx.run_until_parked();
             }
         }
+    }
+
+    struct StackProbe {
+        name: &'static str,
+        allow: bool,
+        editor: Option<Entity<gpui_kit::component::input::InputState>>,
+    }
+
+    impl DialogView for StackProbe {
+        fn dialog(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Dialog {
+            let me = cx.entity_id();
+            let name = self.name;
+            let mut dialog = Dialog::new(name)
+                .child(div().id(name).child(text::paragraph(name)))
+                .action(
+                    crate::button::Button::new("probe-close", "Close")
+                        .on_click(move |_, window, cx| close_dialog(me, window, cx)),
+                );
+            if let Some(editor) = &self.editor {
+                dialog = dialog.initial_focus(editor.read(cx).focus_handle(cx));
+                dialog
+                    .body
+                    .push(crate::field::text_field(editor).into_any_element());
+            }
+            dialog
+        }
+
+        fn should_close(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
+            self.allow
+        }
+    }
+
+    fn shown(cx: &mut VisualTestContext, id: &'static str) -> usize {
+        cx.update(|window, _| {
+            let id: gpui_kit::ElementId = id.into();
+            gpui_base::test_support::find_all(window, &[], &id)
+                .iter()
+                .filter(|e| e.visible())
+                .count()
+        })
+    }
+
+    fn click_shown(cx: &mut VisualTestContext, id: &'static str) {
+        let at = cx.update(|window, _| {
+            let id: gpui_kit::ElementId = id.into();
+            let found: Vec<_> = gpui_base::test_support::find_all(window, &[], &id)
+                .into_iter()
+                .filter(|e| e.visible())
+                .map(|e| e.bounds().center())
+                .collect();
+            assert_eq!(found.len(), 1, "one shown {id}");
+            found[0]
+        });
+        cx.simulate_click(at, gpui_kit::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    fn stack_window(cx: &mut TestAppContext) -> (VisualTestContext, FocusHandle) {
+        cx.update(crate::init);
+        let opener = cx.update(|cx| cx.focus_handle());
+        let focus = opener.clone();
+        let window = cx.add_window(move |window, cx| {
+            let view = cx.new(|_| Opener(focus));
+            Root::new(view, window, cx)
+        });
+        (VisualTestContext::from_window(window.into(), cx), opener)
+    }
+
+    fn open_stack(
+        cx: &mut VisualTestContext,
+        name: &'static str,
+        allow: bool,
+        editor: Option<Entity<gpui_kit::component::input::InputState>>,
+    ) -> (gpui_kit::EntityId, Rc<Cell<usize>>) {
+        let closed = Rc::new(Cell::new(0));
+        let log = closed.clone();
+        let (view, id) = cx.update(|window, cx| {
+            let view = cx.new(|_| StackProbe {
+                name,
+                allow,
+                editor,
+            });
+            let id = view.entity_id();
+            open_dialog(view, move |_, _| log.set(log.get() + 1), window, cx);
+            (id, id)
+        });
+        settle(cx);
+        (view, closed)
+    }
+
+    /// A dialog closed by identity under another is unseen and unanswered
+    /// while covered, then closes itself the moment it surfaces.
+    #[gpui_kit::test]
+    fn a_dialog_closed_under_another_closes_when_it_surfaces(cx: &mut TestAppContext) {
+        let (mut cx, opener) = stack_window(cx);
+        cx.update(|window, cx| opener.focus(window, cx));
+        let (a, a_closed) = open_stack(&mut cx, "probe-a", true, None);
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| {
+                gpui_kit::component::input::InputState::new(window, cx).placeholder("B")
+            })
+        });
+        let (b, b_closed) = open_stack(&mut cx, "probe-b", true, Some(editor.clone()));
+        assert_eq!((shown(&mut cx, "probe-a"), shown(&mut cx, "probe-b")), (1, 1));
+
+        cx.update(|window, cx| close_dialog(a, window, cx));
+        settle(&mut cx);
+        assert_eq!(shown(&mut cx, "probe-a"), 0, "A unseen under B");
+        assert_eq!(shown(&mut cx, "probe-b"), 1, "B untouched");
+        assert_eq!(a_closed.get(), 0, "A not answered while covered");
+
+        cx.simulate_input("hi");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| editor.read(cx).value().to_string()),
+            "hi",
+            "B has the typed text"
+        );
+        assert_eq!(b_closed.get(), 0);
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!(b_closed.get(), 1, "B answered by Escape");
+        assert_eq!(a_closed.get(), 1, "A answered once, as it surfaces");
+        assert_eq!(shown(&mut cx, "probe-a"), 0);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "nothing left");
+            assert!(opener.is_focused(window), "focus back in the window");
+        });
+    }
+
+    /// The header close of the top dialog asks `should_close`; a veto keeps
+    /// both dialogs, the covered one still ended under it.
+    #[gpui_kit::test]
+    fn a_vetoed_header_close_keeps_the_ended_dialog_ended(cx: &mut TestAppContext) {
+        let (mut cx, _opener) = stack_window(cx);
+        let (a, a_closed) = open_stack(&mut cx, "probe-a", true, None);
+        let (_b, b_closed) = open_stack(&mut cx, "probe-b", false, None);
+        cx.update(|window, cx| close_dialog(a, window, cx));
+        settle(&mut cx);
+
+        click_shown(&mut cx, "dialog-close");
+        assert_eq!((b_closed.get(), a_closed.get()), (0, 0), "veto keeps B");
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "B still open");
+        });
+        assert_eq!(shown(&mut cx, "probe-a"), 0, "A still unseen");
+
+        cx.update(|window, cx| close_dialog(_b, window, cx));
+        settle(&mut cx);
+        assert_eq!((b_closed.get(), a_closed.get()), (1, 1), "both answered once");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "nothing left");
+        });
+    }
+
+    /// B closes by its own button, A then by identity, and a new dialog C
+    /// opens and closes as usual: nothing is left at any point.
+    #[gpui_kit::test]
+    fn own_button_then_identity_leaves_nothing(cx: &mut TestAppContext) {
+        let (mut cx, _opener) = stack_window(cx);
+        let (a, a_closed) = open_stack(&mut cx, "probe-a", true, None);
+        let (_b, b_closed) = open_stack(&mut cx, "probe-b", true, None);
+
+        click_shown(&mut cx, "probe-close");
+        assert_eq!(b_closed.get(), 1, "B answered by its own button");
+        assert_eq!(shown(&mut cx, "probe-a"), 1, "A shown again");
+
+        cx.update(|window, cx| close_dialog(a, window, cx));
+        settle(&mut cx);
+        assert_eq!(a_closed.get(), 1, "A answered by identity");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "nothing left");
+        });
+
+        let (c, c_closed) = open_stack(&mut cx, "probe-c", true, None);
+        assert_eq!(shown(&mut cx, "probe-c"), 1, "C opens");
+        cx.update(|window, cx| close_dialog(c, window, cx));
+        settle(&mut cx);
+        assert_eq!(c_closed.get(), 1, "C answered");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx), "nothing left after C");
+        });
     }
 }
