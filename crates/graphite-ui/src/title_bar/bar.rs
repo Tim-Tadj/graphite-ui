@@ -186,6 +186,10 @@ impl Global for CloseAsks {}
 /// for the drawn Close button alike; false keeps the window. Registering
 /// again replaces the handler. On Windows the drawn button is the system's,
 /// which asks the same way, so only the registration matters there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one registration behind ask_before_close"
+)]
 pub fn ask_before_close(
     window: &mut Window,
     cx: &mut App,
@@ -223,9 +227,18 @@ fn asks_to_close(window: &mut Window, cx: &mut App) -> bool {
     };
     let closes = ask(window, cx);
     if closes {
-        forget_close(id, cx);
+        forget_asked(id, &ask, cx);
     }
     closes
+}
+
+/// Forgets the handler that ran, not a replacement registered during it.
+fn forget_asked(id: WindowId, ran: &Ask, cx: &mut App) {
+    if cx.has_global::<CloseAsks>() {
+        cx.default_global::<CloseAsks>()
+            .0
+            .retain(|(known, handler)| *known != id || !Rc::ptr_eq(handler, ran));
+    }
 }
 
 pub(super) fn forget_close(id: WindowId, cx: &mut App) {
@@ -338,16 +351,22 @@ impl Control {
                 this.window_control_area(self.area())
             })
             .when(!cfg!(target_os = "windows"), |this| {
-                this.on_click(move |_, window, cx| match self {
-                    Self::Minimize => window.minimize_window(),
-                    Self::Maximize | Self::Restore => window.zoom_window(),
-                    Self::Close => {
-                        if asks_to_close(window, cx) {
-                            window.remove_window();
-                        }
-                    }
-                })
+                this.on_click(move |_, window, cx| clicked(self, window, cx))
             })
+    }
+}
+
+/// What a click on a drawn control does off Windows, where the system
+/// declares no control areas.
+fn clicked(control: Control, window: &mut Window, cx: &mut App) {
+    match control {
+        Control::Minimize => window.minimize_window(),
+        Control::Maximize | Control::Restore => window.zoom_window(),
+        Control::Close => {
+            if asks_to_close(window, cx) {
+                window.remove_window();
+            }
+        }
     }
 }
 
@@ -562,15 +581,10 @@ mod tests {
         let inside = probe.center();
         let in_strip = point(inside.x, bar.origin.y + px(2.));
         let bare = point(bar.origin.x + bar.size.width / 2., inside.y);
-        // Under the desktop's bar (Linux, server decorations) there is no
-        // strip, so the control at the top takes its own click there too.
-        let strip = strip_shown(
-            desktop_bar(cfg!(target_os = "linux"), Decorations::Server),
-            false,
-            false,
-            false,
-        );
-        let after_strip = if strip { 1 } else { 2 };
+        // The test window reports server decorations. On Linux that is the
+        // desktop's bar, with no strip, so the control at the top takes its
+        // own click there too; elsewhere the strip is drawn over it.
+        let after_strip = if cfg!(target_os = "linux") { 2 } else { 1 };
         for (region, at, presses_after) in [
             ("control", inside, 1),
             ("strip over the control", in_strip, after_strip),
@@ -770,5 +784,66 @@ mod tests {
         // Forgotten once it may close: the next ask goes through unanswered.
         assert!(view.simulate_close());
         assert_eq!(asks.get(), 3);
+    }
+
+    #[gpui_kit::test]
+    fn a_handler_registered_during_the_ask_stays(cx: &mut TestAppContext) {
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        let mut view = testing::open_element(cx, |_, _| TitleBar::new().title("Plan.pdf"));
+        let ran_first = first.clone();
+        let ran_second = second.clone();
+        view.update(|window, cx| {
+            ask_before_close(window, cx, move |window, cx| {
+                ran_first.set(ran_first.get() + 1);
+                let ran_second = ran_second.clone();
+                ask_before_close(window, cx, move |_, _| {
+                    ran_second.set(ran_second.get() + 1);
+                    false
+                });
+                true
+            })
+        });
+        assert!(view.update(asks_to_close));
+        assert_eq!(first.get(), 1);
+        // The handler registered during the ask replaced the one that ran;
+        // forgetting ran only the first leaves the second in place.
+        assert!(!view.update(asks_to_close));
+        assert_eq!(second.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_drawn_close_asks_before_it_removes_the_window(cx: &mut TestAppContext) {
+        let asks = Rc::new(Cell::new(0));
+        let mut view = testing::open_element(cx, |_, _| TitleBar::new().title("Plan.pdf"));
+        let id = view.update(|window, _| window.window_handle().window_id());
+        let alive = |view: &mut testing::TestWindow<_>| {
+            view.app()
+                .windows()
+                .iter()
+                .any(|handle| handle.window_id() == id)
+        };
+        let say_no = asks.clone();
+        view.update(|window, cx| {
+            ask_before_close(window, cx, move |_, _| {
+                say_no.set(say_no.get() + 1);
+                false
+            })
+        });
+        view.update(|window, cx| clicked(Control::Close, window, cx));
+        assert_eq!(asks.get(), 1);
+        view.settle();
+        assert!(alive(&mut view), "false keeps the window");
+        let say_yes = asks.clone();
+        view.update(|window, cx| {
+            ask_before_close(window, cx, move |_, _| {
+                say_yes.set(say_yes.get() + 1);
+                true
+            })
+        });
+        view.update(|window, cx| clicked(Control::Close, window, cx));
+        assert_eq!(asks.get(), 2);
+        view.settle();
+        assert!(!alive(&mut view), "true closes it");
     }
 }
