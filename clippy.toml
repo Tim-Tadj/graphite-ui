@@ -1,3 +1,6 @@
 disallowed-methods = [
     { path = "gpui_kit::Window::on_window_should_close", replacement = "graphite_ui::ask_before_close" },
+    # A dialog is closed by who it is, through graphite-ui's own stack.
+    { path = "gpui_component::window_ext::WindowExt::close_dialog", replacement = "graphite_ui::close_dialog" },
+    { path = "gpui_component::window_ext::WindowExt::open_dialog", replacement = "graphite_ui::open_dialog" },
 ]

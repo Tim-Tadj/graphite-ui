@@ -6,7 +6,7 @@ use crate::commands::Commands;
 use crate::icons::{Glyph, icon, icon_at};
 use crate::theme::{self, palette};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::{Disableable, IconNamed, WindowExt};
+use gpui_kit::component::{Disableable, IconNamed};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Bounds, ParentElement, Pixels, SharedString, Styled, Window, div, px,
@@ -169,43 +169,50 @@ impl CommandPalette {
     fn open_at(self, top: f32, window: &mut Window, cx: &mut App) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let focus = state.clone();
+        let state_id = state.entity_id();
         let spec = Rc::new(self);
-        window.open_dialog(cx, move |kit, _, _| {
-            let chosen = spec.clone();
-            let groups = spec.groups.iter().map(|(label, commands)| {
-                CommandGroup::new()
-                    .label(label.clone())
-                    .items(commands.iter().map(PaletteCommand::kit))
-            });
-            let p = palette();
-            kit.w(px(theme::metrics().palette_width))
-                .margin_top(px(top))
-                .p_0()
-                .bg(p.surface)
-                .border_color(p.border)
-                .rounded(px(theme::metrics().panel_radius))
-                .text_color(p.text)
-                .text_size(px(theme::typography().body))
-                .close_button(false)
-                .child(
-                    groups
-                        .fold(Command::new(&state), Command::group)
-                        .placeholder(spec.placeholder.clone())
-                        .bordered(false)
-                        .on_confirm(move |index, window, cx| {
-                            let run = chosen
-                                .groups
-                                .get(index.section)
-                                .and_then(|(_, commands)| commands.get(index.row))
-                                .filter(|command| !command.disabled)
-                                .and_then(|command| command.run.clone());
-                            window.close_dialog(cx);
-                            if let Some(run) = run {
-                                run(window, cx)
-                            }
-                        }),
-                )
-        });
+        crate::overlay::open_tracked(
+            state_id,
+            Rc::new(|_, _| {}),
+            move |kit, _, _| {
+                let chosen = spec.clone();
+                let groups = spec.groups.iter().map(|(label, commands)| {
+                    CommandGroup::new()
+                        .label(label.clone())
+                        .items(commands.iter().map(PaletteCommand::kit))
+                });
+                let p = palette();
+                kit.w(px(theme::metrics().palette_width))
+                    .margin_top(px(top))
+                    .p_0()
+                    .bg(p.surface)
+                    .border_color(p.border)
+                    .rounded(px(theme::metrics().panel_radius))
+                    .text_color(p.text)
+                    .text_size(px(theme::typography().body))
+                    .close_button(false)
+                    .child(
+                        groups
+                            .fold(Command::new(&state), Command::group)
+                            .placeholder(spec.placeholder.clone())
+                            .bordered(false)
+                            .on_confirm(move |index, window, cx| {
+                                let run = chosen
+                                    .groups
+                                    .get(index.section)
+                                    .and_then(|(_, commands)| commands.get(index.row))
+                                    .filter(|command| !command.disabled)
+                                    .and_then(|command| command.run.clone());
+                                crate::overlay::close_dialog(state_id, window, cx);
+                                if let Some(run) = run {
+                                    run(window, cx)
+                                }
+                            }),
+                    )
+            },
+            window,
+            cx,
+        );
         focus.update(cx, |state, cx| state.focus(window, cx));
     }
 }

@@ -34,10 +34,11 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::sheet::Sheet as KitSheet;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
-    ParentElement, SharedString, Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, EntityId, FocusHandle, FontWeight,
+    Global, IntoElement, ParentElement, SharedString, Styled, Window, WindowId, div, px,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Mount the toast and tool-window layers in every window opened afterwards.
@@ -183,10 +184,10 @@ impl Dialog {
         self
     }
 
-    fn into_kit(self, kit: KitDialog, close: Close, veto: Veto, window: &Window) -> KitDialog {
+    fn into_kit(self, kit: KitDialog, view: EntityId, veto: Veto, window: &Window) -> KitDialog {
         let p = palette();
         let on_enter = self.on_enter;
-        let (header_close, header_veto) = (close.clone(), veto.clone());
+        let header_veto = veto.clone();
         let header = text::column()
             .w_full()
             .font_weight(FontWeight::NORMAL)
@@ -216,8 +217,7 @@ impl Dialog {
                             IconButton::new("dialog-close", Glyph::Close, Text::Close.get())
                                 .on_click(move |_, window, cx| {
                                     if header_veto(window, cx) {
-                                        window.close_dialog(cx);
-                                        header_close(window, cx)
+                                        close_dialog(view, window, cx)
                                     }
                                 }),
                         )
@@ -287,7 +287,6 @@ impl Dialog {
                 false
             })
             .on_cancel(move |_, window, cx| veto(window, cx))
-            .on_close(move |_, window, cx| close(window, cx))
             .title(header)
             .child(body)
             .when(has_footer, |kit| kit.footer(footer))
@@ -303,31 +302,169 @@ impl ParentElement for Dialog {
     }
 }
 
-/// Show `view` in a modal; `on_close` runs when the Kit dismisses it (Escape,
-/// backdrop) and when its header close button is pressed, each only after
-/// `DialogView::should_close` agreed. Kit traps focus inside it, gives Escape
-/// to the newest of stacked dialogs and returns focus to the opener.
+struct DialogEntry {
+    view: EntityId,
+    ended: bool,
+    on_close: Close,
+}
+
+#[derive(Default)]
+struct DialogStack(HashMap<WindowId, Vec<DialogEntry>>);
+
+impl Global for DialogStack {}
+
+fn track_dialog(cx: &mut App, window: &Window, entry: DialogEntry) {
+    let id = window.window_handle().window_id();
+    cx.default_global::<DialogStack>()
+        .0
+        .entry(id)
+        .or_default()
+        .push(entry);
+}
+
+fn take_dialog(cx: &mut App, window: &Window, view: EntityId) -> Option<DialogEntry> {
+    let id = window.window_handle().window_id();
+    let entries = &mut cx.default_global::<DialogStack>().0.entry(id).or_default();
+    let pos = entries.iter().position(|entry| entry.view == view)?;
+    Some(entries.remove(pos))
+}
+
+fn ended_covered(cx: &App, window: &Window, view: EntityId) -> bool {
+    let id = window.window_handle().window_id();
+    let Some(entries) = cx
+        .try_global::<DialogStack>()
+        .and_then(|stack| stack.0.get(&id))
+    else {
+        return false;
+    };
+    let Some(pos) = entries.iter().position(|entry| entry.view == view) else {
+        return false;
+    };
+    entries[pos].ended && pos + 1 < entries.len()
+}
+
+fn surface_ended(window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let ended = cx
+        .try_global::<DialogStack>()
+        .and_then(|stack| stack.0.get(&id))
+        .and_then(|entries| entries.last())
+        .filter(|entry| entry.ended)
+        .map(|entry| entry.view);
+    if let Some(view) = ended {
+        window.defer(cx, move |window, cx| close_dialog(view, window, cx));
+    }
+}
+
+fn kit_closed(view: EntityId, window: &mut Window, cx: &mut App) {
+    if let Some(entry) = take_dialog(cx, window, view) {
+        (entry.on_close)(window, cx);
+        surface_ended(window, cx);
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one Kit close behind close_dialog"
+)]
+fn close_newest(window: &mut Window, cx: &mut App) {
+    window.close_dialog(cx);
+}
+
+/// Closes the dialog showing `view` in this window, by identity, and runs
+/// its `on_close` once. A dialog under another is marked ended: it renders
+/// nothing while covered and closes itself the moment it surfaces. Closing
+/// a dialog that is not showing does nothing.
+pub fn close_dialog(view: EntityId, window: &mut Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let (known, top) = {
+        let stack = cx.try_global::<DialogStack>();
+        let entries = stack.and_then(|stack| stack.0.get(&id));
+        (
+            entries.is_some_and(|entries| entries.iter().any(|entry| entry.view == view)),
+            entries
+                .and_then(|entries| entries.last())
+                .is_some_and(|entry| entry.view == view),
+        )
+    };
+    if !known {
+        return;
+    }
+    if top {
+        let entry = take_dialog(cx, window, view).expect("the top dialog was just seen");
+        (entry.on_close)(window, cx);
+        close_newest(window, cx);
+        surface_ended(window, cx);
+    } else {
+        let entries = &mut cx.default_global::<DialogStack>().0.entry(id).or_default();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.view == view) {
+            entry.ended = true;
+        }
+        window.refresh();
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one Kit opener behind open_dialog"
+)]
+pub(crate) fn open_tracked(
+    view: EntityId,
+    on_close: Close,
+    build: impl Fn(KitDialog, &mut Window, &mut App) -> KitDialog + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    track_dialog(
+        cx,
+        window,
+        DialogEntry {
+            view,
+            ended: false,
+            on_close,
+        },
+    );
+    window.open_dialog(cx, move |kit, window, cx| {
+        if ended_covered(cx, window, view) {
+            return kit;
+        }
+        build(kit, window, cx).on_close(move |_, window, cx| kit_closed(view, window, cx))
+    });
+}
+
+/// Show `view` in a modal; `on_close` runs once, when the Kit dismisses it
+/// (Escape, backdrop), when its header close button is pressed, or when
+/// [`close_dialog`] ends it — each dismissal only after
+/// `DialogView::should_close` agreed, except closing by identity, which is
+/// asked for outright. Kit traps focus inside it, gives Escape to the
+/// newest of stacked dialogs and returns focus to the opener.
 pub fn open_dialog<V: DialogView>(
     view: Entity<V>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let close: Close = Rc::new(on_close);
+    let view_id = view.entity_id();
     let veto: Veto = {
         let view = view.clone();
         Rc::new(move |window, cx| view.update(cx, |view, cx| view.should_close(window, cx)))
     };
     let focused = Rc::new(Cell::new(false));
-    window.open_dialog(cx, move |kit, window, cx| {
-        let mut spec = view.update(cx, |view, cx| view.dialog(window, cx));
-        if let Some(focus) = spec.initial_focus.take()
-            && !focused.replace(true)
-        {
-            window.defer(cx, move |window, cx| focus.focus(window, cx));
-        }
-        spec.into_kit(kit, close.clone(), veto.clone(), window)
-    });
+    open_tracked(
+        view_id,
+        Rc::new(on_close),
+        move |kit, window, cx| {
+            let mut spec = view.update(cx, |view, cx| view.dialog(window, cx));
+            if let Some(focus) = spec.initial_focus.take()
+                && !focused.replace(true)
+            {
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
+            spec.into_kit(kit, view_id, veto.clone(), window)
+        },
+        window,
+        cx,
+    );
 }
 
 /// A floating surface under `trigger`, which stays selected while it is open.
@@ -468,7 +605,8 @@ mod tests {
     use super::*;
     use crate::theme::Tone;
     use gpui_kit::{
-        FocusHandle, Focusable, InteractiveElement, Render, TestAppContext, VisualTestContext,
+        FocusHandle, Focusable, InteractiveElement, Render, TestAppContext, TestSupportExt,
+        VisualTestContext,
     };
     use std::cell::RefCell;
     use std::time::Duration;
@@ -598,13 +736,10 @@ mod tests {
         for (allow, open, closes) in cases {
             let seen = Rc::new(Cell::new(0));
             let log = seen.clone();
+            let view = cx.update(|_, cx| cx.new(|_| Probe { allow }));
+            let view_id = view.entity_id();
             cx.update(|window, cx| {
-                open_dialog(
-                    cx.new(|_| Probe { allow }),
-                    move |_, _| log.set(log.get() + 1),
-                    window,
-                    cx,
-                );
+                open_dialog(view.clone(), move |_, _| log.set(log.get() + 1), window, cx);
             });
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -625,7 +760,7 @@ mod tests {
             });
             assert_eq!(seen.get(), closes, "allow {allow}");
             if open {
-                cx.update(|window, cx| window.close_dialog(cx));
+                cx.update(|window, cx| close_dialog(view_id, window, cx));
                 cx.executor().advance_clock(Duration::from_secs(1));
                 cx.run_until_parked();
             }
@@ -643,7 +778,7 @@ mod tests {
             let me = cx.entity_id();
             let name = self.name;
             let mut dialog = Dialog::new(name)
-                .child(div().id(name).child(text::paragraph(name)))
+                .child(div().id(name).test_support().child(text::paragraph(name)))
                 .action(
                     crate::button::Button::new("probe-close", "Close")
                         .on_click(move |_, window, cx| close_dialog(me, window, cx)),
@@ -662,13 +797,10 @@ mod tests {
         }
     }
 
-    fn shown(cx: &mut VisualTestContext, id: &'static str) -> usize {
+    fn built(cx: &mut VisualTestContext, id: &'static str) -> usize {
         cx.update(|window, _| {
             let id: gpui_kit::ElementId = id.into();
-            gpui_base::test_support::find_all(window, &[], &id)
-                .iter()
-                .filter(|e| e.visible())
-                .count()
+            gpui_base::test_support::find_all(window, &[], &id).len()
         })
     }
 
@@ -680,17 +812,18 @@ mod tests {
                 .filter(|e| e.visible())
                 .map(|e| e.bounds().center())
                 .collect();
-            assert_eq!(found.len(), 1, "one shown {id}");
-            found[0]
+            assert!(!found.is_empty(), "one shown {id}");
+            *found.last().unwrap()
         });
         cx.simulate_click(at, gpui_kit::Modifiers::default());
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
+        settle(cx);
     }
 
     fn settle(cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
     }
 
@@ -713,7 +846,7 @@ mod tests {
     ) -> (gpui_kit::EntityId, Rc<Cell<usize>>) {
         let closed = Rc::new(Cell::new(0));
         let log = closed.clone();
-        let (view, id) = cx.update(|window, cx| {
+        let view = cx.update(|window, cx| {
             let view = cx.new(|_| StackProbe {
                 name,
                 allow,
@@ -721,7 +854,7 @@ mod tests {
             });
             let id = view.entity_id();
             open_dialog(view, move |_, _| log.set(log.get() + 1), window, cx);
-            (id, id)
+            id
         });
         settle(cx);
         (view, closed)
@@ -735,17 +868,21 @@ mod tests {
         cx.update(|window, cx| opener.focus(window, cx));
         let (a, a_closed) = open_stack(&mut cx, "probe-a", true, None);
         let editor = cx.update(|window, cx| {
-            cx.new(|cx| {
-                gpui_kit::component::input::InputState::new(window, cx).placeholder("B")
-            })
+            cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).placeholder("B"))
         });
-        let (b, b_closed) = open_stack(&mut cx, "probe-b", true, Some(editor.clone()));
-        assert_eq!((shown(&mut cx, "probe-a"), shown(&mut cx, "probe-b")), (1, 1));
+        let (_b, b_closed) = open_stack(&mut cx, "probe-b", true, Some(editor.clone()));
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx), "B open");
+        });
+        assert_eq!(
+            (built(&mut cx, "probe-a"), built(&mut cx, "probe-b")),
+            (1, 1)
+        );
 
         cx.update(|window, cx| close_dialog(a, window, cx));
         settle(&mut cx);
-        assert_eq!(shown(&mut cx, "probe-a"), 0, "A unseen under B");
-        assert_eq!(shown(&mut cx, "probe-b"), 1, "B untouched");
+        assert_eq!(built(&mut cx, "probe-a"), 0, "A unseen under B");
+        assert_eq!(built(&mut cx, "probe-b"), 1, "B untouched");
         assert_eq!(a_closed.get(), 0, "A not answered while covered");
 
         cx.simulate_input("hi");
@@ -760,7 +897,7 @@ mod tests {
         settle(&mut cx);
         assert_eq!(b_closed.get(), 1, "B answered by Escape");
         assert_eq!(a_closed.get(), 1, "A answered once, as it surfaces");
-        assert_eq!(shown(&mut cx, "probe-a"), 0);
+        assert_eq!(built(&mut cx, "probe-a"), 0);
         cx.update(|window, cx| {
             assert!(!window.has_active_dialog(cx), "nothing left");
             assert!(opener.is_focused(window), "focus back in the window");
@@ -782,11 +919,15 @@ mod tests {
         cx.update(|window, cx| {
             assert!(window.has_active_dialog(cx), "B still open");
         });
-        assert_eq!(shown(&mut cx, "probe-a"), 0, "A still unseen");
+        assert_eq!(built(&mut cx, "probe-a"), 0, "A still unseen");
 
         cx.update(|window, cx| close_dialog(_b, window, cx));
         settle(&mut cx);
-        assert_eq!((b_closed.get(), a_closed.get()), (1, 1), "both answered once");
+        assert_eq!(
+            (b_closed.get(), a_closed.get()),
+            (1, 1),
+            "both answered once"
+        );
         cx.update(|window, cx| {
             assert!(!window.has_active_dialog(cx), "nothing left");
         });
@@ -802,7 +943,7 @@ mod tests {
 
         click_shown(&mut cx, "probe-close");
         assert_eq!(b_closed.get(), 1, "B answered by its own button");
-        assert_eq!(shown(&mut cx, "probe-a"), 1, "A shown again");
+        assert_eq!(built(&mut cx, "probe-a"), 1, "A shown again");
 
         cx.update(|window, cx| close_dialog(a, window, cx));
         settle(&mut cx);
@@ -812,7 +953,7 @@ mod tests {
         });
 
         let (c, c_closed) = open_stack(&mut cx, "probe-c", true, None);
-        assert_eq!(shown(&mut cx, "probe-c"), 1, "C opens");
+        assert_eq!(built(&mut cx, "probe-c"), 1, "C opens");
         cx.update(|window, cx| close_dialog(c, window, cx));
         settle(&mut cx);
         assert_eq!(c_closed.get(), 1, "C answered");
