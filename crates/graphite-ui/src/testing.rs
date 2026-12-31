@@ -249,6 +249,11 @@ impl<V: Render> TestWindow<V> {
         });
     }
 
+    /// Simulates the user closing the window; true when it may close.
+    pub fn simulate_close(&mut self) -> bool {
+        self.cx.simulate_close()
+    }
+
     pub fn click(&mut self, by: impl Into<By>) {
         self.click_with(by, Modifiers::default());
     }
