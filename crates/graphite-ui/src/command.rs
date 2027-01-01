@@ -173,7 +173,6 @@ impl CommandPalette {
         let spec = Rc::new(self);
         crate::overlay::open_tracked(
             state_id,
-            Rc::new(|_, _| {}),
             move |kit, _, _| {
                 let chosen = spec.clone();
                 let groups = spec.groups.iter().map(|(label, commands)| {

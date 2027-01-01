@@ -14,7 +14,7 @@ Example: [`gallery/overlays.rs`](../../crates/graphite-ui/src/gallery/overlays.r
 
 | Component | For | Module |
 | --- | --- | --- |
-| `Dialog`, `DialogView`, `DialogSize`, `open_dialog` | A titled modal: optional subtitle and tabs, a scrolling body, a footer of status and actions. A view implements `DialogView` and may veto closing. | [`overlay.rs`](../../crates/graphite-ui/src/overlay.rs) |
+| `Dialog`, `DialogView`, `DialogSize`, `open_dialog`, `close_dialog` | A titled modal: optional subtitle and tabs, a scrolling body, a footer of status and actions. A view implements `DialogView` and may veto closing. | [`overlay.rs`](../../crates/graphite-ui/src/overlay.rs) |
 | `DialogEntrance`, `ButtonOrder` | How a dialog enters (fade and settle by default) and where ready-made dialogs put the primary button (last, as Kit does). | [`overlay.rs`](../../crates/graphite-ui/src/overlay.rs) |
 | `MessageBox`, `MessageResult`, `MessageView`, `alert`, `confirm`, `prompt` | Ready-made boxes reporting a result to a callback or a future: validation, "Don't ask again", type-to-confirm, and a busy state while a `Job` runs. | [`overlay/message.rs`](../../crates/graphite-ui/src/overlay/message.rs) |
 | `Wizard`, `WizardView`, `open_wizard` | A modal on `Stepper` with Back, Next and Finish and a check per step. | [`overlay/message.rs`](../../crates/graphite-ui/src/overlay/message.rs) |
