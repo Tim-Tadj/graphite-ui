@@ -56,8 +56,6 @@ pub struct ToastSettings {
     /// Clearance at the bottom: keeps bottom placements above a status bar.
     pub bottom_inset: f32,
     pub side_inset: f32,
-    /// Body text is cut after this many lines.
-    pub body_lines: usize,
     /// Neutral, info and success toasts.
     pub short: Duration,
     /// Warning toasts; danger toasts stay until dismissed.
@@ -73,7 +71,6 @@ impl Default for ToastSettings {
             top_inset: theme::metrics().top_bar + theme::metrics().page_bar + theme::metrics().s12,
             bottom_inset: theme::metrics().status_bar + theme::metrics().s12,
             side_inset: theme::metrics().s16,
-            body_lines: 3,
             short: Duration::from_secs(5),
             long: Duration::from_secs(10),
         }
@@ -689,14 +686,10 @@ impl ToastLayer {
                             .child(
                                 text::paragraph(toast.title.clone())
                                     .text_color(p.text)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_clamp(2),
+                                    .font_weight(FontWeight::SEMIBOLD),
                             )
                             .when(!toast.message.is_empty(), |this| {
-                                this.child(
-                                    text::hint(toast.message.clone())
-                                        .line_clamp(settings.body_lines),
-                                )
+                                this.child(text::hint(toast.message.clone()))
                             })
                             .when_some(
                                 match toast.progress {
@@ -1100,5 +1093,24 @@ mod tests {
                 win.advance(EXIT * 2);
             }
         }
+    }
+
+    /// The button sits at the top of the card, so it rises with every line the card gains.
+    #[gpui_kit::test]
+    fn a_long_message_is_shown_to_its_end(cx: &mut TestAppContext) {
+        let words = |count: usize| "was not changed ".repeat(count);
+        let name = |letters: usize| "n".repeat(letters);
+        let mut top = |title: String, body: String| {
+            let mut win = testing::open_element(cx, |_, _| div());
+            win.update(|window, cx| Toast::new(Tone::Info, title, body).show(window, cx));
+            win.advance(EXIT * 4);
+            win.draw();
+            let close = win.find(By::name("Dismiss")).expect("the toast is shown");
+            close.bounds().top()
+        };
+        let one = || "one".to_owned();
+        assert!(top(words(20), String::new()) < top(words(12), String::new()));
+        assert!(top(name(300), String::new()) < top(name(200), String::new()));
+        assert!(top(one(), words(28)) < top(one(), words(18)));
     }
 }
