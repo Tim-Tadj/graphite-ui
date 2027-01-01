@@ -161,6 +161,7 @@ type PlanKey = (
 );
 
 struct Loaded {
+    id: fontdb::ID,
     bytes: FontBytes,
     face: Parsed,
     /// Plans by direction, script and language: making one costs three
@@ -214,12 +215,15 @@ pub struct SystemText {
     named: RwLock<HashMap<String, Option<fontdb::ID>>>,
     loaded: RwLock<HashMap<fontdb::ID, Option<Arc<Loaded>>>>,
     coverage: OnceLock<Vec<Coverage>>,
-    /// The face that writes the most of a text, by the text.
-    written: Mutex<HashMap<String, Option<fontdb::ID>>>,
+    /// The face that writes the most of a text, by the text and the face in hand.
+    written: Mutex<HashMap<WrittenKey, Option<fontdb::ID>>>,
 }
 
 /// An installed face and the characters it holds.
 type Coverage = (fontdb::ID, Vec<RangeInclusive<u32>>);
+
+/// A text and the face in hand when it was first written.
+type WrittenKey = (String, Option<fontdb::ID>);
 
 /// The families looked at first for text the asked-for one cannot write.
 const FAMILIAR: [&str; 4] = ["Arial", "Liberation Sans", "DejaVu Sans", "Noto Sans"];
@@ -351,6 +355,7 @@ impl SystemText {
                 Face::from_slice(data, bytes.index).ok_or(())
             });
             Some(Arc::new(Loaded {
+                id,
                 bytes,
                 face: face.ok()?,
                 plans: RwLock::default(),
@@ -390,7 +395,8 @@ impl SystemText {
     /// then the first.
     fn writes(&self, text: &str, in_hand: Option<&Loaded>) -> Option<fontdb::ID> {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = written.get(text) {
+        let key = (text.to_owned(), in_hand.map(|font| font.id));
+        if let Some(found) = written.get(&key) {
             return *found;
         }
         let shown = || text.chars().filter(|c| !c.is_control());
@@ -408,7 +414,7 @@ impl SystemText {
         if written.len() >= MOST_WRITTEN {
             written.clear();
         }
-        written.insert(text.to_owned(), best.1);
+        written.insert(key, best.1);
         best.1
     }
 }
@@ -909,6 +915,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_face_kept_for_one_family_still_leaves_a_face_for_the_default() {
+        let mut fonts = installed();
+        let latin = fonts
+            .faces()
+            .find(|face| {
+                face.style == fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL && {
+                    let writes = |data: &[u8], index| {
+                        ttf_parser::Face::parse(data, index)
+                            .is_ok_and(|face| face.glyph_index('A').is_some())
+                    };
+                    fonts.with_face_data(face.id, writes) == Some(true)
+                }
+            })
+            .map(|face| face.families[0].0.clone())
+            .expect("an installed face");
+        fonts.set_sans_serif_family("No such font");
+        let engine = SystemText {
+            database: OnceLock::from(fonts),
+            ..SystemText::default()
+        };
+        let text = "A\u{10ffff}";
+        assert!(
+            engine.shape(text, Some(&latin), 12.).is_some(),
+            "the named face"
+        );
+        assert!(
+            engine.shape(text, None, 12.).is_some(),
+            "the default after it"
+        );
     }
 
     #[test]
