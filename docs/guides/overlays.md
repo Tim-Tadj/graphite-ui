@@ -31,19 +31,19 @@ veto Escape, backdrop and close button, for example with unsaved changes.
 
 ```rust
 impl DialogView for Rename {
-    fn dialog(&mut self, _: &mut Window, _: &mut Context<Self>) -> Dialog {
+    fn dialog(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let me = cx.entity_id();
         Dialog::new("Rename layer").size(DialogSize::Sm)
             .child(FormRow::new("Name").child(text_field(&self.name)))
-            .action(Button::new("cancel", "Cancel").on_click(|_, w, cx| WindowExt::close_dialog(w, cx)))
+            .action(Button::new("cancel", "Cancel").on_click(move |_, w, cx| close_dialog(me, w, cx)))
             .action(Button::new("ok", "Rename").primary())
     }
 }
 open_dialog(cx.new(|cx| Rename::new(window, cx)), |_, _| {}, window, cx);
 ```
 
-`WindowExt` is `gpui_kit::component::WindowExt`. The second argument of
-`open_dialog` runs once the dialog has closed. Dialogs stack: Escape
-closes the newest, and focus returns to the opener.
+The last closure runs when the person dismissed the dialog; `close_dialog` calls
+nobody, and under another dialog closes with that one. Escape closes the newest.
 
 ## Message boxes
 

@@ -1,7 +1,7 @@
 //! Ready-made modals: alert, confirm and prompt message boxes that report a
 //! result, and a stepped wizard.
 use super::toast::Job;
-use super::{Dialog, DialogSize, DialogView, open_dialog};
+use super::{Dialog, DialogSize, DialogView, close_dialog, open_dialog};
 use crate::button::Button;
 use crate::choice::Stepper;
 use crate::field::{checkbox, text_field};
@@ -9,7 +9,6 @@ use crate::status::{Banner, spinner, tone_icon};
 use crate::strings::Text;
 use crate::text;
 use crate::theme::{self, Tone};
-use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -336,7 +335,7 @@ impl MessageView {
             return;
         }
         if close {
-            window.close_dialog(cx);
+            close_dialog(cx.entity_id(), window, cx);
         }
         let on_result = self.spec.on_result.clone();
         window.defer(cx, move |window, cx| {
@@ -484,7 +483,7 @@ impl<V: WizardView> Wizard<V> {
             }
             Ok(()) => {
                 view.update(cx, |view, cx| view.finish(window, cx));
-                window.close_dialog(cx);
+                close_dialog(cx.entity_id(), window, cx);
             }
         }
         cx.notify();
@@ -538,10 +537,11 @@ impl<V: WizardView> DialogView for Wizard<V> {
                 Text::StepOf.fill(&[("step", &(step + 1)), ("count", &count)]),
             ))
             .action(back);
+        let me = cx.entity_id();
         ButtonOrder::get(cx).place(
             dialog,
             Button::new("wizard-cancel", Text::Cancel.get())
-                .on_click(|_, window, cx| window.close_dialog(cx)),
+                .on_click(move |_, window, cx| close_dialog(me, window, cx)),
             next,
         )
     }

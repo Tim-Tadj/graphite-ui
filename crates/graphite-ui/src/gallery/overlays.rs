@@ -536,7 +536,8 @@ impl WizardView for PlotWizard {
 struct SampleDialog(DialogSize);
 
 impl DialogView for SampleDialog {
-    fn dialog(&mut self, _: &mut Window, _: &mut Context<Self>) -> Dialog {
+    fn dialog(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let me = cx.entity_id();
         let fixed = matches!(self.0, DialogSize::Lg | DialogSize::Full);
         Dialog::new("Sample dialog")
             .subtitle("Title, optional subtitle and tabs, a scrolling body, a footer")
@@ -561,8 +562,8 @@ impl DialogView for SampleDialog {
                     .on_click(|_, window, cx| sample_danger(window, cx)),
             )
             .footer(text::small("Footer status"))
-            .action(Button::new("dialog-cancel", "Cancel").on_click(|_, window, cx| {
-                gpui_kit::component::WindowExt::close_dialog(window, cx)
+            .action(Button::new("dialog-cancel", "Cancel").on_click(move |_, window, cx| {
+                ui::close_dialog(me, window, cx)
             }))
             .action(Button::new("dialog-ok", "Confirm").primary())
     }
