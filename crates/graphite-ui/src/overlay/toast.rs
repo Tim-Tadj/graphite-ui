@@ -4,6 +4,7 @@ use super::{Sheet, open_sheet};
 use crate::button::{Button, IconButton};
 use crate::icons::{Glyph, icon};
 use crate::motion;
+use crate::scroll::{ScrollbarExt, scroll_area};
 use crate::status::{count_badge, progress_bar, spinner, tone_glyph};
 use crate::strings::Text;
 use crate::text;
@@ -56,8 +57,6 @@ pub struct ToastSettings {
     /// Clearance at the bottom: keeps bottom placements above a status bar.
     pub bottom_inset: f32,
     pub side_inset: f32,
-    /// Body text is cut after this many lines.
-    pub body_lines: usize,
     /// Neutral, info and success toasts.
     pub short: Duration,
     /// Warning toasts; danger toasts stay until dismissed.
@@ -73,7 +72,6 @@ impl Default for ToastSettings {
             top_inset: theme::metrics().top_bar + theme::metrics().page_bar + theme::metrics().s12,
             bottom_inset: theme::metrics().status_bar + theme::metrics().s12,
             side_inset: theme::metrics().s16,
-            body_lines: 3,
             short: Duration::from_secs(5),
             long: Duration::from_secs(10),
         }
@@ -576,7 +574,7 @@ impl ToastLayer {
         cx.notify();
     }
 
-    fn card(&mut self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn card(&mut self, id: u64, max_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let settings = ToastSettings::get(cx);
         let Some(entry) = self.queue.entries.iter().find(|e| e.id == id) else {
             return div().into_any_element();
@@ -633,6 +631,17 @@ impl ToastLayer {
         } else {
             (actions, None)
         };
+        let said = text::column()
+            .debug_selector(|| "toast-said".into())
+            .gap(px(theme::metrics().s2))
+            .child(
+                text::paragraph(toast.title.clone())
+                    .text_color(p.text)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when(!toast.message.is_empty(), |this| {
+                this.child(text::hint(toast.message.clone()))
+            });
         let placement = settings.placement;
         let card = div()
             .id(("toast", id as usize))
@@ -656,7 +665,9 @@ impl ToastLayer {
             .occlude()
             .relative()
             .flex()
+            .flex_none()
             .w_full()
+            .max_h(px(max_height))
             .overflow_hidden()
             .bg(p.surface)
             .border_1()
@@ -683,21 +694,14 @@ impl ToastLayer {
                     .child(
                         text::column()
                             .flex_1()
+                            .self_stretch()
                             .min_w_0()
+                            .min_h_0()
                             .gap(px(theme::metrics().s2))
                             .pt(px(theme::metrics().s2))
                             .child(
-                                text::paragraph(toast.title.clone())
-                                    .text_color(p.text)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_clamp(2),
+                                scroll_area(("toast-text", id as usize), said).classic_scrollbar(),
                             )
-                            .when(!toast.message.is_empty(), |this| {
-                                this.child(
-                                    text::hint(toast.message.clone())
-                                        .line_clamp(settings.body_lines),
-                                )
-                            })
                             .when_some(
                                 match toast.progress {
                                     Some(Progress::Done(f)) => Some(f),
@@ -766,7 +770,16 @@ impl Render for ToastLayer {
         let settings = ToastSettings::get(cx);
         let (shown, hidden) = self.queue.visible(settings.max_visible, self.hovered);
         let ids: Vec<u64> = shown.iter().map(|e| e.id).collect();
-        let mut cards: Vec<AnyElement> = ids.into_iter().map(|id| self.card(id, cx)).collect();
+        let gap = theme::metrics().s8;
+        let window_height = f32::from(window.viewport_size().height);
+        let mut room = window_height - settings.top_inset - settings.bottom_inset;
+        if hidden > 0 {
+            room -= theme::metrics().control_sm + gap;
+        }
+        let sharing = ids.len().clamp(1, settings.max_visible.max(1)) as f32;
+        let share = ((room + gap) / sharing - gap).max(theme::metrics().control_sm * 3.);
+        let mut cards: Vec<AnyElement> =
+            ids.into_iter().map(|id| self.card(id, share, cx)).collect();
         let more = (hidden > 0).then(|| {
             let p = palette();
             text::row()
@@ -790,7 +803,7 @@ impl Render for ToastLayer {
             .id("toast-stack")
             .absolute()
             .w(px(settings.width))
-            .gap(px(theme::metrics().s8))
+            .gap(px(gap))
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 this.hovered = *hovered;
                 this.return_focus(window, cx);
@@ -1098,6 +1111,102 @@ mod tests {
                 win.press("a");
                 assert_eq!(keys.take().last().copied(), after, "{case}, {when}");
                 win.advance(EXIT * 2);
+            }
+        }
+    }
+
+    /// The button sits at the top of the card, so it rises with every line the card gains.
+    #[gpui_kit::test]
+    fn a_long_message_is_shown_to_its_end(cx: &mut TestAppContext) {
+        let words = |count: usize| "was not changed ".repeat(count);
+        let name = |letters: usize| "n".repeat(letters);
+        let mut top = |title: String, body: String| {
+            let mut win = testing::open_element(cx, |_, _| div());
+            win.update(|window, cx| Toast::new(Tone::Info, title, body).show(window, cx));
+            win.advance(EXIT * 4);
+            win.draw();
+            let close = win.find(By::name("Dismiss")).expect("the toast is shown");
+            close.bounds().top()
+        };
+        let one = || "one".to_owned();
+        assert!(top(words(20), String::new()) < top(words(12), String::new()));
+        assert!(top(name(300), String::new()) < top(name(200), String::new()));
+        assert!(top(one(), words(28)) < top(one(), words(18)));
+    }
+
+    #[gpui_kit::test]
+    fn long_toasts_keep_their_buttons_and_end_in_reach(cx: &mut TestAppContext) {
+        let error = || "the disk is full and ".repeat(100);
+        let path = || "n".repeat(300);
+        let cases = [
+            ("an error of 2 KB", 800., 1, String::from("Failed"), error()),
+            ("a path as the title", 800., 1, path(), error()),
+            ("three at once", 800., 3, path(), error()),
+            ("a folded stack", 800., 5, path(), error()),
+            ("a low window", 420., 1, path(), error()),
+            ("three in a low window", 420., 3, path(), error()),
+        ];
+        for top in [false, true] {
+            for (case, height, count, title, body) in cases.clone() {
+                let size = gpui_kit::size(px(900.), px(height));
+                let bounds = gpui_kit::Bounds::new(gpui_kit::point(px(0.), px(0.)), size);
+                let mut win = testing::open_view_at(cx, bounds, |_, cx| Host {
+                    page: None,
+                    other: cx.focus_handle(),
+                    keys: Rc::default(),
+                });
+                let mut settings = ToastSettings::default();
+                if top {
+                    settings.placement = ToastPlacement::TopRight;
+                }
+                let room = settings.top_inset..=height - settings.bottom_inset;
+                win.update(|window, cx| {
+                    settings.set(cx);
+                    Toast::new(Tone::Danger, "short", "short")
+                        .key("0")
+                        .show(window, cx);
+                    for at in 0..count {
+                        Toast::new(Tone::Danger, title.clone(), body.clone())
+                            .key(at.to_string())
+                            .action("Undo", |_, _| {})
+                            .show(window, cx);
+                    }
+                });
+                for (wait, travel) in [(1, 36.), (40, 36.), (40, 36.), (400, 0.)] {
+                    win.advance(Duration::from_millis(wait));
+                    win.draw();
+                    let room = *room.start() - travel..=*room.end();
+                    for name in ["Dismiss", "Undo"] {
+                        let buttons = win.find_all(By::name(name));
+                        assert_eq!(buttons.len(), count.min(3), "{case}, {name}, top: {top}");
+                        for button in buttons {
+                            let at = button.bounds();
+                            let inside = room.contains(&f32::from(at.top()))
+                                && room.contains(&f32::from(at.bottom()));
+                            assert!(inside, "{case}, top: {top}: {name} at {at:?} of {room:?}");
+                        }
+                    }
+                }
+                if count == 1 {
+                    let window = win.update(|window, _| window.window_handle());
+                    let action = win.find(By::name("Undo")).expect("the action").bounds();
+                    let mut cx = gpui_kit::VisualTestContext::from_window(window, win.app());
+                    let said = cx.debug_bounds("toast-said").expect("the text");
+                    assert!(said.bottom() > action.top(), "{case}: nothing to scroll");
+                    cx.simulate_event(gpui_kit::ScrollEvent {
+                        position: said.origin + gpui_kit::point(px(9.), px(9.)),
+                        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-9999.))),
+                        ..Default::default()
+                    });
+                    win.advance(EXIT * 4);
+                    win.draw();
+                    let mut cx = gpui_kit::VisualTestContext::from_window(window, win.app());
+                    let said = cx.debug_bounds("toast-said").expect("the text");
+                    assert!(
+                        said.bottom() <= action.top(),
+                        "{case}: its end stays hidden"
+                    );
+                }
             }
         }
     }
