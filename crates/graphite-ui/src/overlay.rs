@@ -324,7 +324,18 @@ pub fn close_dialog(view: EntityId, window: &mut Window, cx: &mut App) {
     end_dialog(view, window, cx);
 }
 
-/// Whether `view` was still open, so that its dismissal is told once.
+/// Whether `view` is showing in this window and not ended under another.
+fn is_showing(view: EntityId, window: &mut Window, cx: &mut App) -> bool {
+    let id = window.window_handle().window_id();
+    cx.default_global::<DialogStack>()
+        .0
+        .get(&id)
+        .is_some_and(|open| {
+            open.iter()
+                .any(|dialog| dialog.view == view && !dialog.ended.get())
+        })
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the one Kit close, of the dialog known to be its newest"
@@ -396,9 +407,11 @@ pub fn open_dialog<V: DialogView>(
     let id = view.entity_id();
     let asked = view.clone();
     let dismiss: Close = Rc::new(move |window, cx| {
-        let agreed = asked.update(cx, |view, cx| view.should_close(window, cx));
-        if agreed && end_dialog(id, window, cx) {
-            on_close(window, cx)
+        let agreed = is_showing(id, window, cx)
+            && asked.update(cx, |view, cx| view.should_close(window, cx));
+        if agreed {
+            end_dialog(id, window, cx);
+            on_close(window, cx);
         }
     });
     let focused = Rc::new(Cell::new(false));
@@ -1051,5 +1064,185 @@ mod tests {
             .update(|cx| assert_eq!(cx.default_global::<DialogStack>().0.len(), 0));
         cx.cx.update(|_| {});
         assert!(view.upgrade().is_none(), "the view is let go");
+    }
+
+    type Hook = Rc<RefCell<Option<Box<dyn Fn(&mut Window, &mut App, gpui_kit::EntityId)>>>>;
+
+    struct HookProbe {
+        name: &'static str,
+        allow: bool,
+        should_hook: Hook,
+    }
+
+    impl DialogView for HookProbe {
+        fn dialog(&mut self, _: &mut Window, _: &mut Context<Self>) -> Dialog {
+            Dialog::new(self.name).child(
+                div()
+                    .id(self.name)
+                    .test_support()
+                    .child(text::paragraph(self.name)),
+            )
+        }
+
+        fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+            if let Some(f) = self.should_hook.borrow_mut().take() {
+                let me = cx.entity_id();
+                f(window, cx, me);
+            }
+            self.allow
+        }
+    }
+
+    fn hook_dialog(
+        cx: &mut VisualTestContext,
+        name: &'static str,
+        allow: bool,
+    ) -> (Hook, Rc<Cell<usize>>) {
+        let should_hook: Hook = Rc::new(RefCell::new(None));
+        let closed = Rc::new(Cell::new(0));
+        let (hook, log) = (should_hook.clone(), closed.clone());
+        cx.update(|window, cx| {
+            open_dialog(
+                cx.new(|_| HookProbe {
+                    name,
+                    allow,
+                    should_hook: hook,
+                }),
+                move |_, _| log.set(log.get() + 1),
+                window,
+                cx,
+            );
+        });
+        settle(cx);
+        (should_hook, closed)
+    }
+
+    /// A `should_close` that opens the next dialog and agrees: the first dialog
+    /// is gone under it and its dismissal is told once.
+    #[gpui_kit::test]
+    fn should_close_may_open_the_next_and_still_tell_once(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let (mut cx, _opener) = stack_window(cx);
+        let (should_hook, a_closed) = hook_dialog(&mut cx, "probe-a", true);
+        let d_closed = Rc::new(Cell::new(0));
+        let log = d_closed.clone();
+        *should_hook.borrow_mut() = Some(Box::new(move |window, cx, _me| {
+            let d = cx.new(|_| StackProbe {
+                name: "probe-b",
+                allow: true,
+                editor: None,
+            });
+            let value = log.clone();
+            open_dialog(d, move |_, _| value.set(value.get() + 1), window, cx);
+        }));
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!(built(&mut cx, "probe-a"), 0, "A gone");
+        assert_eq!(
+            built(&mut cx, "probe-b"),
+            1,
+            "opened from should_close stays"
+        );
+        assert_eq!(a_closed.get(), 1, "A dismissal told once");
+        assert_eq!(d_closed.get(), 0);
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!((a_closed.get(), d_closed.get()), (1, 1));
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    }
+
+    /// A `should_close` that closes its own dialog and agrees: the person
+    /// dismissed it, so `on_close` still runs once.
+    #[gpui_kit::test]
+    fn a_should_close_that_closes_itself_still_tells_once(cx: &mut TestAppContext) {
+        let (mut cx, _opener) = stack_window(cx);
+        let (should_hook, a_closed) = hook_dialog(&mut cx, "probe-a", true);
+        *should_hook.borrow_mut() = Some(Box::new(|window, cx, me| close_dialog(me, window, cx)));
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!(built(&mut cx, "probe-a"), 0, "A gone");
+        assert_eq!(
+            a_closed.get(),
+            1,
+            "person dismissed and should_close agreed"
+        );
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    }
+
+    struct FinishProbe {
+        finished: Rc<Cell<usize>>,
+    }
+
+    impl WizardView for FinishProbe {
+        fn title(&self) -> SharedString {
+            "Wizard".into()
+        }
+        fn steps(&self) -> Vec<SharedString> {
+            vec!["One".into(), "Two".into()]
+        }
+        fn step(&mut self, _index: usize, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+            div().child(text::paragraph("Step")).into_any_element()
+        }
+        fn finish(&mut self, _: &mut Window, _: &mut Context<Self>) {
+            self.finished.set(self.finished.get() + 1);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn wizard_finish_and_cancel_close_once(cx: &mut TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let (mut cx, _opener) = stack_window(cx);
+        let finished = Rc::new(Cell::new(0));
+        let open_wizard_probe = |cx: &mut VisualTestContext, finished: Rc<Cell<usize>>| {
+            cx.update(|window, cx| {
+                let view = cx.new(|_| FinishProbe { finished });
+                message::open_wizard(view, window, cx);
+            });
+            settle(cx);
+        };
+        open_wizard_probe(&mut cx, finished.clone());
+        click_shown(&mut cx, "wizard-next");
+        click_shown(&mut cx, "wizard-next");
+        assert_eq!(finished.get(), 1, "finish runs once");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "finish closes"));
+
+        open_wizard_probe(&mut cx, finished.clone());
+        click_shown(&mut cx, "wizard-cancel");
+        assert_eq!(finished.get(), 1, "cancel does not finish");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "cancel closes"));
+
+        open_wizard_probe(&mut cx, finished.clone());
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!(finished.get(), 1, "escape does not finish");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "escape closes"));
+
+        open_wizard_probe(&mut cx, finished.clone());
+        let (_b, b_closed) = open_stack(&mut cx, "probe-b", true, None);
+        cx.simulate_keystrokes("escape");
+        settle(&mut cx);
+        assert_eq!(b_closed.get(), 1, "escape answers the dialog above");
+        cx.update(|window, cx| assert!(window.has_active_dialog(cx), "wizard remains"));
+        click_shown(&mut cx, "wizard-cancel");
+        assert_eq!(finished.get(), 1);
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "nothing left"));
+    }
+
+    #[gpui_kit::test]
+    fn message_box_buttons_answer_once(cx: &mut TestAppContext) {
+        let (mut cx, _opener) = stack_window(cx);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        for button in ["message-ok", "message-cancel"] {
+            let log = seen.clone();
+            cx.update(|window, cx| {
+                message::confirm("Title", "Message")
+                    .on_result(move |result, _, _| log.borrow_mut().push(result.confirmed))
+                    .open(window, cx);
+            });
+            settle(&mut cx);
+            click_shown(&mut cx, button);
+            cx.update(|window, cx| assert!(!window.has_active_dialog(cx), "{button} closes"));
+        }
+        assert_eq!(*seen.borrow(), [true, false]);
     }
 }
