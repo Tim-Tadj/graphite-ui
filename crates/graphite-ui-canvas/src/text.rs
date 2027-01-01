@@ -7,8 +7,8 @@ use graphite_ui::gpui_kit::SharedString;
 use graphite_ui_view::Modifiers;
 use rustybuzz::ttf_parser;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::ops::Range;
+use std::collections::{HashMap, HashSet};
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// The bytes of a font file and the face's index within it.
@@ -169,6 +169,13 @@ struct Loaded {
 }
 
 impl Loaded {
+    fn shape(&self, text: &str) -> rustybuzz::GlyphBuffer {
+        let mut buffer = rustybuzz::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let plan = self.plan(&buffer);
+        rustybuzz::shape_with_plan(self.face.borrow_dependent(), &plan, buffer)
+    }
     fn plan(&self, buffer: &rustybuzz::UnicodeBuffer) -> Arc<rustybuzz::ShapePlan> {
         let key = (buffer.direction(), buffer.script(), buffer.language());
         let find = |plans: &[(PlanKey, Arc<rustybuzz::ShapePlan>)]| {
@@ -204,7 +211,49 @@ pub struct SystemText {
     database: OnceLock<fontdb::Database>,
     extra: Mutex<Vec<Arc<Vec<u8>>>>,
     /// By family name, `""` for the default.
-    loaded: RwLock<HashMap<String, Option<Arc<Loaded>>>>,
+    named: RwLock<HashMap<String, Option<fontdb::ID>>>,
+    loaded: RwLock<HashMap<fontdb::ID, Option<Arc<Loaded>>>>,
+    coverage: OnceLock<Vec<Coverage>>,
+    /// The face that writes the most of a text, by the text.
+    written: Mutex<HashMap<String, Option<fontdb::ID>>>,
+}
+
+/// An installed face and the characters it holds.
+type Coverage = (fontdb::ID, Vec<RangeInclusive<u32>>);
+
+/// The families looked at first for text the asked-for one cannot write.
+const FAMILIAR: [&str; 4] = ["Arial", "Liberation Sans", "DejaVu Sans", "Noto Sans"];
+/// Texts whose face is kept before all are let go.
+const MOST_WRITTEN: usize = 1024;
+
+/// What `face` holds, if it has outlines to draw: in an emoji font of
+/// pictures a character is there and shows nothing.
+fn characters(data: &[u8], index: u32) -> Option<Vec<RangeInclusive<u32>>> {
+    let tables = ttf_parser::Face::parse(data, index).ok()?;
+    let tables = tables.tables();
+    if tables.glyf.is_none() && tables.cff.is_none() {
+        return None;
+    }
+    let mut all = Vec::new();
+    for table in tables.cmap?.subtables {
+        if table.is_unicode() {
+            table.codepoints(|c| all.push(c));
+        }
+    }
+    all.sort_unstable();
+    let mut held: Vec<RangeInclusive<u32>> = Vec::new();
+    for c in all {
+        match held.last_mut() {
+            Some(last) if c <= last.end() + 1 => *last = *last.start()..=c,
+            _ => held.push(c..=c),
+        }
+    }
+    Some(held)
+}
+
+fn holds(held: &[RangeInclusive<u32>], c: char) -> bool {
+    let at = held.partition_point(|range| *range.end() < c.into());
+    held.get(at).is_some_and(|range| range.contains(&c.into()))
 }
 
 impl SystemText {
@@ -213,7 +262,7 @@ impl SystemText {
     }
     /// One engine for the process, loaded at first use: what a
     /// [`TextItem`] measures with unless it is given another.
-    pub fn shared() -> Arc<dyn TextEngine> {
+    pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<SystemText>> = OnceLock::new();
         SHARED.get_or_init(|| Arc::new(Self::new())).clone()
     }
@@ -249,74 +298,186 @@ impl SystemText {
         })
     }
 
-    fn font(&self, family: Option<&str>) -> Option<Arc<Loaded>> {
+    /// The installed face of a family in a weight and slant, or the nearest
+    /// it has; `None` if no family of that name is installed.
+    pub fn face(&self, family: &str, bold: bool, italic: bool) -> Option<FontBytes> {
+        let id = self.database().query(&fontdb::Query {
+            families: &[fontdb::Family::Name(family)],
+            weight: match bold {
+                true => fontdb::Weight::BOLD,
+                false => fontdb::Weight::NORMAL,
+            },
+            style: match italic {
+                true => fontdb::Style::Italic,
+                false => fontdb::Style::Normal,
+            },
+            ..fontdb::Query::default()
+        })?;
+        Some(self.load(id)?.bytes.clone())
+    }
+
+    /// The face of a family or, not installed, the system's general one. A
+    /// system may name as general a family that is not installed either.
+    fn named(&self, family: Option<&str>) -> Option<fontdb::ID> {
         let key = family.unwrap_or_default();
-        let read = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        let read = self.named.read().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = read.get(key) {
+            return *found;
+        }
+        drop(read);
+        let found = self.database().query(&fontdb::Query {
+            families: &[fontdb::Family::Name(key), fontdb::Family::SansSerif],
+            ..fontdb::Query::default()
+        });
+        let mut named = self.named.write().unwrap_or_else(PoisonError::into_inner);
+        *named.entry(key.to_owned()).or_insert(found)
+    }
+
+    fn load(&self, id: fontdb::ID) -> Option<Arc<Loaded>> {
+        let read = self.loaded.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = read.get(&id) {
             return found.clone();
         }
         drop(read);
         let mut loaded = self.loaded.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = loaded.get(key) {
-            return found.clone();
-        }
-        let database = self.database();
-        let mut families = Vec::new();
-        if !key.is_empty() {
-            families.push(fontdb::Family::Name(key));
-        }
-        families.push(fontdb::Family::SansSerif);
-        let query = fontdb::Query {
-            families: &families,
-            ..fontdb::Query::default()
-        };
-        let found = database
-            .query(&query)
-            .and_then(|id| {
-                database.with_face_data(id, |data, index| FontBytes {
+        let load = || {
+            let bytes = self
+                .database()
+                .with_face_data(id, |data, index| FontBytes {
                     data: Arc::new(data.to_vec()),
                     index,
-                })
-            })
-            .and_then(|bytes| {
-                let face = Parsed::try_new(bytes.data.clone(), |data| {
-                    Face::from_slice(data, bytes.index).ok_or(())
-                })
-                .ok()?;
-                Some(Arc::new(Loaded {
-                    bytes,
-                    face,
-                    plans: RwLock::default(),
-                }))
+                })?;
+            let face = Parsed::try_new(bytes.data.clone(), |data| {
+                Face::from_slice(data, bytes.index).ok_or(())
             });
-        loaded.insert(key.to_owned(), found.clone());
-        found
+            Some(Arc::new(Loaded {
+                bytes,
+                face: face.ok()?,
+                plans: RwLock::default(),
+            }))
+        };
+        loaded.entry(id).or_insert_with(load).clone()
+    }
+
+    /// An upright face of each installed family, the familiar ones first,
+    /// and what it holds. Made once, when a text first needs another face.
+    fn coverage(&self) -> &[Coverage] {
+        self.coverage.get_or_init(|| {
+            let database = self.database();
+            let mut families = HashSet::new();
+            let upright = database.faces().filter(|face| {
+                let upright = face.style == fontdb::Style::Normal;
+                let family = face.families.first().map(|(name, _)| name);
+                upright && face.weight == fontdb::Weight::NORMAL && families.insert(family)
+            });
+            let mut faces: Vec<_> = upright.collect();
+            faces.sort_by_key(|face| {
+                let known = |name| face.families.iter().any(|(family, _)| family == name);
+                FAMILIAR
+                    .into_iter()
+                    .position(known)
+                    .unwrap_or(FAMILIAR.len())
+            });
+            let held = |face: &fontdb::FaceInfo| {
+                let held = database.with_face_data(face.id, characters)??;
+                Some((face.id, held))
+            };
+            faces.into_iter().filter_map(held).collect()
+        })
+    }
+
+    /// The face that holds the most of `text`; of equals the one in hand,
+    /// then the first.
+    fn writes(&self, text: &str, in_hand: Option<&Loaded>) -> Option<fontdb::ID> {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = written.get(text) {
+            return *found;
+        }
+        let shown = || text.chars().filter(|c| !c.is_control());
+        let held = in_hand.map_or(0, |font| {
+            let face = font.face.borrow_dependent();
+            shown().filter(|c| face.glyph_index(*c).is_some()).count()
+        });
+        let mut best = (held, None);
+        for (id, ranges) in self.coverage() {
+            let held = shown().filter(|c| holds(ranges, *c)).count();
+            if held > best.0 || (best.1.is_none() && in_hand.is_none()) {
+                best = (held, Some(*id));
+            }
+        }
+        if written.len() >= MOST_WRITTEN {
+            written.clear();
+        }
+        written.insert(text.to_owned(), best.1);
+        best.1
     }
 }
 
 impl SystemText {
+    /// `text` in the face asked for or, where that lacks a character, in the
+    /// one that writes the most of it; `None` only without an installed font.
     fn shaped(
         &self,
         text: &str,
         family: Option<&str>,
         size: f64,
     ) -> Option<(Arc<Loaded>, f64, rustybuzz::GlyphBuffer)> {
-        let font = self.font(family)?;
-        let face = font.face.borrow_dependent();
-        let unit = size / f64::from(face.units_per_em());
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(text);
-        buffer.guess_segment_properties();
-        let shaped = rustybuzz::shape_with_plan(face, &font.plan(&buffer), buffer);
+        let asked = self.named(family).and_then(|id| self.load(id));
+        let shaped = asked.as_ref().map(|font| font.shape(text));
+        let whole = |made: &rustybuzz::GlyphBuffer| {
+            made.glyph_infos().iter().all(|glyph| glyph.glyph_id != 0)
+        };
+        let (font, shaped) = match asked.zip(shaped) {
+            Some((font, shaped)) if whole(&shaped) => (font, shaped),
+            held => {
+                let in_hand = held.as_ref().map(|(font, _)| &**font);
+                let other = self.writes(text, in_hand).and_then(|id| self.load(id));
+                let other = other.map(|font| {
+                    let shaped = font.shape(text);
+                    (font, shaped)
+                });
+                other.or(held)?
+            }
+        };
+        let unit = size / f64::from(font.face.borrow_dependent().units_per_em());
         Some((font, unit, shaped))
     }
 }
+
+/// `text` as a box for each character, `size` high, from the start of its
+/// baseline, and its width: what shows where no font is installed.
+pub(crate) fn boxes(text: &str, size: f64) -> (Path, f64) {
+    let (pitch, line) = (BOX_PITCH * size, 0.06 * size);
+    let mut path = Path::new();
+    for (i, _) in text.chars().enumerate().filter(|(_, c)| !c.is_whitespace()) {
+        let left = i as f64 * pitch + line;
+        let (right, top) = (left + pitch - 2. * line, -0.7 * size);
+        let corner = DVec2::new;
+        let outer = [(left, 0.), (left, top), (right, top), (right, 0.)];
+        let (l, r, t, b) = (left + line, right - line, top + line, -line);
+        for ring in [outer, [(l, b), (r, b), (r, t), (l, t)]] {
+            let [a, rest @ ..] = ring.map(|(x, y)| corner(x, y));
+            path = rest
+                .into_iter()
+                .fold(path.move_to(a), Path::line_to)
+                .close();
+        }
+    }
+    (path, text.chars().count() as f64 * pitch)
+}
+
+/// In sizes: from box to box, and above and below the baseline.
+const BOX_PITCH: f64 = 0.56;
+pub(crate) const BOXES_EXTENT: (f64, f64) = (0.8, 0.2);
 
 impl TextEngine for SystemText {
     fn advances(&self, text: &str, family: Option<&str>, size: f64, out: &mut Vec<f64>) {
         out.clear();
         out.resize(text.len(), 0.);
         let Some((_, unit, shaped)) = self.shaped(text, family, size) else {
+            for (at, _) in text.char_indices() {
+                out[at] = BOX_PITCH * size;
+            }
             return;
         };
         for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
@@ -666,6 +827,122 @@ impl Item for TextItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::{RasterJob, RasterLayer, Rasterizer, VelloCpu};
+
+    /// The installed fonts as a system describes them whose general family
+    /// is not among them, as Linux may.
+    fn misnamed() -> SystemText {
+        let mut fonts = installed();
+        fonts.set_sans_serif_family("No such font");
+        SystemText {
+            database: OnceLock::from(fonts),
+            ..SystemText::default()
+        }
+    }
+
+    fn installed() -> fontdb::Database {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_system_fonts();
+        fonts
+    }
+
+    #[test]
+    fn a_name_that_is_not_installed_still_gives_a_face_that_writes_the_text() {
+        let engine = misnamed();
+        for text in [
+            "4.586 m",
+            "\u{428}\u{438}\u{440}\u{438}\u{43d}\u{430} 5 m\u{b2}",
+        ] {
+            for family in [None, Some("No such font")] {
+                let shaped = engine.shape(text, family, 12.).expect("a face");
+                assert!(shaped.glyphs.iter().all(|(id, _)| *id != 0), "{text}");
+                let outlines = GlyphRun::from_shaped(&shaped, crate::Token::Text).outlines();
+                assert!(outlines.is_some_and(|path| path != Path::new()), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_installed_face_is_the_one_used() {
+        let mut fonts = installed();
+        let upright = |face: &&fontdb::FaceInfo| {
+            let writes = |data: &[u8], index| {
+                let face = ttf_parser::Face::parse(data, index).ok();
+                let held = |c| {
+                    face.as_ref()
+                        .is_some_and(|face| face.glyph_index(c).is_some())
+                };
+                "5 m".chars().all(held)
+            };
+            fonts.with_face_data(face.id, writes) == Some(true)
+        };
+        let names: Vec<String> = fonts
+            .faces()
+            .filter(upright)
+            .map(|face| face.families[0].0.clone())
+            .collect();
+        let (general, asked) = (names.first(), names.last());
+        let (general, asked) = general.zip(asked).expect("two fonts");
+        fonts.set_sans_serif_family(general);
+        let expected = |name: &str| {
+            let id = fonts.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                ..fontdb::Query::default()
+            });
+            fonts.with_face_data(id.unwrap(), |data, index| (data.to_vec(), index))
+        };
+        let (asked_face, general_face) = (expected(asked), expected(general));
+        let engine = SystemText {
+            database: OnceLock::from(fonts),
+            ..SystemText::default()
+        };
+        for (family, face) in [
+            (Some(asked.as_str()), &asked_face),
+            (Some("No such font"), &general_face),
+            (None, &general_face),
+        ] {
+            for text in ["5 m", "5\tm"] {
+                let used = engine.shape(text, family, 12.).expect("a face").font;
+                assert!(
+                    Some((used.data.to_vec(), used.index)) == *face,
+                    "{family:?} {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_shows_where_no_font_is_installed() {
+        let engine = SystemText {
+            database: OnceLock::from(fontdb::Database::new()),
+            ..SystemText::default()
+        };
+        let mut advances = Vec::new();
+        engine.advances("5 m", None, 12., &mut advances);
+        assert!(advances.iter().all(|advance| *advance > 0.), "{advances:?}");
+        let mut painter = Painter::new();
+        let style = TextStyle::default().size(Length::World(12.));
+        painter.text("5 m", DVec2::new(0., 10.), &style);
+        let job = RasterJob {
+            width: 40,
+            height: 20,
+            to_pixels: glam::DAffine2::IDENTITY,
+            pixel: 1.,
+            turn: 0.,
+            layers: vec![RasterLayer {
+                opacity: 1.,
+                drawings: vec![Arc::new(painter.finish())],
+            }],
+            palette: graphite_ui::theme::palette(),
+            family: "".into(),
+            native_text: true,
+            legibility: 4.,
+            min_dash: 1.,
+        };
+        let tile = VelloCpu::new(Arc::new(engine)).rasterize(&job, &Default::default());
+        let inked = tile.unwrap().bgra.chunks(4).filter(|p| p[3] > 127).count();
+        assert!(inked > 20, "{inked} pixels");
+    }
 
     #[test]
     fn shaping_kerns_pairs() {

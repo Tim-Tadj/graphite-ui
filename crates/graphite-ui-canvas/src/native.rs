@@ -10,7 +10,7 @@ use crate::plan::{PlacedLabel, line_height, line_origin};
 use crate::raster::text_origin;
 use crate::render::{output_outline, stroke_width};
 use crate::style::{Outline, Scale, stroke_parts};
-use crate::text::{GlyphRun, SystemText};
+use crate::text::{BOXES_EXTENT, GlyphRun, SystemText, TextEngine as _, boxes};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Corners, Font, Hsla, PaintQuad, Path, PathVertex,
@@ -973,7 +973,7 @@ fn octave(size: f64) -> (i32, f64) {
 }
 
 /// Text shaped as the rasterisers shape it, as glyph triangles and where
-/// they go from the anchor, `size` pixels high; `None` without a font.
+/// they go from the anchor, `size` pixels high.
 /// Kept by family, text and octave: shaping and tessellating cost more than placing.
 fn text_mesh(text: &str, size: f64, style: &TextStyle) -> Option<(Arc<TextMesh>, DAffine2)> {
     static KEPT: Store<(SharedString, String, i32), TextMesh> = OnceLock::new();
@@ -983,7 +983,15 @@ fn text_mesh(text: &str, size: f64, style: &TextStyle) -> Option<(Arc<TextMesh>,
         &KEPT,
         (family, text.to_owned(), level),
         |(family, text, _)| {
-            let shaped = SystemText::shared().shape(text, Some(family), EM)?;
+            let Some(shaped) = SystemText::shared().shape(text, Some(family), EM) else {
+                let (path, width) = boxes(text, EM);
+                return Some(TextMesh {
+                    mesh: Mesh::of(&path, fine * EM),
+                    width,
+                    ascent: BOXES_EXTENT.0 * EM,
+                    descent: BOXES_EXTENT.1 * EM,
+                });
+            };
             let path = GlyphRun::from_shaped(&shaped, style.paint).outlines()?;
             let mesh = Mesh::of(&path, fine * EM);
             Some(TextMesh {

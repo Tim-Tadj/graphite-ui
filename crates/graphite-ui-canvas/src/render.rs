@@ -9,7 +9,7 @@ use crate::paint::{
 };
 use crate::raster::{RasterJob, text_origin};
 use crate::style::{Outline, Scale, hatch, stroke_parts};
-use crate::text::{FontBytes, GlyphRun, TextEngine};
+use crate::text::{BOXES_EXTENT, FontBytes, GlyphRun, TextEngine, boxes};
 use glam::{DAffine2, DVec2};
 use graphite_ui::gpui_kit::Rgba;
 use graphite_ui::theme::Palette;
@@ -336,10 +336,19 @@ impl Translate<'_> {
                         continue;
                     }
                     let family = style.family.as_deref().unwrap_or(&job.family);
+                    let anchor = full.transform_point2(*at);
                     let Some(shaped) = self.text.shape(text, Some(family), size) else {
+                        let (path, width) = boxes(text, size);
+                        let (up, down) = BOXES_EXTENT;
+                        let origin =
+                            text_origin(style.align, style.baseline, width, up * size, down * size);
+                        let place = DAffine2::from_translation(anchor)
+                            * DAffine2::from_angle(angle)
+                            * DAffine2::from_translation(origin);
+                        let c = self.paint(&style.paint, recolor, 1.);
+                        target.fill(&bez(&path, &place), &Brush::Solid(c), false);
                         continue;
                     };
-                    let anchor = full.transform_point2(*at);
                     let place = Affine::translate((anchor.x, anchor.y)) * Affine::rotate(angle);
                     let origin = text_origin(
                         style.align,
