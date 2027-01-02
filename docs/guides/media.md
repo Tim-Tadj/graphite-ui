@@ -113,8 +113,8 @@ TileGrid::new("pages", &state)
     .on_reorder(|moved, at, _, cx| apply(moved, at, cx))
 ```
 
-Tiles are keyed by identity (`state.set_keys`); only the rows in view are built.
-`tile` draws one square, `tile_placeholder()` until its picture loads. `reorder(&mut keys, moved, at)`
-applies `on_reorder`. For sections, `state.set_sections` takes keys like `(set, item)`, `headings`
-draws each header and `on_move` reports a `TilePlace`; `strip()` lays all in one sideways row.
-`on_drop` adds the side of the gap and Ctrl to copy, with a `drop_caption`; labels are the accessible names.
+Tiles are keyed by identity (`state.set_keys`); only the rows in view are built. `tile` draws one square, or a box
+of `tile_height`, and `tile_placeholder()` until its picture loads. `reorder(&mut keys, moved, at)` applies `on_reorder`.
+For sections, `state.set_sections` takes keys like `(set, item)`, `headings` draws each header and `on_move` reports a
+`TilePlace`; `strip()` lays all in one sideways row. `on_drop` adds the side of the gap and Ctrl to copy, with a
+`drop_caption`. Labels are the accessible names unless `name` gives fuller ones. `keep_selection` outlasts Escape.
