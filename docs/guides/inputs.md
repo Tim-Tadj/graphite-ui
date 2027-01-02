@@ -62,10 +62,12 @@ FormRow::new("Name").hint("Letters and digits").child(text_field(&self.name))
 
 - `text_field`, `search_field` (search icon, clear button) and `text_area`
   (`text_area_state(placeholder, rows, ..)`) fill the width of their container.
-- `number_state("0.02", range, window, cx)` with `NumberRange::new(0., 2.11, 0.01)`, drawn as
-  `NumberField::new(&state, range, "Lineweight").unit("mm")`: it steps with arrows, wheel and
-  buttons and clamps on blur. `NumberRange::parse` validates text you receive. Text follows
-  Kit's locale through `NumberFormat` (`1,5` in German); override separators with `strings::set`.
+- `number_state("0.02", range, reader, window, cx)` with `NumberRange::new(0., 2.11, 0.01)` returns a
+  `NumberState` holding its input, range and reader, drawn as
+  `NumberField::new(&state, "Lineweight").unit("mm")`: it steps with arrows, wheel and buttons and
+  clamps on blur. `state.value(cx)`, `state.error(cx)` and `state.set_value(0.5, ..)` use its
+  reader, which is yours (`NumberText::new(parse, write, typable)`) or the decimal point's
+  (`NumberText::point()`). Text it cannot read is left as it is.
 - `Slider::new(&slider_state(min, max, step, value, cx), "Opacity")`; subscribe to
   `SliderEvent`. `.readout(|v| format!("{v:.2}"))` shows the value.
 - `date_state(Some("2026-12-02"), window, cx)` and `date_field(&state, "No date", width)`;

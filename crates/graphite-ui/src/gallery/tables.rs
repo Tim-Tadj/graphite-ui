@@ -577,7 +577,7 @@ impl GalleryPage {
                             .choice(LINETYPES),
                         Column::new("weight", "Lineweight (mm)")
                             .width(130.)
-                            .number()
+                            .number(ui::NumberText::point())
                             .validate(|weight| match weight.trim().parse::<f64>() {
                                 Ok(weight) if (0. ..=2.11).contains(&weight) => Ok(()),
                                 _ => Err("Between 0.00 and 2.11 mm".into()),

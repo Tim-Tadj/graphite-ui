@@ -1,7 +1,7 @@
 //! The state behind a form: values, dirty tracking, validators and submit
 //! gating over any fields. The caller owns the domain data; a [`Form`] only
 //! holds each field's text and reports changes and the submitted values.
-use super::number::NumberRange;
+use super::number::{NumberRange, NumberText};
 use crate::strings::Text;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -38,8 +38,8 @@ impl Validator {
         }))
     }
     /// A number inside `range`, with the messages of [`NumberRange`].
-    pub fn range(range: NumberRange) -> Self {
-        Self::custom(move |value| range.error(value))
+    pub fn range(range: NumberRange, reader: NumberText) -> Self {
+        Self::custom(move |value| range.parse(&reader, value).err())
     }
     /// A value matching the regular expression `pattern`, else `message`;
     /// an invalid expression is the caller's to report, not a panic.
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn validators_pass_empty_values_except_required() {
-        let range = Validator::range(NumberRange::new(1., 5., 1.));
+        let range = Validator::range(NumberRange::new(1., 5., 1.), NumberText::point());
         assert!(Validator::pattern("(", "Bad.").is_err());
         let pattern = Validator::pattern("^[A-Z]{2}-\\d+$", "Use AB-12.").unwrap();
         let custom = Validator::custom(|v| (v == "bad").then(|| "No.".into()));

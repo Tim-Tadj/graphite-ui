@@ -1,5 +1,6 @@
 //! Column definitions, the typed values their editors commit, and the pure
 //! width and cell-stepping maths the table lays out and navigates with.
+use crate::NumberText;
 use crate::strings::Text;
 use gpui_kit::SharedString;
 use std::rc::Rc;
@@ -35,7 +36,7 @@ type Validator = Rc<dyn Fn(&str) -> Result<(), SharedString>>;
 pub(crate) enum Editor {
     None,
     Text,
-    Number,
+    Number(NumberText),
     Path,
     Choice(Rc<[SharedString]>),
     Checkbox,
@@ -112,9 +113,9 @@ impl Column {
     pub fn text(self) -> Self {
         self.editor(Editor::Text)
     }
-    /// Numeric cells that commit [`CellValue::Number`].
-    pub fn number(self) -> Self {
-        self.numeric().editor(Editor::Number)
+    /// Numeric cells read with `reader` that commit [`CellValue::Number`].
+    pub fn number(self, reader: NumberText) -> Self {
+        self.numeric().editor(Editor::Number(reader))
     }
     /// Text cells with a browse button revealed on hover.
     pub fn path(self) -> Self {
@@ -155,15 +156,15 @@ impl Column {
 
     /// Whether the cell is edited by typing into the shared input.
     pub(super) fn typed(&self) -> bool {
-        matches!(self.editor, Editor::Text | Editor::Number | Editor::Path)
+        matches!(self.editor, Editor::Text | Editor::Number(_) | Editor::Path)
     }
 
     /// The value `text` commits as, or why it is rejected.
     pub(crate) fn parse(&self, text: &str) -> Result<CellValue, SharedString> {
-        let value = match self.editor {
-            Editor::Number => crate::NumberFormat::current()
+        let value = match &self.editor {
+            Editor::Number(reader) => reader
                 .parse(text)
-                .map(CellValue::Number)
+                .map(|(value, _)| CellValue::Number(value))
                 .ok_or_else(|| Text::EnterNumber.get())?,
             _ => CellValue::Text(text.to_owned().into()),
         };
@@ -325,7 +326,7 @@ mod tests {
     #[test]
     fn typed_values_parse_by_editor_and_pass_the_validator() {
         let weight = Column::new("weight", "Lineweight")
-            .number()
+            .number(NumberText::point())
             .validate(|text| match text.trim().parse::<f64>() {
                 Ok(weight) if (0. ..=2.11).contains(&weight) => Ok(()),
                 _ => Err("Between 0.00 and 2.11 mm".into()),

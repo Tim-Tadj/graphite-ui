@@ -167,7 +167,7 @@ impl Cell {
         let column = own.as_ref().unwrap_or(column);
         match (&column.editor, &self.content) {
             _ if locked || self.read_only => Target::Locked,
-            (Editor::Text | Editor::Number | Editor::Path, Content::Text(text)) => {
+            (Editor::Text | Editor::Number(_) | Editor::Path, Content::Text(text)) => {
                 Target::Typed(text.clone(), column.clone())
             }
             (Editor::Choice(options), Content::Text(text)) => {

@@ -85,8 +85,6 @@ texts! {
     NumberBetween, "number.between", "Enter a number from {min} to {max}.";
     NumberAtLeast, "number.at_least", "Enter {min} or more.";
     NumberAtMost, "number.at_most", "Enter {max} or less.";
-    DecimalSeparator, "number.decimal", ".";
-    GroupSeparator, "number.group", ",";
     HotkeyPrompt, "hotkey.prompt", "Press a shortcut";
     HotkeyNone, "hotkey.none", "None";
     HotkeyAdd, "hotkey.add", "Add a shortcut";
@@ -392,14 +390,13 @@ mod tests {
         assert_eq!(&*Text::StepOf.fill(&[("step", &2), ("count", &5)]), "5/2");
         gpui_kit::component::set_locale("en");
         let range = crate::NumberRange::new(0., 5., 1.);
-        assert_eq!(
-            range.error("9").as_deref(),
-            Some("Enter a number from 0 to 5.")
-        );
+        let point = crate::NumberText::point();
+        let show = |text: &str| range.parse(&point, text).err();
+        assert_eq!(show("9").as_deref(), Some("Enter a number from 0 to 5."));
         set(Some("en"), Text::NumberBetween, "{min}..{max} please");
-        assert_eq!(range.error("9").as_deref(), Some("0..5 please"));
+        assert_eq!(show("9").as_deref(), Some("0..5 please"));
         reset();
-        assert_eq!(range.error("x").as_deref(), Some("Enter a number."));
+        assert_eq!(show("x").as_deref(), Some("Enter a number."));
         assert_eq!(&*Text::HotkeyNone.get(), "None");
     }
 }

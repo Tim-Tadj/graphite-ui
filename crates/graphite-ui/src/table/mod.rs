@@ -760,7 +760,7 @@ mod tests {
 
     fn weight() -> Column {
         Column::new("weight", "Lineweight")
-            .number()
+            .number(crate::NumberText::point())
             .validate(|text| match text.trim().parse::<f64>() {
                 Ok(weight) if weight <= 2.11 => Ok(()),
                 _ => Err("At most 2.11 mm".into()),

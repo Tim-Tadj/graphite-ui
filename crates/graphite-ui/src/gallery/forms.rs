@@ -5,7 +5,8 @@ use crate::strings::Text;
 use crate::theme;
 use crate::{
     self as ui, Button, EmptyState, Form, FormEvent, FormRow, FormSection, Glyph, InputState,
-    Loadable, NumberField, NumberRange, Segmented, SelectModel, ValidateOn, Validator, text,
+    Loadable, NumberField, NumberRange, NumberState, NumberText, Segmented, SelectModel,
+    ValidateOn, Validator, text,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -33,10 +34,10 @@ const SHEETS: [&str; 3] = ["A-101 Ground floor", "A-102 First floor", "A-201 Sec
 pub struct Forms {
     form: Entity<Form>,
     code: Entity<InputState>,
-    lineweight: Entity<InputState>,
+    lineweight: NumberState,
     revision: Entity<InputState>,
     device: Entity<SelectModel>,
-    copies: Entity<InputState>,
+    copies: NumberState,
     saved: bool,
 }
 
@@ -57,7 +58,11 @@ impl Forms {
                         .expect("the sample pattern is valid"),
                     ],
                 )
-                .field("lineweight", lineweight, [Validator::range(LINEWEIGHT)])
+                .field(
+                    "lineweight",
+                    lineweight,
+                    [Validator::range(LINEWEIGHT, NumberText::point())],
+                )
                 .field(
                     "revision",
                     revision,
@@ -76,12 +81,12 @@ impl Forms {
             state
         };
         let code = input(code, window, cx);
-        let copies = input("2", window, cx);
+        let copies = ui::number_state("2", COPIES, NumberText::point(), window, cx);
         let revision = input(revision, window, cx);
-        let lineweight = ui::number_state(lineweight, LINEWEIGHT, window, cx);
+        let lineweight = ui::number_state(lineweight, LINEWEIGHT, NumberText::point(), window, cx);
         for (name, state) in [
             ("code", &code),
-            ("lineweight", &lineweight),
+            ("lineweight", lineweight.input()),
             ("revision", &revision),
         ] {
             ui::bind_input(&form, name, state, window, cx);
@@ -138,10 +143,7 @@ impl Forms {
                         .option("Range"),
                 ),
             )
-            .child(
-                FormRow::new("Copies")
-                    .child(NumberField::new(&self.copies, COPIES, "Copies").fill()),
-            )
+            .child(FormRow::new("Copies").child(NumberField::new(&self.copies, "Copies").fill()))
             .child(FormRow::new("Collate").child(ui::checkbox(
                 "narrow-collate",
                 "Collate copies",
@@ -174,7 +176,7 @@ impl Forms {
                     .fit()
                     .error(form.error("lineweight"))
                     .compact(compact)
-                    .child(NumberField::new(&self.lineweight, LINEWEIGHT, "Lineweight").unit("mm")),
+                    .child(NumberField::new(&self.lineweight, "Lineweight").unit("mm")),
             )
             .child(
                 FormRow::new("Revision")
