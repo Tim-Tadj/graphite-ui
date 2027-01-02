@@ -4,8 +4,8 @@ use super::{FIELD_WIDTH, GalleryPage, field, sample, sample_group, wrap};
 use crate::theme;
 use crate::{
     self as ui, ColorPickerState, ComboboxModel, FormRow, FormSection, InputEvent, InputState,
-    Menu, MenuItem, NumberField, NumberRange, RadioGroup, Slider, SliderEvent, SliderState,
-    TextareaState, text,
+    Menu, MenuItem, NumberField, NumberRange, NumberText, RadioGroup, Slider, SliderEvent,
+    SliderState, TextareaState, text,
 };
 use gpui_kit::{AnyElement, Context, Entity, Hsla, ParentElement, Styled, Window, div, px, rgb};
 
@@ -61,9 +61,9 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn new(window: &mut Window, cx: &mut Context<GalleryPage>) -> Self {
-        let lineweight = ui::number_state("0.35", LINEWEIGHT, window, cx);
-        let out_of_range = ui::number_state("2.50", LINEWEIGHT, window, cx);
-        let form_lineweight = ui::number_state("0.02", LINEWEIGHT, window, cx);
+        let lineweight = ui::number_state("0.35", LINEWEIGHT, NumberText::point(), window, cx);
+        let out_of_range = ui::number_state("2.50", LINEWEIGHT, NumberText::point(), window, cx);
+        let form_lineweight = ui::number_state("0.02", LINEWEIGHT, NumberText::point(), window, cx);
         for number in [&out_of_range, &form_lineweight] {
             cx.subscribe(number, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -86,12 +86,18 @@ impl Inputs {
         });
         Self {
             lineweight,
-            copies: ui::number_state("2", COPIES, window, cx),
-            small_copies: ui::number_state("12", COPIES, window, cx),
-            preset_lineweight: ui::number_state("0.50", LINEWEIGHT, window, cx),
+            copies: ui::number_state("2", COPIES, NumberText::point(), window, cx),
+            small_copies: ui::number_state("12", COPIES, NumberText::point(), window, cx),
+            preset_lineweight: ui::number_state(
+                "0.50",
+                LINEWEIGHT,
+                NumberText::point(),
+                window,
+                cx,
+            ),
             form_lineweight,
             out_of_range,
-            disabled_number: ui::number_state("1.00", LINEWEIGHT, window, cx),
+            disabled_number: ui::number_state("1.00", LINEWEIGHT, NumberText::point(), window, cx),
             scale,
             opacity,
             plain: ui::slider_state(0., 100., 1., 70., cx),
@@ -117,46 +123,77 @@ impl GalleryPage {
     ) -> (Vec<AnyElement>, Vec<AnyElement>) {
         let inputs = &self.inputs;
         let compact = ui::is_compact(window);
-        let error = |state: &Entity<InputState>| LINEWEIGHT.error(&state.read(cx).value());
+        let error = |state: &Entity<InputState>| {
+            LINEWEIGHT.error_in(&NumberText::point(), &state.read(cx).value())
+        };
         let numbers = sample_group("Arrow keys and, with focus, the wheel step the value")
             .child(
                 wrap()
                     .items_start()
                     .child(
-                        NumberField::new(&inputs.lineweight, LINEWEIGHT, "Lineweight").unit("mm"),
+                        NumberField::new(
+                            &inputs.lineweight,
+                            LINEWEIGHT,
+                            "Lineweight",
+                            NumberText::point(),
+                        )
+                        .unit("mm"),
                     )
-                    .child(NumberField::new(&inputs.copies, COPIES, "Copies").width(80.))
                     .child(
-                        NumberField::new(&inputs.disabled_number, LINEWEIGHT, "Disabled")
-                            .unit("mm")
-                            .disabled(true),
+                        NumberField::new(&inputs.copies, COPIES, "Copies", NumberText::point())
+                            .width(80.),
                     )
                     .child(
-                        NumberField::new(&inputs.small_copies, COPIES, "Small copies")
-                            .width(80.)
-                            .small(),
+                        NumberField::new(
+                            &inputs.disabled_number,
+                            LINEWEIGHT,
+                            "Disabled",
+                            NumberText::point(),
+                        )
+                        .unit("mm")
+                        .disabled(true),
+                    )
+                    .child(
+                        NumberField::new(
+                            &inputs.small_copies,
+                            COPIES,
+                            "Small copies",
+                            NumberText::point(),
+                        )
+                        .width(80.)
+                        .small(),
                     )
                     .child({
                         let preset = inputs.preset_lineweight.clone();
-                        NumberField::new(&preset, LINEWEIGHT, "Lineweight presets")
-                            .width(160.)
-                            .small()
-                            .unit("mm")
-                            .presets(move |_, _| {
-                                let preset = preset.clone();
-                                Menu::new().item(MenuItem::new("0.25 mm").on_click(
-                                    move |_, window, cx| {
-                                        preset.update(cx, |state, cx| {
-                                            state.set_value("0.25", window, cx)
-                                        })
-                                    },
-                                ))
-                            })
+                        NumberField::new(
+                            &preset,
+                            LINEWEIGHT,
+                            "Lineweight presets",
+                            NumberText::point(),
+                        )
+                        .width(160.)
+                        .small()
+                        .unit("mm")
+                        .presets(move |_, _| {
+                            let preset = preset.clone();
+                            Menu::new().item(MenuItem::new("0.25 mm").on_click(
+                                move |_, window, cx| {
+                                    preset
+                                        .update(cx, |state, cx| state.set_value("0.25", window, cx))
+                                },
+                            ))
+                        })
                     }),
             )
             .child(text::section_label("Invalid, outside a form"))
             .child(ui::validated(
-                NumberField::new(&inputs.out_of_range, LINEWEIGHT, "Lineweight").unit("mm"),
+                NumberField::new(
+                    &inputs.out_of_range,
+                    LINEWEIGHT,
+                    "Lineweight",
+                    NumberText::point(),
+                )
+                .unit("mm"),
                 error(&inputs.out_of_range),
             ));
         let percent = |value: f32| format!("{value:.0}%");
@@ -235,8 +272,13 @@ impl GalleryPage {
                     .error(error(&inputs.form_lineweight))
                     .compact(compact)
                     .child(
-                        NumberField::new(&inputs.form_lineweight, LINEWEIGHT, "Lineweight")
-                            .unit("mm"),
+                        NumberField::new(
+                            &inputs.form_lineweight,
+                            LINEWEIGHT,
+                            "Lineweight",
+                            NumberText::point(),
+                        )
+                        .unit("mm"),
                     ),
             )
             .child(

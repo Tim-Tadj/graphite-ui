@@ -224,7 +224,7 @@ mod tests {
     use super::*;
     use crate::testing::{By, open_view};
     use crate::{
-        InputState, NumberField, NumberRange, Segmented, SelectModel, checkbox, select,
+        InputState, NumberField, NumberRange, NumberText, Segmented, SelectModel, checkbox, select,
         select_state,
     };
     use gpui_kit::{AppContext, Context, Entity, Render, Role, TestAppContext};
@@ -255,10 +255,9 @@ mod tests {
                             .option("Range"),
                     ),
                 )
-                .child(
-                    FormRow::new("Copies")
-                        .child(NumberField::new(&self.copies, range, "Copies").fill()),
-                )
+                .child(FormRow::new("Copies").child(
+                    NumberField::new(&self.copies, range, "Copies", NumberText::point()).fill(),
+                ))
                 .child(FormRow::new("Collate").child(checkbox("collate", "Collate", true)));
             div().w(px(PANE)).child(section)
         }

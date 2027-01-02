@@ -1,6 +1,3 @@
-//! Numeric inputs on Kit's spin button and slider. Kit owns the keys, buttons
-//! and thumb dragging; the text is read and written in the locale's format
-//! here, since Kit's number mask only knows a decimal point.
 use super::button::{IconButton, Variant};
 use super::field::frame;
 use super::menu::{Build, dropdown};
@@ -9,7 +6,7 @@ use crate::Menu;
 use crate::icons::{Glyph, icon};
 use crate::strings::Text;
 use crate::theme::{self, palette};
-use gpui_kit::base::{NumberInput, StepAction, step_value};
+use gpui_kit::base::{NumberInput, StepAction};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MaskPattern};
 use gpui_kit::component::slider::{Slider as KitSlider, SliderState};
 use gpui_kit::prelude::FluentBuilder;
@@ -20,156 +17,84 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
-/// How numbers are written: the decimal and digit-group separators of Kit's
-/// locale. Override them per locale with [`crate::strings::set`] on
-/// `Text::DecimalSeparator` and `Text::GroupSeparator`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NumberFormat {
-    pub decimal: char,
-    pub group: char,
+type Parse = Rc<dyn Fn(&str) -> Option<f64>>;
+type Write = Rc<dyn Fn(f64, usize) -> SharedString>;
+type Typable = Rc<dyn Fn(&str) -> bool>;
+
+#[derive(Clone)]
+pub struct NumberText {
+    parse: Parse,
+    write: Write,
+    typable: Typable,
 }
 
-const NBSP: char = '\u{a0}';
-/// Languages writing `1.234,5`.
-const DOT_GROUPS: &[&str] = &[
-    "az", "bs", "ca", "da", "de", "el", "es", "eu", "gl", "hr", "id", "is", "it", "mk", "nl", "pt",
-    "ro", "sl", "sr", "tr", "vi",
-];
-/// Languages writing `1 234,5`.
-const SPACE_GROUPS: &[&str] = &[
-    "af", "be", "bg", "cs", "et", "fi", "fr", "hu", "hy", "ka", "kk", "ky", "lt", "lv", "nb", "nn",
-    "no", "pl", "ru", "sk", "sq", "sv", "uk", "uz",
-];
-
-impl NumberFormat {
-    pub const POINT: Self = Self {
-        decimal: '.',
-        group: ',',
-    };
-
-    /// The format of Kit's current locale.
-    pub fn current() -> Self {
-        Self::for_locale(&gpui_kit::component::locale())
-    }
-
-    /// The format of `locale`, such as `de-CH`: an override, else the common
-    /// convention of its language, else `1,234.5`.
-    pub fn for_locale(locale: &str) -> Self {
-        let mut parts = locale.split(['-', '_']);
-        let language = parts.next().unwrap_or("").to_ascii_lowercase();
-        let swiss = parts
-            .next()
-            .is_some_and(|r| matches!(r, "CH" | "ch" | "LI" | "li"));
-        let builtin = match language.as_str() {
-            "de" | "it" | "rm" if swiss => Self {
-                decimal: '.',
-                group: '’',
-            },
-            "es" if locale.ends_with("MX") || locale.ends_with("US") => Self::POINT,
-            language if DOT_GROUPS.contains(&language) => Self {
-                decimal: ',',
-                group: '.',
-            },
-            language if SPACE_GROUPS.contains(&language) => Self {
-                decimal: ',',
-                group: NBSP,
-            },
-            _ => Self::POINT,
-        };
-        let pick = |text: Text, default: char| {
-            text.overridden(locale)
-                .and_then(|value| value.chars().next())
-                .unwrap_or(default)
-        };
+impl NumberText {
+    pub fn new(
+        parse: impl Fn(&str) -> Option<f64> + 'static,
+        write: impl Fn(f64, usize) -> SharedString + 'static,
+        typable: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
         Self {
-            decimal: pick(Text::DecimalSeparator, builtin.decimal),
-            group: pick(Text::GroupSeparator, builtin.group),
+            parse: Rc::new(parse),
+            write: Rc::new(write),
+            typable: Rc::new(typable),
         }
     }
 
-    /// The number `text` holds. Groups must be whole threes, so `1,5` is not
-    /// fifteen; a plain `1.5` also reads where the decimal separator is a
-    /// comma, so typed code values and pasted numbers still work.
+    pub fn point() -> Self {
+        Self::new(
+            point_parse,
+            |value, digits| format!("{value:.digits$}").into(),
+            |text| {
+                text.chars().all(|c| {
+                    c.is_ascii_digit()
+                        || c.is_whitespace()
+                        || matches!(c, '-' | '+' | '.' | ',' | '\'')
+                })
+            },
+        )
+    }
+
     pub fn parse(&self, text: &str) -> Option<f64> {
-        self.plain(text)?
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())
+        (self.parse)(text)
     }
 
-    /// `text` as Rust writes the number, keeping its decimal places.
-    fn plain(&self, text: &str) -> Option<String> {
-        let text: String = text
-            .trim()
-            .chars()
-            .map(|c| match c {
-                c if c.is_whitespace() && self.group.is_whitespace() => self.group,
-                '\'' if self.group == '’' => '’',
-                c => c,
-            })
-            .collect();
-        let (int, fraction) = text
-            .split_once(self.decimal)
-            .map_or((text.as_str(), None), |(int, fraction)| {
-                (int, Some(fraction))
-            });
-        let plain = ungroup(int, self.group).map(|int| match fraction {
-            Some(fraction) => format!("{int}.{fraction}"),
-            None => int,
-        });
-        let valid = |plain: &String| plain.is_empty() || plain.parse::<f64>().is_ok();
-        plain.filter(valid).or_else(|| {
-            Some(text.clone())
-                .filter(|_| self.decimal != '.')
-                .filter(valid)
-        })
+    pub fn write(&self, value: f64, digits: usize) -> SharedString {
+        (self.write)(value, digits)
     }
 
-    /// `value` with `digits` decimal places and no groups, as a field holds it.
-    pub fn format(&self, value: f64, digits: usize) -> String {
-        self.localise(&format!("{value:.digits$}"))
-    }
-
-    /// [`Self::format`] with the whole part grouped in threes, for read-outs.
-    pub fn format_grouped(&self, value: f64, digits: usize) -> String {
-        let text = self.format(value, digits);
-        let (sign, text) = text.strip_prefix('-').map_or(("", &*text), |t| ("-", t));
-        let (int, fraction) = text.split_once(self.decimal).unwrap_or((text, ""));
-        let mut grouped = String::from(sign);
-        for (at, digit) in int.chars().enumerate() {
-            if at > 0 && (int.len() - at) % 3 == 0 {
-                grouped.push(self.group);
-            }
-            grouped.push(digit);
-        }
-        if !fraction.is_empty() || text.contains(self.decimal) {
-            grouped.push(self.decimal);
-        }
-        grouped + fraction
-    }
-
-    /// A number Rust wrote, such as `0.35`, in this format; other text as is.
-    pub fn localise(&self, text: &str) -> String {
-        match text.trim().parse::<f64>() {
-            Ok(_) => text.replace('.', &self.decimal.to_string()),
-            Err(_) => text.to_owned(),
-        }
-    }
-
-    /// Whether `text` could become a number as it is typed.
-    fn typable(&self, text: &str) -> bool {
-        text.chars().all(|c| {
-            c.is_ascii_digit()
-                || c.is_whitespace()
-                || matches!(c, '-' | '+' | '.' | ',' | '\'')
-                || c == self.decimal
-                || c == self.group
-        })
+    pub fn typable(&self, text: &str) -> bool {
+        (self.typable)(text)
     }
 }
 
-/// `int` without its group separators, when every group after the first is
-/// three digits.
+fn point_parse(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (int, fraction) = text
+        .split_once('.')
+        .map_or((text, None), |(int, fraction)| (int, Some(fraction)));
+    let int = ungroup(int, ',')?;
+    let plain = match fraction {
+        Some(fraction) => format!("{int}.{fraction}"),
+        None => int.to_owned(),
+    };
+    plain.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn fraction_digits(value: &str) -> usize {
+    value.split('.').nth(1).map_or(0, |fraction| fraction.len())
+}
+
+fn places_in(text: &str) -> usize {
+    let Some(at) = text.rfind(['.', ',']) else {
+        return 0;
+    };
+    text[at + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .count()
+}
+
 fn ungroup(int: &str, group: char) -> Option<String> {
     if !int.contains(group) {
         return Some(int.to_owned());
@@ -187,7 +112,6 @@ fn ungroup(int: &str, group: char) -> Option<String> {
     whole.then(|| sign.to_owned() + first + &groups.collect::<String>())
 }
 
-/// The limits and step of a number field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NumberRange {
     pub min: Option<f64>,
@@ -203,7 +127,7 @@ impl NumberRange {
             step,
         }
     }
-    /// Any number, stepped by `step`.
+
     pub fn unbounded(step: f64) -> Self {
         Self {
             min: None,
@@ -212,15 +136,9 @@ impl NumberRange {
         }
     }
 
-    /// The number `text` holds in the current locale, or why it is not
-    /// acceptable.
-    pub fn parse(&self, text: &str) -> Result<f64, SharedString> {
-        self.parse_in(NumberFormat::current(), text)
-    }
-
-    fn parse_in(&self, format: NumberFormat, text: &str) -> Result<f64, SharedString> {
-        let value = format.parse(text).ok_or_else(|| Text::NotANumber.get())?;
-        let show = |limit: f64| format.localise(&limit.to_string());
+    pub fn parse_in(&self, reader: &NumberText, text: &str) -> Result<f64, SharedString> {
+        let value = reader.parse(text).ok_or_else(|| Text::NotANumber.get())?;
+        let show = |limit: f64| reader.write(limit, fraction_digits(&limit.to_string()));
         match (self.min, self.max) {
             (Some(min), Some(max)) if value < min || value > max => {
                 Err(Text::NumberBetween.fill(&[("min", &show(min)), ("max", &show(max))]))
@@ -235,69 +153,79 @@ impl NumberRange {
         }
     }
 
-    /// What [`FormRow::error`](crate::FormRow::error) shows for `text`.
-    pub fn error(&self, text: &str) -> Option<SharedString> {
-        self.parse(text).err()
+    pub fn error_in(&self, reader: &NumberText, text: &str) -> Option<SharedString> {
+        self.parse_in(reader, text).err()
     }
 
-    /// `text` moved one step and held inside the range, keeping its decimal
-    /// places; `None` when it would not move.
-    pub fn stepped(&self, text: &str, up: bool) -> Option<String> {
-        self.stepped_in(NumberFormat::current(), text, up)
+    pub fn stepped_in(&self, reader: &NumberText, text: &str, up: bool) -> Option<String> {
+        let current = reader.parse(text);
+        let mut value = current.unwrap_or(0.) + if up { self.step } else { -self.step };
+        let mut digits = places_in(text).max(fraction_digits(&self.step.to_string()));
+        if let Some(min) = self.min
+            && value < min
+        {
+            value = min;
+            digits = digits.max(fraction_digits(&min.to_string()));
+        }
+        if let Some(max) = self.max
+            && value > max
+        {
+            value = max;
+            digits = digits.max(fraction_digits(&max.to_string()));
+        }
+        if let Some(current) = current {
+            let moved = if up { value > current } else { value < current };
+            if !moved {
+                return None;
+            }
+        }
+        Some(reader.write(value, digits).to_string())
     }
 
-    fn stepped_in(&self, format: NumberFormat, text: &str, up: bool) -> Option<String> {
-        let action = if up {
-            StepAction::Increment
-        } else {
-            StepAction::Decrement
-        };
-        let plain = format.plain(text).unwrap_or_else(|| text.to_owned());
-        step_value(&plain, action, self.step, self.min, self.max).map(|s| format.localise(&s))
-    }
-
-    /// `text` held inside the range, or `None` when it is inside or not a
-    /// number.
-    fn clamped(&self, format: NumberFormat, text: &str) -> Option<String> {
-        let value = format.parse(text)?;
+    fn clamped(&self, reader: &NumberText, text: &str) -> Option<String> {
+        let value = reader.parse(text)?;
         let held = value.clamp(self.min.unwrap_or(f64::MIN), self.max.unwrap_or(f64::MAX));
-        (held != value).then(|| format.localise(&held.to_string()))
+        (held != value).then(|| {
+            reader
+                .write(held, fraction_digits(&held.to_string()))
+                .to_string()
+        })
     }
 }
 
-/// State for a [`NumberField`]: a Kit input that takes only number text in
-/// the locale's [`NumberFormat`] and clamps to the range when focus leaves.
-/// A `value` written as Rust writes numbers, such as `0.35`, is localised.
 pub fn number_state(
     value: impl Into<SharedString>,
     range: NumberRange,
+    reader: NumberText,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<InputState> {
-    let format = NumberFormat::current();
     cx.new(|cx| {
         let this = cx.entity();
+        let held_reader = reader.clone();
         cx.subscribe_in(
             &this,
             window,
             move |state: &mut InputState, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur)
-                    && let Some(held) = range.clamped(NumberFormat::current(), &state.value())
+                    && let Some(held) = range.clamped(&held_reader, &state.value())
                 {
                     replace_number(state, &held, window, cx);
                 }
             },
         )
         .detach();
+        let value = value.into();
+        let shown = point_parse(&value)
+            .map(|number| reader.write(number, fraction_digits(&value)))
+            .unwrap_or(value);
         InputState::new(window, cx)
             .mask_pattern(MaskPattern::None)
-            .validate(move |text, _| format.typable(text))
-            .default_value(format.localise(&value.into()))
+            .validate(move |text, _| reader.typable(text))
+            .default_value(shown)
     })
 }
 
-/// Replaces the whole text as an edit, so it can be undone and subscribers
-/// see the change.
 fn replace_number(
     state: &mut InputState,
     text: &str,
@@ -308,16 +236,16 @@ fn replace_number(
     state.replace_text_in_range(Some(all), text, window, cx);
 }
 
-/// Steps `state` by one `range.step`.
 fn step(
     state: &Entity<InputState>,
     range: NumberRange,
+    reader: &NumberText,
     up: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     state.update(cx, |state, cx| {
-        if let Some(value) = range.stepped(&state.value(), up) {
+        if let Some(value) = range.stepped_in(reader, &state.value(), up) {
             replace_number(state, &value, window, cx);
         }
     });
@@ -339,6 +267,7 @@ fn slider_inset() -> f32 {
 pub struct NumberField {
     state: Entity<InputState>,
     range: NumberRange,
+    reader: NumberText,
     name: SharedString,
     unit: Option<SharedString>,
     width: f32,
@@ -354,10 +283,12 @@ impl NumberField {
         state: &Entity<InputState>,
         range: NumberRange,
         name: impl Into<SharedString>,
+        reader: NumberText,
     ) -> Self {
         Self {
             state: state.clone(),
             range,
+            reader,
             name: name.into(),
             unit: None,
             width: theme::metrics().number_width,
@@ -423,7 +354,7 @@ impl RenderOnce for NumberField {
                     .child(icon(glyph, chevron))
             }
         };
-        let (state, range) = (self.state.clone(), self.range);
+        let (state, range, reader) = (self.state.clone(), self.range, self.reader.clone());
         let presets = self.presets.clone().map(|build| {
             let caret = IconButton::new(
                 ("number-presets", self.state.entity_id()),
@@ -448,13 +379,14 @@ impl RenderOnce for NumberField {
             .when(presets.is_some(), |this| this.flex().items_center())
             .h(px(height))
             .when(focused, |this| {
+                let reader = reader.clone();
                 this.on_scroll(move |event, window, cx| {
                     let up = match event.delta {
                         ScrollDelta::Lines(delta) => delta.y > 0.,
                         ScrollDelta::Pixels(delta) => delta.y > px(0.),
                     };
                     cx.stop_propagation();
-                    step(&state, range, up, window, cx);
+                    step(&state, range, &reader, up, window, cx);
                 })
             })
             .child(
@@ -463,7 +395,14 @@ impl RenderOnce for NumberField {
                         let state = self.state.clone();
                         move |action, window, cx| {
                             window.focus(&state.focus_handle(cx), cx);
-                            step(&state, range, action == StepAction::Increment, window, cx);
+                            step(
+                                &state,
+                                range,
+                                &reader,
+                                action == StepAction::Increment,
+                                window,
+                                cx,
+                            );
                         }
                     })
                     .disabled(disabled)
@@ -573,7 +512,31 @@ impl RenderOnce for Slider {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberFormat, NumberRange, Slider, chevron_size, slider_inset, slider_state};
+    use super::{NumberRange, NumberText, Slider, chevron_size, slider_inset, slider_state};
+
+    fn comma() -> NumberText {
+        NumberText::new(
+            |text| {
+                let text = text.trim().replace(',', ".");
+                match text.split_once('/') {
+                    Some((n, d)) => {
+                        let n = n.parse::<f64>().ok()?;
+                        let d = d.parse::<f64>().ok()?;
+                        (d > 0.).then_some(n / d).filter(|v| v.is_finite())
+                    }
+                    None => text.parse::<f64>().ok().filter(|v| v.is_finite()),
+                }
+            },
+            |value, digits| format!("{value:.digits$}").replace('.', ",").into(),
+            |text| {
+                text.chars().all(|c| {
+                    c.is_ascii_digit()
+                        || c.is_whitespace()
+                        || matches!(c, '-' | '+' | '.' | ',' | '/')
+                })
+            },
+        )
+    }
     use crate::theme;
     use gpui_kit::{ParentElement, Role, Styled, TestAppContext, div, px};
 
@@ -608,6 +571,7 @@ mod tests {
 
     #[test]
     fn number_text_is_parsed_and_held_to_its_range() {
+        let point = NumberText::point();
         let scale = NumberRange::new(0.5, 100., 0.5);
         let at_least = NumberRange { max: None, ..scale };
         let at_most = NumberRange { min: None, ..scale };
@@ -626,76 +590,85 @@ mod tests {
             (at_most, "101", Err("Enter 100 or less.")),
             (at_most, "-3", Ok(-3.)),
             (NumberRange::unbounded(1.), "-1e3", Ok(-1000.)),
+            (NumberRange::unbounded(1.), "1,234.5", Ok(1234.5)),
+            (NumberRange::unbounded(1.), "1,5", Err("Enter a number.")),
         ] {
-            let parsed = range.parse(text).map_err(|error| error.to_string());
+            let parsed = range
+                .parse_in(&point, text)
+                .map_err(|error| error.to_string());
             assert_eq!(parsed, expected.map_err(str::to_owned), "{text:?}");
-            assert_eq!(range.error(text).is_some(), expected.is_err(), "{text:?}");
+            assert_eq!(
+                range.error_in(&point, text).is_some(),
+                expected.is_err(),
+                "{text:?}"
+            );
+        }
+        let comma = comma();
+        for (text, expected) in [
+            ("1,500", Ok(1.5)),
+            ("1.500", Ok(1.5)),
+            ("1/2", Ok(0.5)),
+            ("", Err("Enter a number.")),
+            ("0,25", Err("Enter a number from 0,5 to 100.")),
+            ("100,5", Err("Enter a number from 0,5 to 100.")),
+        ] {
+            let parsed = scale
+                .parse_in(&comma, text)
+                .map_err(|error| error.to_string());
+            assert_eq!(parsed, expected.map_err(str::to_owned), "{text:?}");
+            assert_eq!(
+                scale.error_in(&comma, text).is_some(),
+                expected.is_err(),
+                "{text:?}"
+            );
+        }
+        let held_range = NumberRange::new(0., 2., 0.25);
+        for (text, held) in [
+            ("7,5", Some("2")),
+            ("-1", Some("0")),
+            ("1,5", None),
+            ("1,500", None),
+            ("x", None),
+        ] {
+            assert_eq!(
+                held_range.clamped(&comma, text).as_deref(),
+                held,
+                "{text:?}"
+            );
         }
     }
 
     #[test]
     fn stepping_moves_inside_the_range_and_keeps_decimals() {
         let range = NumberRange::new(0., 2., 0.25);
-        for (locale, text, up, expected) in [
-            ("en", "1", true, Some("1.25")),
-            ("en", "1.50", false, Some("1.25")),
-            ("en", "1.9", true, Some("2.00")),
-            ("en", "2", true, None),
-            ("en", "0", false, None),
-            ("en", "", true, Some("0.25")),
-            ("en", "7", false, Some("2.00")),
-            ("en", "7", true, None),
-            ("de", "1,50", true, Some("1,75")),
-            ("de", "1.5", false, Some("1,25")),
-            ("de", "1,9", true, Some("2,00")),
+        let point = NumberText::point();
+        let comma = comma();
+        for (reader, text, up, expected) in [
+            (&point, "1", true, Some("1.25")),
+            (&point, "1.50", false, Some("1.25")),
+            (&point, "1.9", true, Some("2.00")),
+            (&point, "2", true, None),
+            (&point, "0", false, None),
+            (&point, "", true, Some("0.25")),
+            (&point, "7", false, Some("2.00")),
+            (&point, "7", true, None),
+            (&comma, "1,50", true, Some("1,75")),
+            (&comma, "1.5", false, Some("1,25")),
+            (&comma, "1,9", true, Some("2,00")),
+            (&comma, "1,500", true, Some("1,750")),
+            (&comma, "1,500", false, Some("1,250")),
+            (&comma, "1.500", true, Some("1,750")),
+            (&comma, "1.500", false, Some("1,250")),
+            (&comma, "1/2", true, Some("0,75")),
+            (&comma, "1/2", false, Some("0,25")),
+            (&comma, "", true, Some("0,25")),
+            (&comma, "2,00", true, None),
+            (&comma, "0,00", false, None),
+            (&comma, "7,5", false, Some("2,00")),
+            (&comma, "7,5", true, None),
         ] {
-            let format = NumberFormat::for_locale(locale);
-            let stepped = range.stepped_in(format, text, up);
-            assert_eq!(stepped.as_deref(), expected, "{locale} {text:?}");
-        }
-    }
-
-    #[test]
-    fn number_text_follows_the_locale() {
-        for (locale, text, expected) in [
-            ("en", "1,234.5", Some(1234.5)),
-            ("en", "1,5", None),
-            ("en", "1.5", Some(1.5)),
-            ("de", "1,5", Some(1.5)),
-            ("de", "1.234,5", Some(1234.5)),
-            ("de", "1.234", Some(1234.)),
-            ("de", "1.5", Some(1.5)),
-            ("de", "1,2,3", None),
-            ("pt-BR", "-2,25", Some(-2.25)),
-            ("fr", "1 234,5", Some(1234.5)),
-            ("fr", "1\u{a0}234,5", Some(1234.5)),
-            ("fr", "12 5", None),
-            ("de-CH", "1'234.5", Some(1234.5)),
-            ("es-MX", "1,234.5", Some(1234.5)),
-        ] {
-            let format = NumberFormat::for_locale(locale);
-            assert_eq!(format.parse(text), expected, "{locale} {text:?}");
-        }
-        for (locale, value, digits, plain, grouped) in [
-            ("en", 1234.5, 2, "1234.50", "1,234.50"),
-            ("de", -1234567.5, 1, "-1234567,5", "-1.234.567,5"),
-            ("fr", 12345., 0, "12345", "12\u{a0}345"),
-            ("fr", 999., 0, "999", "999"),
-        ] {
-            let format = NumberFormat::for_locale(locale);
-            assert_eq!(format.format(value, digits), plain, "{locale} {value}");
-            assert_eq!(format.format_grouped(value, digits), grouped, "{locale}");
-            assert_eq!(format.parse(grouped), Some(value), "{locale} {grouped:?}");
-        }
-        let range = NumberRange::new(0., 2., 0.25);
-        let de = NumberFormat::for_locale("de");
-        for (text, held) in [
-            ("7,5", Some("2")),
-            ("-1", Some("0")),
-            ("1,5", None),
-            ("x", None),
-        ] {
-            assert_eq!(range.clamped(de, text).as_deref(), held, "{text:?}");
+            let stepped = range.stepped_in(reader, text, up);
+            assert_eq!(stepped.as_deref(), expected, "{text:?} up={up}");
         }
     }
 }
