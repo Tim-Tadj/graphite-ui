@@ -458,7 +458,8 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         &self.focus
     }
 
-    /// How many tiles fit side by side as last drawn; 1 in a strip.
+    /// How many tiles fit side by side as last drawn; 1 in a strip
+    /// and before the first draw.
     pub fn columns(&self) -> usize {
         self.metrics.columns
     }
@@ -633,16 +634,14 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         let Some(key) = self.keys.get(ix).cloned() else {
             return;
         };
-        let modifiers = event.modifiers;
-        let (shift, secondary) = (modifiers.shift, modifiers.secondary(cx));
+        let (multi, modifiers) = (self.multi, event.modifiers);
+        let (shift, secondary) = (multi && modifiers.shift, multi && modifiers.secondary(cx));
         let plain = !shift && !secondary;
-        let single = plain || !self.multi;
         let click = match self.selection.contains(&key) {
-            true if single && self.selection.len() > 1 => Click::Collapse,
-            true if single => Click::Done,
+            true if plain && self.selection.len() > 1 => Click::Collapse,
+            true if plain => Click::Done,
             true if secondary && !shift => Click::Toggle,
             _ => {
-                let (shift, secondary) = (shift && self.multi, secondary && self.multi);
                 self.selection
                     .select(key.clone(), shift, secondary, &self.keys);
                 self.changed(cx);
