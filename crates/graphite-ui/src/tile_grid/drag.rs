@@ -8,7 +8,7 @@ use crate::theme::{self, palette};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, Context, Div, Empty, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Point, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Point, Render, Role, SharedString, Size, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -169,7 +169,7 @@ pub(super) struct TilePreview<K> {
     pub keys: Rc<[K]>,
     /// From the corner of the tile the drag started on to the pointer.
     pub grip: Point<Pixels>,
-    pub size: f32,
+    pub face: Size<Pixels>,
     pub tile: Option<Tile<K>>,
     pub caption: Option<Caption<K>>,
 }
@@ -187,16 +187,19 @@ impl<K: Ord + Clone + 'static> Render for TilePreview<K> {
             .as_ref()
             .map(|caption| caption(&self.keys, state.drop_target(), cx))
             .filter(|caption| !caption.is_empty());
-        let size = self.size.min(PREVIEW_SIZE);
+        let longest = f32::from(self.face.width.max(self.face.height));
+        let shrink = (PREVIEW_SIZE / longest).min(1.);
+        let card = self.face.map(|side| side * shrink);
         let shown = self.keys.len().min(PREVIEW_TILES);
-        let stack = size + step * shown.saturating_sub(1) as f32;
+        let fan = px(step * shown.saturating_sub(1) as f32);
         let cards = (0..shown).rev().map(|at| {
             let offset = px(step * at as f32);
             div()
                 .absolute()
                 .left(offset)
                 .top(offset)
-                .size(px(size))
+                .w(card.width)
+                .h(card.height)
                 .rounded(px(theme::metrics().radius))
                 .overflow_hidden()
                 .border_1()
@@ -241,7 +244,8 @@ impl<K: Ord + Clone + 'static> Render for TilePreview<K> {
             .child(
                 div()
                     .relative()
-                    .size(px(stack))
+                    .w(card.width + fan)
+                    .h(card.height + fan)
                     .children(cards)
                     .when(count > 1, |stack| stack.child(pill)),
             )
