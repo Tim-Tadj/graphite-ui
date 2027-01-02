@@ -390,20 +390,13 @@ mod tests {
         assert_eq!(&*Text::StepOf.fill(&[("step", &2), ("count", &5)]), "5/2");
         gpui_kit::component::set_locale("en");
         let range = crate::NumberRange::new(0., 5., 1.);
-        assert_eq!(
-            range.error_in(&crate::NumberText::point(), "9").as_deref(),
-            Some("Enter a number from 0 to 5.")
-        );
+        let point = crate::NumberText::point();
+        let show = |text: &str| range.parse_in(&point, text).err();
+        assert_eq!(show("9").as_deref(), Some("Enter a number from 0 to 5."));
         set(Some("en"), Text::NumberBetween, "{min}..{max} please");
-        assert_eq!(
-            range.error_in(&crate::NumberText::point(), "9").as_deref(),
-            Some("0..5 please")
-        );
+        assert_eq!(show("9").as_deref(), Some("0..5 please"));
         reset();
-        assert_eq!(
-            range.error_in(&crate::NumberText::point(), "x").as_deref(),
-            Some("Enter a number.")
-        );
+        assert_eq!(show("x").as_deref(), Some("Enter a number."));
         assert_eq!(&*Text::HotkeyNone.get(), "None");
     }
 }

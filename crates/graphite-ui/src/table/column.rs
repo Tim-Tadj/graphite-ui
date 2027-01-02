@@ -116,6 +116,7 @@ impl Column {
     pub fn number(self) -> Self {
         self.number_with(NumberText::point())
     }
+    /// Numeric cells read with `reader`.
     pub fn number_with(self, reader: NumberText) -> Self {
         self.numeric().editor(Editor::Number(reader))
     }
@@ -166,7 +167,7 @@ impl Column {
         let value = match &self.editor {
             Editor::Number(reader) => reader
                 .parse(text)
-                .map(CellValue::Number)
+                .map(|(value, _)| CellValue::Number(value))
                 .ok_or_else(|| Text::EnterNumber.get())?,
             _ => CellValue::Text(text.to_owned().into()),
         };

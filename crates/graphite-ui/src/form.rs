@@ -224,26 +224,26 @@ mod tests {
     use super::*;
     use crate::testing::{By, open_view};
     use crate::{
-        InputState, NumberField, NumberRange, NumberText, Segmented, SelectModel, checkbox, select,
-        select_state,
+        NumberField, NumberRange, NumberState, NumberText, Segmented, SelectModel, checkbox,
+        select, select_state,
     };
-    use gpui_kit::{AppContext, Context, Entity, Render, Role, TestAppContext};
+    use gpui_kit::{Context, Entity, Render, Role, TestAppContext};
 
     const PANE: f32 = 400.;
+    const RANGE: NumberRange = NumberRange {
+        min: None,
+        max: None,
+        step: 1.,
+    };
 
     struct Pane {
         printer: Entity<SelectModel>,
-        copies: Entity<InputState>,
+        copies: NumberState,
         label_width: Option<f32>,
     }
 
     impl Render for Pane {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let range = NumberRange {
-                min: None,
-                max: None,
-                step: 1.,
-            };
             let section = FormSection::new("Print")
                 .when_some(self.label_width, FormSection::label_width)
                 .child(FormRow::new("Printer").child(select(&self.printer, "Printer", PANE)))
@@ -255,9 +255,9 @@ mod tests {
                             .option("Range"),
                     ),
                 )
-                .child(FormRow::new("Copies").child(
-                    NumberField::new(&self.copies, range, "Copies", NumberText::point()).fill(),
-                ))
+                .child(
+                    FormRow::new("Copies").child(NumberField::new(&self.copies, "Copies").fill()),
+                )
                 .child(FormRow::new("Collate").child(checkbox("collate", "Collate", true)));
             div().w(px(PANE)).child(section)
         }
@@ -268,7 +268,7 @@ mod tests {
         for (label_width, label) in [(None, 200.), (Some(112.), 112.)] {
             let mut window = open_view(cx, move |window, cx| Pane {
                 printer: select_state(&["Office", "Plotter"], 0, window, cx),
-                copies: cx.new(|cx| InputState::new(window, cx)),
+                copies: crate::number_state("", RANGE, NumberText::point(), window, cx),
                 label_width,
             });
             let metrics = theme::metrics();

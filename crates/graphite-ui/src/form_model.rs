@@ -39,7 +39,7 @@ impl Validator {
     }
     /// A number inside `range`, with the messages of [`NumberRange`].
     pub fn range(range: NumberRange, reader: NumberText) -> Self {
-        Self::custom(move |value| range.error_in(&reader, value))
+        Self::custom(move |value| range.parse_in(&reader, value).err())
     }
     /// A value matching the regular expression `pattern`, else `message`;
     /// an invalid expression is the caller's to report, not a panic.
