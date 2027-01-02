@@ -86,17 +86,17 @@ under a button; give it a width and children.
 `notify(tone, message, window, cx)` is the short form. A `Toast::new(tone,
 title, message)` adds `key` (a toast with the same key replaces the old one),
 `action` (up to two buttons), `progress` or `busy`, `duration` (`None` keeps it until
-dismissed) and `on_close`;
-`Toast::undo` offers an undo. Neutral, info and success toasts time out after 5 s,
-warnings after 10 s, danger toasts stay until dismissed; hover, focus and an
-inactive window pause the timer. For work that takes a while:
+dismissed) and `on_close`; `Toast::undo` offers an undo. Neutral, info and
+success toasts time out after 5 s, warnings after 10 s, danger toasts never;
+hover, focus and an inactive window pause the timer. For work that takes a while:
 
 ```rust
 toast_job("audit", "Auditing drawings", job, |n| format!("{n} checked").into(), window, cx);
 ```
 
 `toast_job` shows a spinner under the key, then a success or danger toast.
-`dismiss_toast(key, ..)` removes one early. A closing toast gives back the focus.
+`dismiss_toast(key, ..)` removes one early. A closing toast gives back the focus;
+if its place is gone, the window's `on_focus_lost` listener picks the next one.
 
 ## Notification centre
 
