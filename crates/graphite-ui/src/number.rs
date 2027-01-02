@@ -21,7 +21,9 @@ type Parse = Rc<dyn Fn(&str) -> Option<(f64, usize)>>;
 type Write = Rc<dyn Fn(f64, usize) -> SharedString>;
 type Typable = Rc<dyn Fn(&str) -> bool>;
 
-/// How a field's text is read and written. Parsing also answers how many decimal places the text holds, since only the reader knows which sign is the decimal point.
+/// How a field's text is read and written. Parsing also answers how many
+/// decimal places the text holds, since only the reader knows which sign is
+/// the decimal point.
 #[derive(Clone)]
 pub struct NumberText {
     parse: Parse,
@@ -30,7 +32,9 @@ pub struct NumberText {
 }
 
 impl NumberText {
-    /// `parse` gives a number and its decimal places; `write` writes a number with a given count of places.
+    /// `parse` gives a number and its decimal places; `write` writes a number
+    /// with a given count of places; `typable` says which text may stand in the
+    /// field, half-typed numbers such as `-` included.
     pub fn new(
         parse: impl Fn(&str) -> Option<(f64, usize)> + 'static,
         write: impl Fn(f64, usize) -> SharedString + 'static,
@@ -50,9 +54,7 @@ impl NumberText {
             |value, digits| format!("{value:.digits$}").into(),
             |text| {
                 text.chars().all(|c| {
-                    c.is_ascii_digit()
-                        || c.is_whitespace()
-                        || matches!(c, '-' | '+' | '.' | ',' | '\'')
+                    c.is_ascii_digit() || c.is_whitespace() || matches!(c, '-' | '+' | '.' | ',')
                 })
             },
         )
@@ -60,7 +62,12 @@ impl NumberText {
 
     /// The value and decimal places `text` holds, if it is a number.
     pub fn parse(&self, text: &str) -> Option<(f64, usize)> {
-        (self.parse)(text)
+        (self.parse)(text).filter(|(value, _)| value.is_finite())
+    }
+
+    /// `value` with as many decimal places as it has.
+    fn show(&self, value: f64) -> SharedString {
+        (self.write)(value, fraction_digits(&value.to_string()))
     }
 }
 
@@ -69,32 +76,28 @@ fn point_parse(text: &str) -> Option<(f64, usize)> {
     let (int, fraction) = text
         .split_once('.')
         .map_or((text, None), |(int, fraction)| (int, Some(fraction)));
-    let int = ungroup(int, ',')?;
+    let int = ungroup(int)?;
     let plain = match fraction {
         Some(fraction) => format!("{int}.{fraction}"),
         None => int.to_owned(),
     };
-    let places = fraction_digits(&plain);
-    plain
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .map(|value| (value, places))
+    let value = plain.parse::<f64>().ok()?;
+    Some((value, fraction_digits(&plain)))
 }
 
 fn fraction_digits(value: &str) -> usize {
     value.split('.').nth(1).map_or(0, |fraction| fraction.len())
 }
 
-fn ungroup(int: &str, group: char) -> Option<String> {
-    if !int.contains(group) {
+fn ungroup(int: &str) -> Option<String> {
+    if !int.contains(',') {
         return Some(int.to_owned());
     }
     let (sign, digits) = match int.strip_prefix(['-', '+']) {
         Some(digits) => (&int[..1], digits),
         None => ("", int),
     };
-    let mut groups = digits.split(group);
+    let mut groups = digits.split(',');
     let first = groups.next().unwrap_or("");
     let digits_only = |g: &str| g.chars().all(|c| c.is_ascii_digit());
     let whole = (1..=3).contains(&first.len())
@@ -130,9 +133,9 @@ impl NumberRange {
     }
 
     /// The number `text` holds under `reader`, or why it is not acceptable.
-    pub fn parse_in(&self, reader: &NumberText, text: &str) -> Result<f64, SharedString> {
+    pub(crate) fn parse(&self, reader: &NumberText, text: &str) -> Result<f64, SharedString> {
         let value = reader.parse(text).ok_or_else(|| Text::NotANumber.get())?.0;
-        let show = |limit: f64| (reader.write)(limit, fraction_digits(&limit.to_string()));
+        let show = |limit| reader.show(limit);
         match (self.min, self.max) {
             (Some(min), Some(max)) if value < min || value > max => {
                 Err(Text::NumberBetween.fill(&[("min", &show(min)), ("max", &show(max))]))
@@ -147,9 +150,13 @@ impl NumberRange {
         }
     }
 
-    /// `text` moved one step under `reader` and held in range; `None` when it would not move.
-    pub fn stepped_in(&self, reader: &NumberText, text: &str, up: bool) -> Option<String> {
+    /// `text` moved one step and held in range, an empty one from nothing;
+    /// `None` when it would not move or `reader` cannot read it.
+    fn stepped(&self, reader: &NumberText, text: &str, up: bool) -> Option<SharedString> {
         let current = reader.parse(text);
+        if current.is_none() && !text.trim().is_empty() {
+            return None;
+        }
         let mut value =
             current.map_or(0., |(value, _)| value) + if up { self.step } else { -self.step };
         let mut digits = current
@@ -173,14 +180,13 @@ impl NumberRange {
                 return None;
             }
         }
-        Some((reader.write)(value, digits).to_string())
+        Some((reader.write)(value, digits))
     }
 
-    fn clamped(&self, reader: &NumberText, text: &str) -> Option<String> {
+    fn clamped(&self, reader: &NumberText, text: &str) -> Option<SharedString> {
         let (value, _) = reader.parse(text)?;
         let held = value.clamp(self.min.unwrap_or(f64::MIN), self.max.unwrap_or(f64::MAX));
-        (held != value)
-            .then(|| (reader.write)(held, fraction_digits(&held.to_string())).to_string())
+        (held != value).then(|| reader.show(held))
     }
 }
 
@@ -193,7 +199,7 @@ pub struct NumberState {
 }
 
 impl NumberState {
-    /// The bare input, for subscribing, focusing or setting a value.
+    /// The bare input, for subscribing and focusing.
     pub fn input(&self) -> &Entity<InputState> {
         &self.entity
     }
@@ -201,27 +207,36 @@ impl NumberState {
     /// The number in the field, inside its range.
     pub fn value(&self, cx: &App) -> Option<f64> {
         self.range
-            .parse_in(&self.reader, &self.entity.read(cx).value())
+            .parse(&self.reader, &self.entity.read(cx).value())
             .ok()
+    }
+
+    /// Shows `value` as the field's reader writes it.
+    pub fn set_value(&self, value: f64, window: &mut Window, cx: &mut App) {
+        let shown = self.reader.show(value);
+        self.entity
+            .update(cx, |state, cx| state.set_value(shown, window, cx));
     }
 
     /// Why the number in the field is not acceptable, if it is not.
     pub fn error(&self, cx: &App) -> Option<SharedString> {
         self.range
-            .parse_in(&self.reader, &self.entity.read(cx).value())
+            .parse(&self.reader, &self.entity.read(cx).value())
             .err()
     }
 
     fn step(&self, up: bool, window: &mut Window, cx: &mut App) {
         self.entity.update(cx, |state, cx| {
-            if let Some(value) = self.range.stepped_in(&self.reader, &state.value(), up) {
+            if let Some(value) = self.range.stepped(&self.reader, &state.value(), up) {
                 replace_number(state, &value, window, cx);
             }
         });
     }
 }
 
-/// A number field's state, clamped on blur and taking only typable text.
+/// A number field's state, clamped on blur and taking only typable text. A
+/// `value` written as Rust writes numbers, such as `0.50`, shows as `reader`
+/// writes it with the same decimal places; other text shows as it is.
 pub fn number_state(
     value: impl Into<SharedString>,
     range: NumberRange,
@@ -246,9 +261,13 @@ pub fn number_state(
         )
         .detach();
         let value = value.into();
-        let shown = point_parse(&value)
-            .map(|(number, places)| (reader.write)(number, places))
-            .unwrap_or(value);
+        let shown = match value.trim().parse::<f64>() {
+            Ok(number) if number.is_finite() => {
+                let places = fraction_digits(&value).max(fraction_digits(&number.to_string()));
+                (reader.write)(number, places)
+            }
+            _ => value,
+        };
         InputState::new(window, cx)
             .mask_pattern(MaskPattern::None)
             .validate(move |text, _| (typable_reader.typable)(text))
@@ -516,7 +535,14 @@ impl RenderOnce for Slider {
 #[cfg(test)]
 mod tests {
     use super::{
-        NumberRange, NumberText, Slider, chevron_size, fraction_digits, slider_inset, slider_state,
+        NumberField, NumberRange, NumberState, NumberText, Slider, chevron_size, fraction_digits,
+        number_state, slider_inset, slider_state,
+    };
+    use crate::testing::{By, open_view};
+    use crate::theme;
+    use gpui_kit::{
+        ClipboardItem, Context, IntoElement, ParentElement, Render, Role, ScrollDelta, Styled,
+        TestAppContext, Window, div, point, px,
     };
 
     fn comma() -> NumberText {
@@ -542,8 +568,6 @@ mod tests {
             |text| !text.chars().any(char::is_alphabetic),
         )
     }
-    use crate::theme;
-    use gpui_kit::{ParentElement, Role, Styled, TestAppContext, div, px};
 
     #[test]
     fn stepper_chevrons_keep_s2_from_the_frame_at_both_heights() {
@@ -581,62 +605,36 @@ mod tests {
         let scale = NumberRange::new(0.5, 100., 0.5);
         let at_least = NumberRange { max: None, ..scale };
         let at_most = NumberRange { min: None, ..scale };
+        let any = NumberRange::unbounded(1.);
+        let not_a_number = Err("Enter a number.");
+        let between = Err("Enter a number from 0.5 to 100.");
+        let between_commas = Err("Enter a number from 0,5 to 100.");
         for (range, reader, text, expected) in [
             (scale, &point, "25", Ok(25.)),
             (scale, &point, " 0.5 ", Ok(0.5)),
             (scale, &point, "100", Ok(100.)),
-            (scale, &point, "", Err("Enter a number.")),
-            (scale, &point, "-", Err("Enter a number.")),
-            (scale, &point, "12mm", Err("Enter a number.")),
-            (scale, &point, "inf", Err("Enter a number.")),
-            (
-                scale,
-                &point,
-                "0.25",
-                Err("Enter a number from 0.5 to 100."),
-            ),
-            (
-                scale,
-                &point,
-                "100.5",
-                Err("Enter a number from 0.5 to 100."),
-            ),
+            (scale, &point, "", not_a_number),
+            (scale, &point, "-", not_a_number),
+            (scale, &point, "12mm", not_a_number),
+            (scale, &point, "inf", not_a_number),
+            (scale, &point, "0.25", between),
+            (scale, &point, "100.5", between),
             (at_least, &point, "0", Err("Enter 0.5 or more.")),
             (at_least, &point, "5000", Ok(5000.)),
             (at_most, &point, "101", Err("Enter 100 or less.")),
             (at_most, &point, "-3", Ok(-3.)),
-            (NumberRange::unbounded(1.), &point, "-1e3", Ok(-1000.)),
-            (NumberRange::unbounded(1.), &point, "1,234.5", Ok(1234.5)),
-            (
-                NumberRange::unbounded(1.),
-                &point,
-                "1,5",
-                Err("Enter a number."),
-            ),
+            (any, &point, "-1e3", Ok(-1000.)),
+            (any, &point, "1,234.5", Ok(1234.5)),
+            (any, &point, "1,5", not_a_number),
             (scale, &comma, "1,500", Ok(1.5)),
             (scale, &comma, "1.500", Ok(1.5)),
             (scale, &comma, "1/2", Ok(0.5)),
-            (scale, &comma, "", Err("Enter a number.")),
-            (
-                scale,
-                &comma,
-                "0,25",
-                Err("Enter a number from 0,5 to 100."),
-            ),
-            (
-                scale,
-                &comma,
-                "100,5",
-                Err("Enter a number from 0,5 to 100."),
-            ),
+            (scale, &comma, "", not_a_number),
+            (scale, &comma, "0,25", between_commas),
+            (scale, &comma, "100,5", between_commas),
         ] {
-            let parsed = range.parse_in(reader, text).map_err(|e| e.to_string());
+            let parsed = range.parse(reader, text).map_err(|e| e.to_string());
             assert_eq!(parsed, expected.map_err(str::to_owned), "{text:?}");
-            assert_eq!(
-                range.parse_in(reader, text).err().is_some(),
-                expected.is_err(),
-                "{text:?}"
-            );
         }
         let held_range = NumberRange::new(0., 2., 0.25);
         for (text, held) in [
@@ -679,18 +677,96 @@ mod tests {
             (&comma, "1/2", false, Some("0,25")),
             (&comma, "", true, Some("0,25")),
             (&comma, "2,00", true, None),
+            (&point, "1,5", true, None),
+            (&point, "-", true, None),
         ] {
-            let stepped = range.stepped_in(reader, text, up);
+            let stepped = range.stepped(reader, text, up);
             assert_eq!(stepped.as_deref(), expected, "{text:?} up={up}");
         }
-        let unit = NumberRange::unbounded(1.);
-        assert_eq!(
-            unit.stepped_in(&point, "1,234", true).as_deref(),
-            Some("1235")
-        );
-        assert_eq!(
-            unit.stepped_in(&point, "1,234", false).as_deref(),
-            Some("1233")
-        );
+        for (step, text, up, expected) in [
+            (1., "1,234", true, "1235"),
+            (1., "1,234", false, "1233"),
+            (0.05, "0.35", true, "0.40"),
+            (0.1, "0.2", true, "0.3"),
+            (0.1, "0.1", false, "0.0"),
+            (0.1, "-0.1", true, "0.0"),
+            (1., "-0", false, "-1"),
+            (0.5, "-1.25", false, "-1.75"),
+        ] {
+            let stepped = NumberRange::unbounded(step).stepped(&point, text, up);
+            assert_eq!(stepped.as_deref(), Some(expected), "{text:?} by {step}");
+        }
+    }
+
+    struct Field(NumberState);
+
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(NumberField::new(&self.0, "Width"))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn every_way_into_a_field_uses_its_reader(cx: &mut TestAppContext) {
+        for (initial, shown) in [
+            ("0.50", "0,50"),
+            ("1e-3", "0,001"),
+            ("1,500", "1,500"),
+            ("", ""),
+        ] {
+            let mut window = open_view(cx, move |window, cx| {
+                let range = NumberRange::new(0., 2., 0.25);
+                Field(number_state(initial, range, comma(), window, cx))
+            });
+            let state = window.update_view(|view, _, _| view.0.clone());
+            let text = |cx: &mut TestAppContext| state.input().read_with(cx, |s, _| s.value());
+            assert_eq!(text(window.app()), shown, "{initial:?}");
+        }
+        let mut window = open_view(cx, |window, cx| {
+            let range = NumberRange::new(0., 2., 0.25);
+            Field(number_state("1.50", range, comma(), window, cx))
+        });
+        let state = window.update_view(|view, _, _| view.0.clone());
+        window.update(|window, cx| {
+            window.activate_window();
+            state.input().update(cx, |s, cx| s.focus(window, cx));
+        });
+        window.draw();
+        for (way, expected) in [
+            ("up", "1,75"),
+            ("wheel", "1,50"),
+            ("button", "1,75"),
+            ("paste", "1,500"),
+            ("down", "1,250"),
+            ("letters", "1,250"),
+            ("preset", "0,5"),
+            ("blur", "2"),
+        ] {
+            match way {
+                "wheel" => window.scroll(
+                    By::role(Role::SpinButton, "Width"),
+                    ScrollDelta::Lines(point(0., -1.)),
+                ),
+                "button" => window.click(By::role(Role::Button, "Increase")),
+                "paste" | "letters" => {
+                    let pasted = if way == "paste" { "1,500" } else { "abc" };
+                    window.update(|_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(pasted.into()))
+                    });
+                    window.press("secondary-a secondary-v");
+                }
+                "preset" => window.update(|window, cx| state.set_value(0.5, window, cx)),
+                "blur" => {
+                    window.press("secondary-a");
+                    window.type_text("7,5");
+                    window.update(|window, cx| window.blur(cx));
+                    window.draw();
+                }
+                key => window.press(key),
+            }
+            window.settle();
+            let text = state.input().read_with(window.app(), |s, _| s.value());
+            assert_eq!(text, expected, "{way}");
+        }
     }
 }

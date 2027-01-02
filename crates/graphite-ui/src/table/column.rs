@@ -113,11 +113,8 @@ impl Column {
     pub fn text(self) -> Self {
         self.editor(Editor::Text)
     }
-    pub fn number(self) -> Self {
-        self.number_with(NumberText::point())
-    }
-    /// Numeric cells read with `reader`.
-    pub fn number_with(self, reader: NumberText) -> Self {
+    /// Numeric cells read with `reader` that commit [`CellValue::Number`].
+    pub fn number(self, reader: NumberText) -> Self {
         self.numeric().editor(Editor::Number(reader))
     }
     /// Text cells with a browse button revealed on hover.
@@ -329,7 +326,7 @@ mod tests {
     #[test]
     fn typed_values_parse_by_editor_and_pass_the_validator() {
         let weight = Column::new("weight", "Lineweight")
-            .number()
+            .number(NumberText::point())
             .validate(|text| match text.trim().parse::<f64>() {
                 Ok(weight) if (0. ..=2.11).contains(&weight) => Ok(()),
                 _ => Err("Between 0.00 and 2.11 mm".into()),

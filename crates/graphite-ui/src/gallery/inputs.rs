@@ -149,11 +149,7 @@ impl GalleryPage {
                             .presets(move |_, _| {
                                 let preset = preset.clone();
                                 Menu::new().item(MenuItem::new("0.25 mm").on_click(
-                                    move |_, window, cx| {
-                                        preset.input().update(cx, |state, cx| {
-                                            state.set_value("0.25", window, cx)
-                                        })
-                                    },
+                                    move |_, window, cx| preset.set_value(0.25, window, cx),
                                 ))
                             })
                     }),

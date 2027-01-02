@@ -469,12 +469,13 @@ fn editor(value: &Value) -> Cell {
             }
         })),
         Value::Number(number) => Cell::text(format!("{number:.2}")).edit_as(
-            spec().number().align(ui::Align::Start).validate(|number| {
-                match number.trim().parse::<f64>() {
+            spec()
+                .number(ui::NumberText::point())
+                .align(ui::Align::Start)
+                .validate(|number| match number.trim().parse::<f64>() {
                     Ok(number) if (0. ..=100.).contains(&number) => Ok(()),
                     _ => Err("Between 0 and 100".into()),
-                }
-            }),
+                }),
         ),
         Value::Choice(chosen, options) => {
             Cell::text(options[*chosen]).edit_as(spec().choice(options.iter().copied()))

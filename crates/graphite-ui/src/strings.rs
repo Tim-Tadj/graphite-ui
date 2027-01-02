@@ -391,7 +391,7 @@ mod tests {
         gpui_kit::component::set_locale("en");
         let range = crate::NumberRange::new(0., 5., 1.);
         let point = crate::NumberText::point();
-        let show = |text: &str| range.parse_in(&point, text).err();
+        let show = |text: &str| range.parse(&point, text).err();
         assert_eq!(show("9").as_deref(), Some("Enter a number from 0 to 5."));
         set(Some("en"), Text::NumberBetween, "{min}..{max} please");
         assert_eq!(show("9").as_deref(), Some("0..5 please"));

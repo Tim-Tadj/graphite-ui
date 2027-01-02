@@ -29,12 +29,14 @@ let code_rule = Validator::pattern(r"^[A-Z]-\d{3}$", "Use A-101.")?;
 let form = cx.new(|_| {
     Form::new(ValidateOn::Blur)
         .field("code", "A-101", [Validator::required(), code_rule.clone()])
-        .field("weight", "0.35", [Validator::range(NumberRange::new(0.05, 2.11, 0.05))])
+        .field("weight", weight_text, [Validator::range(WEIGHT, NumberText::point())])
 });
 ```
 
 `pattern` panics on an invalid expression. Rules other than `required` pass an
 empty value, so combine them with `required` when the field is mandatory.
+A number's text and rule use the reader of its field: make the `NumberState`
+first and start with the text of its `input()`.
 Rules run in order; an async rule runs only when the others pass.
 
 ## Bind the inputs
