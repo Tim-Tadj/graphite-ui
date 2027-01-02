@@ -17,7 +17,7 @@ use crate::theme::{self, palette};
 pub(crate) use drag::announced;
 use drag::{Caption, RunOf, Runs, TilePreview};
 pub use drag::{TileBacking, TileDrag, TileDrop, TileSide};
-use gpui_kit::base::{VirtualListScrollHandle, h_virtual_list, v_virtual_list};
+use gpui_kit::base::{TestSupportExt, VirtualListScrollHandle, h_virtual_list, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Div, ElementId, Empty, Entity,
@@ -345,6 +345,7 @@ pub struct TileGridState<K> {
     focus: FocusHandle,
     metrics: Metrics,
     multi: bool,
+    keeps: bool,
     press: Option<Press<K>>,
     drag: Option<Drag<K>>,
     marquee: Option<Marquee<K>>,
@@ -376,6 +377,7 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
                 ..Metrics::default()
             },
             multi: false,
+            keeps: false,
             press: None,
             drag: None,
             marquee: None,
@@ -445,8 +447,21 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         self.changed(cx);
     }
 
+    /// Puts the keyboard cursor on a tile without changing what is selected;
+    /// [`Self::set_selection`] leaves it on the smallest key.
+    pub fn move_cursor(&mut self, key: K, cx: &mut Context<Self>) {
+        self.selection.move_cursor(key);
+        cx.notify();
+    }
+
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// How many tiles fit side by side as last drawn; 1 in a strip
+    /// and before the first draw.
+    pub fn columns(&self) -> usize {
+        self.metrics.columns
     }
 
     /// How many tiles the last frame built: the rows in view, not the data.
@@ -619,15 +634,14 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         let Some(key) = self.keys.get(ix).cloned() else {
             return;
         };
-        let modifiers = event.modifiers;
-        let (shift, secondary) = (modifiers.shift, modifiers.secondary(cx));
+        let (multi, modifiers) = (self.multi, event.modifiers);
+        let (shift, secondary) = (multi && modifiers.shift, multi && modifiers.secondary(cx));
         let plain = !shift && !secondary;
         let click = match self.selection.contains(&key) {
             true if plain && self.selection.len() > 1 => Click::Collapse,
             true if plain => Click::Done,
-            true if secondary && !shift && self.multi => Click::Toggle,
+            true if secondary && !shift => Click::Toggle,
             _ => {
-                let (shift, secondary) = (shift && self.multi, secondary && self.multi);
                 self.selection
                     .select(key.clone(), shift, secondary, &self.keys);
                 self.changed(cx);
@@ -643,10 +657,10 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
         }
     }
 
-    /// A press on no tile clears the selection, unless a box adds to it.
+    /// A press on no tile clears the selection, unless it is kept or a box adds to it.
     fn press_empty(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let adds = event.modifiers.shift || event.modifiers.secondary(cx);
-        if !(self.selection.is_empty() || self.boxes && adds) {
+        if !(self.selection.is_empty() || self.keeps || self.boxes && adds) {
             self.selection.clear();
             self.changed(cx);
         }
@@ -847,6 +861,9 @@ impl<K: Ord + Clone + 'static> TileGridState<K> {
             cx.stop_propagation();
             return;
         }
+        if key == "escape" && self.keeps {
+            return;
+        }
         let cursor = self
             .selection
             .cursor()
@@ -942,20 +959,24 @@ struct Headings {
 }
 
 /// The tiles of a [`TileGridState`], each drawn by the `tile` closure into a
-/// square of [`Self::tile_size`] pixels; the closure's element fills the square.
+/// square of [`Self::tile_size`] pixels, or a box [`Self::tile_height`] tall;
+/// the closure's element fills it.
 #[derive(IntoElement)]
 pub struct TileGrid<K: Ord + Clone + 'static> {
     id: ElementId,
     state: Entity<TileGridState<K>>,
     size: f32,
+    height: Option<f32>,
     tile: Option<Tile<K>>,
     label: Option<Label<K>>,
+    name: Option<Label<K>>,
     caption_lines: usize,
     headings: Option<Headings>,
     strip: bool,
     badges: Vec<(Corner, BadgeFn<K>)>,
     current: Option<K>,
     multi: bool,
+    keeps: bool,
     on_drop: Option<DropFn<K>>,
     copies: bool,
     drop_caption: Option<Caption<K>>,
@@ -978,14 +999,17 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
             id: id.into(),
             state: state.clone(),
             size: DEFAULT_SIZE,
+            height: None,
             tile: None,
             label: None,
+            name: None,
             caption_lines: 1,
             headings: None,
             strip: false,
             badges: Vec::new(),
             current: None,
             multi: false,
+            keeps: false,
             on_drop: None,
             copies: false,
             drop_caption: None,
@@ -1003,6 +1027,13 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
         self
     }
 
+    /// The height of each tile where it is not a square, [`Self::tile_size`]
+    /// being its width.
+    pub fn tile_height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
     /// Draws a tile. Return a placeholder while its picture loads; the grid
     /// calls this only for tiles in view.
     pub fn tile(mut self, tile: impl Fn(&K, TileState) -> AnyElement + 'static) -> Self {
@@ -1010,9 +1041,16 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
         self
     }
 
-    /// The caption under each tile and its accessible name.
+    /// The caption under each tile and, without [`Self::name`], its accessible name.
     pub fn label(mut self, label: impl Fn(&K) -> SharedString + 'static) -> Self {
         self.label = Some(Rc::new(label));
+        self
+    }
+
+    /// Each tile's accessible name, where its caption does not say enough or
+    /// it has none.
+    pub fn name(mut self, name: impl Fn(&K) -> SharedString + 'static) -> Self {
+        self.name = Some(Rc::new(name));
         self
     }
 
@@ -1066,6 +1104,13 @@ impl<K: Ord + Clone + 'static> TileGrid<K> {
     /// Ctrl toggles and Shift extends a range; without it a click selects one.
     pub fn multi_select(mut self) -> Self {
         self.multi = true;
+        self
+    }
+
+    /// Keeps the selection on a press beside the tiles and on Escape, which
+    /// clear it otherwise. A [`Self::box_select`] box then always adds to it.
+    pub fn keep_selection(mut self) -> Self {
+        self.keeps = true;
         self
     }
 
@@ -1172,15 +1217,18 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let Self {
             id,
             state,
-            size,
+            size: width,
+            height,
             tile,
             label,
+            name,
             caption_lines,
             headings,
             strip,
             badges,
             current,
             multi,
+            keeps,
             on_drop,
             copies,
             drop_caption,
@@ -1193,8 +1241,10 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let pad = theme::metrics().s6;
         let side = theme::metrics().s8;
         let lead = if strip { 0. } else { side };
-        let cell_w = size + 2. * pad;
-        let cell_h = cell_w
+        let face = size(px(width), px(height.unwrap_or(width)));
+        let cell_w = width + 2. * pad;
+        let cell_h = f32::from(face.height)
+            + 2. * pad
             + if label.is_some() {
                 theme::typography().small_line * caption_lines as f32 + theme::metrics().s4
             } else {
@@ -1203,7 +1253,8 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
         let draggable = on_drop.is_some();
         let boxes = boxes && multi;
         let (lines, scroll, body, built) = state.update(cx, |state, _| {
-            (state.multi, state.copies, state.boxes) = (multi, copies, boxes);
+            (state.multi, state.keeps) = (multi, keeps);
+            (state.copies, state.boxes) = (copies, boxes);
             state.on_drop = on_drop;
             state.run = runs.as_ref().map(|runs| runs.of.clone());
             let cut = Cut {
@@ -1342,7 +1393,8 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                             Some(tile) => tile(&key, ts),
                             None => tile_placeholder(),
                         };
-                        let name = label.as_ref().map(|label| label(&key));
+                        let caption = label.as_ref().map(|label| label(&key));
+                        let name = name.as_ref().map(|name| name(&key));
                         let corners: Vec<_> = badges
                             .iter()
                             .filter_map(|(corner, badge)| Some((*corner, badge(&key)?)))
@@ -1383,7 +1435,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                                             state: dragged.clone(),
                                             keys: drag.0.get_or_init(|| keys).clone(),
                                             grip,
-                                            size,
+                                            face,
                                             tile,
                                             caption,
                                         })
@@ -1397,6 +1449,7 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                             grab(cell)
                         };
                         let cell = cell
+                            .test_support()
                             .relative()
                             .flex()
                             .flex_col()
@@ -1408,23 +1461,26 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
                             .rounded(px(theme::metrics().radius))
                             .role(Role::ListBoxOption)
                             .aria_selected(selected)
-                            .when_some(name.clone(), |cell, name| cell.aria_label(name))
+                            .when_some(name.or_else(|| caption.clone()), |cell, name| {
+                                cell.aria_label(name)
+                            })
                             .when_some(fill, |cell, fill| cell.bg(fill))
                             .when(!selected, |cell| cell.hover(|style| style.bg(p.hover)))
                             .child(
                                 div()
                                     .relative()
-                                    .size(px(size))
+                                    .w(face.width)
+                                    .h(face.height)
                                     .flex_none()
                                     .overflow_hidden()
                                     .when(dragging, |picture| picture.opacity(0.4))
                                     .child(picture),
                             )
                             .when(ts.current || !corners.is_empty(), |cell| {
-                                cell.child(overlay(size, pad, ts.current, corners))
+                                cell.child(overlay(face, pad, ts.current, corners))
                             })
-                            .when_some(name, |cell, name| {
-                                let caption = text::small(name).w(px(size)).text_center();
+                            .when_some(caption, |cell, caption| {
+                                let caption = text::small(caption).w(face.width).text_center();
                                 cell.child(if caption_lines > 1 {
                                     caption.whitespace_normal().line_clamp(caption_lines)
                                 } else {
@@ -1566,9 +1622,9 @@ impl<K: Ord + Clone + 'static> RenderOnce for TileGrid<K> {
     }
 }
 
-/// Badges and the ring of the current tile, over the picture's square.
+/// Badges and the ring of the current tile, over the picture.
 fn overlay(
-    size: f32,
+    face: Size<Pixels>,
     pad: f32,
     current: bool,
     badges: Vec<(Corner, AnyElement)>,
@@ -1578,7 +1634,8 @@ fn overlay(
         .absolute()
         .left(px(pad))
         .top(px(pad))
-        .size(px(size))
+        .w(face.width)
+        .h(face.height)
         .when(current, |layer| {
             layer.child(
                 div()
@@ -1864,12 +1921,14 @@ mod tests {
     }
 
     type Moved = (Vec<u32>, usize);
+    type Setup = fn(TileGrid<u32>) -> TileGrid<u32>;
 
     struct Host {
         state: Entity<TileGridState<u32>>,
         drawn: Rc<RefCell<Vec<(u32, TileState)>>>,
         reordered: Rc<RefCell<Vec<Moved>>>,
         activated: Rc<RefCell<Vec<u32>>>,
+        setup: Setup,
     }
 
     const SIZE: f32 = 72.;
@@ -1885,7 +1944,7 @@ mod tests {
                 })
                 .label(|key| format!("Sheet {key}").into())
                 .current(Some(2))
-                .multi_select()
+                .map(self.setup)
                 .on_reorder(move |moved, at, _, _| {
                     reordered.borrow_mut().push((moved.to_vec(), at))
                 });
@@ -1911,6 +1970,7 @@ mod tests {
                 drawn: Rc::default(),
                 reordered: Rc::default(),
                 activated: Rc::default(),
+                setup: TileGrid::multi_select,
             }
         });
         let state = host.read_with(cx, |host, _| host.state.clone());
@@ -1947,7 +2007,7 @@ mod tests {
     #[gpui_kit::test]
     fn clicks_and_keys_select_by_platform_convention(cx: &mut TestAppContext) {
         let (host, cx) = rig(cx, 40);
-        let columns = host.read_with(cx, |host, cx| host.state.read(cx).metrics.columns);
+        let columns = host.read_with(cx, |host, cx| host.state.read(cx).columns());
         assert!(columns > 3, "the width was measured: {columns}");
         let ctrl = cx.update(|_, cx| Modifiers::secondary_key(cx));
         let shift = Modifiers::shift();
@@ -1982,6 +2042,41 @@ mod tests {
             state.update(cx, |state, cx| state.set_keys((0..count).collect(), cx));
             assert!(picked(&host, cx).is_empty(), "5 was removed: {count} tiles");
         }
+
+        host.update(cx, |host, _| host.setup = TileGrid::keep_selection);
+        state.update(cx, |state, cx| {
+            state.set_selection([1, 3].into(), cx);
+            state.move_cursor(3, cx);
+        });
+        draw(cx);
+        cx.simulate_click(point(px(3.), centre(columns, 0).y), Modifiers::default());
+        for (keys, expected) in [("escape", vec![1, 3]), ("right", vec![4])] {
+            assert_eq!(picked(&host, cx).len(), 2, "kept before {keys}");
+            cx.simulate_keystrokes(keys);
+            assert_eq!(picked(&host, cx), expected, "{keys} in a grid that keeps");
+        }
+
+        host.update(cx, |host, cx| {
+            host.setup = |grid| {
+                let grid = grid.tile_height(2. * SIZE);
+                grid.name(|key| format!("Sheet {key}, issued").into())
+            };
+            cx.notify();
+        });
+        draw(cx);
+        cx.simulate_click(
+            centre(columns, 1) + point(px(0.), px(SIZE)),
+            Modifiers::default(),
+        );
+        assert_eq!(picked(&host, cx), [1], "the lower half of a tall tile");
+        let named = cx.update(|window, _| {
+            let shown = gpui_base::test_support::snapshots(window);
+            let mut tiles = shown
+                .iter()
+                .filter(|e| e.role() == Some(Role::ListBoxOption));
+            tiles.any(|tile| tile.label() == Some("Sheet 1, issued"))
+        });
+        assert!(named, "a name of its own goes before the caption");
     }
 
     fn cx_page(host: &Entity<Host>, cx: &mut VisualTestContext) -> u32 {
@@ -2014,7 +2109,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_drag_reorders_and_escape_or_a_drop_in_place_does_not(cx: &mut TestAppContext) {
         let (host, cx) = rig(cx, 40);
-        let columns = host.read_with(cx, |host, cx| host.state.read(cx).metrics.columns);
+        let columns = host.read_with(cx, |host, cx| host.state.read(cx).columns());
         let reordered = host.read_with(cx, |host, _| host.reordered.clone());
         let none = Modifiers::default();
         let right_half = |ix: usize| centre(columns, ix) + point(px(cell().0 / 2. - 4.), px(0.));
@@ -2064,16 +2159,21 @@ mod tests {
         let none = Modifiers::default();
         // With 0 and 1 selected: how many pictures follow the pointer, and what is
         // selected while the button is down and once it is up.
-        for (at, held, moved, pictures, during, after) in [
-            (1, none, 2., 0, vec![0, 1], vec![1]),
-            (1, none, 3., 2, vec![0, 1], vec![0, 1]),
-            (1, ctrl, 2., 0, vec![0, 1], vec![0]),
-            (1, ctrl, 3., 2, vec![0, 1], vec![0, 1]),
-            (2, none, 3., 1, vec![2], vec![2]),
-            (2, ctrl, 0., 0, vec![0, 1, 2], vec![0, 1, 2]),
-            (2, ctrl, 3., 3, vec![0, 1, 2], vec![0, 1, 2]),
+        let (multi, single): (Setup, Setup) = (TileGrid::multi_select, |grid| grid);
+        for (setup, at, held, moved, pictures, during, after) in [
+            (multi, 1, none, 2., 0, vec![0, 1], vec![1]),
+            (multi, 1, none, 3., 2, vec![0, 1], vec![0, 1]),
+            (multi, 1, ctrl, 2., 0, vec![0, 1], vec![0]),
+            (multi, 1, ctrl, 3., 2, vec![0, 1], vec![0, 1]),
+            (multi, 2, none, 3., 1, vec![2], vec![2]),
+            (multi, 2, ctrl, 0., 0, vec![0, 1, 2], vec![0, 1, 2]),
+            (multi, 2, ctrl, 3., 3, vec![0, 1, 2], vec![0, 1, 2]),
+            (single, 1, ctrl, 2., 0, vec![0, 1], vec![1]),
+            (single, 1, ctrl, 3., 2, vec![0, 1], vec![0, 1]),
         ] {
+            host.update(cx, |host, _| host.setup = setup);
             state.update(cx, |state, cx| state.set_selection([0, 1].into(), cx));
+            draw(cx);
             let (from, to) = (
                 centre(columns, at),
                 centre(columns, at) + point(px(moved), px(0.)),

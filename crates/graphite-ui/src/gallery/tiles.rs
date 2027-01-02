@@ -305,10 +305,13 @@ impl GalleryPage {
         let huge = TileGrid::new("huge", &tiles.huge)
             .tile_size(40.)
             .tile(|key, _| tile(*key, false))
-            .label(|key| format!("{:03}", key + 1).into());
+            .label(|key| format!("{:03}", key + 1).into())
+            .name(|key| format!("Sheet {:03}", key + 1).into())
+            .keep_selection();
         let (files, page) = (tiles.files.clone(), cx.entity());
         let boxed = TileGrid::new("boxed", &tiles.pages)
             .tile_size(48.)
+            .tile_height(64.)
             .tile(|key, _| tile(*key, false))
             .label(|key| format!("Page {}", key + 1).into())
             .multi_select()
